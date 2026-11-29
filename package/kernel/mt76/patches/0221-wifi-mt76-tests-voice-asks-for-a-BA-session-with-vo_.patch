@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:06:06 +0000
+Subject: [PATCH] wifi: mt76: tests: voice asks for a BA session with vo_aggr
+ on, not off
+
+tx_check_aggr() was only tested with vo_aggr off, the module's own
+default: TID 6 asked for no session. MilkFlint turns it on at boot, and
+mac80211 charges a voice frame as aggregated only while its TID has a
+session (MilkFlint's mac80211 AQL voice patch), so the two have to agree. Test
+both: TIDs 6 and 7 ask for no session with vo_aggr off and one each with
+it on. The test puts vo_aggr back as it found it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/connac-mac-test.c | 51 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/tests/connac-mac-test.c b/tests/connac-mac-test.c
+index 5985f0e7..905e221f 100644
+--- a/tests/connac-mac-test.c
++++ b/tests/connac-mac-test.c
+@@ -1978,6 +1978,56 @@ static void mt76_connac_test_tx_check_aggr_ask_again(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, wcid->ampdu_state, 0);
+ }
+ 
++/* puts vo_aggr back as the test found it */
++static void mt76_connac_test_vo_aggr_set(void *on)
++{
++	WRITE_ONCE(vo_aggr, !!on);
++}
++
++/* Voice QoS data asks for a session on TIDs 6 and 7 with vo_aggr on, which
++ * MilkFlint sets at boot, as on the other TIDs, and doesn't with it off, the
++ * module's own default. mac80211 charges a voice frame as aggregated only
++ * while its TID has a session (mac80211 AQL voice patch), so AQL follows
++ * whichever way it's set.
++ */
++static void mt76_connac_test_tx_check_aggr_vo(struct kunit *test)
++{
++	struct ieee80211_sta *sta = mt76_connac_test_sta(test, 1);
++	struct mt76_wcid *wcid = mt76_connac_test_wcid(sta);
++	__le32 txwi[8] = {};
++	u16 tid;
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++				mt76_connac_test_vo_aggr_set,
++				READ_ONCE(vo_aggr) ? (void *)1 : NULL), 0);
++	memset(&mt76_connac_test_ba, 0, sizeof(mt76_connac_test_ba));
++	kunit_activate_static_stub(test, ieee80211_start_tx_ba_session,
++				   mt76_connac_test_start_ba);
++	sta->deflink.he_cap.has_he = true;
++	mt76_connac_test_txq(test, sta, 6);
++	mt76_connac_test_txq(test, sta, 7);
++	txwi[2] = cpu_to_le32(FIELD_PREP(MT_TXD2_FRAME_TYPE, 2) |
++			      FIELD_PREP(MT_TXD2_SUB_TYPE, 8));
++
++	WRITE_ONCE(vo_aggr, false);
++	for (tid = 6; tid <= 7; tid++) {
++		txwi[1] = cpu_to_le32(FIELD_PREP(MT_TXD1_TID, tid));
++		mt76_connac2_tx_check_aggr(sta, txwi);
++	}
++	KUNIT_EXPECT_EQ(test, mt76_connac_test_ba.n, 0);
++	KUNIT_EXPECT_EQ(test, wcid->ampdu_state, 0);
++
++	WRITE_ONCE(vo_aggr, true);
++	for (tid = 6; tid <= 7; tid++) {
++		txwi[1] = cpu_to_le32(FIELD_PREP(MT_TXD1_TID, tid));
++		mt76_connac2_tx_check_aggr(sta, txwi);
++		KUNIT_EXPECT_PTR_EQ(test, mt76_connac_test_ba.sta, sta);
++		KUNIT_EXPECT_EQ(test, mt76_connac_test_ba.tid, tid);
++	}
++	KUNIT_EXPECT_EQ(test, mt76_connac_test_ba.n, 2);
++	KUNIT_EXPECT_EQ(test, wcid->ampdu_state, BIT(6) | BIT(7));
++}
++
+ /* --- rx rate -------------------------------------------------------------- */
+ 
+ /* P-RXV dword 0 as the MT7986 reports it */
+@@ -2820,6 +2870,7 @@ static struct kunit_case mt76_connac_mac_test_cases[] = {
+ 	KUNIT_CASE(mt76_connac_test_init_tx_queues),
+ 	KUNIT_CASE(mt76_connac_test_tx_check_aggr),
+ 	KUNIT_CASE(mt76_connac_test_tx_check_aggr_ask_again),
++	KUNIT_CASE(mt76_connac_test_tx_check_aggr_vo),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_legacy),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_ht_vht),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_he),
