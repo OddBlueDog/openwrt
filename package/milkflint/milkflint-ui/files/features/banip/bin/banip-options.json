@@ -82,7 +82,7 @@
 		"region": "^(AFRINIC|APNIC|ARIN|LACNIC|RIPE)$",
 		"asn": "^[1-9][0-9]{0,9}$",
 		"url": "^https?://[A-Za-z0-9-]+\\.[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._?&+=:~#%/-]*)?$",
-		"logterm": "^[^\\x01-\\x1f\\x7f]{1,200}$"
+		"logterm": "^[^\u0001-\u001f\u007f]{1,200}$"
 	},
 	"milkflint": {
 		"schedule": { "type": "enum", "default": "daily", "values": [ "off", "6h", "12h", "daily", "weekly" ] },

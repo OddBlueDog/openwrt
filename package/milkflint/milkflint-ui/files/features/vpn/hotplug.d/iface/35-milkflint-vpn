@@ -5,11 +5,9 @@
 [ "$INTERFACE" = loopback ] && exit 0
 case "$ACTION" in
 	ifup|ifdown)
-		[ -x /etc/init.d/milkflint-vpn ] || exit 0
-		ucode -e '
-			import * as v from "/usr/libexec/milkflint/vpn-dns.uc";
-			if (v.forwarder_running() && v.vpn_dns_servers())
-				v.apply_nft();
-		' 2> /dev/null
+		[ -x /etc/init.d/milkflint-vpn ] && [ -x /usr/libexec/milkflint/vpn-dns ] || exit 0
+		# milkflintd's vpn-dns: its table again, only while the forwarder
+		# runs with Use VPN's DNS on
+		/usr/libexec/milkflint/vpn-dns hotplug 2> /dev/null
 		;;
 esac

@@ -24,13 +24,16 @@ db=/lib/apk/db/installed
 # BEGIN generated
 origins='
 feeds/base/base-files
+feeds/base/libs/mbedtls
 feeds/base/network/config/firewall4
 feeds/base/network/config/wifi-scripts
 feeds/base/network/services/dnsmasq
 feeds/base/network/services/dropbear
 feeds/base/network/services/hostapd
+feeds/base/network/services/uhttpd
 feeds/base/network/utils/wireguard-tools
 feeds/base/system/ca-certificates
+feeds/base/utils/px5g-mbedtls
 '
 names='
 adguardhome

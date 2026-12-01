@@ -1,0 +1,10 @@
+{
+	"milkflint-processes": {
+		"description": "MilkFlint web interface: Processes (send SIGHUP, SIGTERM or SIGKILL to a user-space process)",
+		"write": {
+			"ubus": {
+				"milkflint.processes": [ "signal" ]
+			}
+		}
+	}
+}

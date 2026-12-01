@@ -1,0 +1,17 @@
+{
+	"milkflint-wifi-roaming": {
+		"description": "MilkFlint web interface: Wi-Fi roaming",
+		"read": {
+			"ubus": {
+				"milkflint.roaming": [ "status" ]
+			},
+			"uci": [ "wireless", "usteer", "milkflint" ]
+		},
+		"write": {
+			"ubus": {
+				"milkflint.roaming": [ "sync" ]
+			},
+			"uci": [ "wireless", "usteer", "milkflint" ]
+		}
+	}
+}

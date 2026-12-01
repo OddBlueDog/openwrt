@@ -56,6 +56,22 @@ upnpd_write_bool() {
 	fi
 }
 
+# Turned off (MilkFlint): the ports devices opened close now, not at the next
+# firewall reload, and don't come back when it's turned on again. A reload
+# with enabled 0 opens no instance, so procd would only stop miniupnpd after
+# this, and miniupnpd leaves its rules behind when it exits: it's stopped
+# first, then its chains are emptied and its lease files, from which it
+# restores every mapping and IPv6 pinhole when it starts, go.
+upnpd_off() {
+	local lease lease6
+	ubus call service delete '{"name":"miniupnpd"}' > /dev/null 2>&1
+	stop_service
+	config_get lease config upnp_lease_file
+	config_get lease6 config upnp_lease_file6
+	[ -z "$lease" ] || rm -f "$lease"
+	[ -z "$lease6" ] || rm -f "$lease6"
+}
+
 upnpd() {
 	config_load "upnpd"
 	local external_iface external_iface6 external_zone external_ip internal_iface
@@ -65,7 +81,10 @@ upnpd() {
 
 	local enabled
 	config_get_bool enabled config enabled 1
-	[ "$enabled" -eq 0 ] && return 1
+	if [ "$enabled" -eq 0 ]; then
+		upnpd_off
+		return 1
+	fi
 
 	config_get external_iface config external_iface
 	config_get external_iface6 config external_iface6

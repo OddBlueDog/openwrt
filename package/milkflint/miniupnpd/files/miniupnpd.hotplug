@@ -1,4 +1,6 @@
 /etc/init.d/miniupnpd enabled || exit 0
+# turned off (MilkFlint): nothing to restart, its rules went when it was
+case "$(uci -q get upnpd.config.enabled)" in 0 | off | false | no) exit 0 ;; esac
 
 # If miniupnpd is not running:
 # - check on _any_ event (event updates may contribute to network_find_wan*)

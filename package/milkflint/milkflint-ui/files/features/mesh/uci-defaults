@@ -1,0 +1,38 @@
+#!/bin/sh
+# 802.11s mesh (ui feature "mesh"): mesh11sd is in the image, off until turned
+# on on the Mesh page. On first install, seed enabled='0' and auto_config='0'
+# and disable /etc/init.d/mesh11sd so nothing runs at boot or modifies wireless
+# or network until opted in. Safe to run again after an upgrade: never touches
+# a router where mesh11sd is already active.
+[ -x /etc/init.d/mesh11sd ] || exit 0
+
+if [ -z "$(uci -q get milkflint.mesh.seeded)" ]; then
+	[ -e /etc/config/mesh11sd ] || touch /etc/config/mesh11sd
+	if [ "$(uci -q get mesh11sd.setup.auto_config)" != "1" ]; then
+		uci -q batch <<-UCI
+			set mesh11sd.setup=mesh11sd
+			set mesh11sd.setup.enabled='0'
+			set mesh11sd.setup.auto_config='0'
+			set mesh11sd.setup.portal_detect='1'
+			set mesh11sd.setup.auto_mesh_band='5g'
+			commit mesh11sd
+		UCI
+	fi
+	uci -q batch <<-UCI
+		set milkflint.mesh=mesh
+		set milkflint.mesh.seeded='1'
+		commit milkflint
+	UCI
+fi
+
+# (mesh11sd's stop_service runs `uci revert` on wireless, network and dhcp
+# even when it isn't running, which would drop other first-boot defaults'
+# uncommitted changes: only a running one is stopped)
+case "$(uci -q get mesh11sd.setup.enabled)" in
+	1|true|yes|on) ;;
+	*)
+		! /etc/init.d/mesh11sd running >/dev/null 2>&1 || /etc/init.d/mesh11sd stop >/dev/null 2>&1 || true
+		/etc/init.d/mesh11sd disable >/dev/null 2>&1 || true
+		;;
+esac
+exit 0

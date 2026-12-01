@@ -34,13 +34,5 @@ for c in network dhcp firewall sqm upnpd wireless; do
 	ubus call service event "{\"type\":\"config.change\",\"data\":{\"package\":\"$c\"}}"
 done
 logger -t mode-switch "the switch stopped halfway: the previous mode is back"
-ucode -e "
-	import { readfile, rename, writefile } from 'fs';
-	let s = json(readfile('$STATE') ?? '{}') ?? {};
-	s.state = 'failed';
-	s.mode = s.from;
-	s.error = 'the switch stopped halfway';
-	s.finished = time();
-	writefile('$STATE.tmp', sprintf('%J', s));
-	rename('$STATE.tmp', '$STATE');
-"
+# the state file: failed, stopped halfway, the mode it came from
+/usr/libexec/milkflint/mode-switch stopped-halfway

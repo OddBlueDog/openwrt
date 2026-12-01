@@ -1,0 +1,1 @@
+import{i as e,t}from"./react-DB-4Zxce.js";import{r as n}from"./router-DB0JdSYe.js";import{u as r}from"./button-BeAJDuEO.js";import{t as i}from"./useNavigate-BicOKmdq.js";import{d as a}from"./index-Iu5_UC16.js";var o=e(t(),1),s=r();function c(){let e=i();return(0,o.useEffect)(()=>{e({...n(`wifi-scan`,`radar`),replace:!0})},[e]),(0,s.jsx)(a,{})}export{c as RadarScanPage};

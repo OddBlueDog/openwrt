@@ -14,25 +14,25 @@ finished() {
 	[ "$(jsonfilter -i "$STATE" -e @.state 2> /dev/null)" = done ]
 }
 
+is_scan() {
+	[ -r "/proc/$PID/cmdline" ] && tr '\0' ' ' < "/proc/$PID/cmdline" 2> /dev/null | grep -q 'radar-scan'
+}
+
 while sleep 5; do
 	finished && exit 0
-	kill -0 "$PID" 2> /dev/null && [ "$(date +%s)" -lt "$DEADLINE" ] && continue
-	kill "$PID" 2> /dev/null
-	sleep 2
+	is_scan && [ "$(date +%s)" -lt "$DEADLINE" ] && continue
+	if is_scan; then
+		kill "$PID" 2> /dev/null
+		sleep 2
+		finished && exit 0
+		is_scan && kill -9 "$PID" 2> /dev/null
+	fi
 	finished && exit 0
 	ip link set radarscan0 down 2> /dev/null
 	iw dev radarscan0 del 2> /dev/null
 	wifi up "$RADIO"
 	logger -t radar-scan "radarscan0: DFS-SCAN-END result=stopped reason=watchdog"
 	logger -t radar-scan "radar scan ended by its watchdog: $RADIO back on"
-	ucode -e "
-		import { readfile, writefile } from 'fs';
-		let s = json(readfile('$STATE') ?? '{}') ?? {};
-		s.state = 'done'; s.ended = time(); s.error = 'the scan stopped unexpectedly, and its watchdog brought 5 GHz back';
-		for (let b in s.blocks ?? [])
-			if (b.status == 'listening' || b.status == 'waiting')
-				b.status = 'stopped';
-		writefile('$STATE', sprintf('%J', s));
-	"
+	/usr/sbin/milkflintd radar-scan-watchdog-end
 	exit 0
 done

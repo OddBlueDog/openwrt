@@ -34,9 +34,9 @@ if [ -n "$old" ]; then
 	uci delete milkflint.adguardhome.pinned
 	uci commit milkflint
 fi
-for hook in /usr/libexec/milkflint/pkg-update.d/*.uc; do
-	[ -f "$hook" ] || continue
-	name=$(basename "$hook" .uc)
+for hook in /usr/libexec/milkflint/pkg-update.d/*; do
+	[ -x "$hook" ] || continue
+	name=$(basename "$hook")
 	opt=milkflint.pkgupdate.$(echo "$name" | tr - _)_pinned
 	pinned=$(uci -q get "$opt")
 	[ -n "$pinned" ] || continue

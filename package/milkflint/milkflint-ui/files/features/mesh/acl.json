@@ -1,0 +1,17 @@
+{
+	"milkflint-mesh": {
+		"description": "MilkFlint web interface: 802.11s mesh",
+		"read": {
+			"ubus": {
+				"milkflint.mesh": [ "status" ]
+			},
+			"uci": [ "mesh11sd", "wireless", "milkflint" ]
+		},
+		"write": {
+			"ubus": {
+				"milkflint.mesh": [ "sync" ]
+			},
+			"uci": [ "mesh11sd", "milkflint" ]
+		}
+	}
+}

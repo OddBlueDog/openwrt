@@ -1,0 +1,17 @@
+{
+	"milkflint-ddns": {
+		"description": "MilkFlint web interface: Dynamic DNS",
+		"read": {
+			"ubus": {
+				"milkflint.ddns": [ "status", "log" ]
+			},
+			"uci": [ "ddns" ]
+		},
+		"write": {
+			"ubus": {
+				"milkflint.ddns": [ "sync", "update" ]
+			},
+			"uci": [ "ddns" ]
+		}
+	}
+}

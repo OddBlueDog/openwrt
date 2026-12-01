@@ -1,0 +1,10 @@
+{
+	"milkflint-diagnostics": {
+		"description": "MilkFlint web interface: Network diagnostics (ping, traceroute, DNS lookup, ARP scan and neighbour table)",
+		"read": {
+			"ubus": {
+				"milkflint.diagnostics": [ "capabilities", "ping", "traceroute", "nslookup", "arp_scan", "neighbours" ]
+			}
+		}
+	}
+}

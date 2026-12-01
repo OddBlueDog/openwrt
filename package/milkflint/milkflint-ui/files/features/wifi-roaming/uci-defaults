@@ -1,0 +1,39 @@
+#!/bin/sh
+# Wi-Fi roaming (ui feature "wifi-roaming"): usteer is in the image, off until
+# turned on on the Wi-Fi roaming page. Upstream /etc/init.d/usteer reads
+# option enabled (defaulting to 1 if unset), so seed enabled='0' and disable
+# the init script while off so nothing runs at boot or in the background.
+# Safe to run again after an upgrade: never overrides an enabled setup.
+[ -x /etc/init.d/usteer ] || exit 0
+
+if [ -z "$(uci -q get milkflint.roaming.seeded)" ]; then
+	[ -e /etc/config/usteer ] || touch /etc/config/usteer
+	sec="$(uci -q show usteer | sed -n "s/^usteer\.\([^.=]*\)=usteer$/\1/p" | tail -n 1)"
+	if [ -z "$sec" ]; then
+		uci -q batch <<-UCI
+			set usteer.usteer=usteer
+			set usteer.usteer.network='lan'
+			set usteer.usteer.enabled='0'
+			commit usteer
+		UCI
+	elif [ -z "$(uci -q get "usteer.$sec.enabled")" ]; then
+		uci -q set "usteer.$sec.enabled=0"
+		uci -q delete "usteer.$sec.disabled" 2>/dev/null || true
+		uci -q commit usteer
+	fi
+	uci -q batch <<-UCI
+		set milkflint.roaming=roaming
+		set milkflint.roaming.apply_all='1'
+		set milkflint.roaming.seeded='1'
+		commit milkflint
+	UCI
+fi
+
+case "$(uci -q get usteer.@usteer[-1].enabled)" in
+	1|true|yes|on) ;;
+	*)
+		/etc/init.d/usteer stop >/dev/null 2>&1 || true
+		/etc/init.d/usteer disable >/dev/null 2>&1 || true
+		;;
+esac
+exit 0

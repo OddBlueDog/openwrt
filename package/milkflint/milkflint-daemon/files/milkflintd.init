@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# milkflintd: MilkFlint's router side. One procd instance per feature
+# (milkflintd features), each serving that feature's ubus objects in a
+# process of its own: one that crashes, hangs or leaks is restarted alone,
+# and no other page (nor rpcd, nor signing in) goes with it.
+
+START=13
+STOP=89
+USE_PROCD=1
+PROG=/usr/sbin/milkflintd
+
+start_service() {
+	local feature
+	for feature in $("$PROG" features); do
+		procd_open_instance "$feature"
+		procd_set_param command "$PROG" serve "$feature"
+		# back 2 s after a crash, however often: a crash costs only its
+		# own page, for a moment
+		procd_set_param respawn 3600 2 0
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		# address space: a runaway feature stops at 256 MiB, alone
+		procd_set_param limits as="268435456 268435456"
+		procd_close_instance
+	done
+}
