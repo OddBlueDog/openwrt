@@ -1,0 +1,1 @@
+/* block */ { "a": 01, "b": 1., "c": 1e, "d": NaN, "e": -Infinity, "f": TRUE }

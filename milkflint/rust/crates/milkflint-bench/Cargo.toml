@@ -1,0 +1,27 @@
+[package]
+name = "milkflint-bench"
+description = "MilkFlint's Test Bench: the bench's ubus objects, its join CGI, and the run's recorder, prober, DNS prober and watchdog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+milkflint-core.workspace = true
+milkflint-sys.workspace = true
+milkflint-ubus.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[features]
+schema = ["milkflint-ubus/schema"]
+
+[dev-dependencies]
+milkflint-ubus = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

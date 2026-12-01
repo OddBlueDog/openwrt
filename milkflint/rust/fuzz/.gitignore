@@ -1,0 +1,5 @@
+# what a run makes; seeds/ (make-seeds and regress-* inputs) is kept
+target/
+corpus/
+artifacts/
+coverage/

@@ -1,0 +1,283 @@
+//! `adguardhome-monitor vpn-args`: the VPN devices' own dnsproxy's
+//! arguments, one a line, for AdGuard Home's init script (its `vpn_args`,
+//! which ran `adguardhome.uc` and `vpn-dns.uc` in `ucode -e`).
+//!
+//! The DNS page's servers (asked through the tunnel: the dnsproxy's
+//! traffic carries the VPN's mark), and while rebinding protection is on,
+//! answers with an inside address turned into "no such name", as dnsmasq
+//! does. Nothing when it isn't needed: "Use VPN's DNS" on (the VPN's own
+//! forwarder answers them), the DNS page on the provider's servers, or no
+//! device sent through the VPN.
+
+use std::io::Write;
+
+use milkflint_sys::Root;
+use milkflint_sys::uci::{Package, Uci, UciValue};
+use milkflint_sys::vpn;
+
+use super::model::{self, VPN_PORT};
+
+/// The inside and special ranges an answer mustn't point at.
+const BOGUS: [&str; 11] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "::ffff:0:0/96",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// The DNS page's servers as dnsproxy takes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstreams {
+    /// `--upstream`s.
+    pub upstream: Vec<String>,
+    /// `--fallback`s.
+    pub fallback: Vec<String>,
+    /// `--bootstrap`s.
+    pub bootstrap: Vec<String>,
+    /// `--upstream-mode`.
+    pub mode: Option<String>,
+}
+
+fn single(p: Option<&Package>, section: &str, option: &str) -> Option<String> {
+    p?.get(section, option).map(|v| match v {
+        UciValue::Single(s) => s.clone(),
+        // a list in a template: its %J
+        UciValue::List(_) => milkflint_core::ucjson::to_string(&v.to_ucode()),
+    })
+}
+
+/// A static server (`/^([0-9a-fA-F:.]+)(#([0-9]+))?$/`) as dnsproxy takes
+/// it: `[v6]:port` or `v4:port`, port 53 unless given.
+fn plain(s: &str) -> Option<String> {
+    let (host, port) = s.split_once('#').map_or((s, None), |(h, p)| (h, Some(p)));
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !host_ok || !port_ok {
+        return None;
+    }
+    let port = port.unwrap_or("53");
+    Some(if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    })
+}
+
+/// `vpn_upstreams`: the DNS page's servers, or `None` when it uses the
+/// internet provider's (they don't answer through a VPN).
+pub fn upstreams(
+    milkflint: Option<&Package>,
+    dnsproxy: Option<&Package>,
+    dhcp: Option<&Package>,
+) -> Option<Upstreams> {
+    let mode = milkflint
+        .and_then(|m| m.get("dns", "mode"))
+        .and_then(UciValue::as_str);
+    let get =
+        |section: &str, option: &str| model::as_list(dnsproxy.and_then(|d| d.get(section, option)));
+    let enabled = dnsproxy
+        .and_then(|d| d.get("global", "enabled"))
+        .and_then(UciValue::as_str)
+        == Some("1");
+    if mode == Some("encrypted") && enabled {
+        let upstream = get("servers", "upstream");
+        if upstream.is_empty() {
+            return None;
+        }
+        return Some(Upstreams {
+            upstream,
+            fallback: get("servers", "fallback"),
+            bootstrap: get("servers", "bootstrap"),
+            mode: single(dnsproxy, "global", "upstream_mode"),
+        });
+    }
+    if mode == Some("static") {
+        let list: Vec<String> = model::as_list(milkflint.and_then(|m| m.get("dns", "managed")))
+            .iter()
+            .filter_map(|s| plain(s))
+            .collect();
+        if list.is_empty() {
+            return None;
+        }
+        let parallel = dhcp
+            .and_then(|d| d.get("@dnsmasq[0]", "allservers"))
+            .and_then(UciValue::as_str)
+            == Some("1");
+        return Some(Upstreams {
+            upstream: list,
+            fallback: Vec::new(),
+            bootstrap: Vec::new(),
+            mode: parallel.then(|| "parallel".to_owned()),
+        });
+    }
+    None
+}
+
+/// The arguments, `None` when the dnsproxy isn't needed.
+pub fn args(
+    milkflint: Option<&Package>,
+    network: Option<&Package>,
+    firewall: Option<&Package>,
+    dnsproxy: Option<&Package>,
+    dhcp: Option<&Package>,
+) -> Option<Vec<String>> {
+    // "Use VPN's DNS" on: milkflint-vpn's forwarder answers them
+    if vpn::vpn_dns_servers(milkflint, network, firewall).is_some() {
+        return None;
+    }
+    let u = upstreams(milkflint, dnsproxy, dhcp)?;
+    // only its being there counts here
+    let _ = model::vpn_devices(network, firewall)?;
+    let mut out: Vec<String> = [
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        &VPN_PORT.to_string(),
+        "--timeout",
+        "3s",
+        "--cache",
+        "--cache-size",
+        "4194304",
+        "--hosts-file-enabled=false",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    for (flag, list) in [
+        ("--upstream", &u.upstream),
+        ("--fallback", &u.fallback),
+        ("--bootstrap", &u.bootstrap),
+    ] {
+        for x in list {
+            out.push(flag.to_owned());
+            out.push(x.clone());
+        }
+    }
+    if let Some(m) = u.mode {
+        out.push("--upstream-mode".to_owned());
+        out.push(m);
+    }
+    let rebind = dhcp
+        .and_then(|d| d.get("@dnsmasq[0]", "rebind_protection"))
+        .and_then(UciValue::as_str);
+    if rebind != Some("0") {
+        for n in BOGUS {
+            out.push("--bogus-nxdomain".to_owned());
+            out.push(n.to_owned());
+        }
+    }
+    Some(out)
+}
+
+/// The tool: the arguments one a line on `out`, nothing when none.
+pub fn main(out: &mut impl Write) -> u8 {
+    let uci = Uci::new(Root::system());
+    let load = |p: &str| uci.load(p).ok().flatten();
+    let (mf, net, fw, dp, dhcp) = (
+        load("milkflint"),
+        load("network"),
+        load("firewall"),
+        load("dnsproxy"),
+        load("dhcp"),
+    );
+    if let Some(a) = args(
+        mf.as_ref(),
+        net.as_ref(),
+        fw.as_ref(),
+        dp.as_ref(),
+        dhcp.as_ref(),
+    ) {
+        out.write_all(format!("{}\n", a.join("\n")).as_bytes())
+            .unwrap_or(());
+    }
+    0
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::panic_in_result_fn,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests {
+    use super::*;
+
+    fn pkg(name: &str, text: &str) -> Package {
+        Package::parse(name, text).unwrap()
+    }
+
+    const NET: &str = "config interface 'wg_out'\n\toption proto 'wireguard'\n";
+    const FW: &str = "config rule 'wg_out_mark_lan'\n\toption src 'lan'\n";
+
+    #[test]
+    fn static_servers_through_the_tunnel() {
+        let (net, fw) = (pkg("network", NET), pkg("firewall", FW));
+        let mf = pkg(
+            "milkflint",
+            "config dns 'dns'\n\toption mode 'static'\n\tlist managed '9.9.9.9'\n\tlist managed '2620:fe::fe#5353'\n\tlist managed 'dns.example'\n\tlist managed '1.1.1.1#'\n",
+        );
+        let a = args(Some(&mf), Some(&net), Some(&fw), None, None).unwrap();
+        assert_eq!(
+            a[..14].join(" "),
+            "--listen 127.0.0.1 --port 5454 --timeout 3s --cache --cache-size 4194304 --hosts-file-enabled=false --upstream 9.9.9.9:53 --upstream [2620:fe::fe]:5353"
+        );
+        assert_eq!(a.iter().filter(|x| *x == "--bogus-nxdomain").count(), 11);
+        let dhcp = pkg(
+            "dhcp",
+            "config dnsmasq\n\toption rebind_protection '0'\n\toption allservers '1'\n",
+        );
+        let a = args(Some(&mf), Some(&net), Some(&fw), None, Some(&dhcp)).unwrap();
+        assert_eq!(a.len(), 16);
+        assert_eq!(a[14..].join(" "), "--upstream-mode parallel");
+        // no device through the VPN, or the VPN off
+        assert_eq!(args(Some(&mf), Some(&net), None, None, None), None);
+        assert_eq!(args(Some(&mf), None, Some(&fw), None, None), None);
+        // the provider's servers
+        let auto = pkg("milkflint", "config dns 'dns'\n\toption mode 'auto'\n");
+        assert_eq!(args(Some(&auto), Some(&net), Some(&fw), None, None), None);
+    }
+
+    #[test]
+    fn encrypted_servers_and_use_vpns_dns() {
+        let (net, fw) = (pkg("network", NET), pkg("firewall", FW));
+        let mf = pkg("milkflint", "config dns 'dns'\n\toption mode 'encrypted'\n");
+        let dp = pkg(
+            "dnsproxy",
+            "config dnsproxy 'global'\n\toption enabled '1'\n\tlist upstream_mode 'a'\n\tlist upstream_mode 'b'\nconfig dnsproxy 'servers'\n\tlist upstream 'https://dns.example/dns-query'\n\toption fallback 'tls://9.9.9.9'\n\tlist bootstrap '1.1.1.1'\n",
+        );
+        let a = args(Some(&mf), Some(&net), Some(&fw), Some(&dp), None).unwrap();
+        assert_eq!(
+            a[10..18].join(" "),
+            "--upstream https://dns.example/dns-query --fallback tls://9.9.9.9 --bootstrap 1.1.1.1 --upstream-mode [ \"a\", \"b\" ]"
+        );
+        let off = pkg(
+            "dnsproxy",
+            "config dnsproxy 'global'\n\toption enabled '0'\n",
+        );
+        assert_eq!(
+            args(Some(&mf), Some(&net), Some(&fw), Some(&off), None),
+            None
+        );
+        let vpn_dns = pkg(
+            "milkflint",
+            "config dns 'dns'\n\toption mode 'encrypted'\nconfig vpn_client 'vpn_client'\n\toption use_vpn_dns '1'\n\toption dns '10.64.0.1'\n",
+        );
+        assert_eq!(
+            args(Some(&vpn_dns), Some(&net), Some(&fw), Some(&dp), None),
+            None
+        );
+    }
+}

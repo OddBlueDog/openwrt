@@ -1,0 +1,48 @@
+//! UDP sockets whose packets can only leave one way.
+//!
+//! They carry a routing mark (`SO_MARK`, so a policy rule routes them) and
+//! are bound to one interface (`SO_BINDTODEVICE`, so with that interface
+//! gone they can't leave at all). The VPN watcher's probe goes through the
+//! tunnel this way and is never answered over the WAN.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+
+/// A non-blocking UDP socket for `to`'s address family, its packets
+/// marked with `mark` and sent only through `device`.
+///
+/// # Errors
+/// The socket couldn't be made or an option set (no such device; the mark
+/// needs `CAP_NET_ADMIN`).
+#[cfg(target_os = "linux")]
+pub fn marked(to: &SocketAddr, mark: u32, device: &str) -> io::Result<UdpSocket> {
+    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, sockopt};
+    use std::ffi::OsString;
+
+    let family = match to {
+        SocketAddr::V4(_) => AddressFamily::Inet,
+        SocketAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let fd = socket::socket(
+        family,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    socket::setsockopt(&fd, sockopt::Mark, &mark)?;
+    socket::setsockopt(&fd, sockopt::BindToDevice, &OsString::from(device))?;
+    Ok(UdpSocket::from(fd))
+}
+
+/// Linux only: elsewhere an error.
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "linux"))]
+pub fn marked(to: &SocketAddr, mark: u32, device: &str) -> io::Result<UdpSocket> {
+    let _: (&SocketAddr, u32, &str) = (to, mark, device);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SO_MARK and SO_BINDTODEVICE are Linux's",
+    ))
+}

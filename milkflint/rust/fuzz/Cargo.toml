@@ -1,0 +1,49 @@
+# Fuzzing (cargo-fuzz, libFuzzer) of the parsers that read bytes milkflintd
+# doesn't control: ubusd's messages, blobmsg call arguments and replies, and
+# the JSON reader every state file goes through. Its own workspace, so the
+# router build and rust/check.sh's gates don't see it. README.md: how to run.
+[package]
+name = "milkflint-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+milkflint-core = { path = "../crates/milkflint-core" }
+milkflint-ubus = { path = "../crates/milkflint-ubus" }
+# as the workspace has it: objects keep their keys' order
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[[bin]]
+name = "ubus_message"
+path = "fuzz_targets/ubus_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ubus_blobmsg"
+path = "fuzz_targets/ubus_blobmsg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_parse"
+path = "fuzz_targets/json_parse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+# the workspace's lint groups (its no-panic rules don't apply: a fuzz
+# target's assertions are how it reports what it finds)
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }

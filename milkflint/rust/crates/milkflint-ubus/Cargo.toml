@@ -1,0 +1,30 @@
+[package]
+name = "milkflint-ubus"
+description = "OpenWrt's ubus protocol in safe Rust: the blobmsg codec (with serde), and an async client and object server for ubusd's socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+schemars = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[features]
+# testing::FakeUbusd, a ubusd for other crates' tests
+testing = ["dep:tempfile"]
+# Emit JSON Schemas (Draft 2020-12) for registered ubus methods
+schema = ["dep:schemars"]
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

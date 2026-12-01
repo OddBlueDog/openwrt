@@ -1,0 +1,45 @@
+[package]
+name = "milkflintd"
+description = "MilkFlint's router side: one binary, one process per feature"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "milkflintd"
+path = "src/main.rs"
+
+[dependencies]
+milkflint-bench.workspace = true
+milkflint-collectors.workspace = true
+milkflint-core.workspace = true
+milkflint-network.workspace = true
+milkflint-security.workspace = true
+milkflint-sys.workspace = true
+milkflint-system.workspace = true
+milkflint-ubus.workspace = true
+milkflint-wireless.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+schemars = { workspace = true, optional = true }
+
+[features]
+schema = [
+    "dep:schemars",
+    "milkflint-ubus/schema",
+    "milkflint-sys/schema",
+    "milkflint-system/schema",
+    "milkflint-network/schema",
+    "milkflint-security/schema",
+    "milkflint-wireless/schema",
+    "milkflint-collectors/schema",
+    "milkflint-bench/schema",
+]
+
+[lints]
+workspace = true

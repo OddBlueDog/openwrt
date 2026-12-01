@@ -1,0 +1,1702 @@
+{
+ "bands": {
+  "5g": true
+ },
+ "radio_of": {
+  "phy1": "radio1"
+ },
+ "names": {
+  "aa:00:00:00:00:01": "laptop",
+  "aa:00:00:00:00:06": "camera"
+ },
+ "steps": [
+  {
+   "t": 1000.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 0,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 0,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 0,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 0,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 0,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 0,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 0,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 0,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 0,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 0,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 0,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 0,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 0,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 0,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 0,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 0,
+      "busy": 0,
+      "tx": 0,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1001.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 10000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 15000000,
+       "rx_bytes": 0,
+       "air_tx": 300000,
+       "air_rx": 20000,
+       "weight": 256,
+       "attempts": {
+        "1": 950,
+        "2": 50,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 750000,
+       "rx_bytes": 0,
+       "air_tx": 200000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 480,
+        "2": 20,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 100,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 150000,
+       "rx_bytes": 0,
+       "air_tx": 250000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 30,
+        "3-4": 20,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 400000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 20,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 30000,
+       "rx_bytes": 0,
+       "air_tx": 100000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 20,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 1000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 3,
+        "failed": 3
+       },
+       "dozed": 700,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 750000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 480,
+        "2": 20,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 1000,
+      "busy": 950,
+      "tx": 860,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1002.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 20000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 30000000,
+       "rx_bytes": 0,
+       "air_tx": 600000,
+       "air_rx": 40000,
+       "weight": 256,
+       "attempts": {
+        "1": 1900,
+        "2": 100,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 1000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 1500000,
+       "rx_bytes": 0,
+       "air_tx": 400000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 960,
+        "2": 40,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 200,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 300000,
+       "rx_bytes": 0,
+       "air_tx": 500000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 100,
+        "2": 60,
+        "3-4": 40,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 800000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 200000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 2000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 6,
+        "failed": 6
+       },
+       "dozed": 1400,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 1000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 1500000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 960,
+        "2": 40,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 2000,
+      "busy": 1900,
+      "tx": 1720,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1003.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 30000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 45000000,
+       "rx_bytes": 0,
+       "air_tx": 900000,
+       "air_rx": 60000,
+       "weight": 256,
+       "attempts": {
+        "1": 2850,
+        "2": 150,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 1500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 2250000,
+       "rx_bytes": 0,
+       "air_tx": 600000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 1440,
+        "2": 60,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 300,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 450000,
+       "rx_bytes": 0,
+       "air_tx": 750000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 150,
+        "2": 90,
+        "3-4": 60,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 1200000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 300000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 2,
+        "failed": 2
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 3000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 9,
+        "failed": 9
+       },
+       "dozed": 2100,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 1500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 2250000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 1440,
+        "2": 60,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 3000,
+      "busy": 2850,
+      "tx": 2580,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1004.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 40000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000000,
+       "rx_bytes": 0,
+       "air_tx": 1200000,
+       "air_rx": 80000,
+       "weight": 256,
+       "attempts": {
+        "1": 3800,
+        "2": 200,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 2000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 3000000,
+       "rx_bytes": 0,
+       "air_tx": 800000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 1920,
+        "2": 80,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 400,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 600000,
+       "rx_bytes": 0,
+       "air_tx": 1000000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 200,
+        "2": 120,
+        "3-4": 80,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 1600000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 400000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 4,
+        "failed": 4
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 4000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 12,
+        "failed": 12
+       },
+       "dozed": 2800,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 2000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 3000000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 1920,
+        "2": 80,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 4000,
+      "busy": 3800,
+      "tx": 3440,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1005.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000000,
+       "rx_bytes": 0,
+       "air_tx": 1500000,
+       "air_rx": 100000,
+       "weight": 256,
+       "attempts": {
+        "1": 4750,
+        "2": 250,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 2500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 3750000,
+       "rx_bytes": 0,
+       "air_tx": 1000000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 2400,
+        "2": 100,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 750000,
+       "rx_bytes": 0,
+       "air_tx": 1250000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 250,
+        "2": 150,
+        "3-4": 100,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 2000000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 500000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 6,
+        "failed": 6
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 5000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 15,
+        "failed": 15
+       },
+       "dozed": 3500,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 2500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 3750000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 2400,
+        "2": 100,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 5000,
+      "busy": 4750,
+      "tx": 4300,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1006.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 60000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 90000000,
+       "rx_bytes": 0,
+       "air_tx": 1800000,
+       "air_rx": 120000,
+       "weight": 256,
+       "attempts": {
+        "1": 5700,
+        "2": 300,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 40.0,
+       "rx_rate": 40.0,
+       "tx_packets": 3000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 4500000,
+       "rx_bytes": 0,
+       "air_tx": 1200000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 2880,
+        "2": 120,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 600,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 900000,
+       "rx_bytes": 0,
+       "air_tx": 1500000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 300,
+        "2": 180,
+        "3-4": 120,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 2400000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 600000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 8,
+        "failed": 8
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 6000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 18,
+        "failed": 18
+       },
+       "dozed": 4200,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 3000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 4500000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 2880,
+        "2": 120,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 6000,
+      "busy": 5700,
+      "tx": 5160,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  },
+  {
+   "t": 1007.0,
+   "aps": [
+    {
+     "dev": "phy1-ap0",
+     "phy": "phy1",
+     "freq": 5180,
+     "channel": 36,
+     "ssid": "test",
+     "stations": [
+      {
+       "mac": "aa:00:00:00:00:01",
+       "signal": -60,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 70000,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 105000000,
+       "rx_bytes": 0,
+       "air_tx": 2100000,
+       "air_rx": 140000,
+       "weight": 256,
+       "attempts": {
+        "1": 6650,
+        "2": 350,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 12009,
+        "bitrate32": 12009,
+        "he_mcs": 11,
+        "he_nss": 2,
+        "he_gi": 0,
+        "width_80": true
+       },
+       "rx_bitrate": {
+        "bitrate": 8667,
+        "bitrate32": 8667,
+        "vht_mcs": 9,
+        "vht_nss": 2,
+        "width_160": true
+       },
+       "chains": [
+        -58,
+        -61
+       ],
+       "connected": 3723
+      },
+      {
+       "mac": "aa:00:00:00:00:02",
+       "signal": -60,
+       "rate": 30.0,
+       "rx_rate": 40.0,
+       "tx_packets": 3500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 5250000,
+       "rx_bytes": 0,
+       "air_tx": 1400000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 3360,
+        "2": 140,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       },
+       "tx_bitrate": {
+        "bitrate": 1300,
+        "mcs": 15,
+        "width_40": true
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:03",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 700,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 1050000,
+       "rx_bytes": 0,
+       "air_tx": 1750000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 350,
+        "2": 210,
+        "3-4": 140,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 2800000
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:04",
+       "signal": -60,
+       "rate": 6.0,
+       "rx_rate": 6.0,
+       "tx_packets": 40,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 60000,
+       "rx_bytes": 0,
+       "air_tx": 700000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 40,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 10,
+        "failed": 10
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:05",
+       "signal": -55,
+       "rate": 1200.0,
+       "rx_rate": 1200.0,
+       "tx_packets": 50,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 75000,
+       "rx_bytes": 0,
+       "air_tx": 7000,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 50,
+        "2": 0,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 21,
+        "failed": 21
+       },
+       "dozed": 4900,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      },
+      {
+       "mac": "aa:00:00:00:00:06",
+       "signal": -60,
+       "rate": 20.0,
+       "rx_rate": 20.0,
+       "tx_packets": 3500,
+       "tx_retries": 0,
+       "tx_failed": 0,
+       "tx_bytes": 5250000,
+       "rx_bytes": 0,
+       "air_tx": 0,
+       "air_rx": 0,
+       "weight": 256,
+       "attempts": {
+        "1": 3360,
+        "2": 140,
+        "3-4": 0,
+        "5-8": 0,
+        "9+": 0,
+        "failed": 0
+       },
+       "dozed": 0,
+       "pace": {
+        "share": 0,
+        "held": 0
+       }
+      }
+     ],
+     "survey": {
+      "time": 7000,
+      "busy": 6650,
+      "tx": 6020,
+      "noise": -92
+     },
+     "iface": {
+      "channel_width": 5,
+      "center_freq1": 5250
+     }
+    }
+   ]
+  }
+ ]
+}

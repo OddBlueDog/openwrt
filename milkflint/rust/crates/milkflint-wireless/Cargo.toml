@@ -1,0 +1,29 @@
+[package]
+name = "milkflint-wireless"
+description = "MilkFlint's Wi-Fi features: roaming, mesh, driver settings, scans, and DFS radar scans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+milkflint-core.workspace = true
+milkflint-sys.workspace = true
+milkflint-ubus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+schemars = { workspace = true, optional = true }
+
+[features]
+schema = ["dep:schemars", "milkflint-ubus/schema"]
+
+[dev-dependencies]
+milkflint-ubus = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

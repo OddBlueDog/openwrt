@@ -1,0 +1,277 @@
+[
+{
+"reader": "attempts",
+"input": "1 6263\n2 48\n3-4 1\n5-8 0\n9+ 0\nfailed 0\n",
+"want": {
+"1": 6263,
+"2": 48,
+"3-4": 1,
+"5-8": 0,
+"9+": 0,
+"failed": 0
+}
+},
+{
+"reader": "attempts",
+"input": "1 6263\n2 48\n3-4 1\n5-8 0\n9+ 0\nfailed 7",
+"want": {
+"1": 6263,
+"2": 48,
+"3-4": 1,
+"5-8": 0,
+"9+": 0,
+"failed": 7
+}
+},
+{
+"reader": "attempts",
+"input": "failed 3\n",
+"want": {
+"failed": 3
+}
+},
+{
+"reader": "attempts",
+"input": "1 0\n2 0\n3-4 0\n5-8 0\n9+ 0\nfailed 0\n",
+"want": {
+"1": 0,
+"2": 0,
+"3-4": 0,
+"5-8": 0,
+"9+": 0,
+"failed": 0
+}
+},
+{
+"reader": "attempts",
+"input": "\n",
+"want": {}
+},
+{
+"reader": "attempts",
+"input": "",
+"want": null
+},
+{
+"reader": "attempts",
+"input": null,
+"want": null
+},
+{
+"reader": "dozed",
+"input": "dozing 1\nsince_ms 10530\ndozes 1366\ndozing_ms 6875060\nlongest_ms 50180\nsilent 0\n",
+"want": 6875060
+},
+{
+"reader": "dozed",
+"input": "dozing 0\nsince_ms 0\ndozes 0\ndozing_ms 0\n",
+"want": 0
+},
+{
+"reader": "dozed",
+"input": "dozing_ms 12",
+"want": 12
+},
+{
+"reader": "dozed",
+"input": "dozing 1\nsince_ms 5\n",
+"want": null
+},
+{
+"reader": "dozed",
+"input": "",
+"want": null
+},
+{
+"reader": "dozed",
+"input": null,
+"want": null
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 4111 0 0 0 4668 2796428 6291 0x6(RUN AMPDU NO-AMSDU)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 2 0 0 0 0 376 2 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 3028 2 4111 0 0 0 4668 2796428 6291 0x6(RUN AMPDU NO-AMSDU)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 1514 1 9 0 0 0 0 100 1 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 200 3 9 0 0 0 0 100 1 0x0(RUN)\n5 1 400 10 9 0 0 0 0 100 1 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 60 1 9 0 0 0 0 100 1 0x0(RUN)",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 3028 2 9 0 0 0 0 100 1 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 1514 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n0 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n1 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n2 3 0 7 0 0 0 0 0 0 0 0x0(RUN)\n3 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n4 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n5 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n6 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n7 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n8 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n9 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n10 3 0 0 0 0 0 0 0 0 0 0x0(RUN)\n11 2 0 0 0 0 0 0 0 0 0 0x0(RUN)\n12 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n13 1 0 0 0 0 0 0 0 0 0 0x0(RUN)\n14 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n15 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n16 0 0 0 0 0 0 0 0 0 0 0x0(RUN)\n",
+"want": true
+},
+{
+"reader": "backlog",
+"input": "tid ac backlog-bytes backlog-packets new-flows drops marks overlimit collisions tx-bytes tx-packets flags\n",
+"want": false
+},
+{
+"reader": "backlog",
+"input": "",
+"want": false
+},
+{
+"reader": "backlog",
+"input": null,
+"want": false
+},
+{
+"reader": "pace",
+"input": "0 0 0 0\n",
+"want": {
+"share": 0,
+"held": 0
+}
+},
+{
+"reader": "pace",
+"input": "250 1 2 123456\n",
+"want": {
+"share": 250,
+"held": 123456
+}
+},
+{
+"reader": "pace",
+"input": "250 1 2 123456",
+"want": {
+"share": 250,
+"held": 123456
+}
+},
+{
+"reader": "pace",
+"input": "1000 0 0 0 9\n",
+"want": {
+"share": 1000,
+"held": 0
+}
+},
+{
+"reader": "pace",
+"input": "250 1 2\n",
+"want": null
+},
+{
+"reader": "pace",
+"input": "x 1 2 3\n",
+"want": null
+},
+{
+"reader": "pace",
+"input": "\n",
+"want": null
+},
+{
+"reader": "pace",
+"input": "",
+"want": null
+},
+{
+"reader": "pace",
+"input": null,
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "hostapd.phy1-ap0",
+"want": "phy1-ap0"
+},
+{
+"reader": "ap_dev",
+"input": "hostapd.phy0-ap0",
+"want": "phy0-ap0"
+},
+{
+"reader": "ap_dev",
+"input": "hostapd.a.b",
+"want": "a.b"
+},
+{
+"reader": "ap_dev",
+"input": "hostapd.",
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "hostapd",
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "xhostapd.phy0",
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "network.wireless",
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "wpa_supplicant.phy0",
+"want": null
+},
+{
+"reader": "ap_dev",
+"input": "",
+"want": null
+}
+]

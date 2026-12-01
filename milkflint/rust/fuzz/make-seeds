@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Seed corpora for the fuzz targets (fuzz/corpus/<target>/): valid blobmsg
+tables of every type, ubus messages as ubusd sends them, and JSON as the
+state files and ucode's lenient reader have it. libFuzzer grows from these.
+  fuzz/make-seeds
+"""
+import json, pathlib, struct
+
+here = pathlib.Path(__file__).resolve().parent
+
+def pad(b):
+    return b + b"\0" * (-len(b) % 4)
+
+def attr(id_, payload, extended=False):
+    """A blob attribute: id_len (bit 31 extended, 7 bits id, 24 bits length
+    with the 4-byte header), the payload padded to 4."""
+    n = 4 + len(payload)
+    return struct.pack(">I", (0x80000000 if extended else 0) | (id_ << 24) | n) + pad(payload)
+
+ARRAY, TABLE, STRING, INT64, INT32, INT16, INT8, DOUBLE = 1, 2, 3, 4, 5, 6, 7, 8
+
+def bm(type_, name, data):
+    """A blobmsg attribute: the name header (16-bit length, name, NUL, padded)."""
+    nb = name.encode()
+    hdr = pad(struct.pack(">H", len(nb)) + nb + b"\0")
+    return attr(type_, hdr + data, extended=True)
+
+def enc(name, v):
+    if isinstance(v, bool):
+        return bm(INT8, name, bytes([int(v)]))
+    if isinstance(v, int):
+        if -2**31 <= v < 2**31:
+            return bm(INT32, name, struct.pack(">i", v))
+        return bm(INT64, name, struct.pack(">q", v))
+    if isinstance(v, float):
+        return bm(DOUBLE, name, struct.pack(">d", v))
+    if isinstance(v, str):
+        return bm(STRING, name, v.encode() + b"\0")
+    if isinstance(v, dict):
+        return bm(TABLE, name, b"".join(enc(k, x) for k, x in v.items()))
+    if isinstance(v, list):
+        return bm(ARRAY, name, b"".join(enc("", x) for x in v))
+    raise TypeError(v)
+
+def table(d):
+    return b"".join(enc(k, v) for k, v in d.items())
+
+TABLES = [
+    {},
+    {"name": "Küche 🇬🇧"},
+    {"n": 7, "big": 2**40, "neg": -3, "on": True, "ratio": 0.25},
+    {"nested": {"list": [1, "two", {"three": 3.0}], "empty": {}}, "arr": []},
+    {"ubus_rpc_session": "0" * 32, "member": "m1", "schedule": {"name": "Run", "dry": False,
+     "phases": [{"kind": "idle", "start": 0, "dur": 3000, "roles": {}}]}},
+    {"s": "x" * 300, "deep": {"a": {"b": {"c": {"d": [[[]]]}}}}},
+]
+
+def msg(ty, seq, peer, attrs):
+    body = b"".join(attrs)
+    container = struct.pack(">I", 4 + len(body)) + body
+    return struct.pack(">BBHI", 0, ty, seq, peer) + container
+
+HELLO, STATUS, DATA, INVOKE = 0, 1, 2, 5
+A_STATUS, A_OBJPATH, A_OBJID, A_METHOD, A_DATA = 1, 2, 3, 4, 7
+MESSAGES = [
+    msg(HELLO, 0, 0x1234abcd, []),
+    msg(STATUS, 3, 0, [attr(A_STATUS, struct.pack(">i", 0)), attr(A_OBJID, struct.pack(">I", 0x8000_0001))]),
+    msg(DATA, 3, 0, [attr(A_OBJID, struct.pack(">I", 42)), attr(A_DATA, table(TABLES[2]))]),
+    msg(INVOKE, 9, 77, [attr(A_OBJID, struct.pack(">I", 42)), attr(A_METHOD, b"status\0"),
+                        attr(A_DATA, table(TABLES[4]))]),
+    msg(INVOKE, 1, 5, [attr(A_OBJPATH, b"milkflint.bench\0"), attr(A_METHOD, b"runs\0")]),
+]
+
+JSONS = [
+    '{}', '[]', 'null', '0', '"x"',
+    json.dumps({"interval": 10, "samples": [{"t": 1796000000, "c": {"cpu": 51.27}}]}),
+    json.dumps({"up": True, "since": 1796000000, "reason": None, "dns_ok": False}),
+    json.dumps({"name": "Küche – vor CAKE 🇬🇧 👨‍👩‍👧", "list": [1, 2.5, -3e10, "a\\b", "\u0001"]}),
+    "{ 'single': 'quotes', trailing: 1, }",
+    "[1, 2, 3,] // a comment\n",
+    "/* block */ { \"a\": 01, \"b\": 1., \"c\": 1e, \"d\": NaN, \"e\": -Infinity, \"f\": TRUE }",
+    '{"dup": 1, "other": 2, "dup": 3}',
+    "[" * 32 + "]" * 32,
+    '{"a": 18446744073709551615, "b": -9223372036854775809, "c": 1e400}',
+]
+
+def write(target, items):
+    d = here / "seeds" / target
+    d.mkdir(parents=True, exist_ok=True)
+    for i, b in enumerate(items):
+        (d / f"seed-{i:02d}").write_bytes(b if isinstance(b, bytes) else b.encode())
+    print(f"{target}: {len(items)} seeds")
+
+write("ubus_blobmsg", [table(t) for t in TABLES])
+write("ubus_message", MESSAGES)
+write("json_parse", JSONS)

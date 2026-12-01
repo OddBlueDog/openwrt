@@ -1,0 +1,135 @@
+# milkflintd: MilkFlint's router side in Rust (docs/rust-rewrite-plan.md).
+#
+# One static aarch64 musl binary, run as one process per feature (procd
+# instances), so one feature failing never takes another page with it: see
+# crates/milkflintd/src/main.rs and rust/README.md.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# fuzz/ is a workspace of its own (cargo-fuzz, nightly)
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+milkflint-ubus = { path = "crates/milkflint-ubus" }
+milkflint-core = { path = "crates/milkflint-core" }
+milkflint-sys = { path = "crates/milkflint-sys" }
+milkflint-system = { path = "crates/milkflint-system" }
+milkflint-collectors = { path = "crates/milkflint-collectors" }
+milkflint-network = { path = "crates/milkflint-network" }
+milkflint-security = { path = "crates/milkflint-security" }
+milkflint-wireless = { path = "crates/milkflint-wireless" }
+milkflint-bench = { path = "crates/milkflint-bench" }
+
+bcrypt = { version = "0.19.3", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.4.3"
+indexmap = "2.14.2"
+libc = "0.2"
+memchr = "2.8.3"
+nix = { version = "0.32.0", default-features = false, features = ["socket", "uio", "net"] }
+rustix = { version = "1.1.6", features = ["process", "time", "net"] }
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std", "preserve_order"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = { version = "0.11.2", default-features = false }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "process", "signal", "sync", "macros", "io-util"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "env-filter"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "deny"
+unused_crate_dependencies = "deny"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+unused_results = "warn"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+elided_lifetimes_in_paths = "deny"
+
+[workspace.lints.clippy]
+# Complete strict groups
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+
+# Zero-panic & zero-OOB production discipline
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+
+# Integer safety (prevents silent wrap/truncation/sign bugs)
+arithmetic_side_effects = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+
+# Hygiene, error handling & concurrency safety
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+str_to_string = "deny"
+verbose_file_reads = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+shadow_unrelated = "deny"
+as_underscore = "deny"
+clone_on_ref_ptr = "deny"
+empty_structs_with_brackets = "deny"
+fn_to_numeric_cast_any = "deny"
+format_push_string = "deny"
+if_then_some_else_none = "deny"
+mod_module_files = "deny"
+needless_raw_strings = "deny"
+partial_pub_fields = "deny"
+same_name_method = "deny"
+suspicious_xor_used_as_pow = "deny"
+try_err = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# Pragmatic exceptions where pedantic hurts readability
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+# nursery's redundant_pub_crate contradicts rustc's unreachable_pub (denied
+# above, which wants pub(crate) on items in private modules)
+redundant_pub_crate = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# unwind, not abort: a panic inside one ubus call is caught and answered as
+# an error, and the feature's process keeps serving its other calls
+panic = "unwind"
+
+[profile.dev]
+# the dev loop pushes a debug build to the VM: keep it small enough to copy
+debug = "line-tables-only"

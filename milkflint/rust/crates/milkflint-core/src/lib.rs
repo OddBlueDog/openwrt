@@ -1,0 +1,30 @@
+//! What every MilkFlint feature shares: ucode value/JSON/sort/IP/base64
+//! helpers, CGI framing, identifier validators, secrets that wipe themselves,
+//! and files written so a power cut never leaves half of one.
+
+#![forbid(unsafe_code)]
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub mod b64;
+pub mod cgi;
+pub mod fs;
+pub mod inet;
+pub mod names;
+mod secret;
+pub mod uc;
+pub mod uc_sort;
+pub mod ucjson;
+
+pub use secret::SecretString;
+
+/// Locks `m`, recovering from a poisoned mutex (a panicked call must not
+/// poison the process's remaining calls).
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+use proptest as _;
+#[cfg(test)]
+use tempfile as _;

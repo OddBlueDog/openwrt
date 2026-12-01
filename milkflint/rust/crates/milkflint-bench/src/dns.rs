@@ -1,0 +1,517 @@
+//! `bench-dns`: the router's DNS lookups during a test bench run.
+//!
+//! In the run's DNS and busy-household phases: the same sites the members'
+//! browsers load, looked up over UDP, one at a time, every [`ROUND_MS`]:
+//! - `cold`: a made-up name under the site (`mfb-<random>.<site>`), through
+//!   dnsmasq: nothing has it cached, so dnsmasq asks its upstream;
+//! - `up`: another made-up name, straight to that upstream (dnsproxy for
+//!   encrypted DNS, else the first server dnsmasq uses): the difference is
+//!   what dnsmasq adds;
+//! - `warm` and `again`: the site's own host through dnsmasq twice; the
+//!   second should come from dnsmasq's cache.
+//!
+//! Each lookup's time runs from its send to the kernel's receive timestamp
+//! (`SO_TIMESTAMP`). dnsmasq's forwarded-queries counter, read before and
+//! after each lookup through dnsmasq, tells a cached answer (no change)
+//! from a forwarded one. `bench-runner` starts it; it stops with the run.
+//! One line per lookup in `dns.jsonl`:
+//!
+//! ```text
+//! {"t": <router ms>, "p": <phase>, "s": "<site>", "k": "cold|up|warm|again",
+//!  "ms": <ms | null>, "rc": <rcode | null>, "n": <A answers>, "ttl": <lowest TTL | null>, "fw": <forwarded | null>}
+//! ```
+//!
+//! (`null` ms: no answer in [`TIMEOUT_MS`]), after a first line saying
+//! what the upstream is and which way lookups go in: `{"upstream":
+//! "dnsproxy" | "server" | null, "via": "dnsmasq" | "adguardhome"}`. No
+//! addresses. Exit 1 without a run; 0 when it has no DNS phase.
+
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use milkflint_core::{inet, ucjson};
+use milkflint_sys::Root;
+use milkflint_sys::dns_path::DnsPath;
+use milkflint_sys::sock::Stamped;
+use milkflint_ubus::Bus;
+use serde_json::{Value, json};
+
+use crate::model::{REQUEST, RUNS, valid_host, valid_run_id};
+use crate::os::{self, ToolEnv};
+use crate::{dnswire, uv};
+
+/// The sites, as the UI's list (`features/test-bench/pages.ts`): the site,
+/// and the host a browser loads.
+pub const SITES: [(&str, &str); 10] = [
+    ("google.com", "www.google.com"),
+    ("youtube.com", "www.youtube.com"),
+    ("facebook.com", "www.facebook.com"),
+    ("instagram.com", "www.instagram.com"),
+    ("reddit.com", "www.reddit.com"),
+    ("bbc.co.uk", "www.bbc.co.uk"),
+    ("wikipedia.org", "www.wikipedia.org"),
+    ("amazon.co.uk", "www.amazon.co.uk"),
+    ("netflix.com", "www.netflix.com"),
+    ("apple.com", "www.apple.com"),
+];
+/// A plan's own sites, at most.
+pub const MAX_CUSTOM: usize = 8;
+/// A round of lookups at most this often in a phase.
+pub const ROUND_MS: f64 = 10000.0;
+/// How long one lookup waits for its answer.
+pub const TIMEOUT_MS: f64 = 3000.0;
+/// AdGuard Home's monitor's state (feature "adguardhome").
+const ADGUARD_STATE: &str = "/var/run/milkflint/adguardhome.json";
+
+/// Where lookups go in: dnsmasq, or AdGuard Home in front of it while it
+/// answers the devices (its monitor says `active`), so they take the path
+/// the devices' take.
+pub fn router_dns(root: &Root) -> (Server, &'static str) {
+    let state = os::load_json(root, ADGUARD_STATE);
+    if uv::is(uv::get(&state, "state"), "active") {
+        (Server::local(3053), "adguardhome")
+    } else {
+        (Server::local(53), "dnsmasq")
+    }
+}
+
+/// A DNS server: its address as text and its port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    pub address: String,
+    pub port: i64,
+}
+
+impl Server {
+    fn local(port: i64) -> Self {
+        Self {
+            address: "127.0.0.1".to_owned(),
+            port,
+        }
+    }
+
+    /// Whether it's asked over IPv6 (`index(address, ':') >= 0`).
+    fn v6(&self) -> bool {
+        self.address.contains(':')
+    }
+
+    /// Where to send to (musl's `inet_pton`), `None` when it isn't one.
+    fn socket_addr(&self) -> Option<SocketAddr> {
+        let port = u16::try_from(self.port).ok()?;
+        let ip = match inet::pton(&self.address)? {
+            inet::Ip::V4(b) => IpAddr::V4(Ipv4Addr::from(b)),
+            inet::Ip::V6(b) => IpAddr::V6(Ipv6Addr::from(b)),
+        };
+        Some(SocketAddr::new(ip, port))
+    }
+}
+
+/// The sites to look up: the fixed list, then the plan's own (eight at
+/// most, host names only).
+pub fn sites(req: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = SITES
+        .iter()
+        .map(|(s, h)| ((*s).to_owned(), (*h).to_owned()))
+        .collect();
+    let custom = uv::get(uv::get(req, "options"), "custom_sites");
+    for (i, name) in uv::list(custom).iter().enumerate() {
+        if let Some(n) = name.as_str().filter(|n| i < MAX_CUSTOM && valid_host(n)) {
+            out.push((n.to_owned(), n.to_owned()));
+        }
+    }
+    out
+}
+
+/// A phase with lookups, as a window of router time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    /// The phase's index.
+    pub p: usize,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// The run's DNS and busy-household phases.
+pub fn windows(req: &Value) -> Vec<Window> {
+    let t0 = uv::num(uv::get(req, "t0"));
+    uv::list(uv::get(uv::get(req, "schedule"), "phases"))
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| uv::one_of(uv::get(p, "kind"), &["dns", "household"]))
+        .map(|(i, p)| {
+            let from = t0 + uv::num(uv::get(p, "start"));
+            Window {
+                p: i,
+                from,
+                to: from + uv::num(uv::get(p, "dur")),
+            }
+        })
+        .collect()
+}
+
+/// When a window's rounds start: half a second into the phase,
+/// [`ROUND_MS`] apart, none in its last two seconds.
+pub fn round_starts(w: &Window) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut at = w.from + 500.0;
+    while at < w.to - 2000.0 && out.len() < 10_000 {
+        out.push(at);
+        at += ROUND_MS;
+    }
+    out
+}
+
+/// What one lookup found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lookup {
+    /// Its time (`None`: no answer in [`TIMEOUT_MS`]).
+    pub ms: Option<f64>,
+    pub rc: Option<u8>,
+    pub n: i64,
+    pub ttl: Option<i64>,
+}
+
+impl Lookup {
+    /// No answer.
+    pub const NONE: Self = Self {
+        ms: None,
+        rc: None,
+        n: 0,
+        ttl: None,
+    };
+}
+
+/// A lookup's line.
+pub fn record(t: f64, p: usize, site: &str, k: &str, r: &Lookup, fw: Option<i64>) -> Value {
+    json!({
+        "t": uv::trunc(t), "p": p, "s": site, "k": k, "ms": r.ms.map(uv::double), "rc": r.rc,
+        "n": r.n, "ttl": r.ttl, "fw": fw,
+    })
+}
+
+/// `int((at - wall) * 1000 + 0.5) / 1000.0`, two roundings as ucode's.
+pub fn elapsed(at: f64, wall: f64) -> Option<f64> {
+    let scaled = (at - wall) * 1000.0;
+    let shifted = scaled + 0.5;
+    uv::trunc(shifted).map(|v| uv::f(v) / 1000.0)
+}
+
+/// The prober's state: its sockets (one a family, made when first needed)
+/// and its output.
+struct Prober<'a> {
+    env: &'a ToolEnv,
+    bus: &'a Bus,
+    dir: String,
+    runner: Option<i64>,
+    end: f64,
+    via: Server,
+    up: Option<Server>,
+    v4: Option<Stamped>,
+    v6: Option<Stamped>,
+    out: Option<std::fs::File>,
+}
+
+impl Prober<'_> {
+    fn write(&mut self, line: &Value) {
+        if let Some(f) = self.out.as_mut() {
+            let mut text = ucjson::to_string(line);
+            text.push('\n');
+            drop(f.write_all(text.as_bytes()));
+        }
+    }
+
+    /// The run's over: it ended, was stopped, or the runner's gone.
+    fn over(&self, t: f64) -> bool {
+        t >= self.end
+            || os::exists(&self.env.root, &format!("{}/end.json", self.dir))
+            || os::exists(&self.env.root, &format!("{}/stop", self.dir))
+            || !self
+                .runner
+                .is_some_and(|p| os::runner_alive(&self.env.root, p))
+    }
+
+    fn sock(&mut self, v6: bool) -> Option<&Stamped> {
+        let slot = if v6 { &mut self.v6 } else { &mut self.v4 };
+        if slot.is_none() {
+            *slot = Stamped::udp(v6).ok();
+        }
+        slot.as_ref()
+    }
+
+    /// One lookup of `name` at `server`.
+    async fn lookup(&mut self, server: &Server, name: &str) -> Lookup {
+        let id_hex = self.env.random_hex(2);
+        let id = u16::from_str_radix(&id_hex, 16).unwrap_or(0);
+        let (clock, to) = (std::sync::Arc::clone(&self.env.clock), server.socket_addr());
+        let Some(s) = self.sock(server.v6()) else {
+            return Lookup::NONE;
+        };
+        let sent = clock.now_ms();
+        let wall = clock.wall_ms();
+        if !to.is_some_and(|to| s.send_to(&dnswire::packet(id, name), to)) {
+            return Lookup::NONE;
+        }
+        loop {
+            let left = TIMEOUT_MS - (clock.now_ms() - sent);
+            if left <= 0.0 {
+                return Lookup::NONE;
+            }
+            let ms = uv::max(1.0, uv::trunc(left).map_or(1.0, uv::f));
+            s.wait(Duration::from_secs_f64(ms / 1000.0)).await;
+            while let Some((d, at)) = s.recv(1500) {
+                let Some(r) = dnswire::parse(&d, id) else {
+                    continue;
+                };
+                let at = at.unwrap_or_else(|| clock.wall_ms());
+                let rtt = if at >= wall {
+                    elapsed(at, wall)
+                } else {
+                    elapsed(clock.now_ms(), sent).map(|v| v.max(0.0))
+                };
+                return Lookup {
+                    ms: rtt,
+                    rc: Some(r.rc),
+                    n: r.n,
+                    ttl: r.ttl,
+                };
+            }
+        }
+    }
+
+    /// dnsmasq's forwarded-queries counter.
+    async fn forwarded(&self) -> Option<i64> {
+        let m: Value = self
+            .bus
+            .call_with_timeout("dnsmasq", "metrics", &json!({}), Duration::from_secs(2))
+            .await
+            .ok()?;
+        let v = uv::get(&m, "dns_queries_forwarded");
+        uv::is_int(v).then(|| uv::int_of(v)).flatten()
+    }
+
+    /// Through dnsmasq (or AdGuard Home in front), with its forwarded
+    /// counter's change.
+    async fn via_dnsmasq(&mut self, t: f64, p: usize, site: &str, k: &str, name: &str) {
+        let before = self.forwarded().await;
+        let via = self.via.clone();
+        let r = self.lookup(&via, name).await;
+        let after = self.forwarded().await;
+        let fw = before.zip(after).map(|(b, a)| a.wrapping_sub(b));
+        self.write(&record(t, p, site, k, &r, fw));
+    }
+
+    async fn round(&mut self, w: &Window, sites: &[(String, String)]) {
+        for (site, host) in sites {
+            let t = self.env.now();
+            if t >= w.to || self.over(t) {
+                return;
+            }
+            let cold = format!("mfb-{}.{site}", self.env.random_hex(5));
+            self.via_dnsmasq(t, w.p, site, "cold", &cold).await;
+            if let Some(up) = self.up.clone() {
+                let at = self.env.now();
+                let name = format!("mfb-{}.{site}", self.env.random_hex(5));
+                let r = self.lookup(&up, &name).await;
+                self.write(&record(at, w.p, site, "up", &r, None));
+            }
+            let warm = self.env.now();
+            self.via_dnsmasq(warm, w.p, site, "warm", host).await;
+            let again = self.env.now();
+            self.via_dnsmasq(again, w.p, site, "again", host).await;
+        }
+    }
+}
+
+/// Looks up names for the run `request.json` names; the exit code.
+pub async fn run(env: &ToolEnv, bus: &Bus) -> u8 {
+    let (via, via_name) = router_dns(&env.root);
+    let req = os::load_json(&env.root, REQUEST);
+    let Some(id) = uv::get(&req, "id").as_str().filter(|s| valid_run_id(s)) else {
+        return 1;
+    };
+    let dir = format!("{RUNS}/{id}");
+    os::write(&env.root, &format!("{dir}/dns.pid"), &env.pid.to_string());
+    let sites = sites(&req);
+    let windows = windows(&req);
+    if windows.is_empty() {
+        return 0;
+    }
+    // dnsmasq's upstream (from its running config, with the files it
+    // includes, such as ctrld's)
+    let path = DnsPath::default().lookups(&env.root);
+    let up = DnsPath::upstream(&path, &env.root);
+    let out = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(env.root.path(format!("{dir}/dns.jsonl")))
+        .ok();
+    let mut p = Prober {
+        env,
+        bus,
+        runner: os::pid_file(&env.root, &format!("{dir}/runner.pid")),
+        end: uv::num(uv::get(&req, "end")),
+        dir,
+        via,
+        up: up.as_ref().map(|u| Server {
+            address: u.address.clone(),
+            port: u.port,
+        }),
+        v4: None,
+        v6: None,
+        out,
+    };
+    p.write(&json!({ "upstream": up.as_ref().map(|u| u.kind), "via": via_name }));
+    for w in &windows {
+        for at in round_starts(w) {
+            loop {
+                let t = env.now();
+                if p.over(t) {
+                    return 0;
+                }
+                if t >= at {
+                    break;
+                }
+                let ms = uv::trunc(uv::min(250.0, at - t)).map_or(1.0, uv::f) + 1.0;
+                tokio::time::sleep(Duration::from_secs_f64(ms.max(0.0) / 1000.0)).await;
+            }
+            p.round(w, &sites).await;
+        }
+    }
+    0
+}
+
+/// `bench-dns`.
+pub fn main() -> u8 {
+    os::block_on(async {
+        let bus = Bus::start(Vec::new());
+        let code = run(&ToolEnv::system(), &bus).await;
+        bus.stop();
+        code
+    })
+    .unwrap_or(1)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::panic_in_result_fn,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    reason = "tests"
+)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_way_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        assert_eq!(router_dns(&root).1, "dnsmasq");
+        std::fs::create_dir_all(root.path("/var/run/milkflint")).unwrap();
+        std::fs::write(root.path(ADGUARD_STATE), "{\"state\":\"active\"}").unwrap();
+        assert_eq!(
+            router_dns(&root),
+            (
+                Server {
+                    address: "127.0.0.1".into(),
+                    port: 3053
+                },
+                "adguardhome"
+            )
+        );
+        std::fs::write(root.path(ADGUARD_STATE), "{\"state\":\"stopped\"}").unwrap();
+        assert_eq!(router_dns(&root).0.port, 53);
+        std::fs::write(root.path(ADGUARD_STATE), "not json").unwrap();
+        assert_eq!(router_dns(&root).1, "dnsmasq");
+    }
+
+    #[test]
+    fn sites_and_windows() {
+        let req = json!({
+            "t0": 1000, "options": { "custom_sites": ["example.org", "Bad.Host", 5, "a.b", "c.d", "e.f", "g.h", "i.j", "k.l", "m.n"] },
+            "schedule": { "phases": [
+                { "kind": "idle", "start": 0, "dur": 5000 },
+                { "kind": "dns", "start": 5000, "dur": 25000 },
+                "x",
+                { "kind": "household", "start": 30000, "dur": 3000 }
+            ] }
+        });
+        let s = sites(&req);
+        assert_eq!(s.len(), 10 + 6);
+        assert_eq!(s[10], ("example.org".to_owned(), "example.org".to_owned()));
+        assert_eq!(s.last().unwrap().0, "i.j");
+        let w = windows(&req);
+        assert_eq!(
+            w,
+            [
+                Window {
+                    p: 1,
+                    from: 6000.0,
+                    to: 31000.0
+                },
+                Window {
+                    p: 3,
+                    from: 31000.0,
+                    to: 34000.0
+                }
+            ]
+        );
+        assert_eq!(round_starts(&w[0]), [6500.0, 16500.0, 26500.0]);
+        assert_eq!(round_starts(&w[1]), [31500.0]);
+        assert_eq!(windows(&json!({})), Vec::new());
+    }
+
+    #[test]
+    fn lines() {
+        let r = Lookup {
+            ms: elapsed(1000.2504, 1000.0),
+            rc: Some(0),
+            n: 2,
+            ttl: Some(60),
+        };
+        assert_eq!(
+            ucjson::to_string(&record(12345.9, 1, "google.com", "warm", &r, Some(0))),
+            "{ \"t\": 12345, \"p\": 1, \"s\": \"google.com\", \"k\": \"warm\", \"ms\": 0.25, \"rc\": 0, \"n\": 2, \"ttl\": 60, \"fw\": 0 }"
+        );
+        assert_eq!(
+            ucjson::to_string(&record(1.0, 0, "a.b", "up", &Lookup::NONE, None)),
+            "{ \"t\": 1, \"p\": 0, \"s\": \"a.b\", \"k\": \"up\", \"ms\": null, \"rc\": null, \"n\": 0, \"ttl\": null, \"fw\": null }"
+        );
+        assert_eq!(elapsed(5.0, 4.0), Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn no_run_no_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ToolEnv {
+            root: Root::at(dir.path()),
+            clock: Arc::new(os::SystemBenchClock),
+            entropy: Arc::new(os::SystemEntropy),
+            pid: 7,
+        };
+        let bus = Bus::start_at(dir.path().join("none.sock"), Vec::new());
+        assert_eq!(run(&env, &bus).await, 1);
+        // a run without a DNS phase: its pid, and nothing else
+        std::fs::create_dir_all(env.root.path(format!("{RUNS}/0a1b2c3d4e5f"))).unwrap();
+        std::fs::write(
+            env.root.path(REQUEST),
+            "{\"id\":\"0a1b2c3d4e5f\",\"end\":1,\"schedule\":{\"phases\":[{\"kind\":\"idle\"}]}}",
+        )
+        .unwrap();
+        assert_eq!(run(&env, &bus).await, 0);
+        assert_eq!(
+            std::fs::read_to_string(env.root.path(format!("{RUNS}/0a1b2c3d4e5f/dns.pid"))).unwrap(),
+            "7"
+        );
+        assert!(
+            !env.root
+                .path(format!("{RUNS}/0a1b2c3d4e5f/dns.jsonl"))
+                .exists()
+        );
+        bus.stop();
+    }
+}

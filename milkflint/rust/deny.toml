@@ -1,0 +1,30 @@
+# cargo-deny: what may come into milkflintd from crates.io.
+
+[graph]
+targets = ["aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
+
+[advisories]
+# RustSec advisories, yanked crates and unmaintained ones in the workspace's
+# own dependencies all fail the check
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# the workspace's own crates (path dependencies, never published)
+allow-wildcard-paths = true
+deny = [
+  { name = "openssl", reason = "pure-Rust crypto keeps the binary small and static" },
+  { name = "openssl-sys", reason = "no C OpenSSL in a static musl binary" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,519 @@
+{
+	"state": {
+		"t": 1006,
+		"radios": [
+			{
+				"phy": "phy1",
+				"radio": "radio1",
+				"band": "5g",
+				"channel": 36,
+				"on": true,
+				"weights": true,
+				"pacing": true,
+				"rates": {
+					"full": 60,
+					"pace": 40.0,
+					"weak": 12
+				},
+				"goals": {
+					"slow": 17,
+					"weak": 12,
+					"lost": 5
+				},
+				"devices": [
+					{
+						"mac": "aa:00:00:00:00:01",
+						"name": "laptop",
+						"dev": "phy1-ap0",
+						"ssid": "test",
+						"signal": null,
+						"rate": 1200.0,
+						"rx_rate": null,
+						"delivery": 0.95460266666667,
+						"useful": 1145.5232,
+						"class": "full",
+						"reason": null,
+						"weight": 256,
+						"narrowed": false,
+						"tries": 0,
+						"paced": false,
+						"pace": 0,
+						"held": 0.0,
+						"aim": 0,
+						"trim": 1.0,
+						"air_tx": 0.3,
+						"air_rx": 0.02,
+						"tx_mbit": 120.0,
+						"rx_mbit": 0.0,
+						"asleep": 0.0,
+						"tx_phy": null,
+						"rx_phy": null,
+						"chains": null,
+						"connected": null
+					},
+					{
+						"mac": "aa:00:00:00:00:02",
+						"name": null,
+						"dev": "phy1-ap0",
+						"ssid": "test",
+						"signal": null,
+						"rate": 40.0,
+						"rx_rate": null,
+						"delivery": 0.96333292307692,
+						"useful": 38.533316923077,
+						"class": "slow",
+						"reason": "slow link",
+						"weight": 256,
+						"narrowed": false,
+						"tries": 0,
+						"paced": true,
+						"pace": 377,
+						"held": 0.0,
+						"aim": 377,
+						"trim": 1.0,
+						"air_tx": 0.2,
+						"air_rx": 0.0,
+						"tx_mbit": 6.0,
+						"rx_mbit": 0.0,
+						"asleep": 0.0,
+						"tx_phy": null,
+						"rx_phy": null,
+						"chains": null,
+						"connected": null
+					},
+					{
+						"mac": "aa:00:00:00:00:03",
+						"name": null,
+						"dev": "phy1-ap0",
+						"ssid": "test",
+						"signal": null,
+						"rate": 6.0,
+						"rx_rate": null,
+						"delivery": 0.57629155555556,
+						"useful": 3.4577493333333,
+						"class": "weak",
+						"reason": "weak link",
+						"weight": 256,
+						"narrowed": true,
+						"tries": 6,
+						"paced": true,
+						"pace": 50,
+						"held": 0.4,
+						"aim": 50,
+						"trim": 1.0,
+						"air_tx": 0.25,
+						"air_rx": 0.0,
+						"tx_mbit": 1.2,
+						"rx_mbit": 0.0,
+						"asleep": 0.0,
+						"tx_phy": null,
+						"rx_phy": null,
+						"chains": null,
+						"connected": null
+					},
+					{
+						"mac": "aa:00:00:00:00:04",
+						"name": null,
+						"dev": "phy1-ap0",
+						"ssid": "test",
+						"signal": null,
+						"rate": 6.0,
+						"rx_rate": null,
+						"delivery": 1.0,
+						"useful": 6.0,
+						"class": "lost",
+						"reason": "not answering",
+						"weight": 256,
+						"narrowed": true,
+						"tries": 2,
+						"paced": true,
+						"pace": 50,
+						"held": 0.0,
+						"aim": 50,
+						"trim": 1.0,
+						"air_tx": 0.1,
+						"air_rx": 0.0,
+						"tx_mbit": 0.0,
+						"rx_mbit": 0.0,
+						"asleep": 0.0,
+						"tx_phy": null,
+						"rx_phy": null,
+						"chains": null,
+						"connected": null
+					},
+					{
+						"mac": "aa:00:00:00:00:05",
+						"name": null,
+						"dev": "phy1-ap0",
+						"ssid": "test",
+						"signal": null,
+						"rate": 1200.0,
+						"rx_rate": null,
+						"delivery": 1.0,
+						"useful": 1200.0,
+						"class": "full",
+						"reason": null,
+						"weight": 256,
+						"narrowed": false,
+						"tries": 0,
+						"paced": false,
+						"pace": 0,
+						"held": 0.0,
+						"aim": 0,
+						"trim": 1.0,
+						"air_tx": 0.001,
+						"air_rx": 0.0,
+						"tx_mbit": 0.0,
+						"rx_mbit": 0.0,
+						"asleep": 0.7,
+						"tx_phy": null,
+						"rx_phy": null,
+						"chains": null,
+						"connected": null
+					}
+				],
+				"width": 160,
+				"channels": [
+					36,
+					40,
+					44,
+					48,
+					52,
+					56,
+					60,
+					64
+				],
+				"busy": 0.95,
+				"noise": -92,
+				"auto": "balanced",
+				"competing": 1,
+				"other": 0.07,
+				"history": [
+					{
+						"t": 1000,
+						"full": 0,
+						"slow": 0,
+						"weak": 0,
+						"lost": 0,
+						"other": null
+					},
+					{
+						"t": 1001,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.35,
+						"lost": 0,
+						"other": 0.07
+					},
+					{
+						"t": 1002,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.35,
+						"lost": 0,
+						"other": null
+					},
+					{
+						"t": 1003,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.35,
+						"lost": 0,
+						"other": null
+					},
+					{
+						"t": 1004,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.25,
+						"lost": 0.1,
+						"other": 0.07
+					},
+					{
+						"t": 1005,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.25,
+						"lost": 0.1,
+						"other": 0.07
+					},
+					{
+						"t": 1006,
+						"full": 0.321,
+						"slow": 0.2,
+						"weak": 0.25,
+						"lost": 0.1,
+						"other": 0.07
+					}
+				]
+			}
+		]
+	},
+	"writes": [
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			192
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			64
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 2 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 3 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_tries",
+			"6\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"120\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			80
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 2 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 3 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_tries",
+			"6\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"120\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			192
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			64
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"120\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			80
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"120\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			192
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			64
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"50\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			80
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"55\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 2 2500 5000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 3 5000 12000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_tries",
+			"0\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 2 2500 5000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 3 5000 12000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_tries",
+			"0\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			192
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:02/tx_pace",
+			"377\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			64
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 2 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 3 1500 2500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_tries",
+			"6\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"50\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			32
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 2 500 500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 3 500 500\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_tries",
+			"2\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"50\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			192
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:02/tx_pace",
+			"377\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			48
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"50\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			32
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"50\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:02",
+			256
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:02/tx_pace",
+			"0\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:03",
+			256
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 2 2500 5000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/aql",
+			"limit 3 5000 12000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_tries",
+			"0\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:03/tx_pace",
+			"0\n"
+		],
+		[
+			"weight",
+			"phy1-ap0",
+			"aa:00:00:00:00:04",
+			256
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 2 2500 5000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/aql",
+			"limit 3 5000 12000\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_tries",
+			"0\n"
+		],
+		[
+			"/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/aa:00:00:00:00:04/tx_pace",
+			"0\n"
+		]
+	],
+	"released": 45
+}

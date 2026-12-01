@@ -1,0 +1,8 @@
+# Names that are words in these docs, not code.
+doc-valid-idents = ["OpenWrt", "MilkFlint", "AdGuard", "WireGuard", "LuCI", "IPv4", "IPv6", "ControlD", "GL.iNet", "PPPoE", ".."]
+# Tests may unwrap, index and panic: a failing assertion is their job. The
+# zero-panic rules hold for everything that ships.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
