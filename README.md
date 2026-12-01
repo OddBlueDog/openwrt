@@ -71,10 +71,12 @@ images on the Releases page.
 | `target/linux/`, `package/kernel/mac80211/`, `package/network/services/hostapd/`, `package/base-files/` | Kernel, Ethernet, mac80211 and hostapd patches, and MilkFlint's name and version |
 | `package/kernel/mt76/patches/` | The mt76 driver fork, on upstream mt76 of the date in its Makefile |
 | `package/milkflint/milkflint-ui/` | The web interface package (`htdocs/` is the built interface) |
+| `package/milkflint/milkflint-daemon/` | The Rust router-side daemon and helpers (`milkflintd`, built from `milkflint/rust/`) |
 | `package/milkflint/` | Newer versions of dnsproxy, miniupnpd, nlbwmon and sqm-scripts; they replace the feeds' copies |
 | `package/milkflint/adguardhome/` | AdGuard Home (GPL-3.0), packaging AdGuard's official Linux arm64 release with MilkFlint's init and jail; off until its page turns it on (see [AdGuard Home](#adguard-home)) |
 | `package/milkflint/gawk/` | GNU awk (GPL-3.0) from OpenWrt's packages feed, installed as `gawk` only (not as the system's `awk`) and without readline, for banIP |
 | `milkflint/ui/` | The web interface's source (React, TypeScript) |
+| `milkflint/rust/` | The router-side Rust workspace (`milkflintd`) |
 | `milkflint/diffconfig` | The build configuration |
 
 ## Building
@@ -112,6 +114,12 @@ pnpm package
 
 `pnpm package` checks it (TypeScript, ESLint), builds it and copies it into
 `package/milkflint/milkflint-ui/htdocs/`.
+
+The router side, `package/milkflint/milkflint-daemon/`, is Rust: the build
+needs [rustup](https://rustup.rs), and `milkflint/rust/rust-toolchain.toml`
+picks the Rust version and the router's target
+(`aarch64-unknown-linux-musl`). The package's build fetches its crates
+(`cargo fetch --locked`) the first time.
 
 ## AdGuard Home
 
