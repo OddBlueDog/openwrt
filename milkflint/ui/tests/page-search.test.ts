@@ -18,6 +18,8 @@ const titles: Partial<Record<(typeof featureIds)[number], [string, GroupId]>> = 
   firewall: ['Firewall', 'security'],
   banip: ['banIP', 'security'],
   logs: ['Logs', 'system'],
+  processes: ['Processes', 'system'],
+  diagnostics: ['Diagnostics', 'network'],
   tuning: ['Performance tuning', 'advanced'],
   'admin-password': ['Router access', 'system'],
 };
@@ -56,7 +58,14 @@ test('a tab or card is found by its name or another word for it, and opens it', 
   assert.equal(first('zones'), '#/firewall/zones');
   assert.equal(first('your lists'), '#/banip/lists');
   assert.equal(first('https'), '#/admin-password/https');
-  assert.equal(first('diagnostics'), '#/tuning/diagnostics');
+  assert.equal(first('diagnostics'), '#/diagnostics');
+  assert.ok(search('diagnostics').includes('#/tuning/diagnostics'), 'tuning diagnostics card is still found');
+  assert.equal(first('tuning diagnostics'), '#/tuning/diagnostics');
+  assert.ok(search('kfence').includes('#/tuning/diagnostics'));
+  assert.equal(first('processes'), '#/processes');
+  assert.equal(first('traceroute'), '#/diagnostics/traceroute');
+  assert.equal(first('nslookup'), '#/diagnostics/nslookup');
+  assert.equal(first('arp'), '#/diagnostics/neighbours');
   const hit = searchPages('radar log', pages, groupOf)[0];
   assert.equal(hit?.section?.title, 'Radar log');
   assert.equal(hit.feature.title, 'Logs', 'a section says whose it is');

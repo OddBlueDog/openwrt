@@ -113,7 +113,13 @@ export function searchPages(
     }
   }
   return scored
-    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.title.localeCompare(b.title)))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const cmp = a.title.localeCompare(b.title);
+      if (cmp !== 0) return cmp;
+      // a page comes before a card or tab with the same name
+      return (a.match.section === undefined ? 0 : 1) - (b.match.section === undefined ? 0 : 1);
+    })
     .slice(0, limit)
     .map((s) => s.match);
 }

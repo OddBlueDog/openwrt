@@ -13,8 +13,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../../package/milkflint/milkflint-ui/files/', import.meta.url));
 
-// one connection for the life of a short or single-run script, closed when it exits
-const HELD = new Set(['features/test-bench/cgi', 'features/test-bench/bin/bench-runner', 'features/test-bench/bin/bench-dns']);
+// one connection for the life of a short or single-run script, closed when it
+// exits (none now: test-bench's CGI and tools are milkflintd's)
+const HELD = new Set<string>();
 
 function walk(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -27,8 +28,17 @@ const scripts = walk(root)
   .map((path) => ({ file: relative(root, path), text: readFileSync(path, 'utf8') }))
   .filter(({ text }) => /from 'ubus'|require\('ubus'\)/.test(text));
 
-test('the feed has ucode scripts that use ubus', () => {
-  assert.ok(scripts.length >= 8, `found ${scripts.length}`);
+// The entire router side has moved to milkflintd (rust/); ensure no ucode
+// scripts remain in the milkflint-ui package.
+test('the feed has no ucode scripts left', () => {
+  const ucFiles = walk(root)
+    .map((path) => relative(root, path))
+    .filter((file) => file.endsWith('.uc'));
+  assert.deepEqual(ucFiles, []);
+  assert.deepEqual(
+    scripts.map((s) => s.file),
+    [],
+  );
 });
 
 test('no connection is used once and dropped', () => {

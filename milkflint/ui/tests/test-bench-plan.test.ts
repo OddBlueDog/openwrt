@@ -8,6 +8,7 @@ import {
   fitLabel,
   MAX_PHASE_S,
   MAX_RUN_S,
+  cutBytes,
   runName,
   MIN_PHASE_S,
   phaseAt,
@@ -278,4 +279,26 @@ test('a run name is cut by UTF-8 bytes at a character boundary and has no contro
   assert.equal(cjk, '名'.repeat(16));
   assert.equal(runName('a\tb', 'Full'), 'a b');
   assert.equal(runName('\t\n', 'Full'), 'Full');
+});
+
+test('a run name is cut between whole characters: a flag, a joined emoji or an accent is never split', () => {
+  const bytes = (s: string): number => new TextEncoder().encode(s).length;
+  // 44 bytes, then a flag of 8: kept whole or not at all
+  assert.equal(runName('x'.repeat(44) + '🇬🇧', 'Full'), 'x'.repeat(44));
+  assert.equal(runName('x'.repeat(40) + '🇬🇧', 'Full'), 'x'.repeat(40) + '🇬🇧');
+  // a family (three people joined) is one character of 18 bytes
+  assert.equal(runName('x'.repeat(44) + '👨‍👩‍👧', 'Full'), 'x'.repeat(44));
+  assert.equal(runName('x'.repeat(30) + '👨‍👩‍👧', 'Full'), 'x'.repeat(30) + '👨‍👩‍👧');
+  // an e with a combining accent stays together
+  const e = 'e\u0301';
+  assert.equal(runName('x'.repeat(46) + e, 'Full'), 'x'.repeat(46));
+  assert.equal(bytes(runName('café '.repeat(12), 'Full')) <= 48, true);
+  // the box keeps what the router will (a space being typed too); the saved name is trimmed
+  assert.equal(cutBytes('Wohnzimmer – Küche vor CAKE, zweiter Versuch ok'), 'Wohnzimmer – Küche vor CAKE, zweiter Versuch ');
+  assert.equal(
+    runName('Wohnzimmer – Küche vor CAKE, zweiter Versuch ok', 'Full'),
+    'Wohnzimmer – Küche vor CAKE, zweiter Versuch',
+  );
+  // what fits is kept as typed
+  assert.equal(cutBytes('Küche 🇬🇧 '), 'Küche 🇬🇧 ');
 });

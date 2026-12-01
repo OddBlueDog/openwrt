@@ -5,6 +5,7 @@
 import { CableIcon, MonitorSmartphoneIcon, PinIcon, SquarePenIcon, WifiIcon } from 'lucide-react';
 import { type ReactElement, useCallback, useMemo } from 'react';
 import { SignalReading } from '@/components/charts/signal-bars';
+import { CopyButton } from '@/components/copy-button';
 import { type Column, DataTable } from '@/components/data-table';
 import { Badge } from '@/components/ui/badge';
 import { formatBitrate, formatDuration } from '@/lib/format';
@@ -49,9 +50,22 @@ function Connection({ d }: { d: Device }): ReactElement {
 }
 
 function Address({ d }: { d: Device }): ReactElement {
+  const name = deviceLabel(d.name);
   return (
-    <span className="text-xs break-all text-muted-foreground">
-      {d.ip === undefined ? 'no address' : <span className="font-mono">{d.ip}</span>} · <span className="font-mono">{d.mac}</span>
+    <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs break-all text-muted-foreground">
+      {d.ip === undefined ? (
+        <span>no address</span>
+      ) : (
+        <span className="inline-flex items-center gap-1">
+          <span className="font-mono">{d.ip}</span>
+          <CopyButton value={d.ip} label={`${name} IP address`} />
+        </span>
+      )}
+      <span aria-hidden="true">·</span>
+      <span className="inline-flex items-center gap-1">
+        <span className="font-mono">{d.mac}</span>
+        <CopyButton value={d.mac} label={`${name} MAC address`} />
+      </span>
     </span>
   );
 }

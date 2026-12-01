@@ -141,7 +141,7 @@ export const ITEMS: Record<ItemKind, string> = {
   region: '^(AFRINIC|APNIC|ARIN|LACNIC|RIPE)$',
   asn: '^[1-9][0-9]{0,9}$',
   url: '^https?://[A-Za-z0-9-]+\\.[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._?&+=:~#%/-]*)?$',
-  logterm: '^[^\\x01-\\x1f\\x7f]{1,200}$',
+  logterm: '^[^\x01-\x1f\x7f]{1,200}$',
 };
 
 /** MilkFlint's own banIP settings (milkflint.banip) */

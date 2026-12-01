@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { call } from '@/lib/ubus';
 
-/** One tracked connection, as the router's conntrack reader owns it (features/connections/bin/conntrack.uc). */
+/** One tracked connection, as the router's conntrack reader owns it (rust/crates/milkflint-network/src/connections/model.rs). */
 export interface Conn {
   l3: 'ipv4' | 'ipv6';
   l4: string;

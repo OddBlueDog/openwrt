@@ -119,6 +119,10 @@ test('values are checked as banIP takes them', () => {
   assert.equal(checkValue('ban_asn', ['4294967296'], ctx), 'item');
   assert.equal(checkValue('ban_logterm', ['first:"GET /wp-login'], ctx), null);
   assert.equal(checkValue('ban_logterm', ['(unclosed'], ctx), 'regex');
+  // banIP's own default terms: capitals, digits and colons are fine; control characters aren't
+  assert.equal(checkValue('ban_logterm', ['Exit before auth from', 'luci: failed login', 'port 22'], ctx), null);
+  assert.equal(checkValue('ban_logterm', ['a\nb'], ctx), 'item');
+  assert.equal(checkValue('ban_logterm', ['a\x7fb'], ctx), 'item');
   assert.equal(checkValue('ban_feed', 'debl'), 'type');
   assert.equal(checkValue('ban_debug', ['1']), 'type');
 });

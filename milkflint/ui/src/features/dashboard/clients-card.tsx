@@ -6,6 +6,7 @@
 import { EthernetPortIcon, MonitorSmartphoneIcon } from 'lucide-react';
 import { type ReactElement, useMemo } from 'react';
 import { SignalBars, SNR_HINT } from '@/components/charts/signal-bars';
+import { CopyButton } from '@/components/copy-button';
 import { type Column, DataTable } from '@/components/data-table';
 import { Segmented } from '@/components/ui/segmented';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -48,9 +49,12 @@ function Details({ c }: { c: Client }): ReactElement {
       <p className="mt-0.5 opacity-80">{whereTheNameIsFrom(c)}</p>
       <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
         <dt className="opacity-70">MAC</dt>
-        <dd>
-          <span className="font-mono">{c.mac}</span>
-          {c.privateMac && <span className="opacity-70"> · private</span>}
+        <dd className="flex flex-wrap items-center gap-x-1">
+          <span className="inline-flex items-center gap-1">
+            <span className="font-mono">{c.mac}</span>
+            <CopyButton value={c.mac} label="MAC address" tone="inverted" />
+          </span>
+          {c.privateMac && <span className="opacity-70">· private</span>}
         </dd>
         {c.generation !== undefined && c.generation > 0 && (
           <>
@@ -67,15 +71,21 @@ function Details({ c }: { c: Client }): ReactElement {
         {c.reservedIp !== undefined && (
           <>
             <dt className="opacity-70">Address</dt>
-            <dd>Reserved: always gets {c.reservedIp}</dd>
+            <dd className="flex flex-wrap items-center gap-1">
+              <span>Reserved: always gets {c.reservedIp}</span>
+              <CopyButton value={c.reservedIp} label="reserved IP address" tone="inverted" />
+            </dd>
           </>
         )}
         {c.ipv6.length > 0 && (
           <>
             <dt className="opacity-70">IPv6</dt>
-            <dd className="font-mono break-all">
+            <dd className="flex flex-col gap-0.5 font-mono">
               {c.ipv6.map((a) => (
-                <div key={a}>{a}</div>
+                <div key={a} className="flex items-start gap-1">
+                  <span className="min-w-0 break-all">{a}</span>
+                  <CopyButton value={a} label="IPv6 address" tone="inverted" className="mt-0.5" />
+                </div>
               ))}
             </dd>
           </>
@@ -103,9 +113,10 @@ function WiredDetails({ d }: { d: BusyDevice }): ReactElement {
         network doesn’t count.
       </p>
       {d.key !== d.ip && (
-        <p className="mt-2">
-          <span className="opacity-70">MAC </span>
+        <p className="mt-2 flex items-center gap-1">
+          <span className="opacity-70">MAC</span>
           <span className="font-mono">{d.key}</span>
+          <CopyButton value={d.key} label="MAC address" tone="inverted" />
         </p>
       )}
     </TooltipContent>
@@ -144,8 +155,11 @@ function Name({ d }: { d: BusyDevice }): ReactElement {
           </TooltipTrigger>
           {details}
         </Tooltip>
-        <div className="truncate text-xs text-muted-foreground tabular">
-          {c === undefined ? 'Cable' : (c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
+        <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground tabular">
+          <span className="truncate">
+            {c === undefined ? 'Cable' : (c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
+          </span>
+          <CopyButton value={d.ip ?? d.key} label={d.ip !== undefined ? `${label} IP address` : `${label} MAC address`} />
         </div>
       </div>
     </div>

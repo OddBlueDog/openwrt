@@ -1,37 +1,29 @@
-import { z } from 'zod';
 import { prefixLength } from '@/lib/api/network';
 import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
+import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { type AdGuardStatus, getAdGuardStatus } from '../adguardhome/api';
 import { SERVER } from '../remote-access/sections';
 import { type GuestId, isGuestNetwork } from '../wifi-guest/guest';
 import { homeDhcp, readDeviceDns } from './device-dns';
 import { INTERCEPT_SECTIONS, interceptOn } from './intercept';
 import { cacheRrTypes, DEFAULT_CACHE_SIZE, type DnsData, isHttpsRr } from './model';
-import type { OutsideDns } from './programs';
 import { isProviderId } from './providers';
 import { keepHoursOf, staleHoursOf, suggestBackup } from './upstreams';
+import type { OutsideDns } from './programs';
 
-const outsideSchema = z.object({
-  how: z.enum(['front', 'forward']),
-  program: z.string().nullish(),
-  addr: z.string(),
-  port: z.number(),
-  file: z.string().nullish(),
-}) satisfies z.ZodType<OutsideDns>;
-
-const statusSchema = z.object({
-  installed: z.boolean(),
-  running: z.boolean(),
-  /** A DNS program set up outside MilkFlint that devices' lookups reach; absent when there's none (and from older routers). */
-  outside: outsideSchema.optional(),
-});
+type WireDnsStatus = MilkflintReply<'milkflint.dns', 'status'>;
 
 /** Whether the encrypted-DNS proxy (AdGuard's dnsproxy) is installed and running, and a DNS program from outside MilkFlint. */
-export type DnsStatus = z.output<typeof statusSchema>;
+export type DnsStatus = Omit<WireDnsStatus, 'outside'> & {
+  outside?: OutsideDns | undefined;
+};
 
-export function getDnsStatus(): Promise<DnsStatus> {
-  return call('milkflint.dns', 'status', {}, statusSchema);
+export async function getDnsStatus(): Promise<DnsStatus> {
+  const r = await call('milkflint.dns', 'status', {});
+  return r.outside === undefined || r.outside === null
+    ? { installed: r.installed, running: r.running }
+    : { installed: r.installed, running: r.running, outside: r.outside };
 }
 
 /** AdGuard Home on the router, filtering in front of these settings (a firmware without it: undefined). */

@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { displayName, formatShare, shownRows, snapshot, stateLabel } from '@/components/processes/model';
+import {
+  canSignalProcess,
+  displayName,
+  formatShare,
+  needsSignalConfirmation,
+  processConsequence,
+  shownRows,
+  snapshot,
+  stateLabel,
+  stateShort,
+  stateTone,
+  summarizeSnapshot,
+} from '@/components/processes/model';
 import type { Process, ProcessList } from '@/lib/api/processes';
 
 const proc = (over: Partial<Process>): Process => ({
@@ -102,4 +114,89 @@ test('shares keep small figures visible, and states read in words', () => {
   assert.equal(stateLabel('R'), 'Running (R)');
   assert.equal(stateLabel('D'), 'Waiting on a device (D)');
   assert.equal(stateLabel('?'), '?');
+  assert.equal(stateShort('R'), 'Running');
+  assert.equal(stateShort('D'), 'Waiting');
+  assert.equal(stateShort('Z'), 'Zombie');
+  assert.equal(stateTone('R'), 'info');
+  assert.equal(stateTone('D'), 'warning');
+  assert.equal(stateTone('T'), 'warning');
+  assert.equal(stateTone('Z'), 'destructive');
+  assert.equal(stateTone('S'), 'quiet');
+  assert.equal(stateTone('I'), 'quiet');
+});
+
+test('snapshot summary counts programs, kernel threads, states, threads and memory bytes', () => {
+  const s = snapshot(
+    undefined,
+    list({ memory: { total: 512_000_000, available: 312_000_000 } }, [
+      proc({ pid: 1, name: 'procd', state: 'S', threads: 1 }),
+      proc({ pid: 2, name: 'kthreadd', kernel: true, state: 'I', threads: 1 }),
+      proc({ pid: 10, name: 'hostapd', state: 'R', threads: 3 }),
+      proc({ pid: 11, name: 'io-worker', state: 'D', threads: 2 }),
+      proc({ pid: 12, name: 'old-child', state: 'Z', threads: 1 }),
+    ]),
+  );
+  assert.deepEqual(summarizeSnapshot(s), {
+    total: 5,
+    programs: 4,
+    kernel: 1,
+    running: 1,
+    waiting: 1,
+    zombies: 1,
+    threads: 8,
+    memoryUsed: 200_000_000,
+    memoryTotal: 512_000_000,
+  });
+});
+
+test('state filter narrows rows cleanly alongside view and query', () => {
+  const rows = snapshot(
+    undefined,
+    list({}, [
+      proc({ pid: 10, name: 'hostapd', state: 'R' }),
+      proc({ pid: 11, name: 'dnsmasq', state: 'S' }),
+      proc({ pid: 12, name: 'kworker', kernel: true, state: 'I' }),
+      proc({ pid: 13, name: 'dd', state: 'D' }),
+      proc({ pid: 14, name: 'defunct', state: 'Z' }),
+    ]),
+  ).rows;
+  assert.deepEqual(
+    shownRows(rows, 'all', '', 'running').map((r) => r.name),
+    ['hostapd'],
+  );
+  assert.deepEqual(
+    shownRows(rows, 'all', '', 'sleeping').map((r) => r.name),
+    ['dnsmasq', 'kworker'],
+  );
+  assert.deepEqual(
+    shownRows(rows, 'all', '', 'waiting').map((r) => r.name),
+    ['dd'],
+  );
+  assert.deepEqual(
+    shownRows(rows, 'all', '', 'stopped').map((r) => r.name),
+    ['defunct'],
+  );
+});
+
+test('signals refuse kernel threads and PID 1, always confirm KILL, and confirm core daemons', () => {
+  const init = proc({ pid: 1, name: 'procd' });
+  const kthread = proc({ pid: 2, name: 'kthreadd', kernel: true });
+  const dnsmasq = proc({ pid: 101, name: 'dnsmasq' });
+  const iperf = proc({ pid: 500, name: 'iperf3' });
+
+  assert.equal(canSignalProcess(init), false);
+  assert.equal(canSignalProcess(kthread), false);
+  assert.equal(canSignalProcess(dnsmasq), true);
+  assert.equal(canSignalProcess(iperf), true);
+
+  assert.ok(processConsequence('dnsmasq') !== undefined);
+  assert.ok(processConsequence('UHTTPD') !== undefined, 'case-insensitive lookup');
+  assert.equal(processConsequence('iperf3'), undefined);
+
+  assert.equal(needsSignalConfirmation(dnsmasq, 'dnsmasq', 'HUP'), true);
+  assert.equal(needsSignalConfirmation(dnsmasq, 'dnsmasq', 'TERM'), true);
+  assert.equal(needsSignalConfirmation(iperf, 'iperf3', 'HUP'), false);
+  assert.equal(needsSignalConfirmation(iperf, 'iperf3', 'TERM'), false);
+  assert.equal(needsSignalConfirmation(iperf, 'iperf3', 'KILL'), true);
+  assert.equal(needsSignalConfirmation(init, 'procd', 'KILL'), false);
 });

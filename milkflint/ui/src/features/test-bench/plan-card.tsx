@@ -17,12 +17,12 @@ import { Arrowed } from '@/components/dir';
 import { clockText, phaseRoles, phaseStyle } from './phases';
 import {
   buildPlan,
+  cutBytes,
   type CustomPlan,
   dataEstimate,
   defaultBudget,
   MAX_BUDGET_MB,
   MAX_PHASE_S,
-  MAX_RUN_NAME,
   MIN_BUDGET_MB,
   MIN_PHASE_S,
   planMembers,
@@ -446,10 +446,10 @@ export function PlanCard({
           <Input
             id="tb-name"
             className="max-w-72"
-            maxLength={MAX_RUN_NAME}
             value={name ?? planTitle}
             onChange={(e) => {
-              setName(e.target.value);
+              // no more than the router keeps, so what's in the box is what's saved
+              setName(cutBytes(e.target.value));
             }}
             onBlur={() => {
               if (name?.trim() === '') setName(undefined);

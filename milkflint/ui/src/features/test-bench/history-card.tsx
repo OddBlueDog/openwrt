@@ -154,7 +154,7 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
                 <li key={r.id} className={cn('flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-2.5', shown && 'bg-muted/40')}>
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <span className="min-w-0 break-all">{r.plan ?? 'Run'}</span>
+                      <span className="min-w-0 break-words">{r.plan ?? 'Run'}</span>
                       {r.dry === true && <Badge variant="secondary">Rehearsal</Badge>}
                       {on && <Badge variant="success">On now</Badge>}
                       {!on && r.ended !== 'completed' && <Badge variant="warning">Ended early</Badge>}

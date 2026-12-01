@@ -10,7 +10,7 @@ export const pingTargets = [
 ] as const;
 
 const HOST = /^[A-Za-z0-9.:-]+$/;
-// an IPv4 address, #port optional (the probe's dns-path.uc takes the same)
+// an IPv4 address, #port optional (the probe's dns_path takes the same)
 const DNS_SERVER = /^(\d{1,3}\.){3}\d{1,3}(#\d{1,5})?$/;
 
 export const qualityFormSchema = z

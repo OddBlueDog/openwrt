@@ -1,9 +1,10 @@
 // UPnP's open ports in a real browser, against the pretend router's busy
-// household with miniupnpd on and three ports opened: listed as the router
-// lists them, a port sorting as a number, a device by its name (the DHCP
-// lease's) else its address, and those that close only on a restart last;
-// with UPnP off and nothing open, the note says so; a switch changed shows
-// the save bar, and Discard puts it back.
+// household with miniupnpd on, three ports opened and an IPv6 one (a
+// pinhole): listed as the router lists them, IPv4 first, a port sorting as a
+// number, a device by its name (the DHCP lease's) else its address, and
+// those that close only on a restart last; with UPnP off and nothing open,
+// the note says so; the warning against UPnP shows either way; a switch
+// changed shows the save bar, and Discard puts it back.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -45,6 +46,19 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
                       map('UDP', 9308, '192.168.1.20', 60, 'PlayStation'),
                     ]
                   : [],
+                pinholes: upnp.on
+                  ? [
+                      {
+                        proto: 'TCP',
+                        int_addr: '2001:db8::20',
+                        int_port: 8080,
+                        rem_addr: null,
+                        rem_port: 0,
+                        remaining: 3600,
+                        description: 'Plex',
+                      },
+                    ]
+                  : [],
               }
             : answer('busy', object, method, params);
       if (raw === undefined) throw new real.UbusError(object, method, real.UbusStatus.methodNotFound);
@@ -73,21 +87,22 @@ async function draw(): Promise<Awaited<ReturnType<typeof renderWithProviders>>> 
 test('the ports as the router lists them; each column sorts', async () => {
   const screen = await draw();
   await expect.element(screen.getByRole('table', { name: 'Ports devices opened' })).toBeVisible();
-  expect(ports()).toEqual(['udp 3074', 'tcp 443', 'udp 9308']);
-  // the lease's name, else the address
+  expect(ports()).toEqual(['udp 3074', 'tcp 443', 'udp 9308', 'tcp 8080 (IPv6)']);
+  // the lease's name, else the address (an IPv6 one in brackets)
   await expect.element(screen.getByRole('cell', { name: /^studio-mac/ }).first()).toBeVisible();
   await expect.element(screen.getByRole('cell', { name: '192.168.1.77:443' })).toBeVisible();
+  await expect.element(screen.getByRole('cell', { name: '[2001:db8::20]:8080' })).toBeVisible();
 
   const port = screen.getByRole('columnheader', { name: 'Internet port' });
   await port.getByRole('button').click();
-  expect(ports()).toEqual(['tcp 443', 'udp 3074', 'udp 9308']);
+  expect(ports()).toEqual(['tcp 443', 'udp 3074', 'tcp 8080 (IPv6)', 'udp 9308']);
   const closes = screen.getByRole('columnheader', { name: 'Closes' });
   await closes.getByRole('button').click();
-  expect(ports()).toEqual(['udp 9308', 'tcp 443', 'udp 3074']);
+  expect(ports()).toEqual(['udp 9308', 'tcp 443', 'tcp 8080 (IPv6)', 'udp 3074']);
   await closes.getByRole('button').click();
-  expect(ports()).toEqual(['tcp 443', 'udp 9308', 'udp 3074']);
+  expect(ports()).toEqual(['tcp 8080 (IPv6)', 'tcp 443', 'udp 9308', 'udp 3074']);
   await closes.getByRole('button').click();
-  expect(ports()).toEqual(['udp 3074', 'tcp 443', 'udp 9308']);
+  expect(ports()).toEqual(['udp 3074', 'tcp 443', 'udp 9308', 'tcp 8080 (IPv6)']);
 });
 
 test('UPnP off: no table, and the note says why nothing is open', async () => {
@@ -98,6 +113,16 @@ test('UPnP off: no table, and the note says why nothing is open', async () => {
     expect(card?.textContent).toContain('None: UPnP is off.');
   });
   expect(screen.getByRole('table').elements()).toHaveLength(0);
+});
+
+test('the warning against UPnP shows with it on and with it off', async () => {
+  for (const on of [true, false]) {
+    upnp.on = on;
+    const screen = await draw();
+    await expect.element(screen.getByText('UPnP isn’t secure: we advise leaving it off')).toBeVisible();
+    await expect.element(screen.getByRole('link', { name: 'Port forwards' }).first()).toBeVisible();
+    await cleanup();
+  }
 });
 
 test('toggling a switch shows the save bar; Discard hides it and puts the switch back', async () => {

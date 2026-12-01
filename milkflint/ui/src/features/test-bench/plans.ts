@@ -74,15 +74,21 @@ export const MAX_RUN_S = 600;
 /** The longest a run's name can be; the router refuses more. */
 export const MAX_RUN_NAME = 48;
 
-/** `s` cut to at most `max` UTF-8 bytes (the router counts bytes), at a code-point boundary. */
-function cutBytes(s: string, max: number): string {
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/**
+ * `s` cut to at most `max` UTF-8 bytes (the router counts bytes), between
+ * characters as people see them: a flag, a joined emoji or a letter with its
+ * accent is kept whole or left out, never split.
+ */
+export function cutBytes(s: string, max: number = MAX_RUN_NAME): string {
   const enc = new TextEncoder();
   let out = '';
   let n = 0;
-  for (const ch of s) {
-    n += enc.encode(ch).length;
+  for (const { segment } of graphemes.segment(s)) {
+    n += enc.encode(segment).length;
     if (n > max) break;
-    out += ch;
+    out += segment;
   }
   return out;
 }

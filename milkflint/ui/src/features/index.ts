@@ -7,7 +7,9 @@ import { feature as banip } from './banip/feature';
 import { feature as clients } from './clients/feature';
 import { feature as dashboard } from './dashboard/feature';
 import { feature as dataStatistics } from './data-statistics/feature';
+import { feature as ddns } from './ddns/feature';
 import { feature as deviceControl } from './device-control/feature';
+import { feature as diagnostics } from './diagnostics/feature';
 import { feature as dns } from './dns/feature';
 import { feature as firewall } from './firewall/feature';
 import { groups } from './groups';
@@ -17,10 +19,12 @@ import { feature as internet } from './internet/feature';
 import { feature as ipv6 } from './ipv6/feature';
 import { feature as lan } from './lan/feature';
 import { feature as logs } from './logs/feature';
+import { feature as mesh } from './mesh/feature';
 import { feature as mode } from './mode/feature';
 import { feature as networkQuality } from './network-quality/feature';
 import { feature as radarScan } from './radar-scan/feature';
 import { feature as portForwards } from './port-forwards/feature';
+import { feature as processes } from './processes/feature';
 import { feature as remoteAccess } from './remote-access/feature';
 import { feature as schedules } from './schedules/feature';
 import { feature as sqm } from './sqm/feature';
@@ -37,6 +41,7 @@ import { feature as upnp } from './upnp/feature';
 import { feature as vpnClient } from './vpn-client/feature';
 import { feature as wifiDriver } from './wifi-driver/feature';
 import { feature as wifiGuest } from './wifi-guest/feature';
+import { feature as wifiRoaming } from './wifi-roaming/feature';
 import { feature as wifiScan } from './wifi-scan/feature';
 import { feature as wifi } from './wifi/feature';
 
@@ -44,9 +49,13 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   dashboard,
   internet,
   dns,
+  ddns,
   mode,
+  diagnostics,
   wifi,
   'wifi-guest': wifiGuest,
+  'wifi-roaming': wifiRoaming,
+  mesh,
   'wifi-scan': wifiScan,
   'radar-scan': radarScan,
   clients,
@@ -73,6 +82,7 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   time,
   schedules,
   startup,
+  processes,
   logs,
   'backup-reset': backupReset,
   themes,

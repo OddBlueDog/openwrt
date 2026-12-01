@@ -1,7 +1,7 @@
 // DNS programs that can run on the router next to dnsmasq, set up outside
 // MilkFlint (ctrld, AdGuard Home installed by hand, Unbound, ...): their
 // names as people know them, by the process name the router's DNS check
-// finds them by (source/feed/milkflint-ui/files/features/dns/bin/dns-path.uc),
+// finds them by (rust/crates/milkflint-sys/src/dns_path.rs),
 // and whether they keep a cache of their own as installed.
 // No imports from the app, so the tests (ui/tests) load it as it is.
 

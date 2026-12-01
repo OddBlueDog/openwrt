@@ -50,6 +50,14 @@ test('a row opens its device, unless a save is applying; the edit button opens i
       <DevicesList devices={devices} busy={false} onEdit={onEdit} />
     </div>,
   );
+  await screen.getByRole('button', { name: 'Copy lounge-tv IP address' }).click();
+  await expect.element(screen.getByRole('button', { name: 'Copied lounge-tv IP address' })).toBeVisible();
+  expect(onEdit).not.toHaveBeenCalled();
+
+  await screen.getByRole('button', { name: 'Copy lounge-tv MAC address' }).click();
+  await expect.element(screen.getByRole('button', { name: 'Copied lounge-tv MAC address' })).toBeVisible();
+  expect(onEdit).not.toHaveBeenCalled();
+
   await screen.getByRole('cell', { name: 'Offline' }).click();
   expect(onEdit).toHaveBeenLastCalledWith('aa:00:00:00:00:04');
   await screen.getByRole('button', { name: 'Edit phone' }).click();

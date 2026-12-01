@@ -31,3 +31,21 @@ test('a reply of the wrong shape rejects with UbusReplyError naming the call', a
     return true;
   });
 });
+
+// rpcd passes an empty table on as no data at all ([0] alone): a milkflint
+// method that answered {} (Home's layout with none saved) must still meet
+// its generated schema, as an object with every field left out
+test('a typed call answered with an empty table resolves to {}', async () => {
+  globalThis.fetch = (_input, init) => {
+    const body: unknown = JSON.parse(typeof init?.body === 'string' ? init.body : 'null');
+    const replies = (Array.isArray(body) ? body : [body]).map((item) => ({
+      jsonrpc: '2.0',
+      id: request.parse(item).id,
+      result: [0],
+    }));
+    return Promise.resolve(Response.json(replies));
+  };
+  const reply = await call('milkflint.home', 'get', {});
+  assert.deepEqual(reply, {});
+  assert.equal(reply.widgets, undefined);
+});

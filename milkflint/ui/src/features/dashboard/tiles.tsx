@@ -6,6 +6,7 @@
 import { Link } from '@tanstack/react-router';
 import { ChevronRightIcon } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
+import { CopyButton } from '@/components/copy-button';
 import { Sparkline } from '@/components/charts/sparkline';
 import { ipv4, wanIpv6 } from '@/lib/api/network';
 import type { Live as Polled } from '@/lib/query/use-live';
@@ -74,14 +75,13 @@ export function Tile({
   const Icon = info.icon;
   const title = named ?? info.title;
   // when the cell is short: the graph goes first, then the last details; the addresses stay
-  const box = useFit<HTMLAnchorElement>();
+  const box = useFit<HTMLDivElement>();
   const last = spark !== undefined ? 'spark' : footer !== undefined ? 'footer' : graphic !== undefined ? 'graphic' : 'words';
   return (
-    <Link
+    <div
       {...box}
-      {...(to ?? pageLink(route))}
       // the graph takes whatever height the cell has beyond the words, so there's no blank band at the foot
-      className={TILE}
+      className={cn(TILE, 'relative')}
     >
       <div
         className={cn(
@@ -101,10 +101,13 @@ export function Tile({
         >
           <div className="flex min-w-0 flex-col gap-1">
             <h2 className="flex items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
-              <span className="flex min-w-0 items-center gap-2">
+              <Link
+                {...(to ?? pageLink(route))}
+                className="flex min-w-0 items-center gap-2 after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none after:focus-visible:ring-2 after:focus-visible:ring-ring"
+              >
                 {icons && <Icon className="size-4 shrink-0" aria-hidden="true" />}
                 {title}
-              </span>
+              </Link>
               <ChevronRightIcon
                 className="size-4 transition-transform duration-fast group-hover:translate-x-0.5 @2xs:hidden"
                 aria-hidden="true"
@@ -145,7 +148,7 @@ export function Tile({
           />
         </div>
       )}
-    </Link>
+    </div>
   );
 }
 
@@ -210,16 +213,17 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
       footer={
         online && addresses.length > 0 ? (
           // static once connected, so they may wrap on a phone without the tile jumping
-          <p className="flex flex-wrap gap-x-4 gap-y-0.5 border-t pt-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap gap-x-4 gap-y-0.5 border-t pt-2 text-xs text-muted-foreground">
             {addresses.map(([label, value]) => (
-              <span key={label} className="flex min-w-0 items-baseline gap-1.5">
-                {label}
+              <span key={label} className="inline-flex max-w-full min-w-0 items-center gap-1">
+                <span className="shrink-0">{label}</span>
                 <span className="truncate font-mono text-foreground" title={value}>
                   {value}
                 </span>
+                <CopyButton value={value} label={`${label} address`} className="relative z-10" />
               </span>
             ))}
-          </p>
+          </div>
         ) : undefined
       }
       spark={

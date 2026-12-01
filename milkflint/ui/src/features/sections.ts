@@ -46,6 +46,10 @@ export const sections: readonly Section[] = [
   },
   // Startup's tab (startup/page.tsx)
   { page: 'startup', id: 'local', title: 'Local startup', keywords: 'rc.local boot commands script' },
+  // Diagnostics' tabs (diagnostics/page.tsx)
+  { page: 'diagnostics', id: 'traceroute', title: 'Traceroute', keywords: 'traceroute traceroute6 route hops path latency' },
+  { page: 'diagnostics', id: 'nslookup', title: 'DNS lookup', keywords: 'nslookup dig dns resolve mx txt aaaa ptr cname record' },
+  { page: 'diagnostics', id: 'neighbours', title: 'Neighbours & ARP', keywords: 'arp ndp arp-scan neighbour neighbor mac cache' },
   // cards a page scrolls to (tuning/page.tsx)
   {
     page: 'tuning',

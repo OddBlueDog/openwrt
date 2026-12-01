@@ -7,6 +7,7 @@ import { Link } from '@tanstack/react-router';
 import type { ReactElement } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
+import { CopyButton } from '@/components/copy-button';
 import { FormField, FormSaveBar, SelectField, SwitchField, TextField } from '@/components/form';
 import { PageHeader } from '@/components/layout/page-header';
 import { PageBoundary } from '@/components/page-boundary';
@@ -62,6 +63,7 @@ function InternetAnswer({ proto }: { proto: string | undefined }): ReactElement 
   // many providers give the router no IPv6 address of its own, only a range for the devices
   const v6 = wanIpv6(wanInterfaces(data ?? []));
   const address = ipv4(wan);
+  const [ip, prefix] = address?.split('/') ?? [];
   const dns = wan?.['dns-server'] ?? [];
   const up = wan?.up === true;
   const reading = data === undefined;
@@ -91,24 +93,57 @@ function InternetAnswer({ proto }: { proto: string | undefined }): ReactElement 
       <AnswerCell title="Connection" value={state}>
         <span className={cn(reason !== undefined && 'text-foreground')}>{stateText}</span>
       </AnswerCell>
-      <AnswerCell title="Address" value={<Figure>{address ?? '—'}</Figure>}>
+      <AnswerCell
+        title="Address"
+        value={
+          <>
+            <Figure>{ip ?? '—'}</Figure>
+            {ip !== undefined && <CopyButton value={ip} label="IPv4 address" size="sm" />}
+          </>
+        }
+      >
         <span className="flex flex-col gap-0.5">
-          {address === undefined ? (
+          {ip === undefined ? (
             <span>No IPv4 address from your provider yet.</span>
           ) : (
-            <span>Gateway {gateway === undefined ? '—' : <Mono>{gateway}</Mono>}</span>
+            <>
+              {prefix !== undefined && (
+                <span>
+                  Subnet <Mono>{`/${prefix}`}</Mono>
+                </span>
+              )}
+              <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span className="shrink-0">Gateway</span>
+                {gateway === undefined ? (
+                  '—'
+                ) : (
+                  <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+                    <Mono>{gateway}</Mono>
+                    <CopyButton value={gateway} label="gateway address" />
+                  </span>
+                )}
+              </span>
+            </>
           )}
           {v6.address !== undefined && (
-            <span>
-              IPv6 <Mono>{v6.address}</Mono>
+            <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="shrink-0">IPv6</span>
+              <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+                <Mono>{v6.address}</Mono>
+                <CopyButton value={v6.address.split('/')[0] ?? v6.address} label="IPv6 address" />
+              </span>
             </span>
           )}
           {v6.range !== undefined && (
-            <span>
-              IPv6 range <Mono>{v6.range}</Mono>
+            <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="shrink-0">IPv6 range</span>
+              <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+                <Mono>{v6.range}</Mono>
+                <CopyButton value={v6.range} label="IPv6 range" />
+              </span>
             </span>
           )}
-          {v6.address === undefined && v6.range === undefined && address !== undefined && <span>IPv6 none</span>}
+          {v6.address === undefined && v6.range === undefined && ip !== undefined && <span>IPv6 none</span>}
         </span>
       </AnswerCell>
       <AnswerCell

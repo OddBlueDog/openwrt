@@ -77,7 +77,7 @@ export function remoteText(c: Conn): string {
 
 /**
  * A connection as the search reads it, in lower case: the router's
- * search_text() (features/connections/rpcd.uc) word for word, then the
+ * search_text() (rust/crates/milkflint-network/src/connections/model.rs) word for word, then the
  * device's name and MAC, which only the page knows.
  */
 export function connSearchText(c: Conn, who: AddressName | undefined): string {

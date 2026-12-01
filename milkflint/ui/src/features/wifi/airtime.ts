@@ -91,7 +91,8 @@ export function airtimeLabel(cls: AirtimeClass, paced = false): string {
 // ---- a band's settings: the rates that part the classes, and each paced
 // class's airtime goal. milkflint.wifi's airtime_<band>_<key>; unset is the
 // service's default, and so is anything that makes no sense (the service
-// checks for itself, airtime-policy.uc's settings_of()).
+// checks for itself: settings_of() in
+// rust/crates/milkflint-collectors/src/airtime/model.rs).
 
 /**
  * full, pace, weak: useful rates in Mbit/s, each where a class starts (a good
@@ -109,7 +110,7 @@ export type AirtimeBandKey = (typeof AIRTIME_BAND_KEYS)[number];
  * With auto, a held-back device's share is its weight over the sum of the
  * weights of the devices wanting the air at that moment, a weight being
  * (useful rate / good-link rate) to the power of the strength: gentle 0.5,
- * balanced 1, strict 1.5 (airtime-policy.uc's auto_pace()).
+ * balanced 1, strict 1.5 (the service's auto_pace(), airtime/model.rs).
  */
 export const AIRTIME_AUTOS = ['manual', 'gentle', 'balanced', 'strict'] as const;
 export type AirtimeAuto = (typeof AIRTIME_AUTOS)[number];
@@ -142,7 +143,7 @@ const RATE_KEYS: readonly AirtimeBandKey[] = ['full', 'pace', 'weak'];
 /** What the service takes: a rate from 1 to 10000 Mbit/s, a goal from 1 to 100% */
 const RATE_MAX = 10000;
 
-/** The service's defaults for a band (airtime-policy.uc's FULL, PACE, WEAK and GOALS) */
+/** The service's defaults for a band (airtime/model.rs's `Band::full`, `pace`, `weak` and the goals) */
 export function airtimeBandDefaults(band: string): AirtimeBands {
   const narrow = band === '2g';
   return {
@@ -261,7 +262,7 @@ export function airtimeBandValues(band: string, b: AirtimeBands): Record<string,
  * With auto, the useful rate in Mbit/s below which a slow link is held back
  * too: where its share beside one good link would be under four fifths of an
  * even split, that is its weight under 2/3; to one place, and not below the
- * weak rate (airtime-policy.uc's auto_pace_rate()).
+ * weak rate (the service's auto_pace_rate(), airtime/model.rs).
  */
 export function airtimeAutoPaceRate(full: number, weak: number, strength: AirtimeStrength): number {
   const rate = Math.round(full * (2 / 3) ** (1 / AIRTIME_STRENGTHS[strength]) * 10) / 10;

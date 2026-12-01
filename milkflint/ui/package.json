@@ -18,6 +18,8 @@
     "test": "node --import ./tests/resolve.ts --test 'tests/**/*.test.ts'",
     "test:browser": "vitest run",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm test:browser && vite build",
+    "schema:generate": "node scripts/generate-ubus-schema.ts",
+    "schema:check": "node scripts/generate-ubus-schema.ts --check",
     "package": "pnpm check && node scripts/package.ts"
   },
   "dependencies": {

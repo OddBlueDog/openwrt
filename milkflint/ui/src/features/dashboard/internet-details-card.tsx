@@ -4,6 +4,7 @@
 // router instead.
 import { Link } from '@tanstack/react-router';
 import type { ReactElement, ReactNode } from 'react';
+import { CopyButton } from '@/components/copy-button';
 import { Progress } from '@/components/ui/progress';
 import { ipv4, wanIpv6 } from '@/lib/api/network';
 import { formatBitrate, formatDuration } from '@/lib/format';
@@ -63,6 +64,7 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
 
   if (ap) {
     const gateway = d.lan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
+    const lanIp = ipv4(d.lan)?.split('/')[0];
     const online = d.lan?.up === true && gateway !== undefined;
     return (
       <Widget
@@ -75,8 +77,26 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
         }
       >
         <dl className={cn(ROWS, 'px-5')}>
-          <Row label="Main router">{gateway ?? '—'}</Row>
-          <Row label="This router">{ipv4(d.lan)?.split('/')[0] ?? 'No IPv4 address'}</Row>
+          <Row label="Main router">
+            {gateway === undefined ? (
+              '—'
+            ) : (
+              <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
+                <span>{gateway}</span>
+                <CopyButton value={gateway} label="main router address" />
+              </span>
+            )}
+          </Row>
+          <Row label="This router">
+            {lanIp === undefined ? (
+              'No IPv4 address'
+            ) : (
+              <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
+                <span>{lanIp}</span>
+                <CopyButton value={lanIp} label="this router address" />
+              </span>
+            )}
+          </Row>
           {d.lan?.uptime !== undefined && <Row label="Connected for">{formatDuration(d.lan.uptime)}</Row>}
         </dl>
       </Widget>
@@ -89,6 +109,7 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
   const behind = wanBehindNat(v4);
   // many providers give the router no IPv6 address of its own, only a range for the devices
   const v6 = wanIpv6([d.wan6, wan]);
+  const v6Addr = v6.address?.split('/')[0];
   const gateway = wan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
   const down = d.cake.find((c) => c.download);
   const up = d.cake.find((c) => !c.download);
@@ -116,7 +137,14 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
         {/* the details at the foot, under the rates, however tall its cell */}
         <dl className={cn(ROWS, rates && 'mt-auto')}>
           <Row label={behind === undefined ? 'Public address' : 'WAN address'}>
-            {v4 ?? 'No IPv4 address'}
+            {v4 === undefined ? (
+              'No IPv4 address'
+            ) : (
+              <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
+                <span>{v4}</span>
+                <CopyButton value={v4} label={behind === undefined ? 'public address' : 'WAN address'} />
+              </span>
+            )}
             {behind !== undefined && (
               <span className="block text-xs font-normal text-muted-foreground">
                 {behind === 'cgnat'
@@ -126,19 +154,36 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
             )}
           </Row>
           {/* an IPv6 address may break anywhere rather than overflow */}
-          {(v6.address !== undefined || v6.range === undefined) && (
+          {(v6Addr !== undefined || v6.range === undefined) && (
             <Row label="IPv6">
-              <span className="break-all">{v6.address?.split('/')[0] ?? 'None'}</span>
+              {v6Addr === undefined ? (
+                'None'
+              ) : (
+                <span className="inline-flex max-w-full items-start justify-end gap-1 narrow:justify-start">
+                  <span className="min-w-0 break-all">{v6Addr}</span>
+                  <CopyButton value={v6Addr} label="IPv6 address" className="mt-0.5" />
+                </span>
+              )}
             </Row>
           )}
           {v6.range !== undefined && (
             <Row label="IPv6 range">
-              <span className="break-all">{v6.range}</span>
+              <span className="inline-flex max-w-full items-start justify-end gap-1 narrow:justify-start">
+                <span className="min-w-0 break-all">{v6.range}</span>
+                <CopyButton value={v6.range} label="IPv6 range" className="mt-0.5" />
+              </span>
             </Row>
           )}
           {online && wan.uptime !== undefined && <Row label="Connected for">{formatDuration(wan.uptime)}</Row>}
           {wan !== undefined && <Row label="Connection">{protoName[wan.proto] ?? wan.proto}</Row>}
-          {gateway !== undefined && <Row label="Gateway">{gateway}</Row>}
+          {gateway !== undefined && (
+            <Row label="Gateway">
+              <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
+                <span>{gateway}</span>
+                <CopyButton value={gateway} label="gateway address" />
+              </span>
+            </Row>
+          )}
           <Row label="Smart Queue">
             {d.cake.length === 0 ? (
               <Link {...pageLink('sqm')} className="link">

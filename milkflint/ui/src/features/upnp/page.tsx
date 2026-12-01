@@ -1,8 +1,9 @@
 // UPnP: letting games and apps open ports on the internet address
 // themselves (miniupnpd: UPnP IGD and NAT-PMP/PCP). It opens on the answer:
-// on or off, secure mode, and the ports devices have open now, which Port
-// forwards lists too. Settings are upnpd.config's; the open ports come from
-// the router side (milkflint.upnp), live.
+// on or off, secure mode, and the ports devices have open now (IPv4 ones,
+// which Port forwards lists too, and IPv6 ones). Settings are upnpd.config's;
+// the open ports come from the router side (milkflint.upnp), live. A warning
+// above it all: we advise keeping it off.
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ChevronRightIcon, EraserIcon, ShieldAlertIcon } from 'lucide-react';
@@ -45,7 +46,8 @@ const plural = (n: number, one: string, many: string): string => `${String(n)} $
 /** The answer: on or off as saved, secure mode, and the ports devices have open now. */
 function Answer({ saved, mappings }: { saved: UpnpForm; mappings: readonly Mapping[] | undefined }): ReactElement {
   const open = mappings?.length;
-  const devices = new Set(mappings?.map((m) => m.int_addr)).size;
+  // a device's IPv4 and IPv6 ports count once when it has a name
+  const devices = new Set(mappings?.map((m) => m.device ?? m.int_addr)).size;
   return (
     <Card className="gap-0 py-0">
       <div className="grid divide-y md:grid-cols-3 md:divide-x md:divide-y-0">
@@ -98,6 +100,9 @@ function Answer({ saved, mappings }: { saved: UpnpForm; mappings: readonly Mappi
 
 const expires = (m: Mapping): string => (m.remaining === null ? 'when UPnP restarts' : `in ${formatDuration(m.remaining)}`);
 const app = (m: Mapping): string => (m.description === '' ? 'No description' : m.description);
+const port = (m: Mapping): string => `${m.proto.toLowerCase()} ${String(m.ext_port)}${m.family === 'ipv6' ? ' (IPv6)' : ''}`;
+const where = (m: Mapping): string =>
+  m.family === 'ipv6' ? `[${m.int_addr}]:${String(m.int_port)}` : `${m.int_addr}:${String(m.int_port)}`;
 
 /** Each column sorts: the port as a number, a device by its name (else its address), and those that close only on a restart last. */
 const portColumns: readonly Column<Mapping>[] = [
@@ -105,7 +110,7 @@ const portColumns: readonly Column<Mapping>[] = [
   { label: 'App', cell: (m) => <span title={m.description}>{app(m)}</span>, sort: app, className: 'max-w-56 truncate' },
   {
     label: 'Internet port',
-    cell: (m) => `${m.proto.toLowerCase()} ${String(m.ext_port)}`,
+    cell: port,
     sort: (m) => m.ext_port,
     className: 'whitespace-nowrap',
   },
@@ -113,15 +118,11 @@ const portColumns: readonly Column<Mapping>[] = [
     label: 'Device',
     cell: (m) =>
       m.device === undefined ? (
-        <span className="font-mono text-xs">
-          {m.int_addr}:{m.int_port}
-        </span>
+        <span className="font-mono text-xs break-all">{where(m)}</span>
       ) : (
         <>
           {m.device}
-          <span className="ml-2 font-mono text-xs text-muted-foreground">
-            {m.int_addr}:{m.int_port}
-          </span>
+          <span className="ml-2 font-mono text-xs break-all text-muted-foreground">{where(m)}</span>
         </>
       ),
     sort: (m) => m.device ?? m.int_addr,
@@ -135,7 +136,7 @@ const portColumns: readonly Column<Mapping>[] = [
   },
 ];
 
-/** The ports devices opened, live, as the router lists them: a table on a wide screen, a card each on a phone. */
+/** The ports devices opened, live, as the router lists them (IPv4, then IPv6): a table on a wide screen, a card each on a phone. */
 function OpenPorts({
   mappings,
   enabled,
@@ -164,7 +165,7 @@ function OpenPorts({
         label="Ports devices opened"
         columns={portColumns}
         rows={rows}
-        rowKey={(m) => `${m.proto}-${String(m.ext_port)}`}
+        rowKey={(m) => `${m.family}-${m.proto}-${m.family === 'ipv6' ? `${m.int_addr}-` : ''}${String(m.ext_port)}`}
         empty={
           mappings === undefined
             ? 'Asking the router…'
@@ -199,6 +200,28 @@ function UpnpBody(): ReactElement {
   return <UpnpSettings saved={saved} mappings={mappings.data} />;
 }
 
+/** Shown whatever the setting: UPnP opens the network to the internet on any device's say-so. */
+function NotAdvised(): ReactElement {
+  return (
+    <Alert variant="warning">
+      <ShieldAlertIcon />
+      <AlertTitle>UPnP isn’t secure: we advise leaving it off</AlertTitle>
+      <AlertDescription>
+        <p>
+          With it on, any app on any device on your network can open ports from the internet to that device, without a password
+          and without asking you. Malware and hacked smart devices use it to let the internet in. Open the ports a game or a
+          console needs by hand instead.
+        </p>
+        <Button variant="outline" size="sm" className="mt-2" asChild>
+          <Link {...pageLink('port-forwards')}>
+            Port forwards <ChevronRightIcon />
+          </Link>
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 function NotInFirmware(): ReactElement {
   return (
     <Alert variant="warning">
@@ -231,6 +254,7 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
     <>
       <div className="flex flex-col gap-4">
         <ApplyStatus state={state} />
+        <NotAdvised />
         <Answer saved={saved} mappings={mappings} />
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,30rem)_minmax(0,1fr)]">
           <Card>
@@ -243,7 +267,7 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
                       field={field}
                       id="upnp-enabled"
                       label="Automatic port opening"
-                      hint="Consoles, games and calls often work better with it on."
+                      hint="Not advised. Without it, some consoles and games report a strict NAT type."
                     />
                   )}
                 </form.Field>

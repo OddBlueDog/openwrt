@@ -3,6 +3,13 @@
 // request. Every result is checked against a zod schema, so the rest of the
 // app only ever sees data of the shape it expects.
 import { z } from 'zod';
+import {
+  milkflintSchemas,
+  type MilkflintArgs,
+  type MilkflintMethod,
+  type MilkflintObject,
+  type MilkflintReply,
+} from './ubus-schema.generated';
 
 /** ubus status codes (libubus `enum ubus_msg_status`). */
 export const UbusStatus = {
@@ -97,7 +104,7 @@ interface Pending {
   id: number;
   object: string;
   method: string;
-  params: Record<string, unknown>;
+  params: unknown;
   session: string;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
@@ -194,28 +201,57 @@ function checked<S extends z.ZodType>(object: string, method: string, schema: S,
   return parsed.data;
 }
 
-function enqueue(object: string, method: string, params: Record<string, unknown>, session: string): Promise<unknown> {
+function enqueue(object: string, method: string, params: unknown, session: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     if (queue.length === 0) queueMicrotask(() => void flush());
     queue.push({ id: nextId++, object, method, params, session, resolve, reject });
   });
 }
 
+const replySchemas = new Map<string, z.ZodType>(
+  Object.entries(milkflintSchemas).flatMap(([obj, methods]) =>
+    Object.entries(methods as Record<string, { reply: z.ZodType }>).map(([method, entry]) => [`${obj}.${method}`, entry.reply]),
+  ),
+);
+
 /** Which session a call is made with: the signed-in one unless `session` is given (a test bench member's). */
 export interface CallOptions {
   session?: string;
 }
 
+/** Call a typed `milkflint.*` method with `params` and check the result against its generated schema. */
+export function call<O extends MilkflintObject, M extends MilkflintMethod<O>>(
+  object: O,
+  method: M,
+  params: MilkflintArgs<O, M>,
+  options?: CallOptions,
+): Promise<MilkflintReply<O, M>>;
 /** Call `object.method` with `params` and check the result against `schema`. */
-export async function call<S extends z.ZodType>(
+export function call<S extends z.ZodType>(
   object: string,
   method: string,
   params: Record<string, unknown>,
   schema: S,
-  options: CallOptions = {},
-): Promise<z.output<S>> {
+  options?: CallOptions,
+): Promise<z.output<S>>;
+export async function call(
+  object: string,
+  method: string,
+  params: unknown,
+  schemaOrOptions?: z.ZodType | CallOptions,
+  maybeOptions: CallOptions = {},
+): Promise<unknown> {
+  const hasExplicitSchema = schemaOrOptions instanceof z.ZodType;
+  const options = hasExplicitSchema ? maybeOptions : (schemaOrOptions ?? {});
+  const schema = hasExplicitSchema ? schemaOrOptions : replySchemas.get(`${object}.${method}`);
+  if (schema === undefined) {
+    throw new UbusReplyError(object, method, 'no generated schema for call');
+  }
   const data = await enqueue(object, method, params, options.session ?? sessionId);
-  return checked(object, method, schema, data);
+  // rpcd passes an empty table on as no data at all: a milkflint method that
+  // answered {} (every field of its reply left out, as Home's layout with
+  // none saved) arrives as null, which its generated object schema refuses
+  return checked(object, method, schema, hasExplicitSchema ? data : (data ?? {}));
 }
 
 /** Like `call`, for methods that return nothing useful. */

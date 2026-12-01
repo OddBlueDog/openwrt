@@ -774,7 +774,7 @@ function RemoteAccess(): ReactElement {
                           `Empty: this router’s internet address${data.wan.ipv4 === undefined ? '' : ` (${data.wan.ipv4})`}. It goes into each device’s config (its file or QR code), so it’s the address devices dial. ${
                             fixedAddress
                               ? 'Your provider gives this router a fixed address, so devices can rely on it.'
-                              : 'Your provider hands this address out and can change it, and devices then stop connecting until they get a new config: until MilkFlint has dynamic DNS (below), remote access is dependable with a static IP from your provider, or a hostname you keep up to date yourself.'
+                              : 'Your provider hands this address out and can change it, and devices then stop connecting until they get a new config: use Dynamic DNS (below) or a static IP from your provider.'
                           } OpenWrt has no option for this, so MilkFlint saves it in its own settings.`,
                           ['milkflint.remote_access.endpoint'],
                         )}
@@ -790,19 +790,19 @@ function RemoteAccess(): ReactElement {
                           }}
                         />
                       </Field>
-                      {/* not built yet: said here so the address above is chosen knowing it */}
                       <div className="@container">
                         <div className="grid gap-2 py-3.5 @min-[40rem]:grid-cols-[minmax(10rem,15rem)_minmax(0,1fr)] @min-[40rem]:gap-8">
-                          <p className="flex flex-wrap items-center gap-2 text-sm font-medium @min-[40rem]:pt-2">
-                            Dynamic DNS
-                            <Badge variant="outline">Coming soon</Badge>
-                          </p>
+                          <p className="flex flex-wrap items-center gap-2 text-sm font-medium @min-[40rem]:pt-2">Dynamic DNS</p>
                           <p className="max-w-prose text-sm text-muted-foreground @min-[40rem]:pt-2">
-                            Will keep a hostname pointing at your internet address, so devices still find home after your provider
+                            Keeps a hostname pointing at your internet address, so devices still find home after your provider
                             changes it.{' '}
-                            {fixedAddress
-                              ? 'Your address is fixed, so you don’t need it.'
-                              : 'Until then, remote access is dependable with a static IP from your provider.'}
+                            {fixedAddress ? (
+                              'Your address is fixed, so you don’t need it.'
+                            ) : (
+                              <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                Set up Dynamic DNS
+                              </Link>
+                            )}
                           </p>
                         </div>
                       </div>

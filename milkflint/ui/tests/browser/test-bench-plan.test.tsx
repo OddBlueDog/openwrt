@@ -183,3 +183,18 @@ test('the name goes back to the plan after a run starts', async () => {
   await startRun();
   await expect.element(box).toHaveValue('Quick check');
 });
+
+test('the name box holds no more than the router keeps, and never half a character', async () => {
+  await show();
+  const box = page.getByLabelText('Name');
+  await userEvent.clear(box);
+  await userEvent.type(box, 'Wohnzimmer – Küche vor CAKE, zweiter Versuch ok');
+  // 48 bytes: the rest wasn't taken, so what's in the box is what's saved
+  await expect.element(box).toHaveValue('Wohnzimmer – Küche vor CAKE, zweiter Versuch ');
+  await userEvent.fill(box, `${'x'.repeat(44)}🇬🇧`);
+  await expect.element(box).toHaveValue('x'.repeat(44));
+  await userEvent.fill(box, 'Office 🇬🇧 Familie 👨‍👩‍👧');
+  await expect.element(box).toHaveValue('Office 🇬🇧 Familie 👨‍👩‍👧');
+  const s = await startRun();
+  expect(s.name).toBe('Office 🇬🇧 Familie 👨‍👩‍👧');
+});
