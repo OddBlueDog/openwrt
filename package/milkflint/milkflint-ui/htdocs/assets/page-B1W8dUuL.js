@@ -1,1 +1,0 @@
-import{i as e,t}from"./react-DB-4Zxce.js";import{r as n}from"./router-DB0JdSYe.js";import{t as r}from"./useNavigate-BicOKmdq.js";var i=e(t(),1);function a(){let e=r();return(0,i.useEffect)(()=>{e({...n(`admin-password`,`https`),replace:!0})},[e]),null}export{a as HttpsPage};

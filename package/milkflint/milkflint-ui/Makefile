@@ -37,7 +37,8 @@ define Build/Compile
 endef
 
 # Core files, then each feature's router side by convention
-# (files/features/<id>/: acl.json, init, uci-defaults, preinit, bin/*,
+# (files/features/<id>/: acl.json, init, uci-defaults, preinit, upgrade
+# (sourced by sysupgrade as /lib/upgrade/milkflint-<id>.sh), bin/*,
 # nftables.d/<position>/<chain>/*.nft for fw4's includes,
 # hotplug.d/<subsystem>/* for /etc/hotplug.d, licenses/*:
 # the license texts of what the feature installs, served at /licenses/<id>/
@@ -47,7 +48,7 @@ endef
 define Package/milkflint-ui/install
 	$(INSTALL_DIR) $(1)/www/milkflint $(1)/usr/share/rpcd/acl.d \
 		$(1)/etc/uci-defaults $(1)/etc/init.d $(1)/usr/libexec/milkflint $(1)/usr/libexec/platform \
-		$(1)/etc/hotplug.d/ieee80211 $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/lib/preinit $(1)/etc/sysctl.d
+		$(1)/etc/hotplug.d/ieee80211 $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/lib/preinit $(1)/lib/upgrade $(1)/etc/sysctl.d
 	$(CP) ./htdocs/* $(1)/www/milkflint/
 	$(INSTALL_BIN) ./files/packet-steering.sh $(1)/usr/libexec/platform/packet-steering.sh
 	$(INSTALL_CONF) ./files/flowtable.sysctl $(1)/etc/sysctl.d/20-milkflint-flowtable.conf
@@ -66,6 +67,7 @@ define Package/milkflint-ui/install
 		[ ! -f $$$$f/init ] || $(INSTALL_BIN) $$$$f/init $(1)/etc/init.d/milkflint-$$$$id; \
 		[ ! -f $$$$f/uci-defaults ] || $(INSTALL_BIN) $$$$f/uci-defaults $(1)/etc/uci-defaults/91-milkflint-$$$$id; \
 		[ ! -f $$$$f/preinit ] || $(INSTALL_DATA) $$$$f/preinit $(1)/lib/preinit/81_milkflint-$$$$id; \
+		[ ! -f $$$$f/upgrade ] || $(INSTALL_DATA) $$$$f/upgrade $(1)/lib/upgrade/milkflint-$$$$id.sh; \
 		for b in $$$$f/bin/*; do [ ! -f $$$$b ] || $(INSTALL_BIN) $$$$b $(1)/usr/libexec/milkflint/; done; \
 		[ ! -d $$$$f/nftables.d ] || { $(INSTALL_DIR) $(1)/usr/share/nftables.d && $(CP) $$$$f/nftables.d/* $(1)/usr/share/nftables.d/; }; \
 		[ ! -d $$$$f/hotplug.d ] || { $(INSTALL_DIR) $(1)/etc/hotplug.d && $(CP) $$$$f/hotplug.d/* $(1)/etc/hotplug.d/; }; \

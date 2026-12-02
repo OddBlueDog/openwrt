@@ -15,6 +15,12 @@ while [ -d /var/run/banIP/banIP.lock ] && [ $n -gt 0 ]; do
 	n=$((n - 1))
 done
 if [ "$1" = report ]; then
+	# on one CPU, so dumping big sets holds up no more than that one's
+	# packets: the last, as CPU0 has the Ethernet NAPI (packet-steering.sh)
+	last=$(($(grep -c ^processor /proc/cpuinfo) - 1))
+	if taskset -c "$last" true > /dev/null 2>&1; then
+		exec taskset -c "$last" nice -n 19 /etc/init.d/banip report gen
+	fi
 	exec nice -n 19 /etc/init.d/banip report gen
 fi
 [ "$(uci -q get banip.global.ban_enabled)" = 1 ] || exit 0
