@@ -30,7 +30,13 @@ export function TrafficCard({ d }: { d: Dashboard }): ReactElement {
   // the newest sample is the one this poll took
   const to = last?.t ?? 0;
   const from = to - seconds + POLL_MS / 1000;
-  const peak = Math.max(0, ...d.history.flatMap((s) => [s[v.down] ?? 0, s[v.up] ?? 0]));
+  let peak = 0;
+  for (const s of d.history) {
+    const down = s[v.down] ?? 0;
+    const up = s[v.up] ?? 0;
+    if (down > peak) peak = down;
+    if (up > peak) peak = up;
+  }
   // never below 1 Mbit/s, so a quiet line doesn't look busy
   const max = niceCeil(Math.max(peak * 1.1, 1e6));
 

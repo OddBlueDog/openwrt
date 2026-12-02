@@ -506,6 +506,21 @@ test('the experimental settings’ choices and labels', () => {
   assert.equal(sparseAheadLabel('750'), 'Up to 750 µs ahead');
 });
 
+test('a custom sparse_ahead: 1 to 1000 µs as typed, saved as it is', () => {
+  const data = advancedData(queue(), [], false);
+  for (const v of ['', '1', '75', '750', '1000'])
+    assert.equal(validateAdvanced({ ...data.form, sparseAhead: v }, data)['sparseAhead'], undefined, v);
+  // what cake-shaper would ignore (so the router would run with it off) is refused, not saved
+  for (const v of ['0', '1001', '0750', '-5', '7.5', '75us', 'abc', ' 75'])
+    assert.equal(validateAdvanced({ ...data.form, sparseAhead: v }, data)['sparseAhead'], 'Microseconds, 1 to 1000.', v);
+  assert.deepEqual(
+    save(data, (f) => ({ ...f, sparseAhead: '750' })),
+    [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { sparse_ahead: '750' } }],
+  );
+  // and read back as itself
+  assert.equal(advancedData(queue(), [section('cake', 'cake', { sparse_ahead: '750' })], false).form.sparseAhead, '750');
+});
+
 test('the experimental settings against what sch_cake has now', () => {
   const loaded = { dropOneSegment: false, sparseAhead: 0, oneSegmentDrops: 0, loaded: true, ifbDirect: false, ifbLoaded: true };
   // a parameter is missing only when sch_cake is loaded without it

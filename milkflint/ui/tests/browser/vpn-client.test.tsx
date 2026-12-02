@@ -598,7 +598,10 @@ test('while the page reloads after a Save, its buttons and fields take no new ed
   });
   const activate = screen.getByRole('region', { name: 'Profiles' }).getByRole('button', { name: 'Activate France' });
   await expect.element(activate).toBeDisabled();
-  expect(document.querySelector('fieldset[id]')?.hasAttribute('disabled')).toBe(true);
+  // waited for, as below: under a full run's load it can come a render after the button
+  await vi.waitFor(() => {
+    expect(document.querySelector('fieldset[id]')?.hasAttribute('disabled')).toBe(true);
+  });
   release();
   await expect.element(activate).toBeEnabled();
   await vi.waitFor(() => {

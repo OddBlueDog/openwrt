@@ -10,27 +10,43 @@ import { pageLink, tabLink } from '@/lib/router';
 import { cutText, deviceColumns, pollDelay } from '../lan/connections';
 import type { LanTab } from '../lan/leases';
 import type { Size } from './layout';
+import { headroom } from './model';
 import { OffNote, Widget, WidgetLink } from './widget';
 import { Tile } from './tiles';
+import type { Dashboard } from './use-dashboard';
 
 /** At most how many devices it lists at one row tall, and at two (fewer where they don't fit). */
 const SHOWN = { 1: 4, 2: 8 } as const;
 
 const CONNECTIONS = tabLink<LanTab>('lan', 'connections', 'settings');
 
-export function ConnectionsCard({ size }: { size: Size }): ReactElement {
+export function ConnectionsCard({ d, size }: { d: Dashboard; size: Size }): ReactElement {
   const { data, error } = useLive(dashboardQueries.connections((last) => pollDelay(10_000, last?.c.cost_ms)));
   const link = <WidgetLink to={CONNECTIONS}>Details</WidgetLink>;
 
   if (size.w === 1 && size.h === 1) {
+    const counts = d.history.map((s) => s.conntrack);
+    const hasHistory = counts.some((v) => v !== undefined);
+    const total = data?.c.total ?? d.stats.conntrack.count ?? undefined;
     return (
       <Tile
         route="lan"
         to={CONNECTIONS}
         tone={undefined}
-        value={data === undefined ? (error === undefined ? '…' : '–') : formatNumber(data.c.total)}
+        value={total === undefined ? (error === undefined ? '…' : '–') : formatNumber(total)}
         lines={data === undefined ? [] : [`IPv4 ${formatNumber(data.c.family.ipv4)} · IPv6 ${formatNumber(data.c.family.ipv6)}`]}
-        times={[]}
+        spark={
+          hasHistory
+            ? {
+                values: counts,
+                max: headroom(counts),
+                color: 'var(--chart-1)',
+                label: 'Connections',
+                format: (n) => `${formatNumber(Math.round(n))} tracked`,
+              }
+            : undefined
+        }
+        times={d.history.map((s) => s.t)}
       />
     );
   }

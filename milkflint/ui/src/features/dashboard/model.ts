@@ -199,6 +199,15 @@ export function pingScale(pings: readonly number[]): { top: number; cut: number 
 
 export const ms = (v: number): string => `${formatNumber(v, v < 10 ? 1 : 0)} ms`;
 
+/** Room above a sparkline's highest point, so a steady value doesn't draw along the tile's top edge. */
+export function headroom(values: readonly (number | undefined)[]): number {
+  let max = 1;
+  for (const v of values) {
+    if (v !== undefined && v > max) max = v;
+  }
+  return max * 1.2;
+}
+
 /** Times for the foot of a chart that ends now: "2 min ago" and "Now". */
 export function agoLabels(from: number, to: number, spanText: string): { t: number; label: string }[] {
   return [
@@ -241,7 +250,7 @@ export const LOAD_KEEP_S = 3600;
  * first rate after it, over an ordinary poll interval (not one stretched by
  * a hidden tab). `offset` is this browser's clock minus the router's (s): the
  * rates are timed by the browser. A ping no rate covers yet (or ever) is
- * left out.
+ * left out. Runs in O(M + N) via a two-pointer sweep over chronological inputs.
  */
 export function pairPings(
   samples: readonly { t: number; internet: number | null }[],
@@ -251,13 +260,17 @@ export function pairPings(
   pollSeconds: number,
 ): LoadPair[] {
   const out: LoadPair[] = [];
+  let ri = 0;
+  let lastSampleT = Number.NEGATIVE_INFINITY;
   for (const s of samples) {
     if (!possibleTime(s.internet)) continue;
     const at = s.t + offset;
-    // the first rate measured after the ping covers it (each rate spans the poll before it)
-    const i = rates.findIndex((x) => x.t >= at);
-    const r = rates[i];
-    const before = rates[i - 1];
+    // If a caller ever supplies out-of-order samples, reset the pointer safely.
+    if (s.t < lastSampleT) ri = 0;
+    lastSampleT = s.t;
+    while (ri < rates.length && (rates[ri]?.t ?? Number.NEGATIVE_INFINITY) < at) ri++;
+    const r = rates[ri];
+    const before = rates[ri - 1];
     if (r === undefined || before === undefined || r.t - before.t > pollSeconds * 1.5) continue;
     if (r.wanDown === undefined || r.wanUp === undefined) continue;
     out.push({ t: s.t, ping: s.internet, down: r.wanDown, up: r.wanUp, limitDown: limits.down, limitUp: limits.up });

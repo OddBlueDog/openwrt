@@ -588,6 +588,26 @@ function sensorHistory(s: Scenario): unknown {
   };
 }
 
+function homeHistory(s: Scenario): unknown {
+  if (s === 'quiet') return { now: NOW, interval: 2, radios: [], samples: [] };
+  return {
+    now: NOW,
+    interval: 2,
+    radios: ['phy0', 'phy1'],
+    samples: Array.from({ length: 60 }, (_, i) => ({
+      t: NOW - (59 - i) * 2,
+      cpu: 0.12 + 0.05 * Math.sin(i / 6),
+      memory: 0.38,
+      ...(s === 'ap' ? {} : { wan_down: 12_000_000 + i * 100_000, wan_up: 2_500_000 + i * 20_000 }),
+      wifi_down: 8_000_000 + i * 80_000,
+      wifi_up: 1_500_000 + i * 15_000,
+      devices: 6,
+      conntrack: 180 + (i % 15),
+      radios: [2_000_000 + i * 10_000, 6_400_000 + i * 70_000],
+    })),
+  };
+}
+
 /** The theme the pretend router keeps (System → Themes); the tests set it through the page's own setThemeId. */
 let themeSettings: { theme: string; custom: unknown[] } = { theme: '', custom: [] };
 
@@ -647,6 +667,8 @@ export function answer(s: Scenario, object: string, method: string, params: Reco
       return vpn(s);
     case 'milkflint.sensors history':
       return sensorHistory(s);
+    case 'milkflint.home history':
+      return homeHistory(s);
     case 'milkflint.devicecontrol status':
       return deviceControl(s);
     case 'milkflint.devices seen':

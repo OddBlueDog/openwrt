@@ -1,18 +1,25 @@
 // The live state of each band, at the top of its card on the Wi-Fi page: on
 // or off, what it runs on, devices, throughput now, airtime and signal.
 import { useState } from 'react';
+import type { TimePoint } from '@/components/charts/time-axis';
+import { mergeSeries } from '@/lib/merge-series';
 import { useLive } from '@/lib/query/use-live';
 import { stationSnr } from '@/lib/api/wireless';
+import type { HomeHistory } from '../dashboard/api';
+import { dashboardQueries } from '../dashboard/queries';
 import type { LiveSample } from './api';
 import { onGuestNetwork } from '../wifi-guest/guest';
 import { blockAround, blockOf, widthOf } from './channels';
 import { wifiQueries } from './queries';
 
 export { LIVE_POLL_MS } from './api';
-/** Two minutes of samples for each band's sparkline. */
+/** Two minutes of samples for each band's sparkline (seconds). */
+export const LIVE_WINDOW_S = 120;
+/** Two minutes of samples at LIVE_POLL_MS. */
 export const LIVE_HISTORY = 40;
 /** A network whose interface hostapd hasn't brought up after this long didn't start. */
 const FAILED_AFTER_MS = 30_000;
+const MERGE_TOLERANCE_S = 1.5;
 
 export interface LiveBand {
   radio: string;
@@ -41,7 +48,8 @@ export interface LiveBand {
   airtime: number | undefined;
   noise: number | undefined;
   txpower: number | undefined;
-  history: (number | undefined)[];
+  /** `[epochSeconds, combinedBps | null]` over the last two minutes, oldest first. */
+  history: TimePoint[];
 }
 
 interface Previous {
@@ -77,26 +85,81 @@ export function channelLabel(b: Pick<LiveBand, 'channel' | 'block'>): string | u
 export interface LiveState {
   /** when the last sample counted came, epoch ms */
   at: number | undefined;
+  /** when the last router-side history was merged, epoch ms */
+  historyAt: number | undefined;
   bands: LiveBand[] | undefined;
   previous: Map<string, Previous>;
-  history: Map<string, (number | undefined)[]>;
+  history: Map<string, TimePoint[]>;
   missingSince: Map<string, number>;
 }
 
 export const liveStart = (): LiveState => ({
   at: undefined,
+  historyAt: undefined,
   bands: undefined,
   previous: new Map(),
   history: new Map(),
   missingSince: new Map(),
 });
 
+/**
+ * `incoming` merged into `existing` (both chronological) in O(N + M), keeping the last `LIVE_WINDOW_S`:
+ * the points there are stay, the new ones fill the gaps, and one near an empty point gives it its value
+ * (lib/merge-series.ts).
+ */
+export function mergePoints(existing: readonly TimePoint[], incoming: readonly TimePoint[]): TimePoint[] {
+  const out = mergeSeries(
+    existing,
+    incoming,
+    (p) => p[0],
+    MERGE_TOLERANCE_S,
+    (a, b) => a[1] !== null && b[1] === null,
+    (p, t): TimePoint => [t, p[1]],
+  );
+  const newest = out[out.length - 1]?.[0] ?? 0;
+  const cutoff = newest - LIVE_WINDOW_S;
+  const start = out.findIndex((p) => p[0] >= cutoff);
+  return start <= 0 ? out : out.slice(start);
+}
+
+/** Extracts router-recorded per-radio throughput for each radio in `sample.status`. */
+function seededByRadio(history: HomeHistory, receivedAtSec: number, status: LiveSample['status']): Map<string, TimePoint[]> {
+  const out = new Map<string, TimePoint[]>();
+  if (history.radios.length === 0 || history.samples.length === 0) return out;
+  const offset = receivedAtSec - history.now;
+  for (const [radio, r] of Object.entries(status)) {
+    const phy = r.iwinfo?.phy;
+    if (phy === undefined) continue;
+    const slot = history.radios.indexOf(phy);
+    if (slot === -1) continue;
+    const pts: TimePoint[] = [];
+    for (const s of history.samples) {
+      const bps = s.radios?.[slot];
+      pts.push([s.t + offset, bps ?? null]);
+    }
+    out.set(radio, pts);
+  }
+  return out;
+}
+
 /** The bands from a new sample taken at `now` (epoch ms): rates and airtime since the one before, each sample counted once. */
-export function liveStep(state: LiveState, sample: LiveSample, now: number): LiveState {
+export function liveStep(
+  state: LiveState,
+  sample: LiveSample,
+  now: number,
+  seed?: { history: HomeHistory; at: number },
+): LiveState {
   const previous = new Map(state.previous);
   const history = new Map(state.history);
   const missingSince = new Map(state.missingSince);
   const { status, aps, devices, surveys, names } = sample;
+  const nowSec = now / 1000;
+
+  if (seed !== undefined) {
+    for (const [radio, pts] of seededByRadio(seed.history, seed.at / 1000, status)) {
+      history.set(radio, mergePoints(history.get(radio) ?? [], pts));
+    }
+  }
 
   // as the settings below: radios that are off and have no access point aren't networks
   const used = Object.entries(status).filter(
@@ -140,10 +203,14 @@ export function liveStep(state: LiveState, sample: LiveSample, now: number): Liv
         active: survey?.active_time,
       });
     }
-    const series = [
-      ...(history.get(radio) ?? []),
-      down === undefined && up === undefined ? undefined : (down ?? 0) + (up ?? 0),
-    ].slice(-LIVE_HISTORY);
+    const existing = history.get(radio) ?? [];
+    const totalNow = down === undefined && up === undefined ? null : (down ?? 0) + (up ?? 0);
+    // On the first live poll, don't append a null notch if fresh router history already covers "Now".
+    const lastPt = existing[existing.length - 1];
+    const series =
+      totalNow === null && lastPt !== undefined && lastPt[1] !== null && nowSec - lastPt[0] <= 6
+        ? existing
+        : mergePoints(existing, [[nowSec, totalNow]]);
     history.set(radio, series);
 
     const signals = mine
@@ -208,14 +275,45 @@ export function liveStep(state: LiveState, sample: LiveSample, now: number): Liv
       history: series,
     };
   });
-  return { at: now, bands, previous, history, missingSince };
+  return { at: now, historyAt: seed?.at ?? state.historyAt, bands, previous, history, missingSince };
 }
 
-/** Each band's live readings, every LIVE_POLL_MS. */
+/**
+ * The router's history merged into each band's graph when it comes without a new
+ * sample: the rates and airtime stay as the last sample left them (a step with no
+ * time passed would leave them empty until the next one).
+ */
+export function liveSeed(state: LiveState, status: LiveSample['status'], seed: { history: HomeHistory; at: number }): LiveState {
+  const history = new Map(state.history);
+  for (const [radio, pts] of seededByRadio(seed.history, seed.at / 1000, status)) {
+    history.set(radio, mergePoints(history.get(radio) ?? [], pts));
+  }
+  return {
+    ...state,
+    historyAt: seed.at,
+    history,
+    bands: state.bands?.map((b) => ({ ...b, history: history.get(b.radio) ?? b.history })),
+  };
+}
+
+/** Each band's live readings, every LIVE_POLL_MS, seeded from the router's in-RAM history. */
 export function useWifiLive(): LiveBand[] | undefined {
   const { data, at } = useLive(wifiQueries.live());
+  const homeHistory = useLive(dashboardQueries.history());
   const [state, setState] = useState(liveStart);
+  const hasSeed =
+    homeHistory.data !== undefined &&
+    homeHistory.data !== null &&
+    homeHistory.at !== undefined &&
+    homeHistory.at !== state.historyAt;
   // each answer once, by when it came: a re-render never counts a sample twice
-  if (data !== undefined && at !== undefined && at !== state.at) setState(liveStep(state, data, at));
+  if (data !== undefined && at !== undefined && (at !== state.at || hasSeed)) {
+    const seed =
+      hasSeed && homeHistory.data !== null && homeHistory.data !== undefined && homeHistory.at !== undefined
+        ? { history: homeHistory.data, at: homeHistory.at }
+        : undefined;
+    // history without a new sample: into the graphs only, the sample's rates already counted
+    setState(at === state.at && seed !== undefined ? liveSeed(state, data.status, seed) : liveStep(state, data, at, seed));
+  }
   return state.bands;
 }

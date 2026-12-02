@@ -23,7 +23,7 @@ import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { CHART_THEME, useHeight } from './chart-box';
 import { seriesDash } from './series';
-import { chartRows, clockText, type TimePoint } from './time-axis';
+import { chartRows, clockText, isolatedPoints, type TimePoint } from './time-axis';
 
 export interface ChartLine {
   label: string;
@@ -203,6 +203,11 @@ export function TimeChart({
               strokeWidth: 1.75,
               ...(dash === undefined ? {} : { strokeDasharray: dash }),
             }),
+            // an isolated point (e.g. first reading after boot, or one sample between gaps) draws a visible dot
+            ...(() => {
+              const lone = isolatedPoints(data);
+              return lone.length === 0 ? [] : [decorative(dot(lone, { x: 't', y: 'v', r: 2.5, fill: l.color }))];
+            })(),
             whenFocused(dot(data, { x: 't', y: 'v', z: 'line', r: 4, fill: l.color, stroke: 'var(--card)', strokeWidth: 2 }), {
               match: 'x',
             }),

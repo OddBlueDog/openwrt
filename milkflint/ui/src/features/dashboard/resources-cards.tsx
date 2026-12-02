@@ -100,7 +100,11 @@ export function MemoryCard({ d }: { d: Dashboard }): ReactElement {
     <Widget>
       <div className="flex flex-1 flex-col gap-3 px-5">
         <div className="flex flex-col">
-          <span className="text-xs text-muted-foreground">In use</span>
+          {/* the figure is the track's first part, so it carries that part's swatch instead of a row of its own */}
+          <span className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className={cn('size-2 shrink-0 rounded-full', MEMORY_PARTS[0].swatch)} aria-hidden="true" />
+            In use
+          </span>
           <span className="text-3xl font-semibold tracking-tight tabular">{formatPercent(amounts.used / mem.total)}</span>
           <span className="text-sm text-muted-foreground tabular">
             <span className="whitespace-nowrap">{formatBytes(amounts.used)}</span> of{' '}
@@ -119,7 +123,8 @@ export function MemoryCard({ d }: { d: Dashboard }): ReactElement {
             ))}
           </div>
           <dl className="flex flex-col gap-1.5 text-sm">
-            {MEMORY_PARTS.map((p) => (
+            {/* in use is the figure above: buffers and cache both fit in a one-row cell, free and the note when there's room */}
+            {MEMORY_PARTS.slice(1).map((p) => (
               <div key={p.key} data-fit className="flex items-baseline justify-between gap-3">
                 <dt className="flex items-center gap-2 text-muted-foreground">
                   <span className={cn('size-2 shrink-0 rounded-full', p.swatch)} aria-hidden="true" />

@@ -484,7 +484,7 @@ export function DdnsSheet({
         {f.provider === 'cloudflare' && (
           <>
             <div className="grid gap-1.5">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
                 <form.Field name="cfZone">
                   {(field) => (
                     <TextField
@@ -643,7 +643,7 @@ export function DdnsSheet({
                 />
               )}
             </form.Field>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
               <form.Field name="username">
                 {(field) => (
                   <TextField
@@ -706,7 +706,7 @@ export function DdnsSheet({
           </form.Field>
         </div>
 
-        <MoreSettings summary={moreSettingsSummary(f)} forceOpen={moreError}>
+        <MoreSettings summary={moreSettingsSummary(f)} forceOpen={moreError} layout="stacked">
           <form.Field name="ipVersion">
             {(field) => (
               <SegmentedField
@@ -743,7 +743,7 @@ export function DdnsSheet({
               />
             )}
           </form.Field>
-          <div className="grid gap-3 py-3 sm:grid-cols-2">
+          <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
             <form.Field name="checkMinutes">
               {(field) => (
                 <TextField
@@ -786,6 +786,7 @@ export function DdnsSheet({
                   field={field}
                   id={`${id}-https`}
                   label="Use HTTPS"
+                  layout="stacked"
                   hint="Encrypts the update request."
                   why={
                     <>

@@ -3,13 +3,14 @@
 // `slots`. With `format` (and `label`), hovering it shows the value there,
 // in a card above it.
 import type { ReactElement } from 'react';
-import { clockText, type TimePoint } from './time-axis';
+import { clockText, sparklineAxis } from './time-axis';
 import { TimeChart } from './time-chart';
 
 export function Sparkline({
   values,
   max,
   slots,
+  step: explicitStep,
   color = 'var(--chart-1)',
   className,
   label,
@@ -19,6 +20,8 @@ export function Sparkline({
   values: readonly (number | undefined)[];
   max: number;
   slots: number;
+  /** Seconds between adjacent slots, used to extrapolate leading empty slots cleanly. */
+  step?: number | undefined;
   color?: string | undefined;
   className?: string | undefined;
   label?: string | undefined;
@@ -27,18 +30,12 @@ export function Sparkline({
   /** Epoch seconds of a slot, shown when hovering it. */
   timeOf?: ((slot: number) => number | undefined) | undefined;
 }): ReactElement {
-  const offset = slots - values.length;
-  // a slot's own number when no time is known (or a slot has none)
-  const at = (slot: number): number => (timeOf === undefined ? slot : (timeOf(slot) ?? slot));
-  const points: TimePoint[] = values.map((v, i) => [at(offset + i), v ?? null]);
-  const from = at(0);
-  const to = at(slots - 1);
-  const step = slots > 1 ? (to - from) / (slots - 1) : 1;
+  const { points, from, to, step } = sparklineAxis(values, slots, timeOf, explicitStep);
   return (
     <TimeChart
       lines={[{ label: label ?? '', color, points, area: true }]}
       from={from}
-      to={Math.max(to, from + 1)}
+      to={to}
       max={max}
       step={step}
       format={format ?? String}

@@ -19,10 +19,10 @@ import { deviceLabel } from '../clients/model';
 import { delayMs } from '../sqm/cake';
 import { CoreRings } from './core-rings';
 import { useFit } from './fit';
-import { ms, pingScale, responsiveness, SHAPING_BUSY, shapingShare, temperatureLevel, type Tone } from './model';
+import { headroom, ms, pingScale, responsiveness, SHAPING_BUSY, shapingShare, temperatureLevel, type Tone } from './model';
 import { useBusyDevices } from './busy';
 import { sensorLabel, slotted, STEP_S, useSensorHistory } from './sensors';
-import { type CakeDirection, type Dashboard, HISTORY } from './use-dashboard';
+import { type CakeDirection, type Dashboard, HISTORY, POLL_MS } from './use-dashboard';
 import { Dot, Way } from './widget';
 import { useWidgetInfo } from './widget-info';
 import { useDecorativeIcons } from '@/lib/presentation';
@@ -48,6 +48,7 @@ export function Tile({
   lines,
   spark,
   slots = HISTORY,
+  step = POLL_MS / 1000,
   times,
   graphic,
   footer,
@@ -64,6 +65,8 @@ export function Tile({
   spark?: Spark | undefined;
   /** how many samples the graph's width holds: the dashboard's two minutes unless said */
   slots?: number;
+  /** seconds between adjacent slots (defaults to the dashboard's 2 s poll interval) */
+  step?: number;
   times: readonly number[];
   /** a picture under the details that stays when they go (each core's ring, Smart Queue's share of its limits) */
   graphic?: ReactNode;
@@ -140,6 +143,7 @@ export function Tile({
             values={spark.values}
             max={spark.max}
             slots={slots}
+            step={step}
             color={spark.color}
             className="h-auto min-h-6 flex-1 overflow-hidden rounded-b-[calc(var(--mf-radius-xl)-1px)]"
             label={spark.label}
@@ -151,9 +155,6 @@ export function Tile({
     </div>
   );
 }
-
-/** Room above a line's highest point, so a steady value doesn't draw along the tile's top edge. */
-const headroom = (values: readonly (number | undefined)[]): number => Math.max(1, ...values.map((v) => v ?? 0)) * 1.2;
 
 export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement {
   const latest = d.history[d.history.length - 1];
@@ -186,6 +187,7 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
     // a range shows its length (/56): no need to say so beside it, where a tile is narrow
     ...(v6 === undefined ? [] : [['IPv6', v6] as [string, string]]),
   ];
+  const wanDownValues = online ? d.history.map((s) => s.wanDown) : [];
   return (
     <Tile
       title={g.title}
@@ -229,8 +231,8 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
       spark={
         online
           ? {
-              values: d.history.map((s) => s.wanDown),
-              max: headroom(d.history.map((s) => s.wanDown)),
+              values: wanDownValues,
+              max: headroom(wanDownValues),
               color: 'var(--chart-2)',
               label: 'Download',
               format: formatBitrate,
@@ -280,6 +282,7 @@ export function WifiTile({ d }: { d: Dashboard }): ReactElement {
 export function DevicesTile({ d }: { d: Dashboard }): ReactElement {
   const wifi = d.clients.length;
   const g = devicesGlance(d);
+  const deviceValues = d.history.map((s) => s.devices);
   return (
     <Tile
       title={g.title}
@@ -288,8 +291,8 @@ export function DevicesTile({ d }: { d: Dashboard }): ReactElement {
       value={`${g.value} ${g.detail ?? ''}`.trim()}
       lines={[`${formatNumber(wifi)} on Wi-Fi`, ...(d.wired === undefined ? [] : [`${formatNumber(d.wired)} wired`])]}
       spark={{
-        values: d.history.map((s) => s.devices),
-        max: headroom(d.history.map((s) => s.devices)),
+        values: deviceValues,
+        max: headroom(deviceValues),
         color: 'var(--chart-1)',
         label: 'Devices',
         format: (n) => `${formatNumber(Math.round(n))} online`,
@@ -332,6 +335,7 @@ export function ResponsivenessTile({ live }: { live: Polled<Live> }): ReactEleme
         format: ms,
       }}
       slots={Math.round(PING_SPAN_S / (status.interval ?? 5))}
+      step={status.interval ?? 5}
       times={recent.map((s) => s.t)}
     />
   );
@@ -409,6 +413,7 @@ export function TemperatureTile({ d }: { d: Dashboard }): ReactElement {
             }
       }
       slots={slots}
+      step={step}
       times={values.map((_, i) => now - (slots - 1 - i) * step)}
     />
   );

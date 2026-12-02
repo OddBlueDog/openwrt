@@ -32,7 +32,7 @@ const db: Pkg[] = [
   { name: 'sqm-scripts', version: '1.8.0-r3', origin: 'feeds/base/milkflint/sqm-scripts' },
   { name: 'banip', version: '1.9.1-r2', origin: 'feeds/packages/feeds/packages/net/banip' },
   { name: 'adguardhome', version: '0.107.80-r1', origin: 'feeds/base/milkflint/adguardhome' },
-  { name: 'ucode', version: '2026.01.16~85922056-r2', origin: 'feeds/base/utils/ucode' },
+  { name: 'busybox', version: '1.37.0-r5', origin: 'feeds/base/utils/busybox' },
   { name: 'kmod-mt7915e', version: '6.12.115.2026.10.08~467ae2e3-r3', origin: 'feeds/base/kernel/mt76' },
 ];
 
@@ -75,7 +75,7 @@ const world = [
   'kmod-mt7915e',
   'kernel=6.12.115~b5431106-r1',
   'sqm-scripts',
-  'ucode',
+  'busybox',
   'wpad-basic-mbedtls',
   '',
 ].join('\n');
@@ -98,10 +98,16 @@ test('what MilkFlint changes is pinned at the version installed, by origin or by
 
 test('the rest stays as it was: OpenWrt’s own packages, kernel modules, pins and tags already there', () => {
   const got = lines(run(world).world);
-  for (const same of ['ucode', 'kmod-mt7915e', 'base-files=1720~981c978eff', 'kernel=6.12.115~b5431106-r1', 'custompkg@custom']) {
+  for (const same of [
+    'busybox',
+    'kmod-mt7915e',
+    'base-files=1720~981c978eff',
+    'kernel=6.12.115~b5431106-r1',
+    'custompkg@custom',
+  ]) {
     assert.ok(got.includes(same), same);
   }
-  assert.ok(!got.some((l) => l.startsWith('ucode=') || l.startsWith('adguardhome@')));
+  assert.ok(!got.some((l) => l.startsWith('busybox=') || l.startsWith('adguardhome@')));
 });
 
 test('one installed as another’s dependency, not in the world, is added pinned', () => {
@@ -127,11 +133,11 @@ test('a second run changes nothing', () => {
 
 test('a version is taken from its own package, not the next one in the database', () => {
   // a package without a version line (a broken record) isn't pinned, and doesn't lend the next one its fields
-  const r = run('gawk\nucode\n', [
+  const r = run('gawk\nbusybox\n', [
     { name: 'gawk', version: '', origin: 'feeds/base/milkflint/gawk' },
-    { name: 'ucode', version: '2026.01.16~85922056-r2', origin: 'feeds/base/utils/ucode' },
+    { name: 'busybox', version: '1.37.0-r5', origin: 'feeds/base/utils/busybox' },
   ]);
-  assert.deepEqual(lines(r.world), ['gawk', 'ucode']);
+  assert.deepEqual(lines(r.world), ['busybox', 'gawk']);
 });
 
 test('without a package database it leaves the world alone, and succeeds', () => {

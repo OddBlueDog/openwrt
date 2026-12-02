@@ -6,7 +6,7 @@ import { Link } from '@tanstack/react-router';
 import { ArrowDownIcon, ArrowUpIcon, EyeIcon, EyeOffIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useState } from 'react';
 import { SNR_HINT } from '@/components/charts/signal-bars';
-import { Sparkline } from '@/components/charts/sparkline';
+import { TimeChart } from '@/components/charts/time-chart';
 import { Field } from '@/components/field';
 import { QrCode } from '@/components/qr-code';
 import { Badge } from '@/components/ui/badge';
@@ -19,7 +19,7 @@ import { formatBitrate, formatBytes, formatPercent } from '@/lib/format';
 import { wifiQrText } from '@/lib/qr';
 import { cn } from '@/lib/utils';
 import { explain } from '@/components/explain';
-import { channelLabel, LIVE_HISTORY, LIVE_POLL_MS, type LiveBand, modeLabel } from './live';
+import { channelLabel, LIVE_POLL_MS, LIVE_WINDOW_S, type LiveBand, modeLabel } from './live';
 import { bandLabel, cipherFits, networkErrors, type RadioForm, type RadioOptions, SECURITY_PLAIN } from './model';
 import { securityOptions } from './security';
 import type { RegRule } from '@/lib/api/wireless';
@@ -145,7 +145,12 @@ function Way({ way, children, className }: { way: 'down' | 'up'; children: React
 
 /** What the band is doing now: throughput, devices, the weakest signal, airtime, noise. */
 function LiveStats({ b }: { b: LiveBand }): ReactElement {
-  const peak = Math.max(1_000_000, ...b.history.map((v) => v ?? 0));
+  let peak = 1_000_000;
+  for (const [, v] of b.history) {
+    if (v !== null && v > peak) peak = v;
+  }
+  const to = b.history[b.history.length - 1]?.[0] ?? 0;
+  const from = to - LIVE_WINDOW_S;
   const weakest = b.weakest;
   return (
     <div className="flex flex-col gap-3">
@@ -157,14 +162,16 @@ function LiveStats({ b }: { b: LiveBand }): ReactElement {
         <figure className="flex flex-col gap-1">
           {/* a baseline under the line, so a quiet band reads as a flat chart, not a stray mark */}
           <div className="border-b border-border">
-            <Sparkline
-              values={b.history}
+            <TimeChart
+              lines={[{ label: 'Down + up', color: 'var(--chart-1)', points: b.history, area: true }]}
+              from={from}
+              to={Math.max(to, from + 1)}
               max={peak}
-              slots={LIVE_HISTORY}
-              className="h-8"
-              label="Down + up"
+              step={LIVE_POLL_MS / 1000}
               format={formatBitrate}
-              timeOf={(slot) => Date.now() / 1000 - ((LIVE_HISTORY - 1 - slot) * LIVE_POLL_MS) / 1000}
+              label="Down + up"
+              className="h-8 w-full"
+              bare
             />
           </div>
           <figcaption className="flex justify-between text-xs text-muted-foreground">

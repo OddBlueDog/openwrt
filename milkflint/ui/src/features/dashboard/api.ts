@@ -1,6 +1,16 @@
 import { z } from 'zod';
 import { call } from '@/lib/ubus';
+import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import type { Entry } from './layout';
+
+/** Two minutes of 2-second metrics recorded in RAM on the router (milkflint.home history). */
+export type HomeHistory = MilkflintReply<'milkflint.home', 'history'>;
+export type HomeHistorySample = HomeHistory['samples'][number];
+
+/** The router's live 2-second metrics over the last two minutes, kept in RAM whether or not a page is open. */
+export function getHomeHistory(since = 0): Promise<HomeHistory> {
+  return call('milkflint.home', 'history', { since });
+}
 
 // The dashboard feature's rpcd plugin (source/feed/milkflint-ui/files/features/dashboard/).
 const sensorSample = z.object({

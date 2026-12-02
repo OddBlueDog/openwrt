@@ -45,3 +45,104 @@ export function chartRows(
   }
   return out;
 }
+
+/**
+ * Non-null points that have no adjacent non-null neighbour (e.g. a single
+ * sample right after boot or an isolated reading between gaps), so the chart
+ * can draw a dot instead of leaving an invisible single-vertex path.
+ */
+export function isolatedPoints(rows: readonly ChartRow[]): ChartRow[] {
+  const out: ChartRow[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const cur = rows[i];
+    if (cur === undefined || cur.v === null) continue;
+    const prev = rows[i - 1];
+    const next = rows[i + 1];
+    const hasPrev = prev !== undefined && prev.v !== null;
+    const hasNext = next !== undefined && next.v !== null;
+    if (!hasPrev && !hasNext) out.push(cur);
+  }
+  return out;
+}
+
+export interface SparklineAxis {
+  points: TimePoint[];
+  from: number;
+  to: number;
+  step: number;
+}
+
+/**
+ * Maps right-aligned `values` in `slots` to `[t, v]` points and a consistent
+ * `[from, to]` axis. When `timeOf` returns `undefined` for leading empty slots,
+ * extrapolates `from` / `to` from the known timestamps and `step` rather than
+ * mixing raw slot indices (`0`) with epoch seconds.
+ */
+export function sparklineAxis(
+  values: readonly (number | undefined)[],
+  slots: number,
+  timeOf?: (slot: number) => number | undefined,
+  step?: number,
+): SparklineAxis {
+  const safeSlots = Math.max(1, slots);
+  const offset = safeSlots - values.length;
+
+  if (timeOf === undefined) {
+    const points: TimePoint[] = values.map((v, i) => [offset + i, v ?? null]);
+    const from = 0;
+    const to = Math.max(safeSlots - 1, 1);
+    return { points, from, to, step: 1 };
+  }
+
+  let firstSlot = -1;
+  let firstT = 0;
+  let lastSlot = -1;
+  let lastT = 0;
+  const rawTimes: (number | undefined)[] = new Array<number | undefined>(values.length);
+  for (let i = 0; i < values.length; i++) {
+    const slot = offset + i;
+    const t = timeOf(slot);
+    rawTimes[i] = t;
+    if (t !== undefined) {
+      if (firstSlot === -1) {
+        firstSlot = slot;
+        firstT = t;
+      }
+      lastSlot = slot;
+      lastT = t;
+    }
+  }
+
+  // When no value slot had a timestamp, try the axis endpoints before falling back to slot indices.
+  if (firstSlot === -1) {
+    const t0 = timeOf(0);
+    const tEnd = timeOf(safeSlots - 1);
+    if (t0 !== undefined && tEnd !== undefined && tEnd > t0) {
+      const s = step !== undefined && step > 0 ? step : safeSlots > 1 ? (tEnd - t0) / (safeSlots - 1) : 1;
+      const points: TimePoint[] = values.map((v, i) => [t0 + (offset + i) * s, v ?? null]);
+      return { points, from: t0, to: tEnd, step: s };
+    }
+    const points: TimePoint[] = values.map((v, i) => [offset + i, v ?? null]);
+    return { points, from: 0, to: Math.max(safeSlots - 1, 1), step: 1 };
+  }
+
+  const resolvedStep =
+    step !== undefined && step > 0
+      ? step
+      : lastSlot > firstSlot && lastT > firstT
+        ? (lastT - firstT) / (lastSlot - firstSlot)
+        : 1;
+
+  const to = timeOf(safeSlots - 1) ?? lastT + (safeSlots - 1 - lastSlot) * resolvedStep;
+  const rawFrom = timeOf(0);
+  const from = rawFrom !== undefined && rawFrom < to ? rawFrom : to - (safeSlots - 1) * resolvedStep;
+  const safeTo = Math.max(to, from + resolvedStep);
+
+  const points: TimePoint[] = new Array<TimePoint>(values.length);
+  for (let i = 0; i < values.length; i++) {
+    const slot = offset + i;
+    const t = rawTimes[i] ?? from + slot * resolvedStep;
+    points[i] = [t, values[i] ?? null];
+  }
+  return { points, from, to: safeTo, step: resolvedStep };
+}

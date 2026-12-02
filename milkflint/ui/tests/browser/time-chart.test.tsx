@@ -7,6 +7,7 @@ import '@/styles.css';
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
+import { Sparkline } from '@/components/charts/sparkline';
 import { TimeChart } from '@/components/charts/time-chart';
 import { setThemeId } from '@/lib/theme';
 import { DEFAULT_THEME_ID } from '@/theme/themes';
@@ -121,5 +122,54 @@ test('a theme that dashes its lines dashes them here, as the attribute TanStack 
   await vi.waitFor(() => {
     const lines = [...document.querySelectorAll('svg[aria-label="Two lines"] .ts-chart__line path')];
     expect(lines.map((p) => p.getAttribute('stroke-dasharray'))).toEqual(['5 3', null]);
+  });
+});
+
+test('a sparkline with partial epoch-timestamped samples spans proportionally instead of pinning to 1 px on the right', async () => {
+  await setThemeId(DEFAULT_THEME_ID);
+  const slots = 60;
+  const times = Array.from({ length: 15 }, (_, i) => from + i * 2);
+  const values = Array.from({ length: 15 }, (_, i) => 10 + (i % 5) * 8);
+  await renderWithProviders(
+    <div style={{ width: 400 }} className="bg-card">
+      <Sparkline
+        values={values}
+        max={60}
+        slots={slots}
+        step={2}
+        label="Partial download"
+        format={(v) => `${String(v)} Mbit/s`}
+        timeOf={(slot) => times[slot - (slots - times.length)]}
+        className="h-16 w-full"
+      />
+    </div>,
+  );
+  await vi.waitFor(() => {
+    const path = document.querySelector<SVGPathElement>('svg[aria-label="Partial download"] .ts-chart__line path');
+    expect(path).not.toBeNull();
+    const box = path?.getBBox();
+    // 14 intervals out of 59 across 400 px ≈ 95 px wide (not a 1 px vertical line on the right edge)
+    expect(box?.width ?? 0).toBeGreaterThan(70);
+  });
+});
+
+test('a sparkline with a single sample draws a visible point instead of an empty chart', async () => {
+  await renderWithProviders(
+    <div style={{ width: 300 }} className="bg-card">
+      <Sparkline
+        values={[25]}
+        max={50}
+        slots={60}
+        step={2}
+        label="Single reading"
+        format={String}
+        timeOf={(slot) => (slot === 59 ? from : undefined)}
+        className="h-16 w-full"
+      />
+    </div>,
+  );
+  await vi.waitFor(() => {
+    const circles = document.querySelectorAll('svg[aria-label="Single reading"] circle');
+    expect(circles.length).toBeGreaterThan(0);
   });
 });

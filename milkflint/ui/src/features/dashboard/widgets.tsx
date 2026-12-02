@@ -217,7 +217,7 @@ export const widgets = {
     icon: ArrowLeftRightIcon,
     group: 'Devices',
     sizes: [size(1, 1), size(2, 1), size(2, 2)],
-    render: ({ size: s }) => <ConnectionsCard size={s} />,
+    render: ({ d, size: s }) => <ConnectionsCard d={d} size={s} />,
     hidden: ({ ap }) => ap,
   },
   ports: {

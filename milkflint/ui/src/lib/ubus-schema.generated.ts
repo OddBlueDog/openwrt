@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 14, total: 128 } as const;
+export const milkflintSchemaCoverage = { typed: 15, total: 129 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {
@@ -80,6 +80,45 @@ export const milkflintSchemas = {
           error: z.string(),
         }),
       ]),
+    },
+    history: {
+      args: z.object({
+        /** Epoch seconds: samples newer than this (0, or none: the whole hour). */
+        since: z.number().nullable().optional(),
+      }),
+      reply: z.object({
+        /** The router's time, epoch seconds. */
+        now: z.number(),
+        /** Seconds between samples. */
+        interval: z.number(),
+        /** Radio phy names (`["phy0", "phy1"]`) matching each sample's `radios` slots. */
+        radios: z.array(z.string()),
+        /** Samples newer than `since`, oldest first. */
+        samples: z.array(
+          z.object({
+            /** Epoch seconds (router clock). */
+            t: z.number(),
+            /** Overall CPU utilization in `[0, 1]`. */
+            cpu: z.number().nullable().optional(),
+            /** Memory in-use share in `[0, 1]`. */
+            memory: z.number().nullable().optional(),
+            /** WAN download rate, bit/s. */
+            wan_down: z.number().nullable().optional(),
+            /** WAN upload rate, bit/s. */
+            wan_up: z.number().nullable().optional(),
+            /** Total Wi-Fi download rate (to devices), bit/s. */
+            wifi_down: z.number().nullable().optional(),
+            /** Total Wi-Fi upload rate (from devices), bit/s. */
+            wifi_up: z.number().nullable().optional(),
+            /** Devices online (Wi-Fi + wired). */
+            devices: z.number(),
+            /** Tracked connections (`nf_conntrack_count`). */
+            conntrack: z.number().nullable().optional(),
+            /** Combined down + up bit/s per radio in [`HomeHistoryReply::radios`] order. */
+            radios: z.array(z.number().nullable()).optional(),
+          }),
+        ),
+      }),
     },
   },
   'milkflint.logs': {

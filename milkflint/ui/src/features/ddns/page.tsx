@@ -76,9 +76,11 @@ function NotInFirmware(): ReactElement {
       <ShieldAlertIcon />
       <AlertTitle>Not in this firmware</AlertTitle>
       <AlertDescription>
-        The <span className="font-mono">ddns-scripts</span> package isn’t installed on this router, so Dynamic DNS isn’t
-        available. Install <span className="font-mono">ddns-scripts</span> (and{' '}
-        <span className="font-mono">ddns-scripts-cloudflare</span> for Cloudflare) to use it.
+        <p>
+          The <span className="font-mono">ddns-scripts</span> package isn’t installed on this router, so Dynamic DNS isn’t
+          available. Install <span className="font-mono">ddns-scripts</span> (and{' '}
+          <span className="font-mono">ddns-scripts-cloudflare</span> for Cloudflare) to use it.
+        </p>
       </AlertDescription>
     </Alert>
   );

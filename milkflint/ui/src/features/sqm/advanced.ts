@@ -18,7 +18,7 @@
 // option, and take effect without a restart.
 import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
-import { cakeExtrasOf, cakeExtrasOptions } from './cake-extras';
+import { cakeExtrasOf, cakeExtrasOptions, SPARSE_AHEAD_MAX } from './cake-extras';
 import { takesWhole, type Whole, wholeOf, wholeValue, words } from './gso';
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
 
@@ -317,6 +317,9 @@ export function advancedFormSchema(data: AdvancedData): z.ZodType<AdvancedForm, 
     if (f.mpu !== '' && !int(f.mpu, 0, 256)) e['mpu'] = 'Bytes, 0 to 256.';
     if (f.mtu !== '' && !int(f.mtu, 0, 65535)) e['mtu'] = 'Bytes, up to 65535.';
     if (f.tsize !== '' && !int(f.tsize, 1, 65535)) e['tsize'] = 'Entries, 1 to 65535.';
+    // as cake-shaper takes it (anything else it ignores, and runs with it off), written as typed: no leading 0
+    if (f.sparseAhead !== '' && !(/^[1-9]\d{0,3}$/.test(f.sparseAhead) && Number(f.sparseAhead) <= SPARSE_AHEAD_MAX))
+      e['sparseAhead'] = `Microseconds, 1 to ${String(SPARSE_AHEAD_MAX)}.`;
     for (const [name, message] of Object.entries(e)) {
       if (message !== undefined) ctx.addIssue({ code: 'custom', path: name.split('.'), message });
     }

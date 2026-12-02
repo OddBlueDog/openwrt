@@ -14,7 +14,7 @@ import { wgStatusQuery } from '../remote-access/queries';
 import type { Task } from '../schedules/model';
 import { loadAllGuests, loadGuest } from '../wifi-guest/api';
 import type { GuestData } from '../wifi-guest/model';
-import { getSensorHistory, type SensorHistory } from './api';
+import { getHomeHistory, getSensorHistory, type HomeHistory, type SensorHistory } from './api';
 import { type ConnectionsSummary, readConnections } from './connections-summary';
 import { getReadings, NEIGHBORS_MS, type Neighbors, POLL_MS, type Readings } from './readings';
 import { loadPeople, loadTasks, loadUsage, type People, peerNames, timeZoneChosen, type Usage, vpnKillSwitch } from './reads';
@@ -24,6 +24,9 @@ type Guests = Awaited<ReturnType<typeof loadAllGuests>>;
 export const dashboardQueries = {
   /** the router's readings, every 2 s */
   readings: (): LiveQuery<Readings> => liveQuery(['dashboard', 'readings'], getReadings, POLL_MS),
+  /** two minutes of 2-second metrics recorded in RAM on the router (seeds Home and Wi-Fi charts on load and focus) */
+  history: (): LiveQuery<HomeHistory | null> =>
+    liveQuery(['dashboard', 'history'], () => getHomeHistory().catch(() => null), 60_000),
   /** the wired devices online (the neighbour table): null when the router can't say */
   neighbors: (): LiveQuery<Neighbors | null> =>
     liveQuery(['dashboard', 'neighbors'], () => getNeighbors().catch(() => null), NEIGHBORS_MS),

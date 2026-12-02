@@ -189,10 +189,12 @@ function NotInFirmware(): ReactElement {
       <ShieldAlertIcon />
       <AlertTitle>Not in this firmware</AlertTitle>
       <AlertDescription>
-        The <span className="font-mono">mesh11sd</span> package isn’t installed on this router. Install{' '}
-        <span className="font-mono">wpad-mbedtls</span>, <span className="font-mono">mesh11sd</span>,{' '}
-        <span className="font-mono">ip-full</span>, <span className="font-mono">vxlan</span> and{' '}
-        <span className="font-mono">kmod-nft-bridge</span> to use 802.11s mesh.
+        <p>
+          The <span className="font-mono">mesh11sd</span> package isn’t installed on this router. Install{' '}
+          <span className="font-mono">wpad-mbedtls</span>, <span className="font-mono">mesh11sd</span>,{' '}
+          <span className="font-mono">ip-full</span>, <span className="font-mono">vxlan</span> and{' '}
+          <span className="font-mono">kmod-nft-bridge</span> to use 802.11s mesh.
+        </p>
       </AlertDescription>
     </Alert>
   );
@@ -315,8 +317,10 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
             <TriangleAlertIcon />
             <AlertTitle>Full wpad required for 802.11s mesh</AlertTitle>
             <AlertDescription>
-              This router appears to be running <span className="font-mono">wpad-basic</span>. Install{' '}
-              <span className="font-mono">wpad-mbedtls</span> for encrypted 802.11s mesh links.
+              <p>
+                This router appears to be running <span className="font-mono">wpad-basic</span>. Install{' '}
+                <span className="font-mono">wpad-mbedtls</span> for encrypted 802.11s mesh links.
+              </p>
             </AlertDescription>
           </Alert>
         )}
@@ -326,10 +330,12 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
             <TriangleAlertIcon />
             <AlertTitle>Auto-config takes over this router’s Wi-Fi</AlertTitle>
             <AlertDescription>
-              mesh11sd gives every Wi-Fi network on this router, guest networks too, the gate’s name, encryption and password
-              below, and renames the router <span className="font-mono">meshnode-</span> and four letters of its MAC. Devices
-              reconnect with the gate’s password. The gate settings start from your home network; check them before you save, and
-              change mesh identity here rather than editing mesh interfaces by hand.
+              <p>
+                mesh11sd gives every Wi-Fi network on this router, guest networks too, the gate’s name, encryption and password
+                below, and renames the router <span className="font-mono">meshnode-</span> and four letters of its MAC. Devices
+                reconnect with the gate’s password. The gate settings start from your home network; check them before you save,
+                and change mesh identity here rather than editing mesh interfaces by hand.
+              </p>
             </AlertDescription>
           </Alert>
         )}

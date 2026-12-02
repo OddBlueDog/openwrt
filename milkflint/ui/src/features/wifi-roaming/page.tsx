@@ -174,9 +174,11 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
             <TriangleAlertIcon />
             <AlertTitle>Full wpad not installed</AlertTitle>
             <AlertDescription>
-              This router appears to be running <span className="font-mono">wpad-basic</span>, which has no 802.11v BSS transition
-              (an access point set up with it wouldn’t start), so it stays off. Install{' '}
-              <span className="font-mono">wpad-mbedtls</span> for full roaming support.
+              <p>
+                This router appears to be running <span className="font-mono">wpad-basic</span>, which has no 802.11v BSS
+                transition (an access point set up with it wouldn’t start), so it stays off. Install{' '}
+                <span className="font-mono">wpad-mbedtls</span> for full roaming support.
+              </p>
             </AlertDescription>
           </Alert>
         )}

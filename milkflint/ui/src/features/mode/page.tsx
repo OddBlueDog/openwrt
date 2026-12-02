@@ -454,7 +454,9 @@ function SwitchStatus({
         <AlertTitle>In {modeName(last.mode ?? progress.target)} mode</AlertTitle>
         {last.address !== undefined && last.address !== null && (
           <AlertDescription>
-            At <span className="font-mono">{last.address}</span>.
+            <p>
+              At <span className="font-mono">{last.address}</span>.
+            </p>
           </AlertDescription>
         )}
       </Alert>

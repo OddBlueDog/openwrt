@@ -82,6 +82,7 @@ export function BanipCard(): ReactElement {
           values={series}
           max={Math.max(1, ...series) * 1.2}
           slots={series.length}
+          step={drops.step}
           color="var(--chart-1)"
           label="Blocked"
           format={(n) => `${formatNumber(Math.round(n))} blocked`}

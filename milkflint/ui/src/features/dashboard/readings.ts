@@ -16,12 +16,14 @@ import {
   type NetworkInterface,
 } from '@/lib/api/network';
 import { getSqmStatus, getStats, type Stats } from '@/lib/api/stats';
+import { mergeSeries } from '@/lib/merge-series';
 import { rate } from '@/lib/rates';
 import { getBoard, getInfo, memoryInUse, type Board, type SystemInfo } from '@/lib/api/system';
 import { getConfig, list, str } from '@/lib/api/uci';
 import { bandOf, describeRate, generationOf, getAccessPoints, getWirelessStatus, stationSnr } from '@/lib/api/wireless';
 import { deviceName } from '../clients/model';
 import { directionsOf, type DirectionSummary, summarize } from '../sqm/cake';
+import type { HomeHistory } from './api';
 import { wiredDevices } from './model';
 import { type Port, portList, portsOf } from './ports';
 
@@ -44,6 +46,52 @@ export interface Sample {
   wifiUp: number | undefined;
   /** Devices online: on Wi-Fi, and wired when that's known. */
   devices: number;
+  /** Tracked connections (`nf_conntrack_count`). */
+  conntrack?: number | undefined;
+}
+
+/** Converts router-recorded history into browser-clock `Sample`s (at most `HISTORY`). */
+export function seedSamples(history: HomeHistory, receivedAtSec: number): Sample[] {
+  const offset = receivedAtSec - history.now;
+  return history.samples.slice(-HISTORY).map((s): Sample => ({
+    t: s.t + offset,
+    cpu: s.cpu ?? undefined,
+    memory: s.memory ?? 0,
+    wanDown: s.wan_down ?? undefined,
+    wanUp: s.wan_up ?? undefined,
+    wifiDown: s.wifi_down ?? undefined,
+    wifiUp: s.wifi_up ?? undefined,
+    devices: s.devices,
+    conntrack: s.conntrack ?? undefined,
+  }));
+}
+
+const MERGE_TOLERANCE_S = (POLL_MS / 1000) * 0.75;
+
+function sampleCompleteness(s: Sample): number {
+  return (
+    (s.cpu !== undefined ? 1 : 0) +
+    (s.wanDown !== undefined ? 1 : 0) +
+    (s.wifiDown !== undefined ? 1 : 0) +
+    (s.conntrack !== undefined ? 1 : 0)
+  );
+}
+
+/**
+ * The router's history (`incoming`) merged into the samples the page has (both
+ * chronological), capped at `HISTORY`: the page's samples stay, the router's fill
+ * the gaps, and one near a sample with fewer figures (the first poll after a load
+ * has no rates yet) gives it its figures (lib/merge-series.ts).
+ */
+export function mergeHistory(existing: readonly Sample[], incoming: readonly Sample[]): Sample[] {
+  return mergeSeries(
+    existing,
+    incoming,
+    (s) => s.t,
+    MERGE_TOLERANCE_S,
+    (a, b) => sampleCompleteness(a) > sampleCompleteness(b),
+    (s, t) => ({ ...s, t }),
+  ).slice(-HISTORY);
 }
 
 export interface Radio {
@@ -340,22 +388,33 @@ export function nextDashboard(
 
   const wanDev = wan?.l3_device ?? wan?.device;
   const memory = memoryInUse(info.memory) / info.memory.total;
+  // On the first live poll after seeding from the router's RAM history, carry
+  // forward the fresh seeded rates/CPU so frame 1 doesn't flash `—` or insert
+  // a null notch at "Now" before poll 2 computes live browser deltas.
+  const seededTail = prev === undefined && carry.history.length > 0 ? carry.history[carry.history.length - 1] : undefined;
+  const freshSeed = seededTail !== undefined && r.t - seededTail.t <= (POLL_MS / 1000) * 3 ? seededTail : undefined;
+  const effectiveCpu = cpu ?? freshSeed?.cpu;
   const sample: Sample = {
     t: r.t,
-    cpu,
+    cpu: effectiveCpu,
     memory,
     // The router's WAN rx is the household's download.
-    wanDown: rateOf(wanDev, 'rx'),
-    wanUp: rateOf(wanDev, 'tx'),
+    wanDown: rateOf(wanDev, 'rx') ?? freshSeed?.wanDown,
+    wanUp: rateOf(wanDev, 'tx') ?? freshSeed?.wanUp,
     // An access point's tx is what clients download.
-    wifiDown: sum(live.map((ap) => rateOf(ap.ifname, 'tx'))),
-    wifiUp: sum(live.map((ap) => rateOf(ap.ifname, 'rx'))),
+    wifiDown: sum(live.map((ap) => rateOf(ap.ifname, 'tx'))) ?? freshSeed?.wifiDown,
+    wifiUp: sum(live.map((ap) => rateOf(ap.ifname, 'rx'))) ?? freshSeed?.wifiUp,
     devices: clients.length + (wired ?? 0),
+    conntrack: stats.conntrack.count ?? undefined,
   };
-  const history = [...carry.history, sample].slice(-HISTORY);
+  const lastStored = carry.history[carry.history.length - 1];
+  const history =
+    lastStored !== undefined && Math.abs(sample.t - lastStored.t) <= MERGE_TOLERANCE_S
+      ? [...carry.history.slice(0, -1), sample].slice(-HISTORY)
+      : [...carry.history, sample].slice(-HISTORY);
 
   return {
-    dashboard: { board, info, stats, cpu, cores, wan, wan6, lan, radios, clients, wired, ports, cake, history },
+    dashboard: { board, info, stats, cpu: effectiveCpu, cores, wan, wan6, lan, radios, clients, wired, ports, cake, history },
     carry: { counters, history, generations: seen },
   };
 }

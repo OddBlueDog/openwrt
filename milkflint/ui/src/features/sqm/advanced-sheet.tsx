@@ -49,6 +49,7 @@ import {
   ifbDirectNow,
   ifbParamMissing,
   oneSegmentDropsNow,
+  SPARSE_AHEAD_MAX,
   sparseAheadChoices,
   sparseAheadLabel,
   sparseAheadNow,
@@ -722,7 +723,7 @@ function DirectionTab({
           />
         </Row>
       </Group>
-      {down && <ExperimentalGroup id={id} f={f} data={data} live={cakeLive} fraglist={fraglist} set={set} />}
+      {down && <ExperimentalGroup id={id} f={f} data={data} live={cakeLive} fraglist={fraglist} errors={errors} set={set} />}
     </>
   );
 }
@@ -741,6 +742,7 @@ function ExperimentalGroup({
   data,
   live,
   fraglist,
+  errors,
   set,
 }: {
   id: string;
@@ -748,9 +750,13 @@ function ExperimentalGroup({
   data: AdvancedData;
   live: CakeExtrasLive | undefined;
   fraglist: boolean | undefined;
+  errors: AdvancedErrors;
   set: <K extends keyof AdvancedForm>(key: K, value: AdvancedForm[K]) => void;
 }): ReactElement {
   const was = data.form;
+  // Custom stays picked while its figure is typed, through ones the list has (100 on the way to 1000)
+  const [aheadCustom, setAheadCustom] = useState(() => !sparseAheadChoices.includes(f.sparseAhead));
+  const aheadChoice = aheadCustom || !sparseAheadChoices.includes(f.sparseAhead) ? 'custom' : f.sparseAhead;
   const dropMissing = cakeParamMissing(live?.dropOneSegment, live);
   const aheadMissing = cakeParamMissing(live?.sparseAhead, live);
   const whole = takesWhole(data.downloadKbit, f.whole);
@@ -798,31 +804,51 @@ function ExperimentalGroup({
         label="Let a new flow’s first packets go ahead of the shaper"
         opt="sparse_ahead"
         changed={f.sparseAhead !== was.sparseAhead}
+        error={errors['sparseAhead']}
         hint={
           <>
             A download’s packets have already crossed your line, so holding them back for the shaper delays only them. With this,
             while the shaper holds packets back, a packet of a connection CAKE counts as new or light (a ping, a DNS answer, a
             game’s update) goes at once if the shaper would let the next one go within this long. It’s charged to the shaper, so
             the speed holds and the others wait that much longer; busy downloads and uploads wait as before. sch_cake’s
-            sparse_ahead_us.
+            sparse_ahead_us. Custom takes 1 to {SPARSE_AHEAD_MAX} µs.
             {aheadMissing && <Note>{NOT_YET}</Note>}
             {aheadNow !== undefined && <Note>{aheadNow}</Note>}
           </>
         }
       >
-        <Pick
-          id={`${id}-down-sparseAhead`}
-          value={f.sparseAhead}
-          disabled={aheadMissing && f.sparseAhead === ''}
-          // one set by hand stays a choice, by its figure, until it's changed
-          options={[...new Set([...sparseAheadChoices, was.sparseAhead, f.sparseAhead])].map((v) => ({
-            value: v,
-            label: sparseAheadLabel(v),
-          }))}
-          onChange={(v) => {
-            set('sparseAhead', v);
-          }}
-        />
+        <div className="flex gap-2">
+          <Pick
+            id={`${id}-down-sparseAhead`}
+            value={aheadChoice}
+            disabled={aheadMissing && f.sparseAhead === ''}
+            options={[
+              ...sparseAheadChoices.map((v) => ({ value: v, label: sparseAheadLabel(v) })),
+              { value: 'custom', label: 'Custom…' },
+            ]}
+            onChange={(v) => {
+              setAheadCustom(v === 'custom');
+              // Custom starts from the figure picked before it, to change
+              if (v !== 'custom') set('sparseAhead', v);
+            }}
+          />
+          {aheadChoice === 'custom' && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Input
+                aria-label="Microseconds ahead"
+                inputMode="numeric"
+                className="w-24 tabular"
+                placeholder={`1–${String(SPARSE_AHEAD_MAX)}`}
+                value={f.sparseAhead}
+                aria-invalid={errors['sparseAhead'] !== undefined}
+                onChange={(e) => {
+                  set('sparseAhead', e.target.value.trim());
+                }}
+              />
+              <span className="text-sm text-muted-foreground">µs</span>
+            </div>
+          )}
+        </div>
       </Row>
       <SwitchField
         id={`${id}-down-ifbDirect`}
@@ -1115,7 +1141,9 @@ function QueueTab({
   );
 }
 
-const tabOf = (key: string): TabId => (key.startsWith('down.') ? 'down' : key.startsWith('up.') ? 'up' : 'line');
+// sparseAhead is the Download tab's (its Experimental group), though the form keeps it at the top
+const tabOf = (key: string): TabId =>
+  key.startsWith('down.') || key === 'sparseAhead' ? 'down' : key.startsWith('up.') ? 'up' : 'line';
 
 export function AdvancedSheet({
   data,

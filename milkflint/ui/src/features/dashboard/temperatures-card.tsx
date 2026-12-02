@@ -111,6 +111,7 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
               values={values.map((v) => (v === undefined ? undefined : v - floor))}
               max={span}
               slots={slots}
+              step={step}
               color="var(--chart-3)"
               className={cn('w-full rounded-sm bg-muted/50', brief ? 'h-5' : 'h-6 @2xl:h-10')}
               label={name}

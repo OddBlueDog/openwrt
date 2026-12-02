@@ -7,15 +7,20 @@ import { cn } from '@/lib/utils';
  * Rarely changed settings, folded away under "More settings"; `summary`
  * says which of them aren't at their usual value, so nothing unusual hides
  * behind the fold, and `forceOpen` (a field inside needs fixing) opens it.
+ * In a card its rows (which pad themselves) get a line between them; in a
+ * sheet (`layout="stacked"`) its fields are spaced like the sheet's others.
  */
 export function MoreSettings({
   summary,
   forceOpen = false,
+  layout = 'row',
   className,
   children,
 }: {
   summary: string | undefined;
   forceOpen?: boolean;
+  /** 'row' around a settings card's rows (the default), 'stacked' around a sheet's fields. */
+  layout?: 'row' | 'stacked';
   /** Where it sits in its parent (a grid cell, the foot of a card) */
   className?: string;
   children: ReactNode;
@@ -43,7 +48,7 @@ export function MoreSettings({
           <span className="min-w-0 flex-1 text-right text-xs font-normal text-pretty text-muted-foreground">{summary}</span>
         )}
       </button>
-      <div id={panel} hidden={!open} className="divide-y border-t">
+      <div id={panel} hidden={!open} className={layout === 'stacked' ? 'flex flex-col gap-5 pt-3 pb-1' : 'divide-y border-t'}>
         {children}
       </div>
     </div>
