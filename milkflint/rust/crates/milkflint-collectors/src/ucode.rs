@@ -120,9 +120,26 @@ pub fn sub(a: &Value, b: &Value) -> Value {
 /// # Errors
 /// ucode throws for anything else.
 pub fn index(v: &Value, i: usize) -> Result<Value, Throw> {
+    Ok(index_ref(v, i)?.cloned().unwrap_or(Value::Null))
+}
+
+/// `&v[i]`: an array's element or an object's key `"i"`, without cloning.
+///
+/// # Errors
+/// ucode throws for anything else.
+pub fn index_ref(v: &Value, i: usize) -> Result<Option<&Value>, Throw> {
     match v {
-        Value::Array(a) => Ok(a.get(i).cloned().unwrap_or(Value::Null)),
-        Value::Object(o) => Ok(o.get(&i.to_string()).cloned().unwrap_or(Value::Null)),
+        Value::Array(a) => Ok(a.get(i)),
+        Value::Object(o) => {
+            let key = match i {
+                0 => "0",
+                1 => "1",
+                2 => "2",
+                3 => "3",
+                _ => return Ok(o.get(&i.to_string())),
+            };
+            Ok(o.get(key))
+        }
         _ => Err(Throw),
     }
 }

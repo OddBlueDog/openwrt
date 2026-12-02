@@ -3,7 +3,8 @@
 //! It follows banIP's log lines (`logread -f -t -l 1000000 -e banIP`), keeps
 //! its runs, logged drops and autoblock events in RAM, samples banIP's
 //! nftables rule and flood counters every five minutes, copies its loaded
-//! sets and refreshes its report after runs and every half hour.
+//! sets and refreshes its report after runs, when behind, and at most every
+//! half hour while the page is watching.
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -16,7 +17,7 @@ use milkflint_sys::{Cmd, Root, Runner, SystemClock, SystemRunner};
 use serde_json::Value;
 use tokio::time::MissedTickBehavior;
 
-use super::{Banip, DIR, DROPS, DROPS_OLD, EVENTS, INIT, NFT, STATE};
+use super::{Banip, DIR, DROPS, DROPS_OLD, EVENTS, NFT, STATE};
 use crate::banip::model::monitor::{Append, Monitor, STEP};
 use crate::banip::model::{nft as nftm, status, uc};
 
@@ -25,7 +26,6 @@ const EVENTS_MAX: u64 = 256 * 1024;
 const REPORT_MAX: i64 = 200_000;
 const TICK_SECS: u64 = 30;
 const LOGREAD: &str = "/sbin/logread";
-const NICE: &str = "/bin/nice";
 
 /// Open file handles for `drops.tsv` and `events.tsv`, rotated at their caps.
 #[derive(Default)]
@@ -120,9 +120,10 @@ async fn report<R: Runner + 'static>(banip: &Banip<R>, mon: &mut Monitor, t: i64
     }
     let _: bool = banip.dump_sets().await;
     if status::entries(banip.runtime().as_ref()) > REPORT_MAX {
+        mon.reported(Some(t));
         return;
     }
-    banip.start(Cmd::new(NICE).args(["-n", "19", INIT, "report", "gen"]));
+    banip.background("report");
     mon.reported(Some(t));
 }
 
@@ -142,7 +143,7 @@ async fn step<R: Runner + 'static>(
         !banip.dump_fresh()
             && uc::get(banip.runtime().as_ref(), "status").and_then(Value::as_str) == Some("active")
     };
-    if mon.report_wanted(now, stale) {
+    if mon.report_wanted(now, stale, || banip.report_watched_at()) {
         report(banip, mon, now).await;
     }
     save(banip, mon, now);

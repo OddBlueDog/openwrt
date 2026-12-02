@@ -648,8 +648,14 @@ impl Monitor {
     }
 
     /// Which report check fires now: the one due after a run, one when the
-    /// lists' copy is behind (`stale`), or the half-hourly one.
-    pub fn report_wanted(&self, now: i64, stale: impl FnOnce() -> bool) -> bool {
+    /// lists' copy is behind (`stale`), or the half-hourly one while watched
+    /// (`watched_at` newer than the last report).
+    pub fn report_wanted(
+        &self,
+        now: i64,
+        stale: impl FnOnce() -> bool,
+        watched_at: impl FnOnce() -> Option<i64>,
+    ) -> bool {
         let due = self.state.get("report_due").filter(|d| truthy(*d));
         #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
         let now_f = now as f64;
@@ -663,8 +669,17 @@ impl Monitor {
             return true;
         }
         let at = get(self.state.get("counters"), "at");
-        let since = now_f - plus(self.state.get("report_at").filter(|v| !v.is_null())).as_f64();
-        !running && truthy(at) && since >= 1800.0 && truthy(get(self.state.get("last"), "ok"))
+        let report_at = plus(self.state.get("report_at").filter(|v| !v.is_null())).as_f64();
+        let since = now_f - report_at;
+        !running
+            && truthy(at)
+            && since >= 1800.0
+            && truthy(get(self.state.get("last"), "ok"))
+            && watched_at().is_some_and(|w| {
+                #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
+                let w_f = w as f64;
+                w_f > report_at
+            })
     }
 
     /// `template` of a value (for logs and tests).
@@ -917,17 +932,24 @@ mod tests {
     #[test]
     fn reports() {
         let mut m = Monitor::start(None, 0);
-        assert!(!m.report_wanted(100, || true), "no table seen yet");
+        assert!(!m.report_wanted(100, || true, || None), "no table seen yet");
         m.set_nft(true);
-        assert!(m.report_wanted(100, || true));
-        assert!(!m.report_wanted(100, || false));
+        assert!(m.report_wanted(100, || true, || None));
+        assert!(!m.report_wanted(100, || false, || None));
         drop(m.state.insert("report_due".into(), json!(50)));
-        assert!(m.report_wanted(100, || false));
+        assert!(m.report_wanted(100, || false, || None));
         m.reported(Some(100));
-        assert!(!m.report_wanted(100, || false));
+        assert!(!m.report_wanted(100, || false, || None));
         drop(m.state.insert("counters".into(), json!({ "at": 1 })));
         drop(m.state.insert("last".into(), json!({ "ok": true })));
-        assert!(m.report_wanted(1900, || false));
+        // half-hourly refresh only runs when watched since the last report
+        assert!(!m.report_wanted(1900, || false, || None));
+        assert!(!m.report_wanted(1900, || false, || Some(100)));
+        assert!(!m.report_wanted(1899, || false, || Some(1500)));
+        assert!(m.report_wanted(1900, || false, || Some(1500)));
+        m.reported(Some(1900));
+        assert!(!m.report_wanted(3700, || false, || Some(1500)));
+        assert!(m.report_wanted(3700, || false, || Some(2000)));
     }
 
     proptest! {

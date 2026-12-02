@@ -72,40 +72,44 @@ impl Stamped {
         socket::sendto(self.0.as_raw_fd(), buf, &addr, MsgFlags::empty()).is_ok()
     }
 
+    /// The next datagram waiting, written into `buf`: `(bytes, receive_time)`,
+    /// or `None` when none is waiting.
+    pub fn recv_into(&self, buf: &mut [u8]) -> Option<(usize, Option<f64>)> {
+        self.0
+            .try_io(Interest::READABLE, || {
+                let mut cmsg = nix::cmsg_space!(nix::sys::time::TimeVal);
+                let mut iov = [IoSliceMut::new(buf)];
+                let msg = socket::recvmsg::<SockaddrStorage>(
+                    self.0.as_raw_fd(),
+                    &mut iov,
+                    Some(&mut cmsg),
+                    MsgFlags::empty(),
+                )?;
+                let mut at = None;
+                if let Ok(list) = msg.cmsgs() {
+                    for c in list {
+                        if let ControlMessageOwned::ScmTimestamp(tv) = c {
+                            #[allow(
+                                clippy::useless_conversion,
+                                reason = "timeval fields are i32 on macOS and i64 on aarch64 Linux"
+                            )]
+                            let (sec, usec) = (i64::from(tv.tv_sec()), i64::from(tv.tv_usec()));
+                            at = Some(wall_ms(sec, usec));
+                        }
+                    }
+                }
+                Ok((msg.bytes, at))
+            })
+            .ok()
+    }
+
     /// The next datagram waiting (up to `max` bytes of it), `None` when
     /// none is.
     pub fn recv(&self, max: usize) -> Option<Datagram> {
-        self.0
-            .try_io(Interest::READABLE, || {
-                let mut buf = vec![0_u8; max];
-                let mut cmsg = nix::cmsg_space!(nix::sys::time::TimeVal);
-                let (n, at) = {
-                    let mut iov = [IoSliceMut::new(&mut buf)];
-                    let msg = socket::recvmsg::<SockaddrStorage>(
-                        self.0.as_raw_fd(),
-                        &mut iov,
-                        Some(&mut cmsg),
-                        MsgFlags::empty(),
-                    )?;
-                    let mut at = None;
-                    if let Ok(list) = msg.cmsgs() {
-                        for c in list {
-                            if let ControlMessageOwned::ScmTimestamp(tv) = c {
-                                #[allow(
-                                    clippy::useless_conversion,
-                                    reason = "timeval fields are i32 on macOS and i64 on aarch64 Linux"
-                                )]
-                                let (sec, usec) = (i64::from(tv.tv_sec()), i64::from(tv.tv_usec()));
-                                at = Some(wall_ms(sec, usec));
-                            }
-                        }
-                    }
-                    (msg.bytes, at)
-                };
-                buf.truncate(n);
-                Ok((buf, at))
-            })
-            .ok()
+        let mut buf = vec![0_u8; max];
+        let (n, at) = self.recv_into(&mut buf)?;
+        buf.truncate(n);
+        Some((buf, at))
     }
 
     /// Waits until a datagram is there or `timeout` passes.

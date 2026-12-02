@@ -131,6 +131,46 @@ fn name_at(b: &[u8], mut at: usize) -> Option<(String, usize)> {
     }
 }
 
+/// Skips a DNS wire name at `at` without allocating, returning where the
+/// following fields begin while validating bounds and compression jumps.
+fn skip_name(b: &[u8], mut at: usize) -> Option<usize> {
+    let mut next = None;
+    let mut jumps = 0_usize;
+    let mut len_seen = 0_usize;
+    loop {
+        let len = *b.get(at)?;
+        match len & 0xc0 {
+            0xc0 => {
+                let ptr = usize::from(u16_at(b, at)? & 0x3fff);
+                if next.is_none() {
+                    next = Some(at.checked_add(2)?);
+                }
+                jumps = jumps.checked_add(1)?;
+                if jumps > MAX_JUMPS {
+                    return None;
+                }
+                at = ptr;
+            }
+            0 if len == 0 => {
+                return Some(next.unwrap_or(at.checked_add(1)?));
+            }
+            0 => {
+                let start = at.checked_add(1)?;
+                let end = start.checked_add(usize::from(len))?;
+                if end > b.len() {
+                    return None;
+                }
+                len_seen = len_seen.saturating_add(usize::from(len)).saturating_add(1);
+                if len_seen > 1025 {
+                    return None;
+                }
+                at = end;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Reads an answer; `None` for bytes that aren't one.
 pub fn parse(b: &[u8]) -> Option<Reply> {
     let id = u16_at(b, 0)?;
@@ -143,18 +183,19 @@ pub fn parse(b: &[u8]) -> Option<Reply> {
     let answers = u16_at(b, 6)?;
     let mut at = 12_usize;
     for _ in 0..questions {
-        let (_, after) = name_at(b, at)?;
+        let after = skip_name(b, at)?;
         at = after.checked_add(4)?;
     }
-    let mut a = Vec::new();
+    let mut a = Vec::with_capacity(usize::from(answers).min(8));
     for _ in 0..answers {
-        let (name, after) = name_at(b, at)?;
+        let after = skip_name(b, at)?;
         let rtype = u16_at(b, after)?;
         let class = u16_at(b, after.checked_add(2)?)?;
         let len = usize::from(u16_at(b, after.checked_add(8)?)?);
         let data_at = after.checked_add(10)?;
         let data = b.get(data_at..data_at.checked_add(len)?)?;
         if let ([w, x, y, z], TYPE_A, CLASS_IN) = (data, rtype, class) {
+            let (name, _) = name_at(b, at)?;
             a.push((name, Ipv4Addr::new(*w, *x, *y, *z)));
         }
         at = data_at.checked_add(len)?;

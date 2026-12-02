@@ -24,6 +24,11 @@ pub fn to_string(v: &Value) -> String {
     out
 }
 
+/// Appends `v` as `sprintf('%J', v)` into `out`.
+pub fn write_to(out: &mut String, v: &Value) {
+    write_value(out, v, true);
+}
+
 /// `v` as compact JSON (no spaces around delimiters, preserving `%J`'s
 /// double formatting — unlike stripping spaces post-serialization, spaces
 /// inside string values are kept intact).
@@ -31,6 +36,11 @@ pub fn to_compact_string(v: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, v, false);
     out
+}
+
+/// Appends `v` as compact JSON into `out`.
+pub fn write_compact_to(out: &mut String, v: &Value) {
+    write_value(out, v, false);
 }
 
 /// `v` as `sprintf('%.J', v)` writes it: one member a line, indented with
@@ -124,13 +134,43 @@ fn write_object(out: &mut String, map: &Map<String, Value>, spaced: bool) {
     out.push_str(if spaced { " }" } else { "}" });
 }
 
+/// Fixed-size stack buffer for formatting numbers without heap allocation.
+struct StackBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self.buf.get(..self.len).unwrap_or_default()).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
 fn write_number(out: &mut String, n: &Number) {
     if let Some(i) = n.as_i64() {
-        out.push_str(&i.to_string());
+        write!(out, "{i}").unwrap_or(());
     } else if let Some(u) = n.as_u64() {
-        out.push_str(&u.to_string());
+        write!(out, "{u}").unwrap_or(());
     } else if let Some(f) = n.as_f64() {
-        out.push_str(&double(f));
+        write_double(out, f);
     }
 }
 
@@ -140,53 +180,78 @@ pub fn write_str(out: &mut String, s: &str) {
     write_string(out, s);
 }
 
-/// A double as ucode prints it: `%.14g`, then `.0` if that reads as an
-/// integer. NaN is the string `"NaN"` and an infinity `1e309` or `-1e309`
-/// (ucode 2026.01.16, checked in the VM), so the JSON still parses.
-pub fn double(f: f64) -> String {
+fn write_double(out: &mut String, f: f64) {
     if f.is_nan() {
-        return "\"NaN\"".to_owned();
+        out.push_str("\"NaN\"");
+        return;
     }
     if f.is_infinite() {
-        return if f < 0.0 { "-1e309" } else { "1e309" }.to_owned();
+        out.push_str(if f < 0.0 { "-1e309" } else { "1e309" });
+        return;
     }
-    let mut s = g14(f);
-    if !s.contains(['.', 'e']) {
-        s.push_str(".0");
+    let start = out.len();
+    write_g14(out, f);
+    if !out.get(start..).unwrap_or_default().contains(['.', 'e']) {
+        out.push_str(".0");
     }
-    s
 }
 
-/// C's `%.14g`: how ucode writes a double in a string (`${v}`).
-pub fn g14(f: f64) -> String {
+fn write_g14(out: &mut String, f: f64) {
     const PRECISION: i32 = 14;
     if f.is_nan() {
-        return "NaN".to_owned();
+        out.push_str("NaN");
+        return;
     }
     if f.is_infinite() {
-        return if f < 0.0 { "-Infinity" } else { "Infinity" }.to_owned();
+        out.push_str(if f < 0.0 { "-Infinity" } else { "Infinity" });
+        return;
     }
     if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0".to_owned()
-        } else {
-            "0".to_owned()
-        };
+        out.push_str(if f.is_sign_negative() { "-0" } else { "0" });
+        return;
     }
     // 14 significant digits, in exponent form, to learn the exponent after
-    // rounding
-    let sci = format!("{f:.13e}");
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    // rounding (formatted on the stack to avoid heap allocation)
+    let mut sci_buf = StackBuf::new();
+    let sci_owned;
+    let sci = if write!(sci_buf, "{f:.13e}").is_ok() {
+        sci_buf.as_str()
+    } else {
+        sci_owned = format!("{f:.13e}");
+        sci_owned.as_str()
+    };
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     if (-4..PRECISION).contains(&exp) {
         let decimals =
             usize::try_from(PRECISION.saturating_sub(1).saturating_sub(exp)).unwrap_or(0);
-        trim_fraction(&format!("{f:.decimals$}")).to_owned()
+        let mut dec_buf = StackBuf::new();
+        if write!(dec_buf, "{f:.decimals$}").is_ok() {
+            out.push_str(trim_fraction(dec_buf.as_str()));
+        } else {
+            out.push_str(trim_fraction(&format!("{f:.decimals$}")));
+        }
     } else {
         let mantissa = trim_fraction(mantissa);
         let sign = if exp < 0 { '-' } else { '+' };
-        format!("{mantissa}e{sign}{:02}", exp.unsigned_abs())
+        write!(out, "{mantissa}e{sign}{:02}", exp.unsigned_abs()).unwrap_or(());
     }
+}
+
+/// A double as ucode prints it: `%.14g`, then `.0` if that reads as an
+/// integer. NaN is the string `"NaN"` and an infinity `1e309` or `-1e309`
+/// (ucode 2026.01.16, checked in the VM), so the JSON still parses.
+pub fn double(f: f64) -> String {
+    let mut out = String::with_capacity(24);
+    write_double(&mut out, f);
+    out
+}
+
+/// C's `%.14g`: how ucode writes a double in a string (`${v}`).
+pub fn g14(f: f64) -> String {
+    let mut out = String::with_capacity(24);
+    write_g14(&mut out, f);
+    out
 }
 
 /// `1.2300` → `1.23`, `5.000` → `5`.
@@ -200,21 +265,33 @@ fn trim_fraction(s: &str) -> &str {
 
 fn write_string(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if u32::from(c) < 0x20 => {
-                // writing to a String can't fail
-                write!(out, "\\u{:04x}", u32::from(c)).unwrap_or(());
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\t' => Some("\\t"),
+            b'\r' => Some("\\r"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if let Some(chunk) = s.get(start..i) {
+            out.push_str(chunk);
         }
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            // writing to a String can't fail
+            write!(out, "\\u{b:04x}").unwrap_or(());
+        }
+        start = i.saturating_add(1);
+    }
+    if let Some(tail) = s.get(start..) {
+        out.push_str(tail);
     }
     out.push('"');
 }
@@ -288,5 +365,17 @@ mod tests {
             to_string(&json!(s)),
             "\"a\\nb\\tc\\r\u{7f}\\b\\f\u{1f600}</q\\\"\\\\\\u0001\""
         );
+        let mut buf = String::new();
+        write_to(
+            &mut buf,
+            &json!({"a": [1.0, 9.93, 1e-5, -0.0, 1e14], "s": "plain"}),
+        );
+        assert_eq!(
+            buf,
+            to_string(&json!({"a": [1.0, 9.93, 1e-5, -0.0, 1e14], "s": "plain"}))
+        );
+        let mut compact = String::new();
+        write_compact_to(&mut compact, &json!({"k": [0.0, 12.5, "x y"]}));
+        assert_eq!(compact, "{\"k\":[0.0,12.5,\"x y\"]}");
     }
 }

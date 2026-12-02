@@ -73,3 +73,51 @@ pub enum SaveReply {
     /// Saving failed (`"widgets"`, `"size"`, or `"write"`).
     Error { error: &'static str },
 }
+
+/// One 2-second metrics sample from the router's in-RAM ring buffer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HomeHistorySample {
+    /// Epoch seconds (router clock).
+    pub t: u64,
+    /// Overall CPU utilization in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<f64>,
+    /// Memory in-use share in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<f64>,
+    /// WAN download rate, bit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_down: Option<u64>,
+    /// WAN upload rate, bit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_up: Option<u64>,
+    /// Total Wi-Fi download rate (to devices), bit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_down: Option<u64>,
+    /// Total Wi-Fi upload rate (from devices), bit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_up: Option<u64>,
+    /// Devices online (Wi-Fi + wired).
+    pub devices: u32,
+    /// Tracked connections (`nf_conntrack_count`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack: Option<u32>,
+    /// Combined down + up bit/s per radio in [`HomeHistoryReply::radios`] order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub radios: Vec<Option<u64>>,
+}
+
+/// `milkflint.home history`'s reply.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HomeHistoryReply {
+    /// The router's time, epoch seconds.
+    pub now: u64,
+    /// Seconds between samples.
+    pub interval: u64,
+    /// Radio phy names (`["phy0", "phy1"]`) matching each sample's `radios` slots.
+    pub radios: Vec<String>,
+    /// Samples newer than `since`, oldest first.
+    pub samples: Vec<HomeHistorySample>,
+}

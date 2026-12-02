@@ -350,6 +350,7 @@ pub(super) async fn search<R: Runner + 'static>(
         return fail("query", json!({}));
     };
     addrs.truncate(16);
+    s.touch_report_watch();
     let rules = s.set_rules().await;
     let all = s.sets().await;
     let allow = lists::parse_list(&s.read(ALLOWLIST).unwrap_or_default());
@@ -454,7 +455,7 @@ pub(super) async fn survey<R: Runner + 'static>(
         return fail("filter", json!({}));
     }
     let hits = a.hits == Some(true);
-    s.mkdir(DIR);
+    s.touch_report_watch();
     let copy = format!("{SETS_DIR}/{set}.tsv");
     let cache = if !is_local(set) && s.root.exists(&copy) && s.dump_fresh() {
         copy
@@ -546,6 +547,8 @@ pub(super) async fn report<R: Runner + 'static>(
     let conf = Conf::load(&s.root, &["banip"]);
     if a.refresh == Some(true) && Banip::<R>::service_running(call.bus()).await && !s.processing() {
         s.background("report");
+    } else if a.refresh != Some(true) {
+        s.touch_report_watch();
     }
     let r = s.read_report(&conf);
     let rules = s.set_rules().await;

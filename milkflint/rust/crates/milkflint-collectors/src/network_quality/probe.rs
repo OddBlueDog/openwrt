@@ -19,22 +19,24 @@
 //! For tests: `NETQUALITY_PING` (a program standing in for ping),
 //! `NETQUALITY_STATE`, `NETQUALITY_HISTORY` (where it writes).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt as _;
 use std::time::{Duration, Instant};
 
 use milkflint_core::{uc, ucjson};
 use milkflint_sys::tz;
-use milkflint_sys::uci::Uci;
+use milkflint_sys::uci::{Package, Uci};
 use milkflint_sys::{Clock, Cmd, Root, Runner};
 use serde_json::{Map, Value, json};
 use tokio::net::UdpSocket;
 use tracing::warn;
 
 use super::dns;
-use super::dns_path::{DnsPath, Lookups, Target};
+use super::dns_path::{DNSPROXY_PORT, DnsPath, Lookups, Target};
+use super::icmp;
 use super::model::{
     self, PATH_EVERY, QUARTER, RESOLVE_EVERY, RESOLVE_RETRY, ROUTE_EVERY, Settings,
 };
@@ -45,6 +47,13 @@ pub const DIR: &str = "/tmp/milkflint";
 pub const STATE: &str = "/tmp/milkflint/netquality.json";
 /// The minute and quarter-hour summaries, one file a UTC day.
 pub const HISTORY: &str = "/root/milkflint-netquality";
+/// The last hour's samples as a sysupgrade that keeps settings carries them,
+/// in the history folder (`/lib/upgrade/milkflint-netquality.sh` copies them
+/// there, as `/tmp` doesn't survive a flash).
+pub const CARRIED: &str = "last-hour.json";
+/// How old the newest carried sample may be to be taken back: the hour, and
+/// the minutes a flash and the first boot take.
+const CARRIED_MAX_AGE: i64 = 3600 + 15 * 60;
 const PING: &str = "/bin/ping";
 /// A DNS lookup's whole time, and when it's asked again (resolv's
 /// `timeout: 2000` with its two tries).
@@ -82,9 +91,67 @@ struct Addr {
     next: i64,
 }
 
+/// Metadata fingerprint of a UCI config file (avoids re-parsing unchanged
+/// configs on every 5 s round).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+type UciStamp = (Option<FileStamp>, Option<FileStamp>);
+
+fn file_stamp(root: &Root, path: &str) -> Option<FileStamp> {
+    let m = std::fs::metadata(root.path(path)).ok()?;
+    Some(FileStamp {
+        ino: m.ino(),
+        size: m.size(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+    })
+}
+
+fn uci_stamp(root: &Root, pkg: &str) -> UciStamp {
+    (
+        file_stamp(root, &format!("/etc/config/{pkg}")),
+        file_stamp(root, &format!("/tmp/.uci/{pkg}")),
+    )
+}
+
+fn f64_to_value(ms: Option<f64>) -> Value {
+    ms.and_then(serde_json::Number::from_f64)
+        .map_or(Value::Null, Value::Number)
+}
+
 /// A whole number for the time and counts it keeps.
 fn secs(clock: &impl Clock) -> i64 {
     i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX)
+}
+
+/// The last hour a sysupgrade carried over ([`CARRIED`]): read once, as the
+/// probe first starts on the new image, and taken only while its newest
+/// sample is recent, so a copy left behind can't bring back an old hour.
+fn carried(root: &Root, paths: &Paths, now: i64) -> Value {
+    let path = format!("{}/{CARRIED}", paths.history);
+    let Some(text) = root.read(&path).ok().flatten() else {
+        return Value::Null;
+    };
+    if let Err(e) = std::fs::remove_file(root.path(&path)) {
+        warn!("{path}: {e}");
+    }
+    let prev: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let newest = prev
+        .get("samples")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(|s| s.get("t"))
+        .and_then(Value::as_i64);
+    match newest {
+        Some(t) if now.saturating_sub(t) <= CARRIED_MAX_AGE => prev,
+        _ => Value::Null,
+    }
 }
 
 /// The probe and what it carries from round to round.
@@ -97,8 +164,14 @@ pub struct Probe<R, C> {
     dns_path: DnsPath,
     path: Option<Lookups>,
     path_at: i64,
+    settings_cache: Option<(UciStamp, Settings)>,
+    dnsproxy_cache: Option<(UciStamp, Option<Package>)>,
     addrs: HashMap<String, Addr>,
-    samples: Vec<Value>,
+    /// Pre-serialized `ucjson` strings for the last hour's samples (O(1) per
+    /// round instead of re-cloning and re-formatting all 720 samples every 5 s).
+    samples: VecDeque<String>,
+    samples_bytes: usize,
+    state_buf: String,
     minute: Option<i64>,
     minute_rounds: Vec<Value>,
     gw_addr: Option<Value>,
@@ -106,11 +179,17 @@ pub struct Probe<R, C> {
     route_at: i64,
     quarter: Option<i64>,
     quarter_minutes: Vec<Value>,
+    history_dir_ready: bool,
+    last_pruned: Option<(String, i64)>,
+    native_icmp: bool,
+    icmp_id: u16,
+    icmp_seq: u16,
 }
 
 impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     /// A probe carrying on from the last run's samples (a restart of the
-    /// service, not of the router), and from its gateway if it answered.
+    /// service), or from those a sysupgrade carried over ([`CARRIED`]), and
+    /// from its gateway if it answered.
     pub fn new(root: Root, runner: R, clock: C, paths: Paths) -> Self {
         let prev: Value = root
             .read(&paths.state)
@@ -118,11 +197,21 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             .flatten()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
-        let samples = prev
-            .get("samples")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let prev = if prev.is_null() {
+            carried(&root, &paths, secs(&clock))
+        } else {
+            prev
+        };
+        let mut samples = VecDeque::new();
+        let mut samples_bytes = 0_usize;
+        if let Some(arr) = prev.get("samples").and_then(Value::as_array) {
+            samples.reserve(arr.len());
+            for item in arr {
+                let s = ucjson::to_string(item);
+                samples_bytes = samples_bytes.saturating_add(s.len());
+                samples.push_back(s);
+            }
+        }
         let gw = prev
             .get("targets")
             .and_then(|t| t.get("gateway"))
@@ -140,8 +229,12 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             dns_path: DnsPath::default(),
             path: None,
             path_at: 0,
+            settings_cache: None,
+            dnsproxy_cache: None,
             addrs: HashMap::new(),
             samples,
+            samples_bytes,
+            state_buf: String::new(),
             minute: None,
             minute_rounds: Vec::new(),
             gw_addr,
@@ -149,12 +242,58 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             route_at: 0,
             quarter: None,
             quarter_minutes: Vec::new(),
+            history_dir_ready: false,
+            last_pruned: None,
+            native_icmp: false,
+            icmp_id: question_id(),
+            icmp_seq: 0,
         }
     }
 
+    /// Enables in-process raw ICMP over IPv4 probing (falling back to `/bin/ping`
+    /// for non-IPv4 targets or if raw sockets are unavailable).
+    #[must_use]
+    pub const fn with_native_icmp(mut self) -> Self {
+        self.native_icmp = true;
+        self
+    }
+
     /// The samples kept.
-    pub fn samples(&self) -> &[Value] {
-        &self.samples
+    pub fn samples(&self) -> Vec<Value> {
+        self.samples
+            .iter()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect()
+    }
+
+    /// Loads `milkflint.netquality`, reusing the parsed settings when the
+    /// underlying UCI files have not changed.
+    fn settings(&mut self) -> Settings {
+        let stamp = uci_stamp(&self.root, "milkflint");
+        if let Some((cached_stamp, cached)) = &self.settings_cache
+            && *cached_stamp == stamp
+        {
+            return cached.clone();
+        }
+        let uci = Uci::new(self.root.clone());
+        let milkflint = uci.load("milkflint").ok().flatten();
+        let s = Settings::from_section(milkflint.as_ref().and_then(|p| p.section("netquality")));
+        self.settings_cache = Some((stamp, s.clone()));
+        s
+    }
+
+    /// Loads UCI `dnsproxy` only when needed, cached by file metadata.
+    fn dnsproxy_pkg(&mut self) -> Option<&Package> {
+        let stamp = uci_stamp(&self.root, "dnsproxy");
+        let stale = self
+            .dnsproxy_cache
+            .as_ref()
+            .is_none_or(|(cached_stamp, _)| *cached_stamp != stamp);
+        if stale {
+            let pkg = Uci::new(self.root.clone()).load("dnsproxy").ok().flatten();
+            self.dnsproxy_cache = Some((stamp, pkg));
+        }
+        self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
     }
 
     /// One ping's round-trip time in ms, `null` when nothing answered.
@@ -197,47 +336,72 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             self.path = Some(self.dns_path.lookups(&self.root));
             self.path_at = now;
         }
-        let path = self
-            .path
-            .clone()
-            .unwrap_or_else(|| self.dns_path.lookups(&self.root));
-        let dnsproxy = Uci::new(self.root.clone()).load("dnsproxy").ok().flatten();
-        // the host names it asks for, looked up (if due) before it's asked
-        let mut asked: Vec<String> = Vec::new();
+        let needs_dnsproxy = self.path.as_ref().is_some_and(|p| {
+            p.forwards
+                .iter()
+                .any(|f| f.local && f.port == DNSPROXY_PORT)
+        });
+        if needs_dnsproxy {
+            let _ = self.dnsproxy_pkg();
+        }
+        let dnsproxy = if needs_dnsproxy {
+            self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
+        } else {
+            None
+        };
+        // Only re-resolve and re-run `dns_targets` when a requested host is due.
+        let mut due: Vec<String> = Vec::new();
         let first = {
+            let Some(path) = self.path.as_ref() else {
+                return Vec::new();
+            };
             let addrs = &self.addrs;
             let mut record = |h: &str| {
-                asked.push(h.to_owned());
-                addrs.get(h).and_then(|c| c.addr.clone())
+                let cached = addrs.get(h);
+                if cached
+                    .is_none_or(|c| now >= c.next || c.next.saturating_sub(now) > RESOLVE_EVERY)
+                    && !due.iter().any(|x| x == h)
+                {
+                    due.push(h.to_owned());
+                }
+                cached.and_then(|c| c.addr.clone())
             };
             self.dns_path.dns_targets(
                 &self.root,
-                dnsproxy.as_ref(),
+                dnsproxy,
                 s.dns_server.as_ref(),
                 &mut record,
-                &path,
+                path,
             )
         };
-        if asked.is_empty() {
+        if due.is_empty() {
             return first;
         }
-        for h in &asked {
+        for h in &due {
             let _ = self.route_addr(&json!(h)).await;
         }
+        let dnsproxy_pkg = if needs_dnsproxy {
+            self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
+        } else {
+            None
+        };
+        let Some(path) = self.path.as_ref() else {
+            return Vec::new();
+        };
         let addrs = &self.addrs;
         let mut cached = |h: &str| addrs.get(h).and_then(|c| c.addr.clone());
         self.dns_path.dns_targets(
             &self.root,
-            dnsproxy.as_ref(),
+            dnsproxy_pkg,
             s.dns_server.as_ref(),
             &mut cached,
-            &path,
+            path,
         )
     }
 
     /// One ping to each route's server, all at once: `{ uk: ms|null, ... }`.
     async fn route_round(&mut self, routes: &[model::Route]) -> Value {
-        let mut hosts = Vec::new();
+        let mut hosts = Vec::with_capacity(routes.len());
         for r in routes {
             hosts.push(self.route_addr(&r.host).await);
         }
@@ -260,6 +424,99 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
                 .map(|(r, v)| (r.key.to_owned(), v))
                 .collect(),
         )
+    }
+
+    /// Runs gateway, internet, DNS, and (when due) route probes concurrently
+    /// using native in-process ICMP over IPv4 (falling back to `/bin/ping` for
+    /// non-IPv4 targets or if opening a raw socket fails).
+    async fn probe_native(
+        &mut self,
+        s: &Settings,
+        gw: Option<&str>,
+        dns_ts: &[Target],
+        routes_due: bool,
+    ) -> Option<(Value, Value, Map<String, Value>, Option<Value>)> {
+        let mut route_hosts = Vec::new();
+        if routes_due {
+            route_hosts.reserve(s.routes.len());
+            for r in &s.routes {
+                route_hosts.push(self.route_addr(&r.host).await);
+            }
+        }
+
+        // Collect all IPv4 targets into a single raw ICMP batch, keeping track
+        // of any non-IPv4 targets (hostname or IPv6) for subprocess fallback.
+        let mut batch: Vec<(Ipv4Addr, Duration)> =
+            Vec::with_capacity(route_hosts.len().saturating_add(2));
+        let mut push_ip = |host: Option<&str>, timeout_s: u64| -> (Option<usize>, Option<String>) {
+            let Some(h) = host else {
+                return (None, None);
+            };
+            h.parse::<Ipv4Addr>().map_or_else(
+                |_| (None, Some(h.to_owned())),
+                |ip| {
+                    let idx = batch.len();
+                    batch.push((ip, Duration::from_secs(timeout_s)));
+                    (Some(idx), None)
+                },
+            )
+        };
+
+        let (gw_idx, gw_fb) = push_ip(gw, 1);
+        let (inet_idx, inet_fb) = push_ip(s.ping_target.as_str(), 2);
+        let mut route_slots: Vec<(Option<usize>, Option<String>)> =
+            Vec::with_capacity(route_hosts.len());
+        for h in &route_hosts {
+            route_slots.push(push_ip(h.as_deref(), 2));
+        }
+
+        let runner = self.runner.clone();
+        let program = self.paths.ping.clone();
+        let fallback_fut = async {
+            let gw_v = match gw_fb.as_deref() {
+                Some(h) => Some(ping(&runner, &program, Some(h), 1).await),
+                None => None,
+            };
+            let inet_v = match inet_fb.as_deref() {
+                Some(h) => Some(ping(&runner, &program, Some(h), 2).await),
+                None => None,
+            };
+            let mut r_vs = Vec::with_capacity(route_slots.len());
+            for (_, fb) in &route_slots {
+                let v = match fb.as_deref() {
+                    Some(h) => Some(ping(&runner, &program, Some(h), 2).await),
+                    None => None,
+                };
+                r_vs.push(v);
+            }
+            (gw_v, inet_v, r_vs)
+        };
+
+        let dns_fut = probe_dns_servers(dns_ts, s.dns_domain.as_str());
+        let icmp_fut = icmp::ping_batch(&batch, self.icmp_id, &mut self.icmp_seq, &self.clock);
+
+        let (icmp_res, (gw_fb_v, inet_fb_v, route_fb_vs), servers) =
+            tokio::join!(icmp_fut, fallback_fut, dns_fut);
+
+        let rtts = icmp_res?;
+        let pick = |idx: Option<usize>, fb: Option<Value>| -> Value {
+            idx.map_or_else(
+                || fb.unwrap_or(Value::Null),
+                |i| f64_to_value(rtts.get(i).copied().flatten()),
+            )
+        };
+        let gw_ms = pick(gw_idx, gw_fb_v);
+        let internet = pick(inet_idx, inet_fb_v);
+        let routes_val = routes_due.then(|| {
+            let obj = s
+                .routes
+                .iter()
+                .zip(route_slots.into_iter().zip(route_fb_vs))
+                .map(|(r, ((idx, _), fb))| (r.key.to_owned(), pick(idx, fb)))
+                .collect();
+            Value::Object(obj)
+        });
+        Some((gw_ms, internet, servers, routes_val))
     }
 
     /// Appends a line to a history file.
@@ -300,26 +557,36 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     }
 
     /// The line for the minute starting at `t`, then the day files older
-    /// than `history_days` deleted.
+    /// than `history_days` deleted (pruned once per UTC day or setting change).
     fn record_minute(&mut self, t: i64, s: &Settings) {
         let line = model::minute_line(t, &self.minute_rounds, &s.routes, self.gw_answers);
         let dir = self.root.path(&self.paths.history);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            warn!("{}: {e}", dir.display());
+        if !self.history_dir_ready {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                warn!("{}: {e}", dir.display());
+            } else {
+                self.history_dir_ready = true;
+            }
         }
-        self.append(&format!("{}.jsonl", tz::day_name(t)), &line);
+        let day = tz::day_name(t);
+        self.append(&format!("{day}.jsonl"), &line);
         self.record_quarter(line);
-        let names = self.root.list(&self.paths.history);
-        for f in model::expired_days(&names, t, s.history_days) {
-            drop(std::fs::remove_file(dir.join(f)));
+        let needs_prune = self
+            .last_pruned
+            .as_ref()
+            .is_none_or(|(d, days)| *d != day || *days != s.history_days);
+        if needs_prune {
+            let names = self.root.list(&self.paths.history);
+            for f in model::expired_days(&names, t, s.history_days) {
+                drop(std::fs::remove_file(dir.join(f)));
+            }
+            self.last_pruned = Some((day, s.history_days));
         }
     }
 
     /// One round; returns how long to wait before the next.
     pub async fn round(&mut self) -> Duration {
-        let uci = Uci::new(self.root.clone());
-        let milkflint = uci.load("milkflint").ok().flatten();
-        let s = Settings::from_section(milkflint.as_ref().and_then(|p| p.section("netquality")));
+        let s = self.settings();
         let started = self.clock.monotonic();
         let gw = model::gateway(&self.root.read_or_empty("/proc/net/route"));
         let dns_ts = self.dns_targets(&s).await;
@@ -330,19 +597,29 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             self.gw_addr = Some(json!(g));
             self.gw_answers = false;
         }
-        let gw_ms = self.ping(gw.as_deref(), 1).await;
+
+        let (t, gw_ms, internet, servers, routes_val) = if self.native_icmp {
+            let t = secs(&self.clock);
+            let routes_due = !s.routes.is_empty() && t.saturating_sub(self.route_at) >= ROUTE_EVERY;
+            if let Some((gw_ms, internet, servers, routes_val)) = self
+                .probe_native(&s, gw.as_deref(), &dns_ts, routes_due)
+                .await
+            {
+                if routes_due {
+                    self.route_at = t;
+                }
+                (t, gw_ms, internet, servers, routes_val)
+            } else {
+                // Raw socket unavailable (e.g. non-root): fall back permanently.
+                self.native_icmp = false;
+                self.probe_subprocess(&s, gw.as_deref(), &dns_ts).await
+            }
+        } else {
+            self.probe_subprocess(&s, gw.as_deref(), &dns_ts).await
+        };
+
         if !gw_ms.is_null() {
             self.gw_answers = true;
-        }
-        let t = secs(&self.clock);
-        let internet = self.ping(s.ping_target.as_str(), 2).await;
-        let mut servers = Map::new();
-        for d in &dns_ts {
-            let v = match (&d.addr, s.dns_domain.as_str()) {
-                (Some(addr), Some(domain)) => dns_lookup(domain, addr).await,
-                _ => Value::Null,
-            };
-            drop(servers.insert(d.key.clone(), v));
         }
         let main = dns_ts
             .first()
@@ -360,13 +637,13 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         drop(sample.insert("internet".to_owned(), internet));
         drop(sample.insert("dns_servers".to_owned(), Value::Object(servers)));
         drop(sample.insert("dns".to_owned(), main));
-        if !s.routes.is_empty() && t.saturating_sub(self.route_at) >= ROUTE_EVERY {
-            self.route_at = t;
-            let routes = self.route_round(&s.routes).await;
+        if let Some(routes) = routes_val {
             drop(sample.insert("routes".to_owned(), routes));
         }
         let sample = Value::Object(sample);
-        self.samples.push(sample.clone());
+        let sample_json = ucjson::to_string(&sample);
+        self.samples_bytes = self.samples_bytes.saturating_add(sample_json.len());
+        self.samples.push_back(sample_json);
         let m = t.saturating_sub(t.rem_euclid(60));
         if let Some(minute) = self.minute.filter(|&x| x != m && s.history_days > 0) {
             self.record_minute(minute, &s);
@@ -377,9 +654,10 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         self.minute = Some(m);
         self.minute_rounds.push(sample);
         let keep = s.keep();
-        if self.samples.len() > keep {
-            let extra = self.samples.len().saturating_sub(keep);
-            drop(self.samples.drain(..extra));
+        while self.samples.len() > keep {
+            if let Some(old) = self.samples.pop_front() {
+                self.samples_bytes = self.samples_bytes.saturating_sub(old.len());
+            }
         }
         self.write_state(&s, gw.as_deref(), &dns_ts);
         let took = self.clock.monotonic().saturating_sub(started);
@@ -387,7 +665,26 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         interval.saturating_sub(took)
     }
 
-    fn write_state(&self, s: &Settings, gw: Option<&str>, dns_ts: &[Target]) {
+    async fn probe_subprocess(
+        &mut self,
+        s: &Settings,
+        gw: Option<&str>,
+        dns_ts: &[Target],
+    ) -> (i64, Value, Value, Map<String, Value>, Option<Value>) {
+        let gw_ms = self.ping(gw, 1).await;
+        let t = secs(&self.clock);
+        let internet = self.ping(s.ping_target.as_str(), 2).await;
+        let servers = probe_dns_servers(dns_ts, s.dns_domain.as_str()).await;
+        let routes_val = if !s.routes.is_empty() && t.saturating_sub(self.route_at) >= ROUTE_EVERY {
+            self.route_at = t;
+            Some(self.route_round(&s.routes).await)
+        } else {
+            None
+        };
+        (t, gw_ms, internet, servers, routes_val)
+    }
+
+    fn write_state(&mut self, s: &Settings, gw: Option<&str>, dns_ts: &[Target]) {
         let first = dns_ts.first();
         let routes: Vec<Value> = s
             .routes
@@ -400,7 +697,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
                 json!({ "key": r.key, "label": r.label, "host": r.host, "addr": addr })
             })
             .collect();
-        let state = json!({
+        let head = json!({
             "interval": s.interval,
             "targets": {
                 "gateway": gw,
@@ -412,12 +709,29 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             },
             "resolver": "resolv",
             "gateway_answers": gw.map(|_| self.gw_answers),
-            "samples": self.samples
         });
-        let text = ucjson::to_string(&state);
+        let head_text = ucjson::to_string(&head);
+        let head_prefix = head_text.strip_suffix(" }").unwrap_or(&head_text);
+        let need = head_prefix
+            .len()
+            .saturating_add(self.samples_bytes)
+            .saturating_add(self.samples.len().saturating_mul(2))
+            .saturating_add(24);
+        self.state_buf.clear();
+        if self.state_buf.capacity() < need {
+            self.state_buf
+                .reserve(need.saturating_sub(self.state_buf.capacity()));
+        }
+        self.state_buf.push_str(head_prefix);
+        self.state_buf.push_str(", \"samples\": [");
+        for (i, sample_json) in self.samples.iter().enumerate() {
+            self.state_buf.push_str(if i == 0 { " " } else { ", " });
+            self.state_buf.push_str(sample_json);
+        }
+        self.state_buf.push_str(" ] }");
         if let Err(e) = self
             .root
-            .write_atomic(&self.paths.state, text.as_bytes(), 0o644)
+            .write_atomic(&self.paths.state, self.state_buf.as_bytes(), 0o644)
         {
             warn!("{}: {e}", self.paths.state);
         }
@@ -434,6 +748,51 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             tokio::time::sleep(wait).await;
         }
     }
+}
+
+/// Times DNS lookups across `dns_ts` (concurrently when more than one server),
+/// preserving `dns_ts` key order.
+async fn probe_dns_servers(dns_ts: &[Target], domain: Option<&str>) -> Map<String, Value> {
+    let mut servers = Map::with_capacity(dns_ts.len());
+    match (dns_ts, domain) {
+        ([], _) => {}
+        ([only], Some(dom)) => {
+            let v = match &only.addr {
+                Some(addr) => dns_lookup(dom, addr).await,
+                None => Value::Null,
+            };
+            drop(servers.insert(only.key.clone(), v));
+        }
+        (_, None) => {
+            for d in dns_ts {
+                drop(servers.insert(d.key.clone(), Value::Null));
+            }
+        }
+        (_, Some(dom)) => {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, d) in dns_ts.iter().enumerate() {
+                let addr = d.addr.clone();
+                let dom_owned = dom.to_owned();
+                drop(set.spawn(async move {
+                    let v = match addr.as_deref() {
+                        Some(a) => dns_lookup(&dom_owned, a).await,
+                        None => Value::Null,
+                    };
+                    (i, v)
+                }));
+            }
+            let mut results = vec![Value::Null; dns_ts.len()];
+            while let Some(Ok((i, v))) = set.join_next().await {
+                if let Some(slot) = results.get_mut(i) {
+                    *slot = v;
+                }
+            }
+            for (d, v) in dns_ts.iter().zip(results) {
+                drop(servers.insert(d.key.clone(), v));
+            }
+        }
+    }
+    servers
 }
 
 /// `ping -c 1 -W <timeout> <host>`'s round-trip time in ms, `null` when
@@ -477,10 +836,30 @@ async fn sockets(servers: &[SocketAddr]) -> (Option<UdpSocket>, Option<UdpSocket
     (v4, v6)
 }
 
-async fn recv(sock: Option<&UdpSocket>, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+async fn readable(sock: Option<&UdpSocket>) -> std::io::Result<()> {
     match sock {
-        Some(s) => s.recv_from(buf).await,
+        Some(s) => s.readable().await,
         None => std::future::pending().await,
+    }
+}
+
+async fn recv_any(
+    v4: Option<&UdpSocket>,
+    v6: Option<&UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    loop {
+        for sock in [v4, v6].into_iter().flatten() {
+            match sock.try_recv_from(buf) {
+                Ok(pair) => return Ok(pair),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        tokio::select! {
+            r = readable(v4) => { r?; }
+            r = readable(v6) => { r?; }
+        }
     }
 }
 
@@ -508,8 +887,7 @@ async fn ask(servers: &[SocketAddr], name: &str) -> Option<(dns::Reply, Duration
     let deadline = t0.checked_add(DNS_TIMEOUT)?;
     let mut servfail_retries = servers.len().saturating_mul(2);
     let mut next_send = t0;
-    let mut buf4 = vec![0_u8; 4096];
-    let mut buf6 = vec![0_u8; 4096];
+    let mut buf = [0_u8; 4096];
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -522,15 +900,11 @@ async fn ask(servers: &[SocketAddr], name: &str) -> Option<(dns::Reply, Duration
             next_send = next_send.checked_add(retry)?;
         }
         let until = next_send.min(deadline);
-        let got = tokio::time::timeout_at(until.into(), async {
-            tokio::select! {
-                r = recv(v4.as_ref(), &mut buf4) => r.map(|(n, from)| (buf4.get(..n).and_then(dns::parse), from)),
-                r = recv(v6.as_ref(), &mut buf6) => r.map(|(n, from)| (buf6.get(..n).and_then(dns::parse), from)),
-            }
-        })
-        .await;
+        let got =
+            tokio::time::timeout_at(until.into(), recv_any(v4.as_ref(), v6.as_ref(), &mut buf))
+                .await;
         let (parsed, from) = match got {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok((n, from))) => (buf.get(..n).and_then(dns::parse), from),
             Ok(Err(_)) => {
                 // Transient socket error (e.g. ICMP port unreachable): avoid busy-spinning
                 // until the next retry or deadline.
@@ -662,6 +1036,41 @@ mod tests {
         let p2 = Probe::new(root.clone(), runner, clock, paths(&root));
         assert_eq!(p2.samples().len(), 1);
         assert!(p2.gw_answers);
+    }
+
+    #[tokio::test]
+    async fn the_hour_a_sysupgrade_carried_is_taken_back_once() {
+        let now = 1_795_974_065_i64;
+        let carried_file = format!("{HISTORY}/{CARRIED}");
+        let hour = |newest: i64| {
+            format!(
+                "{{ \"targets\": {{ \"gateway\": \"10.0.2.2\" }}, \"gateway_answers\": true, \"samples\": [ {{ \"t\": {}, \"internet\": 9.1 }}, {{ \"t\": {newest}, \"internet\": 9.4 }} ] }}",
+                newest - 3000
+            )
+        };
+        let (_dir, root) = fixture("config netquality 'netquality'\n\toption enabled '1'\n");
+        std::fs::create_dir_all(root.path(HISTORY)).unwrap();
+        let clock = FakeClock::new(u64::try_from(now).unwrap());
+
+        // the first start on the new image, a few minutes after the flash: taken, and gone
+        std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
+        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+        assert_eq!(p.samples().len(), 2);
+        assert!(p.gw_answers);
+        assert!(!root.exists(&carried_file));
+
+        // one left behind for hours (the probe was off): not taken, and gone too
+        std::fs::write(root.path(&carried_file), hour(now - 2 * 3600)).unwrap();
+        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+        assert_eq!(p.samples().len(), 0);
+        assert!(!root.exists(&carried_file));
+
+        // a restart of the service carries on from /tmp, and leaves the carried file alone
+        std::fs::write(root.path(STATE), hour(now)).unwrap();
+        std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
+        let p = Probe::new(root.clone(), FakeRunner::new(), clock, paths(&root));
+        assert_eq!(p.samples().len(), 2);
+        assert!(root.exists(&carried_file));
     }
 
     #[tokio::test]
@@ -809,5 +1218,61 @@ mod tests {
             json!(1.0)
         );
         assert_eq!(runner.seen()[0].display(), "/bin/ping -c 1 -W 1 1.1.1.1");
+    }
+
+    #[tokio::test]
+    async fn incremental_state_matches_full_ucjson_and_evicts() {
+        // interval = 300 -> keep = 12; run 15 rounds so the VecDeque evicts 3.
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption enabled '1'\n\toption interval '300'\n\toption routes '0'\n\toption history_days '0'\n\toption dns_domain 'bad domain'\n",
+        );
+        let mut runner = FakeRunner::new();
+        for i in 0..15_u32 {
+            runner = runner
+                .answer("/bin/ping -c 1 -W 1", pinged("0.250"))
+                .answer("/bin/ping -c 1 -W 2", pinged(&format!("{}.125", i + 10)));
+        }
+        let start = 1_795_974_000_u64;
+        let clock = FakeClock::new(start);
+        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        for _ in 0..15 {
+            let _ = p.round().await;
+            let text = root.read(STATE).unwrap().unwrap();
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(text, ucjson::to_string(&parsed));
+            clock.advance(Duration::from_secs(300));
+        }
+        let samples = p.samples();
+        assert_eq!(samples.len(), 12);
+        assert_eq!(samples[0]["t"], json!(start + 3 * 300));
+        assert_eq!(samples[11]["t"], json!(start + 14 * 300));
+    }
+
+    #[tokio::test]
+    async fn settings_cache_reloads_when_uci_changes() {
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption enabled '1'\n\toption interval '5'\n\toption ping_target '1.1.1.1'\n\toption routes '0'\n\toption dns_domain 'bad domain'\n",
+        );
+        let runner = FakeRunner::new()
+            .answer("/bin/ping -c 1 -W 1 10.0.2.2", pinged("0.200"))
+            .answer("/bin/ping -c 1 -W 2 1.1.1.1", pinged("9.000"))
+            .answer("/bin/ping -c 1 -W 1 10.0.2.2", pinged("0.200"))
+            .answer("/bin/ping -c 1 -W 2 8.8.8.8", pinged("11.000"));
+        let clock = FakeClock::new(1_795_974_065);
+        let mut p = Probe::new(root.clone(), runner.clone(), clock.clone(), paths(&root));
+        assert_eq!(p.round().await, Duration::from_secs(5));
+        // Update config (different size + mtime invalidates cache)
+        std::fs::write(
+            root.path("/etc/config/milkflint"),
+            "config netquality 'netquality'\n\toption enabled '1'\n\toption interval '15'\n\toption ping_target '8.8.8.8'\n\toption routes '0'\n\toption dns_domain 'bad domain'\n",
+        )
+        .unwrap();
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(p.round().await, Duration::from_secs(15));
+        let ran: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
+        assert!(
+            ran.iter().any(|c| c == "/bin/ping -c 1 -W 2 8.8.8.8"),
+            "{ran:?}"
+        );
     }
 }

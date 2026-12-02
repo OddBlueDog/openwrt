@@ -1,14 +1,15 @@
 //! The feature's handlers: the files they read and write.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use milkflint_core::ucjson;
 use milkflint_sys::{Clock, Root};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 
+use super::metrics::{self, RingBuffer};
 use super::model;
-use super::wire::{self, History, HistoryArgs, HomeReply, SaveReply, SetArgs};
+use super::wire::{self, History, HistoryArgs, HomeHistoryReply, HomeReply, SaveReply, SetArgs};
 
 /// The recorder's samples (features/dashboard's sensor-history).
 pub const SENSORS: &str = "/tmp/milkflint/sensors.json";
@@ -20,7 +21,8 @@ pub const HOME_FILE: &str = "/etc/milkflint/home.json";
 #[derive(Debug)]
 struct State<C> {
     root: Root,
-    clock: C,
+    clock: Arc<C>,
+    ring: Arc<Mutex<RingBuffer>>,
 }
 
 fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> History {
@@ -37,6 +39,29 @@ fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> History {
     History {
         now: state.clock.unix_secs(),
         interval,
+        samples,
+    }
+}
+
+fn home_history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> HomeHistoryReply {
+    let since = args.since.unwrap_or(0);
+    let (radios, samples) = state.ring.lock().map_or_else(
+        |_| (Vec::new(), Vec::new()),
+        |guard| {
+            let radios = guard.radios().to_vec();
+            let count = radios.len();
+            let samples = guard
+                .since(since)
+                .into_iter()
+                .map(|s| s.to_wire(count))
+                .collect();
+            (radios, samples)
+        },
+    );
+    HomeHistoryReply {
+        now: state.clock.unix_secs(),
+        interval: metrics::INTERVAL_SECS,
+        radios,
         samples,
     }
 }
@@ -75,10 +100,29 @@ fn home_set<C>(state: &State<C>, args: SetArgs) -> SaveReply {
     }
 }
 
-/// The objects, reading under `root`, telling time by `clock`.
-pub fn objects<C: Clock + 'static>(root: Root, clock: C) -> Vec<Object> {
-    let state = Arc::new(State { root, clock });
-    let (s1, s2, s3) = (Arc::clone(&state), Arc::clone(&state), state);
+/// The objects, reading under `root`, telling time by `clock`, with an
+/// explicit metrics ring (for tests) and optional background sampler.
+pub fn objects_with_ring<C: Clock + 'static>(
+    root: Root,
+    clock: C,
+    ring: Arc<Mutex<RingBuffer>>,
+    spawn_sampler: bool,
+) -> Vec<Object> {
+    let clock = Arc::new(clock);
+    if spawn_sampler && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let _task = handle.spawn(metrics::run_loop(
+            root.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&ring),
+        ));
+    }
+    let state = Arc::new(State { root, clock, ring });
+    let (s1, s2, s3, s4) = (
+        Arc::clone(&state),
+        Arc::clone(&state),
+        Arc::clone(&state),
+        state,
+    );
     vec![
         Object::new("milkflint.sensors").method("history", wire::HISTORY, move |_: Call, args| {
             std::future::ready(Ok::<_, HandlerError>(history(&s1, &args)))
@@ -89,8 +133,17 @@ pub fn objects<C: Clock + 'static>(root: Root, clock: C) -> Vec<Object> {
             })
             .method("set", wire::SET, move |_: Call, args| {
                 std::future::ready(Ok::<_, HandlerError>(home_set(&s3, args)))
+            })
+            .method("history", wire::HISTORY, move |_: Call, args| {
+                std::future::ready(Ok::<_, HandlerError>(home_history(&s4, &args)))
             }),
     ]
+}
+
+/// The objects, reading under `root`, telling time by `clock`, starting the
+/// 2-second in-RAM metrics sampler when a Tokio runtime is active.
+pub fn objects<C: Clock + 'static>(root: Root, clock: C) -> Vec<Object> {
+    objects_with_ring(root, clock, Arc::new(Mutex::new(RingBuffer::new())), true)
 }
 
 #[cfg(test)]
@@ -219,5 +272,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, json!({}));
+    }
+
+    #[tokio::test]
+    async fn home_history_returns_samples_since_over_ubus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        {
+            let mut guard = ring.lock().unwrap();
+            guard.set_radios(&["phy0".to_owned(), "phy1".to_owned()]);
+            guard.push(metrics::MetricSample {
+                t: 1_700_000_000,
+                cpu_bp: 1250,
+                mem_bp: 4500,
+                wan_down: 500_000,
+                wan_up: 100_000,
+                wifi_down: 300_000,
+                wifi_up: 50_000,
+                radio_bps: [100_000, 250_000, u64::MAX, u64::MAX],
+                devices: 6,
+                wifi_clients: 5,
+                conntrack: 200,
+            });
+            guard.push(metrics::MetricSample {
+                t: 1_700_000_002,
+                cpu_bp: 2500,
+                mem_bp: 4600,
+                wan_down: 800_000,
+                wan_up: 150_000,
+                wifi_down: 600_000,
+                wifi_up: 80_000,
+                radio_bps: [220_000, 480_000, u64::MAX, u64::MAX],
+                devices: 7,
+                wifi_clients: 6,
+                conntrack: 220,
+            });
+        }
+        let fake = FakeUbusd::start().unwrap();
+        let server = Bus::start_at(
+            fake.path(),
+            objects_with_ring(root, FakeClock::new(1_700_000_002), ring, false),
+        );
+        server.connected(Duration::from_secs(5)).await.unwrap();
+        let client = Bus::start_at(fake.path(), Vec::new());
+        client.connected(Duration::from_secs(5)).await.unwrap();
+
+        let all: Value = client
+            .call("milkflint.home", "history", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(all["now"], 1_700_000_002);
+        assert_eq!(all["interval"], 2);
+        assert_eq!(all["radios"], json!(["phy0", "phy1"]));
+        assert_eq!(all["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(all["samples"][0]["cpu"], 0.125);
+        assert_eq!(all["samples"][0]["devices"], 6);
+
+        let delta: Value = client
+            .call(
+                "milkflint.home",
+                "history",
+                &json!({"since": 1_700_000_000}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delta["samples"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["samples"][0]["t"], 1_700_000_002);
+        assert_eq!(delta["samples"][0]["conntrack"], 220);
+        assert_eq!(delta["samples"][0]["radios"], json!([220_000, 480_000]));
     }
 }

@@ -1,6 +1,7 @@
 //! The probe's and the page's rules, without input or output: settings,
 //! the minute and quarter-hour summaries, the history's buckets.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use milkflint_core::{uc, uc_sort, ucjson};
@@ -137,16 +138,12 @@ pub fn ping_time(out: &str) -> Option<Value> {
 /// The IPv4 default gateway from `/proc/net/route`.
 pub fn gateway(route: &str) -> Option<String> {
     route.split('\n').find_map(|line| {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() > 7
-            && f.get(1) == Some(&"00000000")
-            && f.get(7) == Some(&"00000000")
-            && f.get(2) != Some(&"00000000")
-        {
-            f.get(2).map(|h| v4_addr(h))
-        } else {
-            None
-        }
+        let mut f = line.split('\t');
+        let _iface = f.next();
+        let dest = f.next()?;
+        let gw = f.next()?;
+        let mask = f.nth(4)?;
+        (dest == "00000000" && mask == "00000000" && gw != "00000000").then(|| v4_addr(gw))
     })
 }
 
@@ -181,18 +178,49 @@ fn r1(v: &Value) -> Value {
 /// A probe's values over a minute: `[typical (median), worst, lost,
 /// rounds]`, times to 0.1 ms; `null` when it wasn't measured.
 pub fn minute_stat(values: &[Value]) -> Value {
+    let refs: Vec<&Value> = values.iter().collect();
+    minute_stat_refs(&refs)
+}
+
+fn minute_stat_refs(values: &[&Value]) -> Value {
     if values.is_empty() {
         return Value::Null;
     }
-    let mut got: Vec<&Value> = values.iter().filter(|v| !v.is_null()).collect();
-    // ucode's sort(): musl's, ties in its order
-    uc_sort::sort_by(&mut got, |a, b| ucode::compare(a, b));
-    let lost = values.len().saturating_sub(got.len());
-    let mid = got.len().saturating_sub(1).checked_div(2).unwrap_or(0);
-    match (got.get(mid), got.last()) {
-        (Some(m), Some(w)) => json!([r1(m), r1(w), lost, values.len()]),
-        _ => json!([null, null, values.len(), values.len()]),
+    let mut got: Vec<&Value> = Vec::with_capacity(values.len());
+    let mut all_numbers = true;
+    for &v in values {
+        if !v.is_null() {
+            if !v.is_number() {
+                all_numbers = false;
+            }
+            got.push(v);
+        }
     }
+    let lost = values.len().saturating_sub(got.len());
+    if got.is_empty() {
+        return json!([null, null, values.len(), values.len()]);
+    }
+    let mid = got.len().saturating_sub(1).checked_div(2).unwrap_or(0);
+    let (m, w) = if all_numbers {
+        // O(k) selection + half-slice max: r1() converts every number to f64
+        // so equal numeric values produce identical outputs regardless of tie order.
+        let (_, m, hi) = got.select_nth_unstable_by(mid, |a, b| ucode::compare(a, b));
+        let mut worst = *m;
+        for &v in hi.iter() {
+            if ucode::compare(v, worst) == std::cmp::Ordering::Greater {
+                worst = v;
+            }
+        }
+        (*m, worst)
+    } else {
+        // ucode's sort(): musl's, ties in its order
+        uc_sort::sort_by(&mut got, |a, b| ucode::compare(a, b));
+        match (got.get(mid), got.last()) {
+            (Some(&m), Some(&w)) => (m, w),
+            _ => return json!([null, null, values.len(), values.len()]),
+        }
+    };
+    json!([r1(m), r1(w), lost, values.len()])
 }
 
 /// Minute or quarter stats merged: the median of the typicals, the worst
@@ -202,55 +230,87 @@ pub fn minute_stat(values: &[Value]) -> Value {
 /// # Errors
 /// A stat that isn't a list or an object throws, as in ucode.
 pub fn merge(stats: &[Value]) -> Result<Value, Throw> {
-    let stats: Vec<&Value> = stats.iter().filter(|x| !x.is_null()).collect();
-    if stats.is_empty() {
-        return Ok(Value::Null);
-    }
-    let mut typ = Vec::new();
-    let mut worst = Vec::new();
+    let refs: Vec<&Value> = stats.iter().collect();
+    merge_refs(&refs)
+}
+
+fn merge_refs(stats: &[&Value]) -> Result<Value, Throw> {
+    let mut any = false;
+    let mut typ: Vec<&Value> = Vec::new();
+    let mut all_nonzero_f64 = true;
+    let mut max_worst: Option<&Value> = None;
     let mut lost = json!(0);
     let mut rounds = json!(0);
-    for x in &stats {
-        let t = ucode::index(x, 0)?;
-        if !t.is_null() {
+    for &x in stats {
+        if x.is_null() {
+            continue;
+        }
+        any = true;
+        if let Some(t) = ucode::index_ref(x, 0)?.filter(|v| !v.is_null()) {
+            if !t
+                .as_number()
+                .is_some_and(|n| n.is_f64() && n.as_f64() != Some(0.0))
+            {
+                all_nonzero_f64 = false;
+            }
             typ.push(t);
         }
-    }
-    for x in &stats {
-        let w = ucode::index(x, 1)?;
-        if !w.is_null() {
-            worst.push(w);
+        if let Some(w) = ucode::index_ref(x, 1)?.filter(|v| !v.is_null())
+            && max_worst.is_none_or(|b| ucode::greater(w, b))
+        {
+            max_worst = Some(w);
         }
+        lost = ucode::add(&lost, ucode::index_ref(x, 2)?.unwrap_or(&Value::Null));
+        rounds = ucode::add(&rounds, ucode::index_ref(x, 3)?.unwrap_or(&Value::Null));
     }
-    for x in &stats {
-        lost = ucode::add(&lost, &ucode::index(x, 2)?);
-        rounds = ucode::add(&rounds, &ucode::index(x, 3)?);
+    if !any {
+        return Ok(Value::Null);
     }
-    uc_sort::sort_by(&mut typ, ucode::compare);
-    let mid = typ.len().saturating_sub(1).checked_div(2).unwrap_or(0);
-    Ok(json!([
-        typ.get(mid).cloned().unwrap_or(Value::Null),
-        if worst.is_empty() {
-            Value::Null
+    let median = if typ.is_empty() {
+        Value::Null
+    } else {
+        let mid = typ.len().saturating_sub(1).checked_div(2).unwrap_or(0);
+        if all_nonzero_f64 {
+            // Equal non-zero finite f64 JSON values are representation-identical,
+            // so O(k) selection matches uc_sort without O(k log k) sorting.
+            let (_, m, _) = typ.select_nth_unstable_by(mid, |a, b| ucode::compare(a, b));
+            (*m).clone()
         } else {
-            ucode::max(&worst)
-        },
+            uc_sort::sort_by(&mut typ, |a, b| ucode::compare(a, b));
+            typ.get(mid).copied().cloned().unwrap_or(Value::Null)
+        }
+    };
+    Ok(json!([
+        median,
+        max_worst.cloned().unwrap_or(Value::Null),
         lost,
         rounds
     ]))
 }
 
-/// ucode's `for (let k, v in x)`: an object's keys and values, an array's
-/// indexes and elements, nothing for anything else.
-fn entries(x: Option<&Value>) -> Vec<(String, Value)> {
+/// Inserts a key/value reference into an insertion-ordered grouping list.
+fn push_grouped<'a>(by: &mut Vec<(Cow<'a, str>, Vec<&'a Value>)>, key: Cow<'a, str>, v: &'a Value) {
+    if let Some((_, list)) = by.iter_mut().find(|(k, _)| *k == key) {
+        list.push(v);
+    } else {
+        by.push((key, vec![v]));
+    }
+}
+
+/// Appends ucode's `for (let k, v in x)` pairs into `by` without cloning `v`.
+fn group_entries<'a>(by: &mut Vec<(Cow<'a, str>, Vec<&'a Value>)>, x: Option<&'a Value>) {
     match x {
-        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Some(Value::Array(a)) => a
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i.to_string(), v.clone()))
-            .collect(),
-        _ => Vec::new(),
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                push_grouped(by, Cow::Borrowed(k.as_str()), v);
+            }
+        }
+        Some(Value::Array(a)) => {
+            for (i, v) in a.iter().enumerate() {
+                push_grouped(by, Cow::Owned(i.to_string()), v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -261,33 +321,31 @@ fn entries(x: Option<&Value>) -> Vec<(String, Value)> {
 /// # Errors
 /// A minute or a stat of the wrong type throws, as in ucode.
 pub fn summary(first: (&str, Value), ms: &[&Value]) -> Result<Map<String, Value>, Throw> {
-    let pick = |name: &str| -> Result<Vec<Value>, Throw> {
-        ms.iter()
-            .map(|m| Ok(ucode::field(m, name)?.cloned().unwrap_or(Value::Null)))
-            .collect()
+    let mut buf: Vec<&Value> = Vec::with_capacity(ms.len());
+    let mut pick_and_merge = |name: &str| -> Result<Value, Throw> {
+        buf.clear();
+        for m in ms {
+            buf.push(ucode::field(m, name)?.unwrap_or(&Value::Null));
+        }
+        merge_refs(&buf)
     };
     let mut b = Map::new();
     drop(b.insert(first.0.to_owned(), first.1));
-    drop(b.insert("internet".to_owned(), merge(&pick("internet")?)?));
-    drop(b.insert("dns".to_owned(), merge(&pick("dns")?)?));
-    let gw = merge(&pick("gateway")?)?;
+    drop(b.insert("internet".to_owned(), pick_and_merge("internet")?));
+    drop(b.insert("dns".to_owned(), pick_and_merge("dns")?));
+    let gw = pick_and_merge("gateway")?;
     if !gw.is_null() {
         drop(b.insert("gateway".to_owned(), gw));
     }
     for name in ["routes", "dns_servers"] {
-        let mut by: Map<String, Value> = Map::new();
+        let mut by: Vec<(Cow<'_, str>, Vec<&Value>)> = Vec::new();
         for m in ms {
-            for (k, v) in entries(ucode::field(m, name)?) {
-                if let Value::Array(list) = by.entry(k).or_insert_with(|| json!([])) {
-                    list.push(v);
-                }
-            }
+            group_entries(&mut by, ucode::field(m, name)?);
         }
         if !by.is_empty() {
             let mut merged = Map::new();
-            for (k, v) in by {
-                let list = v.as_array().cloned().unwrap_or_default();
-                drop(merged.insert(k, merge(&list)?));
+            for (k, list) in by {
+                drop(merged.insert(k.into_owned(), merge_refs(&list)?));
             }
             drop(b.insert(name.to_owned(), Value::Object(merged)));
         }
@@ -298,16 +356,20 @@ pub fn summary(first: (&str, Value), ms: &[&Value]) -> Result<Map<String, Value>
 /// The minute starting at `t` summed up from its rounds (the probe's
 /// samples): `{ t, internet, dns, gateway?, routes?, dns_servers? }`.
 pub fn minute_line(t: i64, rounds: &[Value], routes: &[Route], with_gateway: bool) -> Value {
-    let pick = |r: &Value, name: &str| r.get(name).cloned().unwrap_or(Value::Null);
+    let mut buf: Vec<&Value> = Vec::with_capacity(rounds.len());
+    let mut stat_field = |name: &str| {
+        buf.clear();
+        for r in rounds {
+            buf.push(r.get(name).unwrap_or(&Value::Null));
+        }
+        minute_stat_refs(&buf)
+    };
     let mut line = Map::new();
     drop(line.insert("t".to_owned(), json!(t)));
-    let internet: Vec<Value> = rounds.iter().map(|r| pick(r, "internet")).collect();
-    drop(line.insert("internet".to_owned(), minute_stat(&internet)));
-    let dns: Vec<Value> = rounds.iter().map(|r| pick(r, "dns")).collect();
-    drop(line.insert("dns".to_owned(), minute_stat(&dns)));
+    drop(line.insert("internet".to_owned(), stat_field("internet")));
+    drop(line.insert("dns".to_owned(), stat_field("dns")));
     if with_gateway {
-        let gw: Vec<Value> = rounds.iter().map(|r| pick(r, "gateway")).collect();
-        drop(line.insert("gateway".to_owned(), minute_stat(&gw)));
+        drop(line.insert("gateway".to_owned(), stat_field("gateway")));
     }
     let pinged: Vec<&Value> = rounds
         .iter()
@@ -316,32 +378,27 @@ pub fn minute_line(t: i64, rounds: &[Value], routes: &[Route], with_gateway: boo
     if !pinged.is_empty() {
         let mut by = Map::new();
         for rt in routes {
-            let v: Vec<Value> = pinged
-                .iter()
-                .map(|r| {
+            buf.clear();
+            for r in &pinged {
+                buf.push(
                     r.get("routes")
                         .and_then(|x| x.get(rt.key))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                })
-                .collect();
-            drop(by.insert(rt.key.to_owned(), minute_stat(&v)));
+                        .unwrap_or(&Value::Null),
+                );
+            }
+            drop(by.insert(rt.key.to_owned(), minute_stat_refs(&buf)));
         }
         drop(line.insert("routes".to_owned(), Value::Object(by)));
     }
     // each DNS server over the rounds that asked it
-    let mut asked: Map<String, Value> = Map::new();
+    let mut asked: Vec<(Cow<'_, str>, Vec<&Value>)> = Vec::new();
     for r in rounds {
-        for (k, v) in entries(r.get("dns_servers")) {
-            if let Value::Array(list) = asked.entry(k).or_insert_with(|| json!([])) {
-                list.push(v);
-            }
-        }
+        group_entries(&mut asked, r.get("dns_servers"));
     }
     if !asked.is_empty() {
         let by: Map<String, Value> = asked
             .into_iter()
-            .map(|(k, v)| (k, minute_stat(v.as_array().map_or(&[][..], Vec::as_slice))))
+            .map(|(k, list)| (k.into_owned(), minute_stat_refs(&list)))
             .collect();
         drop(line.insert("dns_servers".to_owned(), Value::Object(by)));
     }
@@ -373,7 +430,17 @@ pub fn day_lines(text: &str) -> Vec<Value> {
     if text.is_empty() {
         return Vec::new();
     }
-    let whole = format!("[{}]", text.replace('\n', ","));
+    let mut whole = String::with_capacity(text.len().saturating_add(2));
+    whole.push('[');
+    let mut first = true;
+    for part in text.split('\n') {
+        if !first {
+            whole.push(',');
+        }
+        first = false;
+        whole.push_str(part);
+    }
+    whole.push(']');
     if let Ok(Value::Array(lines)) = serde_json::from_str::<Value>(&whole) {
         return lines;
     }
@@ -590,6 +657,27 @@ mod tests {
         assert_eq!(merge(&[json!(null)]).unwrap(), json!(null));
         assert_eq!(merge(&[json!(5)]), Err(Throw));
         assert_eq!(merge(&[json!({})]).unwrap(), json!([null, null, 0, 0]));
+        // odd/even numeric medians and zero/int/float tie handling
+        assert_eq!(
+            merge(&[
+                json!([10.5, 20.0, 1, 12]),
+                json!([8.2, 15.0, 0, 12]),
+                json!([9.1, 25.5, 2, 12]),
+                json!([11.0, 18.0, 0, 12]),
+                json!([8.2, 19.0, 1, 12]),
+            ])
+            .unwrap(),
+            json!([9.1, 25.5, 4, 60])
+        );
+        assert_eq!(
+            merge(&[
+                json!([0.0, 1.0, 0, 1]),
+                json!([1, 2, 0, 1]),
+                json!([1.0, 2.0, 0, 1]),
+            ])
+            .unwrap(),
+            json!([1, 2, 0, 3])
+        );
     }
 
     #[test]

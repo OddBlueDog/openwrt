@@ -6,6 +6,7 @@
 
 pub mod dns;
 pub use milkflint_sys::dns_path;
+pub mod icmp;
 pub mod model;
 pub mod probe;
 pub mod service;
@@ -21,12 +22,14 @@ pub fn objects() -> Vec<Object> {
 
 /// The probe, until the process is stopped.
 pub async fn run() {
-    probe::Probe::new(
+    let mut p = probe::Probe::new(
         Root::system(),
         SystemRunner,
         SystemClock,
         probe::Paths::from_env(),
-    )
-    .run()
-    .await;
+    );
+    if std::env::var_os("NETQUALITY_PING").is_none() {
+        p = p.with_native_icmp();
+    }
+    p.run().await;
 }

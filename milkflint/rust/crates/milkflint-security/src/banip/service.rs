@@ -66,6 +66,9 @@ pub const LOOKUPS: &str = "/tmp/milkflint-banip/lookups.json";
 pub const INSTALL: &str = "/tmp/milkflint-banip/install.json";
 /// The copy of banIP's sets.
 pub const SETS_DIR: &str = "/tmp/milkflint-banip/sets";
+/// Touched when the page reads the report or sets, so the monitor only
+/// refreshes on its half-hour schedule while watched.
+pub const REPORT_WATCH: &str = "/tmp/milkflint-banip/report.watch";
 /// Where MilkFlint's banIP programs and data are.
 pub const LIBEXEC: &str = "/usr/libexec/milkflint";
 /// banIP's runs, one at a time.
@@ -279,6 +282,21 @@ impl<R: Runner + 'static> Banip<R> {
     /// `unlink(path)`.
     pub fn unlink(&self, path: &str) {
         std::fs::remove_file(self.root.path(path)).unwrap_or(());
+    }
+
+    /// Records that the page asked for banIP's report or sets now, so
+    /// `banip-monitor` knows to keep refreshing on its half-hour schedule.
+    pub fn touch_report_watch(&self) {
+        self.mkdir(DIR);
+        let _: bool = self.write(REPORT_WATCH, &self.now().to_string(), 0o644);
+    }
+
+    /// When the page last asked for banIP's report or sets (Unix seconds),
+    /// if ever.
+    pub fn report_watched_at(&self) -> Option<i64> {
+        self.read(REPORT_WATCH)
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .or_else(|| self.mtime(REPORT_WATCH))
     }
 
     /// `installed()`: banIP's run and init are there.
@@ -1215,6 +1233,120 @@ mod tests {
             call(&client, "survey", json!({ "set": "nosuch.v4" })).await,
             json!({ "error": "no_set" })
         );
+        assert_eq!(read(d, REPORT_WATCH), NOW.to_string());
+    }
+
+    #[tokio::test]
+    async fn report_watch_touched_by_page_reads() {
+        let dir = router();
+        let d = dir.path();
+        let (_u, _s, client) = served(d, FakeRunner::new()).await;
+        // home-page status and explicit refresh don't arm the monitor's watch
+        let _ = call(&client, "status", json!({})).await;
+        assert_eq!(read(d, REPORT_WATCH), "");
+        let _ = call(&client, "report", json!({ "refresh": true })).await;
+        assert_eq!(read(d, REPORT_WATCH), "");
+        let _ = call(&client, "report", json!({})).await;
+        assert_eq!(read(d, REPORT_WATCH), NOW.to_string());
+        std::fs::remove_file(d.join(REPORT_WATCH.trim_start_matches('/'))).unwrap();
+        let _ = call(&client, "search", json!({ "query": "" })).await;
+        assert_eq!(read(d, REPORT_WATCH), "");
+        let _ = call(&client, "search", json!({ "query": "198.51.100.7" })).await;
+        assert_eq!(read(d, REPORT_WATCH), NOW.to_string());
+    }
+
+    async fn run_monitor_step(d: &Path) -> (Vec<String>, Value) {
+        let tick_line =
+            format!("Sun Nov 29 18:50:13 2026 [{NOW}.123] user.info banIP-1.9.2[1]: ok");
+        let runner = FakeRunner::new()
+            .answer(
+                "/usr/sbin/nft -t list chain inet banIP _reject",
+                Output::ok(""),
+            )
+            .answer(
+                "/usr/sbin/nft -t list chain inet banIP _reject",
+                Output::ok(""),
+            )
+            .answer(
+                "/usr/sbin/nft -t list chain inet banIP _reject",
+                Output::ok(""),
+            )
+            .stream("/usr/sbin/nft list table inet banIP", &[])
+            .stream("/sbin/logread -f -t -l 1000000 -e banIP", &[&tick_line]);
+        let banip = Banip::new(Root::at(d), runner.clone(), Arc::new(FakeClock::new(NOW)));
+        let code = monitor::run_with(
+            &banip,
+            Box::pin(std::future::pending()),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(code, 1);
+        let state: Value = serde_json::from_str(&read(d, STATE)).unwrap();
+        (seen(&runner), state)
+    }
+
+    #[tokio::test]
+    async fn monitor_half_hourly_report_requires_watch_and_caps_entries() {
+        let seed = |d: &Path, entries: &str| {
+            put(
+                d,
+                STATE,
+                &json!({
+                    "version": 1,
+                    "report_at": NOW - 1800,
+                    "last": { "ok": true },
+                })
+                .to_string(),
+            );
+            put(
+                d,
+                RUNTIME,
+                &json!({
+                    "status": "active",
+                    "element_count": entries,
+                    "last_run": "run-1",
+                })
+                .to_string(),
+            );
+            put(
+                d,
+                &format!("{SETS_DIR}/.stamp"),
+                &json!({ "at": NOW - 1800, "run": "run-1" }).to_string(),
+            );
+        };
+        let report_cmd = format!("{ACTION} report");
+
+        // 1. Unwatched: half-hourly rebuild is skipped completely.
+        let dir = router();
+        let d = dir.path();
+        seed(d, "1 234");
+        let (ran, state) = run_monitor_step(d).await;
+        assert!(!ran.iter().any(|c| c == &report_cmd), "{ran:?}");
+        assert!(
+            !ran.iter()
+                .any(|c| c == "/usr/sbin/nft list table inet banIP"),
+            "{ran:?}"
+        );
+        assert_eq!(state["report_at"], NOW - 1800);
+
+        // 2. Watched: runs via banip-action report and advances report_at.
+        put(d, REPORT_WATCH, &(NOW - 60).to_string());
+        let (ran, state) = run_monitor_step(d).await;
+        assert!(ran.iter().any(|c| c == &report_cmd), "{ran:?}");
+        assert_eq!(state["report_at"], NOW);
+
+        // 3. Over REPORT_MAX: skips banip-action report AND advances report_at
+        // so the monitor does not re-dump sets every 30 s.
+        seed(d, "250 000");
+        put(d, REPORT_WATCH, &(NOW - 60).to_string());
+        let (ran, state) = run_monitor_step(d).await;
+        assert!(
+            ran.iter()
+                .any(|c| c == "/usr/sbin/nft list table inet banIP"),
+            "{ran:?}"
+        );
+        assert!(!ran.iter().any(|c| c == &report_cmd), "{ran:?}");
+        assert_eq!(state["report_at"], NOW);
     }
 
     #[tokio::test]

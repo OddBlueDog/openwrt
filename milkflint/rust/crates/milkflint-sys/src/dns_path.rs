@@ -9,7 +9,7 @@
 //! The tests below are the pretend routers the ucode module was tested on
 //! against the ucode module, covering every check.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -288,16 +288,21 @@ fn udp_sockets(root: &Root) -> Vec<Sock> {
             "/proc/net/udp"
         };
         for line in root.read_or_empty(file).split('\n') {
-            let f: Vec<&str> = line.split_whitespace().collect();
+            let mut f = line.split_whitespace();
+            let _slot = f.next();
+            let (Some(local), Some(remote), Some(state), Some(inode)) =
+                (f.next(), f.next(), f.next(), f.nth(5))
+            else {
+                continue;
+            };
             // 07: unconnected, as a server's socket is; a query's is connected
-            let remote_any = f.get(2).is_some_and(|r| {
-                r.strip_suffix(":0000")
-                    .is_some_and(|z| !z.is_empty() && z.bytes().all(|b| b == b'0'))
-            });
-            if f.len() < 10 || f.get(3) != Some(&"07") || !remote_any {
+            let remote_any = remote
+                .strip_suffix(":0000")
+                .is_some_and(|z| !z.is_empty() && z.bytes().all(|b| b == b'0'));
+            if state != "07" || !remote_any {
                 continue;
             }
-            let Some((a, p)) = f.get(1).and_then(|l| l.rsplit_once(':')) else {
+            let Some((a, p)) = local.rsplit_once(':') else {
                 continue;
             };
             let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -316,7 +321,7 @@ fn udp_sockets(root: &Root) -> Vec<Sock> {
             out.push(Sock {
                 addr,
                 port: i64::from_str_radix(p, 16).unwrap_or(0),
-                inode: f.get(9).copied().unwrap_or_default().to_owned(),
+                inode: inode.to_owned(),
             });
         }
     }
@@ -531,12 +536,12 @@ impl DnsPath {
     /// found), looking through `/proc`'s descriptors only for new ones.
     fn owners(&mut self, root: &Root, inodes: &[String]) -> HashMap<String, Option<String>> {
         let mut got: HashMap<String, Option<String>> = HashMap::new();
-        let mut want: Vec<&String> = Vec::new();
+        let mut want: HashSet<&str> = HashSet::new();
         for i in inodes {
             if let Some(c) = self.owner_cache.get(i) {
                 drop(got.insert(i.clone(), c.clone()));
-            } else if !want.contains(&i) {
-                want.push(i);
+            } else {
+                let _: bool = want.insert(i.as_str());
             }
         }
         let mut missing = want.len();
@@ -555,7 +560,7 @@ impl DnsPath {
                     else {
                         continue;
                     };
-                    if want.iter().any(|w| w.as_str() == inode) && !got.contains_key(inode) {
+                    if want.contains(inode) && !got.contains_key(inode) {
                         let name = comm.get_or_insert_with(|| {
                             root.read_or_empty(format!("/proc/{pid}/comm"))
                                 .trim()
@@ -607,10 +612,14 @@ impl DnsPath {
         if front_open {
             ports.push(53);
         }
-        let socks: Vec<Sock> = udp_sockets(root)
-            .into_iter()
-            .filter(|s| ports.contains(&s.port))
-            .collect();
+        let socks: Vec<Sock> = if ports.is_empty() {
+            Vec::new()
+        } else {
+            udp_sockets(root)
+                .into_iter()
+                .filter(|s| ports.contains(&s.port))
+                .collect()
+        };
         let progs = if socks.is_empty() {
             HashMap::new()
         } else {
