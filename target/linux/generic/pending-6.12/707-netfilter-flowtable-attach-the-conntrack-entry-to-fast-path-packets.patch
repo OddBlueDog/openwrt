@@ -51,7 +51,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #include <net/netfilter/nf_conntrack_acct.h>
  /* For layer 4 checksum field offset. */
  #include <linux/tcp.h>
-@@ -364,6 +365,25 @@ nf_flow_offload_lookup(struct nf_flowtab
+@@ -388,6 +389,25 @@ nf_flow_offload_lookup(struct nf_flowtab
  	return flow_offload_lookup(flow_table, &tuple);
  }
  
@@ -77,7 +77,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
  				   struct nf_flowtable *flow_table,
  				   struct flow_offload_tuple_rhash *tuplehash,
-@@ -408,6 +428,8 @@ static int nf_flow_offload_forward(struc
+@@ -433,6 +453,8 @@ static int nf_flow_offload_forward(struc
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
  
@@ -86,7 +86,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  	return 1;
  }
  
-@@ -687,6 +709,8 @@ static int nf_flow_offload_ipv6_forward(
+@@ -716,6 +738,8 @@ static int nf_flow_offload_ipv6_forward(
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
  
@@ -95,7 +95,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  	return 1;
  }
  
-@@ -769,3 +793,7 @@ nf_flow_offload_ipv6_hook(void *priv, st
+@@ -801,3 +825,7 @@ nf_flow_offload_ipv6_hook(void *priv, st
  	return ret;
  }
  EXPORT_SYMBOL_GPL(nf_flow_offload_ipv6_hook);

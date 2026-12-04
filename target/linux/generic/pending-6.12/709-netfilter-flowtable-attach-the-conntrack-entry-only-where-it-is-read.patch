@@ -24,7 +24,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
 ---
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -365,8 +365,37 @@ nf_flow_offload_lookup(struct nf_flowtab
+@@ -389,8 +389,37 @@ nf_flow_offload_lookup(struct nf_flowtab
  	return flow_offload_lookup(flow_table, &tuple);
  }
  
@@ -63,7 +63,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
   * comes after can't always look the entry up again: after NAT the packet's
   * own tuple is in neither of its directions. sch_cake's nat mode, which
   * tells the LAN hosts behind masquerade apart by the entry, would otherwise
-@@ -376,7 +405,7 @@ static void nf_flow_skb_set_ct(struct sk
+@@ -400,7 +429,7 @@ static void nf_flow_skb_set_ct(struct sk
  			       const struct flow_offload *flow,
  			       enum flow_offload_tuple_dir dir)
  {

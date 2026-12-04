@@ -178,7 +178,7 @@ Signed-off-by: Pablo Neira Ayuso <pablo@netfilter.org>
  }
  EXPORT_SYMBOL_GPL(flow_offload_teardown);
  
-@@ -562,6 +592,10 @@ static void nf_flow_offload_gc_step(stru
+@@ -563,6 +593,10 @@ static void nf_flow_offload_gc_step(stru
  		} else {
  			flow_offload_del(flow_table, flow);
  		}

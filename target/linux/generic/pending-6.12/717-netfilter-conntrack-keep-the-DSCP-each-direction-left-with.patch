@@ -24,7 +24,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
 ---
 --- a/include/linux/netfilter.h
 +++ b/include/linux/netfilter.h
-@@ -450,6 +450,7 @@
+@@ -450,6 +450,7 @@ void nf_ct_set_closing(struct nf_conntra
  struct nf_conntrack_tuple;
  bool nf_ct_get_tuple_skb(struct nf_conntrack_tuple *dst_tuple,
  			 const struct sk_buff *skb);
@@ -32,7 +32,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #else
  static inline void nf_ct_attach(struct sk_buff *new, struct sk_buff *skb) {}
  static inline void nf_ct_set_closing(struct nf_conntrack *nfct) {}
-@@ -459,6 +460,10 @@
+@@ -459,6 +460,10 @@ static inline bool nf_ct_get_tuple_skb(s
  {
  	return false;
  }
@@ -43,7 +43,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #endif
  
  struct nf_conn;
-@@ -469,6 +474,7 @@
+@@ -469,6 +474,7 @@ struct nf_ct_hook {
  	void (*destroy)(struct nf_conntrack *);
  	bool (*get_tuple_skb)(struct nf_conntrack_tuple *,
  			      const struct sk_buff *);
@@ -61,7 +61,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  
  #include <linux/netfilter/nf_conntrack_common.h>
  #include <linux/netfilter/nf_conntrack_tcp.h>
-@@ -114,6 +115,11 @@
+@@ -114,6 +115,11 @@ struct nf_conn {
  	u_int32_t mark;
  #endif
  
@@ -73,11 +73,10 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #ifdef CONFIG_NF_CONNTRACK_SECMARK
  	u_int32_t secmark;
  #endif
-@@ -124,6 +130,18 @@
- 	/* Storage reserved for other modules, must be the last member */
+@@ -125,6 +131,18 @@ struct nf_conn {
  	union nf_conntrack_proto proto;
  };
-+
+ 
 +DECLARE_STATIC_KEY_FALSE(nf_ct_dscp_learn_key);
 +
 +/* @dsfield: the packet's DS field, ECN bits and all */
@@ -89,12 +88,13 @@ Signed-off-by: MilkFlint <milkflint@localhost>
 +	if (READ_ONCE(ct->dscp[dir]) != dscp)
 +		WRITE_ONCE(ct->dscp[dir], dscp);
 +}
- 
++
  static inline struct nf_conn *
  nf_ct_to_nf_conn(const struct nf_conntrack *nfct)
+ {
 --- a/net/netfilter/core.c
 +++ b/net/netfilter/core.c
-@@ -754,6 +754,24 @@
+@@ -768,6 +768,24 @@ bool nf_ct_get_tuple_skb(struct nf_connt
  }
  EXPORT_SYMBOL(nf_ct_get_tuple_skb);
  
@@ -129,7 +129,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #include <linux/notifier.h>
  #include <linux/kernel.h>
  #include <linux/netdevice.h>
-@@ -60,6 +61,40 @@
+@@ -60,6 +61,40 @@ EXPORT_SYMBOL_GPL(nf_conntrack_locks);
  __cacheline_aligned_in_smp DEFINE_SPINLOCK(nf_conntrack_expect_lock);
  EXPORT_SYMBOL_GPL(nf_conntrack_expect_lock);
  
@@ -170,7 +170,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  struct hlist_nulls_head *nf_conntrack_hash __read_mostly;
  EXPORT_SYMBOL_GPL(nf_conntrack_hash);
  
-@@ -2300,6 +2335,46 @@
+@@ -2300,6 +2335,46 @@ static bool nf_conntrack_get_tuple_skb(s
  	return true;
  }
  
@@ -217,7 +217,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  /* Bring out ya dead! */
  static struct nf_conn *
  get_next_corpse(int (*iter)(struct nf_conn *i, void *data),
-@@ -2716,6 +2791,7 @@
+@@ -2721,6 +2796,7 @@ static const struct nf_ct_hook nf_conntr
  	.update		= nf_conntrack_update,
  	.destroy	= nf_ct_destroy,
  	.get_tuple_skb  = nf_conntrack_get_tuple_skb,
@@ -235,7 +235,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  
  #include <linux/netfilter_ipv4.h>
  #include <linux/netfilter_ipv6.h>
-@@ -137,6 +138,28 @@
+@@ -137,6 +138,28 @@ static bool in_vrf_postrouting(const str
  	return false;
  }
  
@@ -264,16 +264,16 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  unsigned int nf_confirm(void *priv,
  			struct sk_buff *skb,
  			const struct nf_hook_state *state)
-@@ -153,6 +176,9 @@
- 	ct = nf_ct_get(skb, &ctinfo);
+@@ -154,6 +177,9 @@ unsigned int nf_confirm(void *priv,
  	if (!ct || in_vrf_postrouting(state))
  		return NF_ACCEPT;
-+
+ 
 +	if (static_branch_unlikely(&nf_ct_dscp_learn_key))
 +		nf_confirm_dscp_learn(ct, ctinfo, skb, state);
- 
++
  	help = nfct_help(ct);
  
+ 	seqadj_needed = test_bit(IPS_SEQ_ADJUST_BIT, &ct->status) && !nf_is_loopback_packet(skb);
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
 @@ -9,6 +9,7 @@
@@ -284,7 +284,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  #include <net/ip.h>
  #include <net/ipv6.h>
  #include <net/ip6_route.h>
-@@ -439,6 +440,14 @@
+@@ -459,6 +460,14 @@ static void nf_flow_skb_set_ct(struct sk
  		  IP_CT_ESTABLISHED : IP_CT_ESTABLISHED_REPLY);
  }
  
@@ -299,7 +299,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
  				   struct nf_flowtable *flow_table,
  				   struct flow_offload_tuple_rhash *tuplehash,
-@@ -478,6 +487,7 @@
+@@ -499,6 +508,7 @@ static int nf_flow_offload_forward(struc
  	iph = ip_hdr(skb);
  	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
  
@@ -307,7 +307,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  	ip_decrease_ttl(iph);
  	skb_clear_tstamp(skb);
  
-@@ -760,6 +770,7 @@
+@@ -785,6 +795,7 @@ static int nf_flow_offload_ipv6_forward(
  	ip6h = ipv6_hdr(skb);
  	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
  
@@ -317,7 +317,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  
 --- a/net/netfilter/nf_flow_table_ip_test.c
 +++ b/net/netfilter/nf_flow_table_ip_test.c
-@@ -281,6 +281,62 @@
+@@ -281,6 +281,62 @@ static void nf_flow_test_tuple_skb(struc
  	KUNIT_EXPECT_EQ(test, t.dst.u.tcp.port, htons(50000));
  }
  
@@ -380,7 +380,7 @@ Signed-off-by: MilkFlint <milkflint@localhost>
  /* A device, never registered: only its index and tc ingress are read */
  static struct net_device *nf_flow_test_dev(struct kunit *test, int ifindex)
  {
-@@ -403,6 +459,8 @@
+@@ -403,6 +459,8 @@ static struct kunit_case nf_flow_test_ca
  	KUNIT_CASE(nf_flow_test_put_with_skb),
  	KUNIT_CASE(nf_flow_test_keeps_ct),
  	KUNIT_CASE(nf_flow_test_tuple_skb),
