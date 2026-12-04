@@ -16,7 +16,7 @@ import {
   getTxPowers,
   getWirelessStatus,
 } from '@/lib/api/wireless';
-import { isGuestIface } from '../wifi-guest/guest';
+import { isExtraIface } from '../networks';
 import { airtimeBandsOf, airtimeOf, airtimeOption } from './airtime';
 import { HOLD_BACK_OPTIONS, holdBackOf } from './hold-back';
 import { inBand, type RadioForm, type RadioOptions, radiosCountry, type WifiData } from './model';
@@ -49,8 +49,8 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
   ]);
   const wifiSection = milkflint.find((s) => s['.name'] === 'wifi');
   const radios = sections.filter((s) => s['.type'] === 'wifi-device');
-  // the guest network's access points have a page of their own (Guest Wi-Fi)
-  const ifaces = sections.filter((s) => s['.type'] === 'wifi-iface' && !isGuestIface(s));
+  // guest and VLAN networks' access points have pages of their own (Guest Wi-Fi, VLANs)
+  const ifaces = sections.filter((s) => s['.type'] === 'wifi-iface' && !isExtraIface(s));
 
   // Radios that are off and have no access point (unused, or lent to
   // something else) aren't Wi-Fi networks to manage here.
@@ -110,6 +110,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
           htmodes,
           dfs: [],
           cacMs: {},
+          dfsState: {},
           spr: undefined,
           twtLimits: false,
           muru: undefined,
@@ -132,6 +133,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
         htmodes,
         dfs,
         cacMs: Object.fromEntries((radar?.channels ?? []).flatMap((c) => (c.cac_ms === undefined ? [] : [[c.mhz, c.cac_ms]]))),
+        dfsState: Object.fromEntries((radar?.channels ?? []).map((c) => [c.mhz, c.state])),
         spr,
         twtLimits: twt?.supported === true,
         muru,

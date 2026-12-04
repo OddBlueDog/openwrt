@@ -1,17 +1,20 @@
 // The All devices page's editor: a name is one thing, a reserved address another.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Device } from '../src/features/clients/api.ts';
+import { addIpv6, type Device } from '../src/features/clients/api.ts';
 import {
   connectionText,
   deviceCounts,
   deviceLabel,
   deviceName,
   editChanges,
+  fullIpv6,
   matches,
   nameError,
+  ofKind,
   reservedIp,
   reserveError,
+  searchMatch,
   UNNAMED_DEVICE,
 } from '../src/features/clients/model.ts';
 import { applied, section } from './uci-fixture.ts';
@@ -53,6 +56,8 @@ const device = (over: Partial<Device>): Device => ({
   mac: 'aa:bb:cc:dd:ee:01',
   name: undefined,
   ip: undefined,
+  ipv6: [],
+  duids: [],
   wifi: undefined,
   online: false,
   leaseExpires: undefined,
@@ -104,6 +109,80 @@ test('search matches the name, address, MAC or Wi-Fi network, in any case', () =
   assert.ok(matches(d, 'EE:01'));
   assert.ok(matches(d, 'home'));
   assert.ok(!matches(d, 'tv'));
+});
+
+test('search finds a device by its IPv6 address, full or shortened, and by its DUID however it is written', () => {
+  const d = device({
+    ip: '192.168.1.110',
+    ipv6: ['2001:db8:1:1::6e', 'fd00:1::6e'],
+    duids: ['000100012a3b4c5daabbccddee01'],
+  });
+  // what the row doesn't show is said
+  assert.deepEqual(searchMatch(d, '2001:db8:1:1::6e'), { label: 'IPv6', value: '2001:db8:1:1::6e' });
+  assert.deepEqual(searchMatch(d, '2001:0DB8:0001:0001:0000:0000:0000:006E'), { label: 'IPv6', value: '2001:db8:1:1::6e' });
+  assert.deepEqual(searchMatch(d, 'fd00:1:'), { label: 'IPv6', value: 'fd00:1::6e' });
+  assert.deepEqual(searchMatch(d, '00-01-00-01-2A-3B-4C-5D'), { label: 'DUID', value: '000100012a3b4c5daabbccddee01' });
+  assert.deepEqual(searchMatch(d, '2a3b4c5d'), { label: 'DUID', value: '000100012a3b4c5daabbccddee01' });
+  // what it does show is enough: the MAC written with dashes or none is the MAC
+  assert.equal(searchMatch(d, '192.168.1.110'), 'shown');
+  assert.equal(searchMatch(d, 'AA-BB-CC-DD-EE-01'), 'shown');
+  assert.equal(searchMatch(d, 'aabbccddee01'), 'shown');
+  assert.equal(searchMatch(d, ''), 'shown');
+  // a few digits towards an IPv4 address don't find it by its IPv6 address or DUID
+  assert.equal(searchMatch(device({ ipv6: ['2001:db8::20'], duids: ['0003000120'] }), '20'), undefined);
+  assert.equal(searchMatch(d, '2001:db8:2::'), undefined);
+  assert.equal(searchMatch(d, 'pixel'), undefined);
+});
+
+test('an IPv6 address written out in full, or not one', () => {
+  assert.equal(fullIpv6('2001:db8::1'), '2001:0db8:0000:0000:0000:0000:0000:0001');
+  assert.equal(fullIpv6('::1'), '0000:0000:0000:0000:0000:0000:0000:0001');
+  assert.equal(fullIpv6('FD00:1:2:3:4:5:6:7'), 'fd00:0001:0002:0003:0004:0005:0006:0007');
+  for (const bad of ['2001:db8', '1::2::3', '1:2:3:4:5:6:7:8::', '12345::', '192.168.1.1', 'fd00:1:'])
+    assert.equal(fullIpv6(bad), undefined, bad);
+});
+
+test('the list shows all, those on Wi-Fi now, or those online on a cable, as the answer counts them', () => {
+  const onWifi = device({ online: true, wifi: wifi('5 GHz') });
+  const onCable = device({ online: true });
+  const offline = device({});
+  assert.deepEqual(
+    [onWifi, onCable, offline].map((d) => [ofKind(d, 'all'), ofKind(d, 'wifi'), ofKind(d, 'wired')]),
+    [
+      [true, true, false],
+      [true, false, true],
+      [true, false, false],
+    ],
+  );
+});
+
+test('a device gets its DHCPv6 leases and the IPv6 addresses seen, global first, never link-local', () => {
+  const mac = 'aa:bb:cc:dd:ee:01';
+  const other = 'aa:bb:cc:dd:ee:02';
+  const devices = new Map([
+    [mac, device({ mac })],
+    [other, device({ mac: other })],
+  ]);
+  addIpv6(
+    devices,
+    [
+      // named by its DUID's MAC
+      { macaddr: mac.toUpperCase(), duid: '00030001AABBCCDDEE01', ip6addrs: ['fd00:1::10'] },
+      // no MAC from luci-rpc (a DUID-EN): the neighbour table saw its address on `other`
+      { duid: '0002000000090123', ip6addrs: ['fd00:1::20'] },
+      // a lease for no device on the list adds none
+      { macaddr: 'aa:bb:cc:dd:ee:99', duid: '00030001aabbccddee99', ip6addrs: ['fd00:1::99'] },
+    ],
+    {
+      [mac]: { ip6addrs: ['fe80::1', '2001:db8::10', 'fd00:1::10'] },
+      [other]: { ip6addrs: ['fd00:1::20'] },
+    },
+  );
+  assert.deepEqual(devices.get(mac)?.ipv6, ['2001:db8::10', 'fd00:1::10']);
+  assert.deepEqual(devices.get(mac)?.duids, ['00030001aabbccddee01']);
+  assert.deepEqual(devices.get(other)?.ipv6, ['fd00:1::20']);
+  assert.deepEqual(devices.get(other)?.duids, ['0002000000090123']);
+  assert.equal(devices.size, 2);
 });
 
 test('a name and a reserved address are checked before saving', () => {

@@ -70,7 +70,7 @@ test('a save stages only what changed', () => {
 test('an instance added and one removed', () => {
   const sections = [main, second];
   const [a] = serversOf(sections) as [SshServer];
-  const added = newServer([a]);
+  const added = newServer([a], []);
   assert.equal(added.section, undefined);
   assert.equal(added.port, '2222');
   assert.deepEqual(serverChanges(sections, [a, added]), [
@@ -86,14 +86,18 @@ test('an instance added and one removed', () => {
 
 test('a port: a number from 1 to 65535, not one another instance has', () => {
   const [a, b] = serversOf([main, second]) as [SshServer, SshServer];
-  assert.equal(portError(a, [a, b]), undefined);
-  assert.match(portError(edit(a, { port: 'ssh' }), [a, b]) ?? '', /1 to 65535/);
-  assert.match(portError(edit(a, { port: '0' }), [a, b]) ?? '', /1 to 65535/);
-  assert.match(portError(edit(a, { port: '70000' }), [a, b]) ?? '', /1 to 65535/);
+  assert.equal(portError(a, [a, b], []), undefined);
+  assert.match(portError(edit(a, { port: 'ssh' }), [a, b], []) ?? '', /1 to 65535/);
+  assert.match(portError(edit(a, { port: '0' }), [a, b], []) ?? '', /1 to 65535/);
+  assert.match(portError(edit(a, { port: '70000' }), [a, b], []) ?? '', /1 to 65535/);
   const clash = edit(b, { port: '22' });
-  assert.match(portError(clash, [a, clash]) ?? '', /another/);
+  assert.match(portError(clash, [a, clash], []) ?? '', /another/);
   // an instance that's off doesn't hold its port
-  assert.equal(portError(clash, [edit(a, { enabled: false }), clash]), undefined);
+  assert.equal(portError(clash, [edit(a, { enabled: false }), clash], []), undefined);
+  // what else on the router listens (OpenVPN over TCP, whose port the firewall opens to the internet)
+  assert.match(portError(edit(b, { port: '1194' }), [a, b], [80, 1194]) ?? '', /Something else/);
+  assert.equal(portError(edit(b, { port: '1194', enabled: false }), [a, b], [1194]), undefined);
+  assert.equal(newServer([a], [2222, 2223]).port, '2224');
 });
 
 test('no way left to sign in over SSH: passwords off everywhere and no key', () => {

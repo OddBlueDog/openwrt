@@ -116,6 +116,7 @@ test('turning WED on: Smart Queue and the guest limit off, the VPN’s queue lef
     ],
     offload: false,
     offloadHw: true,
+    deviceLimits: 0,
   });
   const after = applied(before, wedOnChanges(cfg));
   assert.equal(after.milkflint['wifi']?.['wed'], '1');
@@ -151,6 +152,7 @@ test('turning WED off puts back exactly what it turned off, and forgets it', () 
     ],
     offload: undefined,
     offloadHw: false,
+    deviceLimits: 0,
   });
   const off = applied(on, wedOffChanges(configOf(on)));
   // as before, but for hardware offloading set to "0" where it was unset: the firewall reads both as off
@@ -501,4 +503,17 @@ test('wed status: the setting, the loaded driver’s parameter, and whether a ra
   writeFileSync(join(param, 'wed_enable'), 'Y\n');
   writeFileSync(join(debug, 'txinfo'), 'WED TX DMA:\n');
   assert.equal(run(['status'], withWed(household())).out, 'wanted=1\nloaded=Y\nactive=1\n');
+});
+
+test('the devices’ speed limits stop applying while WED is on, and are counted both ways', () => {
+  const before = household();
+  before.milkflint['sl_aabbcc000001'] = { '.type': 'speed_limit', mac: 'aa:bb:cc:00:00:01', download: '20000' };
+  before.milkflint['sl_aabbcc000002'] = { '.type': 'speed_limit', mac: 'aa:bb:cc:00:00:02', upload: '5000' };
+  // limiting neither way: none
+  before.milkflint['sl_aabbcc000003'] = { '.type': 'speed_limit', mac: 'aa:bb:cc:00:00:03' };
+  assert.equal(wedEffects(configOf(before)).deviceLimits, 2);
+  const on = applied(before, wedOnChanges(configOf(before)));
+  // kept as they are: the router side leaves them out while WED is on
+  assert.deepEqual(on.milkflint['sl_aabbcc000001'], before.milkflint['sl_aabbcc000001']);
+  assert.equal(wedRestores(configOf(on)).deviceLimits, 2);
 });

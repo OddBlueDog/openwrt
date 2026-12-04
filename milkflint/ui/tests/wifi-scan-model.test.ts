@@ -3,7 +3,7 @@
 // listened on.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { ScannedNetwork, ScanState } from '../src/features/wifi-scan/api.ts';
+import type { ScannedNetwork, ScannedRadio, ScanState } from '../src/features/wifi-scan/api.ts';
 import {
   ago,
   bandAnswer,
@@ -11,6 +11,7 @@ import {
   howLong,
   quietestLabel,
   type Radio,
+  scanFailure,
   scannedBands,
 } from '../src/features/wifi-scan/model.ts';
 import type { RegRule } from '../src/lib/api/wireless.ts';
@@ -155,4 +156,51 @@ test('labels and ages', () => {
   assert.equal(ago(30), 'just now');
   assert.equal(ago(150), '2 min ago');
   assert.equal(ago(2 * 86400), '2 d ago');
+});
+
+test('a band that didn’t scan says why: a radar channel it can’t leave (by region), another scan, or the router’s words', () => {
+  const scanned = (over: Partial<ScannedRadio>): ScannedRadio => ({
+    phy: 'phy1',
+    ifname: 'phy1-ap0',
+    band: '5g',
+    mhz: 5500,
+    width: 80,
+    center: 5530,
+    error: 'busy',
+    ...over,
+  });
+  const etsi = { dfs_region: 'ETSI', rules: gb };
+  const fcc = { dfs_region: 'FCC', rules: gb };
+  // channel 100 at 80 MHz (100–112): radar. Under ETSI it may leave once its radar check is done, so both causes are named
+  assert.equal(
+    scanFailure(scanned({}), etsi),
+    '5 GHz couldn’t leave its radar (DFS) channel to scan: it was still checking the channel for radar, which it does for about a minute after it starts, or another scan was running. Try again in a minute.',
+  );
+  assert.match(
+    scanFailure(scanned({}), fcc),
+    /^5 GHz couldn’t leave its radar \(DFS\) channel to scan: under this country’s radar rules a radio never leaves/,
+  );
+  assert.match(scanFailure(scanned({}), { dfs_region: 'JP', rules: gb }), /never leaves a radar channel/);
+  // the country not known yet (or its region unset): radar by where every region's radar channels are, no region's rule claimed
+  assert.equal(
+    scanFailure(scanned({}), undefined),
+    '5 GHz couldn’t leave its radar (DFS) channel to scan while it listens there for radar.',
+  );
+  assert.equal(scanFailure(scanned({}), { dfs_region: 'unset', rules: gb }), scanFailure(scanned({}), undefined));
+  // firmware from before "busy": the kernel's own words
+  assert.match(scanFailure(scanned({ error: 'Resource busy' }), etsi), /still checking the channel for radar/);
+  // 36–48 at 80 MHz ends where the radar channels start: only another scan
+  assert.equal(
+    scanFailure(scanned({ mhz: 5180, center: 5210 }), etsi),
+    '5 GHz was busy with another scan. Try again in a moment.',
+  );
+  // 160 MHz on 36–64 reaches into them
+  assert.match(scanFailure(scanned({ mhz: 5180, width: 160, center: 5250 }), etsi), /radar \(DFS\)/);
+  assert.equal(
+    scanFailure(scanned({ band: '2g', mhz: 2437, width: 20, center: 2437 }), etsi),
+    '2.4 GHz was busy with another scan. Try again in a moment.',
+  );
+  // anything else as the router put it
+  assert.equal(scanFailure(scanned({ error: 'scan aborted' }), etsi), '5 GHz: scan aborted.');
+  assert.equal(scanFailure(scanned({ error: '' }), etsi), '5 GHz didn’t scan.');
 });

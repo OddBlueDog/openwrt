@@ -1,7 +1,8 @@
 // Every table in the UI, on TanStack Table: a table when its own box is wide
 // (a container query), a card per row when narrow, so a widget and a page
 // draw the very same list. A column with a `sort` value sorts from its
-// heading (aria-sort): a first click in its own first direction, a second
+// heading (aria-sort), which shows up-down chevrons until it's the one in
+// use, then an arrow: a first click in its own first direction, a second
 // turns it round, and a third goes back to the order the rows came in,
 // unless the table has an initial sort, which then only turns round. In the
 // card layout a Sort menu and a Reverse button stand in for the headings.
@@ -18,7 +19,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table';
-import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon } from 'lucide-react';
+import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon, ChevronsUpDownIcon } from 'lucide-react';
 import { type ComponentProps, Fragment, type ReactElement, type ReactNode, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -219,7 +220,10 @@ export function DataTable<T extends RowData>({
           {cols.map((c, i) => {
             const col = sorts ? table.getColumn(c.label) : undefined;
             const dir = col?.getIsSorted() ?? false;
-            const Arrow = dir === 'desc' ? ArrowDownIcon : ArrowUpIcon;
+            // a heading that sorts says so before it's clicked (quiet up-down chevrons); the one in use, which way
+            const Arrow = dir === 'desc' ? ArrowDownIcon : dir === 'asc' ? ArrowUpIcon : ChevronsUpDownIcon;
+            // a right-aligned column's heading keeps its text over the figures: the icon goes before it
+            const end = /\btext-right\b/.test(c.className ?? '');
             return (
               <th
                 key={c.label}
@@ -240,12 +244,13 @@ export function DataTable<T extends RowData>({
                     type="button"
                     onClick={col.getToggleSortingHandler()}
                     className={cn(
-                      'inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-sm hover:text-foreground',
+                      'inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-sm transition-colors duration-fast hover:text-foreground',
+                      end && 'flex-row-reverse',
                       dir !== false && 'text-foreground',
                     )}
                   >
                     {c.header ?? c.label}
-                    {dir !== false && <Arrow className="size-3" aria-hidden />}
+                    <Arrow className="size-3 shrink-0" aria-hidden />
                   </button>
                 ) : (
                   (c.header ?? c.label)

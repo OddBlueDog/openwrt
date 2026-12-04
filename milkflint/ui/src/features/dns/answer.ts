@@ -65,7 +65,7 @@ export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outsid
         : {
             value: capital(backup === undefined ? shortName(main) : `${shortName(main)} and ${shortName(backup)}`),
             encrypted: f.mode === 'encrypted',
-            text: describe(f.mode, main, backup, f.pair),
+            text: describe(f.mode, main, backup, f.pair, f.proto),
           };
 
   const size = f.cacheSize === '' ? DEFAULT_CACHE_SIZE : f.cacheSize;

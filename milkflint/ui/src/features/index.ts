@@ -38,6 +38,7 @@ import type { RouterMode } from '@/lib/router-mode';
 import type { Band, Feature, Group } from './types';
 import { feature as upgrade } from './upgrade/feature';
 import { feature as upnp } from './upnp/feature';
+import { feature as subnets } from './vlans/feature';
 import { feature as vpnClient } from './vpn-client/feature';
 import { feature as wifiDriver } from './wifi-driver/feature';
 import { feature as wifiGuest } from './wifi-guest/feature';
@@ -61,6 +62,7 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   clients,
   'device-control': deviceControl,
   lan,
+  subnets,
   ipv6,
   'remote-access': remoteAccess,
   'vpn-client': vpnClient,

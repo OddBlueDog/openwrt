@@ -129,7 +129,8 @@ test('a new person: their section, their rules and the shared sets, pause rule a
     '.name': `${SAM}_w1`,
     name: 'Sam: School nights',
     src: '*',
-    dest: 'wan',
+    // any zone: a device sent through a VPN tunnel leaves by the tunnel's zone, not the internet's
+    dest: '*',
     src_mac: [IPAD, PHONE],
     ipset: '!devctl_extra',
     proto: 'all',
@@ -150,6 +151,7 @@ test('a new person: their section, their rules and the shared sets, pause rule a
     timeout: '0',
   });
   assert.equal(rule(s, 'devctl_pause')?.['ipset'], 'devctl_paused');
+  assert.equal(rule(s, 'devctl_pause')?.['dest'], '*');
   assert.equal(s.firewall.find((x) => x['.name'] === 'devctl_restore')?.['type'], 'script');
   // the Firewall page counts them as device blocks once they're for one device
   const cfg = parseFirewall(s.firewall);
@@ -172,6 +174,25 @@ test('saved rules read back as the same windows, all of them Device control’s 
     deviceName: () => undefined,
   });
   assert.deepEqual(changes, []);
+});
+
+test('rules an earlier version wrote to the internet zone are still its own, and the next save sends them to any zone', () => {
+  const s = save({ firewall: withGuest, milkflint: [] }, SAM, form({ always: true, guest: true }));
+  const names = [`${SAM}_always`, `${SAM}_w1`, `${SAM}_w1_am`, `${SAM}_w1_guest`, `${SAM}_w1_guest_am`, 'devctl_pause'];
+  const old = { ...s, firewall: names.reduce((fw, n) => edit(fw, n, { dest: 'wan' }), s.firewall) };
+  const [p] = parsePeople(old.milkflint);
+  assert.ok(p !== undefined);
+  const r = personRules(parseFirewall(old.firewall), old.firewall, p);
+  assert.deepEqual(r.byHand, []);
+  assert.equal(r.always, true);
+  assert.deepEqual(r.windows, [schoolNights]);
+  // they still count as blocks while they're as they were
+  assert.equal(deviceRules(parseFirewall(old.firewall)).length, 3);
+  const again = save(old, SAM, form({ always: true, guest: true }));
+  assert.deepEqual(
+    names.map((n) => rule(again, n)?.['dest']),
+    names.map(() => '*'),
+  );
 });
 
 test('a device added: every rule of theirs gets it; a window taken out goes with both its halves', () => {

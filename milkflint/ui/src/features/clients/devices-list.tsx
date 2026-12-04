@@ -1,27 +1,31 @@
 // The devices as a table on a wide screen and a card each on a phone, with
 // the same facts and the same action: a click on a row (or its edit button)
-// opens the device's side sheet; on a phone, its edit button. They come
-// online first, then by address; each column but the button sorts.
-import { CableIcon, MonitorSmartphoneIcon, PinIcon, SquarePenIcon, WifiIcon } from 'lucide-react';
+// opens the device's side sheet; on a phone, its edit button. A reserved
+// address and a speed limit show as tags beside the name. They come
+// online first, then by address; each column but the button sorts. A search
+// that found a device by an IPv6 address or DUID shows it under the row's
+// addresses.
+import { CableIcon, GaugeIcon, MonitorSmartphoneIcon, PinIcon, SquarePenIcon, WifiIcon } from 'lucide-react';
 import { type ReactElement, useCallback, useMemo } from 'react';
 import { SignalReading } from '@/components/charts/signal-bars';
-import { CopyButton } from '@/components/copy-button';
 import { type Column, DataTable } from '@/components/data-table';
 import { Badge } from '@/components/ui/badge';
 import { formatBitrate, formatDuration } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { rowClick } from '../firewall/forms';
 import { RowButton } from '../firewall/table-parts';
+import { DeviceAddresses } from './addresses';
 import type { Device } from './api';
-import { connectionText, deviceLabel, reservedIp } from './model';
+import { type DeviceLimit, limitText } from './limits';
+import { connectionText, deviceLabel, type HiddenMatch, reservedIp } from './model';
 
 function KindIcon({ d }: { d: Device }): ReactElement {
   const Icon = d.wifi !== undefined ? WifiIcon : d.online ? CableIcon : MonitorSmartphoneIcon;
   return <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />;
 }
 
-/** Its name (or that it has none) and whether its address is reserved. */
-function Name({ d }: { d: Device }): ReactElement {
+/** Its name (or that it has none), whether its address is reserved, and its speed limit (`off`: kept, not applied while WED is on). */
+function Name({ d, limit, off }: { d: Device; limit: DeviceLimit | undefined; off: boolean }): ReactElement {
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
       <span className={cn('truncate font-medium', d.name === undefined && 'font-normal text-muted-foreground')}>
@@ -30,6 +34,17 @@ function Name({ d }: { d: Device }): ReactElement {
       {reservedIp(d.reservation) !== undefined && (
         <Badge variant="secondary" className="h-5 gap-1 px-2 font-normal">
           <PinIcon /> Reserved
+        </Badge>
+      )}
+      {limit !== undefined && (
+        <Badge
+          variant={off ? 'outline' : 'secondary'}
+          className={cn('h-5 gap-1 px-2 font-normal tabular', off && 'text-muted-foreground')}
+          title={off ? 'Speed limit, off while hardware offloading (WED) is on' : 'Speed limit'}
+        >
+          <GaugeIcon /> <span className="sr-only">Speed limit</span>
+          {limitText(limit)}
+          {off && ' · off (WED)'}
         </Badge>
       )}
     </span>
@@ -49,29 +64,17 @@ function Connection({ d }: { d: Device }): ReactElement {
   );
 }
 
-function Address({ d }: { d: Device }): ReactElement {
-  const name = deviceLabel(d.name);
-  return (
-    <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs break-all text-muted-foreground">
-      {d.ip === undefined ? (
-        <span>no address</span>
-      ) : (
-        <span className="inline-flex items-center gap-1">
-          <span className="font-mono">{d.ip}</span>
-          <CopyButton value={d.ip} label={`${name} IP address`} />
-        </span>
-      )}
-      <span aria-hidden="true">·</span>
-      <span className="inline-flex items-center gap-1">
-        <span className="font-mono">{d.mac}</span>
-        <CopyButton value={d.mac} label={`${name} MAC address`} />
-      </span>
-    </span>
-  );
+function Address({ d, found }: { d: Device; found: HiddenMatch | undefined }): ReactElement {
+  return <DeviceAddresses name={d.name} ip={d.ip} mac={d.mac} noIp="no address" found={found} />;
 }
 
 /** The columns, with the edit button's action; a missing figure (a wired device's signal) sorts last. */
-function deviceColumns(edit: (d: Device) => ReactElement): Column<Device>[] {
+function deviceColumns(
+  edit: (d: Device) => ReactElement,
+  found: ReadonlyMap<string, HiddenMatch>,
+  limits: ReadonlyMap<string, DeviceLimit> | undefined,
+  limitsOff: boolean,
+): Column<Device>[] {
   return [
     {
       label: 'Device',
@@ -79,8 +82,8 @@ function deviceColumns(edit: (d: Device) => ReactElement): Column<Device>[] {
         <span className="flex min-w-0 items-center gap-3">
           <KindIcon d={d} />
           <span className="flex min-w-0 flex-col gap-0.5">
-            <Name d={d} />
-            <Address d={d} />
+            <Name d={d} limit={limits?.get(d.mac)} off={limitsOff} />
+            <Address d={d} found={found.get(d.mac)} />
           </span>
         </span>
       ),
@@ -122,13 +125,24 @@ function deviceColumns(edit: (d: Device) => ReactElement): Column<Device>[] {
   ];
 }
 
+const NONE: ReadonlyMap<string, HiddenMatch> = new Map();
+
 export function DevicesList({
   devices,
   busy,
+  found = NONE,
+  limits,
+  limitsOff = false,
   onEdit,
 }: {
   devices: readonly Device[];
   busy: boolean;
+  /** what the search found a device by that its row doesn't show, by MAC */
+  found?: ReadonlyMap<string, HiddenMatch>;
+  /** the devices' speed limits by MAC (router mode) */
+  limits?: ReadonlyMap<string, DeviceLimit> | undefined;
+  /** hardware offloading (WED) is on: the limits are kept but not applied */
+  limitsOff?: boolean;
   onEdit: (mac: string) => void;
 }): ReactElement {
   const edit = useCallback(
@@ -144,7 +158,7 @@ export function DevicesList({
     ),
     [busy, onEdit],
   );
-  const columns = useMemo(() => deviceColumns(edit), [edit]);
+  const columns = useMemo(() => deviceColumns(edit, found, limits, limitsOff), [edit, found, limits, limitsOff]);
   return (
     <DataTable
       label="Devices"
@@ -167,8 +181,8 @@ export function DevicesList({
             <span className="flex min-w-0 items-start gap-2.5 pt-1">
               <KindIcon d={d} />
               <span className="flex min-w-0 flex-col gap-0.5">
-                <Name d={d} />
-                <Address d={d} />
+                <Name d={d} limit={limits?.get(d.mac)} off={limitsOff} />
+                <Address d={d} found={found.get(d.mac)} />
               </span>
             </span>
             <span className="-mr-1 shrink-0">{edit(d)}</span>

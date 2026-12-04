@@ -10,11 +10,17 @@ import {
   driverChanged,
   driverChanges,
   driverImpacts,
+  driverRadarSeconds,
   driverSection,
   impactLines,
+  keepsRadarChecks,
+  NETWORK_FIELDS,
+  NETWORK_RELOAD_FIELDS,
   networkChanged,
   networkChanges,
   networkImpacts,
+  networkRadarSeconds,
+  RADIO_RESTART_FIELDS,
   type RadioForm,
   radarNote,
   validateDriver,
@@ -56,8 +62,20 @@ function band(radio: string, b: string, more: Partial<RadioForm> = {}): RadioFor
 }
 
 const two = (): RadioForm[] => [band('radio0', '2g'), band('radio1', '5g')];
-/** 5 GHz's radar channels and how long each one's check takes */
-const options = { radio0: { dfs: [], cacMs: {} }, radio1: { dfs: [5260, 5280, 5300, 5320], cacMs: {} } };
+/** 5 GHz's radar channels (52-64), how long each one's check takes, and the kernel's state of each */
+const RADAR = [5260, 5280, 5300, 5320];
+function radarOptions(state: string) {
+  return {
+    radio0: { dfs: [], cacMs: {}, dfsState: {} },
+    radio1: { dfs: RADAR, cacMs: {}, dfsState: Object.fromEntries(RADAR.map((mhz) => [mhz, state])) },
+  };
+}
+/** 5 GHz's radar channels not checked yet (after a boot, before the radio first starts on them) */
+const options = radarOptions('usable');
+/** 5 GHz's radar channels checked: the radio ran on them */
+const checked = radarOptions('available');
+/** the router's country follows ETSI's rules (GB): a check outlasts a restart */
+const ETSI = true;
 
 /** Every option a list of changes sets or unsets, as section.option */
 function touched(changes: readonly Change[]): string[] {
@@ -162,7 +180,7 @@ test('the driver’s own options for every band go to milkflint.wifi', () => {
 test('a new password: that band’s devices must join again, this one too if it’s there', () => {
   const saved = two();
   const forms = saved.map((f) => (f.band === '5g' ? { ...f, key: 'another password' } : f));
-  const impacts = networkImpacts(forms, saved, false, options);
+  const impacts = networkImpacts(forms, saved, false, options, ETSI);
   assert.deepEqual(impacts, [{ band: '5g', kind: 'rejoin', changed: ['password'], radarS: 0 }]);
   assert.deepEqual(impactLines(impacts), [
     'Devices on 5 GHz disconnect and must join again with the new password, this one too if it’s connected there.',
@@ -172,10 +190,11 @@ test('a new password: that band’s devices must join again, this one too if it�
 test('a new name and password on both bands are said once for both', () => {
   const saved = two();
   const forms = saved.map((f) => ({ ...f, ssid: 'other', key: 'another password' }));
-  assert.deepEqual(impactLines(networkImpacts(forms, saved, false, options)), [
+  assert.deepEqual(impactLines(networkImpacts(forms, saved, false, options, ETSI)), [
     'Devices on 2.4 GHz and 5 GHz disconnect and must join again with the new name and password, this one too if it’s connected to one of them.',
   ]);
-  // on Auto with radar channels allowed, 5 GHz may pick one: only it waits for a radar check
+  // on Auto with radar channels allowed and none checked yet, 5 GHz's radio is
+  // in its radar check: hostapd restarts it for the reload, and only it waits
   const auto = saved.map((f) => (f.band === '5g' ? { ...f, channel: 'auto' } : f));
   assert.deepEqual(
     impactLines(
@@ -184,10 +203,26 @@ test('a new name and password on both bands are said once for both', () => {
         auto,
         false,
         options,
+        ETSI,
       ),
     ),
     [
       'Devices on 2.4 GHz and 5 GHz disconnect and must join again with the new name, this one too if it’s connected to one of them. 5 GHz then stays off for about a minute while the router listens for radar.',
+    ],
+  );
+  // the radio running on checked channels: the network reloads on air, no radar check
+  assert.deepEqual(
+    impactLines(
+      networkImpacts(
+        auto.map((f) => ({ ...f, ssid: 'other' })),
+        auto,
+        false,
+        checked,
+        ETSI,
+      ),
+    ),
+    [
+      'Devices on 2.4 GHz and 5 GHz disconnect and must join again with the new name, this one too if it’s connected to one of them.',
     ],
   );
 });
@@ -195,7 +230,7 @@ test('a new name and password on both bands are said once for both', () => {
 test('a radio change restarts its band, with the radar check a radar channel needs', () => {
   const saved = two();
   const forms = saved.map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
-  const impacts = networkImpacts(forms, saved, false, options);
+  const impacts = networkImpacts(forms, saved, false, options, ETSI);
   assert.deepEqual(impacts, [{ band: '5g', kind: 'restart', changed: [], radarS: 60 }]);
   assert.deepEqual(impactLines(impacts), [
     'Saving restarts 5 GHz: devices on it drop and reconnect by themselves, this one too if it’s connected there. 5 GHz then stays off for about a minute while the router listens for radar.',
@@ -206,24 +241,24 @@ test('a radio change restarts its band, with the radar check a radar channel nee
 
 test('a new country restarts every band that is on; a band that was off drops nobody', () => {
   const saved = [band('radio0', '2g'), band('radio1', '5g', { enabled: false })];
-  const impacts = networkImpacts(saved, saved, true, options);
+  const impacts = networkImpacts(saved, saved, true, options, ETSI);
   assert.deepEqual(
     impacts.map((i) => [i.band, i.kind]),
     [['2g', 'restart']],
   );
   // turning a band on drops nobody either
   const on = saved.map((f) => ({ ...f, enabled: true }));
-  assert.deepEqual(networkImpacts(on, saved, false, options), []);
+  assert.deepEqual(networkImpacts(on, saved, false, options, ETSI), []);
 });
 
 test('turning a band off, or every band', () => {
   const saved = two();
   const off5 = saved.map((f) => (f.band === '5g' ? { ...f, enabled: false } : f));
-  assert.deepEqual(impactLines(networkImpacts(off5, saved, false, options)), [
+  assert.deepEqual(impactLines(networkImpacts(off5, saved, false, options, ETSI)), [
     '5 GHz turns off: its devices lose Wi-Fi, this one too if it’s connected there.',
   ]);
   const allOff = saved.map((f) => ({ ...f, enabled: false }));
-  assert.deepEqual(impactLines(networkImpacts(allOff, saved, false, options), true), [
+  assert.deepEqual(impactLines(networkImpacts(allOff, saved, false, options, ETSI), true), [
     'Wi-Fi turns off on every band: devices on it lose their connection, this one too if it’s on Wi-Fi. A cable still reaches the router.',
   ]);
 });
@@ -237,7 +272,98 @@ test('a driver save restarts only bands whose wireless config it changes', () =>
     airtime: false,
     muru: { mimoDl: false, ofdmaDl: false, mimoUl: false, ofdmaUl: false },
   }));
-  assert.deepEqual(driverImpacts(atOnce, saved, options), []);
+  assert.deepEqual(driverImpacts(atOnce, saved, options, ETSI), []);
   const restart = saved.map((f) => (f.band === '2g' ? { ...f, holdBack: 'openwrt' as const } : f));
-  assert.deepEqual(driverImpacts(restart, saved, options), [{ band: '2g', kind: 'restart', changed: [], radarS: 0 }]);
+  assert.deepEqual(driverImpacts(restart, saved, options, ETSI), [{ band: '2g', kind: 'restart', changed: [], radarS: 0 }]);
+});
+
+test('every Networks & radios field restarts the radio, reloads the network or neither (txpower)', () => {
+  const sorted = (a: readonly string[]): string[] => [...a].sort();
+  assert.deepEqual(sorted([...RADIO_RESTART_FIELDS, ...NETWORK_RELOAD_FIELDS, 'txpower']), sorted(NETWORK_FIELDS));
+});
+
+test('a new transmit power drops nobody and needs no radar check', () => {
+  const saved = two().map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
+  const forms = saved.map((f) => ({ ...f, txpower: '20' }));
+  assert.ok(forms.every((f, i) => networkChanged(f, saved[i])));
+  assert.deepEqual(networkImpacts(forms, saved, false, options, ETSI), []);
+  assert.equal(networkRadarSeconds(forms, saved, false, options, ETSI), 0);
+});
+
+test('a hidden name reloads the network on air: its devices reconnect, the radio stays on', () => {
+  const saved = two().map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
+  const forms = saved.map((f) => (f.band === '5g' ? { ...f, hidden: true } : f));
+  assert.deepEqual(networkImpacts(forms, saved, false, checked, ETSI), [
+    { band: '5g', kind: 'reconnect', changed: [], radarS: 0 },
+  ]);
+  assert.deepEqual(impactLines(networkImpacts(forms, saved, false, checked, ETSI)), [
+    'Devices on 5 GHz drop and reconnect by themselves, this one too if it’s connected there.',
+  ]);
+  // not under ETSI either: the radio doesn't stop, so its check holds
+  assert.equal(networkRadarSeconds(forms, saved, false, checked, !ETSI), 0);
+});
+
+test('a radio restart on checked channels skips the radar check under ETSI rules only', () => {
+  // 52-64 at 80 MHz: every channel of the block is a radar channel
+  const saved = two().map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
+  const forms = saved.map((f) => (f.band === '5g' ? { ...f, requireMode: 'ac' } : f));
+  assert.deepEqual(networkImpacts(forms, saved, false, checked, ETSI), [{ band: '5g', kind: 'restart', changed: [], radarS: 0 }]);
+  assert.equal(networkRadarSeconds(forms, saved, false, checked, ETSI), 0);
+  // elsewhere the kernel drops the check 2 s after the radio stops
+  assert.equal(networkRadarSeconds(forms, saved, false, checked, !ETSI), 60);
+  // not checked yet: the check runs
+  assert.equal(networkRadarSeconds(forms, saved, false, options, ETSI), 60);
+  // one channel of the block checked and another not: the check runs
+  const partly = { ...checked, radio1: { ...checked.radio1, dfsState: { ...checked.radio1.dfsState, 5320: 'usable' } } };
+  assert.equal(networkRadarSeconds(forms, saved, false, partly, ETSI), 60);
+  // a channel with no state reported: the check is assumed
+  const unknown = { ...checked, radio1: { ...checked.radio1, dfsState: {} } };
+  assert.equal(networkRadarSeconds(forms, saved, false, unknown, ETSI), 60);
+});
+
+test('a move to channels not checked yet waits for their check; a band that has none needs none', () => {
+  const saved = two();
+  // 36-48 has no radar channel; 52-64 was checked, 100-112 never was
+  const opts = {
+    ...checked,
+    radio1: {
+      dfs: [...RADAR, 5500, 5520, 5540, 5560],
+      cacMs: {},
+      dfsState: { ...checked.radio1.dfsState, 5500: 'usable', 5520: 'usable', 5540: 'usable', 5560: 'usable' },
+    },
+  };
+  const to = (channel: string): RadioForm[] => saved.map((f) => (f.band === '5g' ? { ...f, channel } : f));
+  assert.equal(networkRadarSeconds(to('40'), saved, false, opts, ETSI), 0);
+  assert.equal(networkRadarSeconds(to('56'), saved, false, opts, ETSI), 0);
+  assert.equal(networkRadarSeconds(to('100'), saved, false, opts, ETSI), 60);
+});
+
+test('a new country, or a band turned on, waits as its channels need', () => {
+  const saved = two().map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
+  // a new country re-applies the rules: the check runs, checked or not
+  assert.equal(networkRadarSeconds(saved, saved, true, checked, ETSI), 60);
+  // turned on: its devices are none to drop, but on channels not checked it waits
+  const off = saved.map((f) => (f.band === '5g' ? { ...f, enabled: false } : f));
+  const on = off.map((f) => ({ ...f, enabled: true }));
+  assert.deepEqual(networkImpacts(on, off, false, options, ETSI), []);
+  assert.equal(networkRadarSeconds(on, off, false, options, ETSI), 60);
+  assert.equal(networkRadarSeconds(on, off, false, checked, ETSI), 0);
+});
+
+test('a driver save restarts the radio for radio options and reloads the network for its own', () => {
+  const saved = two().map((f) => (f.band === '5g' ? { ...f, channel: '52' } : f));
+  // the MU EDCA hold-back is in the radio's part: a restart, checked channels kept under ETSI
+  const holdBack = saved.map((f) => (f.band === '5g' ? { ...f, holdBack: 'openwrt' as const } : f));
+  assert.deepEqual(driverImpacts(holdBack, saved, checked, ETSI), [{ band: '5g', kind: 'restart', changed: [], radarS: 0 }]);
+  assert.equal(driverRadarSeconds(holdBack, saved, checked, !ETSI), 60);
+  assert.equal(driverRadarSeconds(holdBack, saved, options, ETSI), 60);
+  // the QoS map is the network's: it reloads on air
+  const qos = saved.map((f) => (f.band === '5g' ? { ...f, qosMap: '0,7,8,15,16,23,24,31,32,39,40,47,48,55,56,63' } : f));
+  assert.deepEqual(driverImpacts(qos, saved, checked, !ETSI), [{ band: '5g', kind: 'reconnect', changed: [], radarS: 0 }]);
+  assert.equal(driverRadarSeconds(qos, saved, checked, !ETSI), 0);
+});
+
+test('only ETSI rules keep a check through a restart', () => {
+  assert.equal(keepsRadarChecks('ETSI'), true);
+  for (const region of ['FCC', 'JP', 'unset', '', undefined]) assert.equal(keepsRadarChecks(region), false);
 });

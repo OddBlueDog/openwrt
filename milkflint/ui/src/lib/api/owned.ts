@@ -54,7 +54,8 @@ export function sectionChanges(w: Wanted, section: Section | undefined): Change[
 
 /**
  * The changes from what `present` (config -> its sections) has to `wanted`;
- * sections in `owned` that aren't wanted any more are deleted.
+ * sections in `owned` that aren't wanted any more are deleted, once each
+ * (uci refuses a second delete of the same section).
  */
 export function reconcile(
   wanted: readonly Wanted[],
@@ -63,10 +64,13 @@ export function reconcile(
 ): Change[] {
   const find = (config: string, name: string): Section | undefined => present[config]?.find((s) => s['.name'] === name);
   const changes = wanted.flatMap((w) => sectionChanges(w, find(w.config, w.name)));
+  const deleted = new Set<string>();
   for (const o of owned) {
-    if (!wanted.some((w) => w.config === o.config && w.name === o.name) && find(o.config, o.name) !== undefined) {
-      changes.push({ op: 'delete', config: o.config, section: o.name });
-    }
+    const key = `${o.config}.${o.name}`;
+    if (deleted.has(key) || wanted.some((w) => w.config === o.config && w.name === o.name)) continue;
+    if (find(o.config, o.name) === undefined) continue;
+    deleted.add(key);
+    changes.push({ op: 'delete', config: o.config, section: o.name });
   }
   return changes;
 }

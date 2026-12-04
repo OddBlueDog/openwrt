@@ -30,9 +30,11 @@ import { pageLink, useSubPath } from '@/lib/router';
 import { Segmented } from '../firewall/parts';
 import { Answer, AnswerCell, Figure, GoLink } from '@/components/page-kit';
 import { explain } from '@/components/explain';
+import { DeviceAddresses } from '../clients/addresses';
 import { deviceLabel, UNNAMED_DEVICE } from '../clients/model';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
+import { isMac } from '@/lib/schemas';
 import { periodStart, type UsageRow } from './api';
 import { HistoryCard } from './history-card';
 import { dataUsageFormSchema, macFromPath, routerMacs, shownRows, toChanges, toForm, totals, type View } from './model';
@@ -72,12 +74,16 @@ function Up({ children }: { children: ReactNode }): ReactElement {
 
 const appName = (r: UsageRow): string => (r.key === 'other' || r.key === '' ? 'Other' : r.key);
 
-/** A device's name (or that it has none) over its address, or an application's name. */
+/** A device's name (or that it has none) over its IPv4 address and MAC, each with a copy button; or an application's name. */
 function Title({ r, view, name }: { r: UsageRow; view: View; name: string | undefined }): ReactElement {
   return view === 'devices' ? (
     <span className="flex min-w-0 flex-col gap-0.5">
       <span className={name === undefined ? 'truncate text-muted-foreground' : 'truncate font-medium'}>{deviceLabel(name)}</span>
-      <span className="font-mono text-xs break-all text-muted-foreground">{r.ip ?? r.key}</span>
+      {!isMac(r.key) ? (
+        <span className="font-mono text-xs break-all text-muted-foreground">{r.ip ?? r.key}</span>
+      ) : (
+        <DeviceAddresses name={name} ip={r.ip} mac={r.key.toLowerCase()} />
+      )}
     </span>
   ) : (
     <span className="truncate font-medium">{appName(r)}</span>

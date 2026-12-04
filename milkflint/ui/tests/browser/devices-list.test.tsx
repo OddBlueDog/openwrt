@@ -22,6 +22,8 @@ const device = (n: number, over: Partial<Device>): Device => ({
   mac: `aa:00:00:00:00:0${String(n)}`,
   name: undefined,
   ip: `192.168.1.${String(n * 10)}`,
+  ipv6: [],
+  duids: [],
   wifi: undefined,
   online: true,
   leaseExpires: undefined,

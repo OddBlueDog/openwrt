@@ -81,6 +81,24 @@ test('the networks a port carries: on it, on a VLAN of it, or through a bridge',
   const ap = { ...devices, 'br-lan': { 'bridge-members': ['eth1', 'lan1'] }, eth10: {} };
   assert.deepEqual(portNetworks('eth1', [iface('lan', 'br-lan')], ap), ['LAN']);
   assert.deepEqual(portNetworks('eth10', [iface('lan', 'br-lan')], ap), []);
+  // the VLANs page: the LAN on VLAN 1, a cameras network on its own bridge with VLAN 30, lan5 a trunk
+  const vlans: Record<string, NetworkDevice> = {
+    ...devices,
+    'br-lan': {
+      type: 'bridge',
+      'bridge-members': ['lan1', 'lan2', 'lan3', 'lan5'],
+      'bridge-vlans': [
+        { id: 1, local: true, ports: ['lan1:*', 'lan2:*', 'lan5:*'] },
+        { id: 30, local: true, ports: ['lan3:*', 'lan5:t'] },
+      ],
+    },
+    'br-net1': { type: 'bridge', 'bridge-members': ['br-lan.30', 'phy0-ap1'] },
+  };
+  const onVlans = [iface('lan', 'br-lan.1'), iface('net1', 'br-net1'), iface('wan', 'eth1')];
+  assert.deepEqual(portNetworks('lan1', onVlans, vlans), ['LAN']);
+  assert.deepEqual(portNetworks('lan3', onVlans, vlans), ['net1']);
+  assert.deepEqual(portNetworks('lan5', onVlans, vlans), ['LAN', 'net1']);
+  assert.deepEqual(portNetworks('lan4', onVlans, vlans), []);
 });
 
 test('each port’s state: a link and its speed, and traffic as the household sees it', () => {

@@ -4,7 +4,7 @@
 import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
 import { isVpnShaper } from '../vpn-client/sections';
-import { isGuestShaper } from '../wifi-guest/guest';
+import { isSubnetShaper } from '../wifi-guest/guest';
 import { ACK_FILTER, type AckFilter, ackFilterOf } from './ack-filter';
 import { type SqmDscpOption, sqmDscpOptions } from './dscp';
 import { GSO, optValue, takesWhole, type Whole, wholeOf, withOpts, words } from './gso';
@@ -224,7 +224,7 @@ export interface SqmSources {
 
 /** The internet's queue in sqm's config: Guest Wi-Fi's speed limits and the VPN's queue are queues too. */
 export function internetQueue(sqm: readonly Section[] | undefined): Section | undefined {
-  return sqm?.find((s) => s['.type'] === 'queue' && !isGuestShaper(str(s, 'interface')) && !isVpnShaper(str(s, 'interface')));
+  return sqm?.find((s) => s['.type'] === 'queue' && !isSubnetShaper(str(s, 'interface')) && !isVpnShaper(str(s, 'interface')));
 }
 
 /** The page's data from the router's configs. */
@@ -275,7 +275,7 @@ export function sqmData({ sqm, firewall, milkflint, wanDevice, wanProto, devices
         !d.startsWith('br-') &&
         !d.startsWith('phy') &&
         !isVpnShaper(d) &&
-        !isGuestShaper(d),
+        !isSubnetShaper(d),
     ),
     wanDevice: wan,
     pppoe,

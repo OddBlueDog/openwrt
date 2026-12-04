@@ -108,11 +108,19 @@ export function networkRows(
   networks: readonly Network[] | undefined,
   guestLabel: (zone: string) => string | undefined,
 ): NetworkRow[] {
-  const order = (n: Network): number => (n.zone === 'lan' ? 0 : n.zone === 'wg_in' ? 2 : 1);
+  // the home network first, the remote access tunnels last
+  const order = (n: Network): number => (n.zone === 'lan' ? 0 : n.zone === 'wg_in' ? 2 : n.zone === 'ovpn_in' ? 3 : 1);
   return [...(networks ?? [])]
     .sort((a, b) => (order(a) !== order(b) ? order(a) - order(b) : a.interface.localeCompare(b.interface)))
     .map((n) => ({
-      label: n.zone === 'lan' ? 'Home network' : n.zone === 'wg_in' ? 'Remote access' : (guestLabel(n.zone) ?? n.interface),
+      label:
+        n.zone === 'lan'
+          ? 'Home network'
+          : n.zone === 'wg_in'
+            ? 'Remote access (WireGuard)'
+            : n.zone === 'ovpn_in'
+              ? 'Remote access (OpenVPN)'
+              : (guestLabel(n.zone) ?? n.interface),
       subnets: [...n.ipv4.map(networkOf), ...n.ipv6],
     }))
     .filter((r) => r.subnets.length > 0);

@@ -6,6 +6,7 @@ import { providers } from '../src/features/dns/providers.ts';
 import {
   backupDnssecWarning,
   backupProto,
+  carrierOf,
   describe,
   dnssecWarning,
   filterWarning,
@@ -55,8 +56,38 @@ test('a backup without the main server’s encryption type uses DoH', () => {
   assert.deepEqual(s.upstream, ['quic://dns.adguard-dns.com', 'https://dns.quad9.net/dns-query']);
 });
 
+test('DoH3: the provider’s DoH address on h3://, so dnsproxy uses HTTP/3 alone', () => {
+  assert.deepEqual(proxyServers(cloudflare, 'doh3', undefined, 'parallel').upstream, ['h3://cloudflare-dns.com/dns-query']);
+  const s = proxyServers(pick('controld', 'Malware'), 'doh3', quad9, 'fallback');
+  assert.deepEqual(s.upstream, ['h3://freedns.controld.com/p1']);
+  assert.deepEqual(s.fallback, ['h3://dns.quad9.net/dns-query']);
+});
+
+test('DoH3: a backup that doesn’t answer on HTTP/3 uses DoH', () => {
+  const s = proxyServers(cloudflare, 'doh3', pick('opendns', 'Standard'), 'parallel');
+  assert.deepEqual(s.upstream, ['h3://cloudflare-dns.com/dns-query', 'https://dns.opendns.com/dns-query']);
+});
+
+test('the providers that offer DoH3 have it on every server, as their DoH address on h3://', () => {
+  for (const p of Object.values(providers)) {
+    const offers = (p.protos as readonly string[]).includes('doh3');
+    for (const s of p.servers) {
+      const doh3 = 'doh3' in s ? s.doh3 : undefined;
+      assert.equal(doh3, offers ? s.doh.replace(/^https:/, 'h3:') : undefined, `${p.label} ${s.name}`);
+    }
+  }
+  // OpenDNS and CleanBrowsing don't answer DoH on HTTP/3
+  assert.deepEqual(
+    Object.values(providers)
+      .filter((p) => !(p.protos as readonly string[]).includes('doh3'))
+      .map((p) => p.label),
+    ['OpenDNS', 'CleanBrowsing'],
+  );
+});
+
 test('a custom main server: the backup follows its address’s type', () => {
   assert.equal(backupProto(pick('custom', '', 'tls://dns.example'), 'doh'), 'dot');
+  assert.equal(backupProto(pick('custom', '', 'h3://dns.example/dns-query'), 'doh'), 'doh3');
   assert.equal(backupProto(pick('custom', '', 'sdns://AQcAAAAAAAAA'), 'dot'), 'doh');
   const s = proxyServers(pick('custom', '', ' tls://dns.example '), 'doh', quad9, 'parallel');
   assert.deepEqual(s.upstream, ['tls://dns.example', 'tls://dns.quad9.net']);
@@ -168,26 +199,42 @@ test('short names, and the page’s sentence for each setup', () => {
   assert.equal(shortName(cloudflare), 'Cloudflare');
   assert.equal(shortName(pick('cloudflare', 'Family')), 'Cloudflare Family');
   const google = pick('google', 'Default');
-  assert.equal(describe('auto', cloudflare, google, 'parallel'), 'Lookups go to your internet provider’s DNS servers.');
-  assert.equal(describe('encrypted', cloudflare, undefined, 'one'), 'Lookups go encrypted to Cloudflare.');
+  assert.equal(describe('auto', cloudflare, google, 'parallel', 'doh'), 'Lookups go to your internet provider’s DNS servers.');
+  assert.equal(describe('encrypted', cloudflare, undefined, 'one', 'doh'), 'Lookups go encrypted over HTTPS to Cloudflare.');
+  assert.equal(describe('encrypted', cloudflare, undefined, 'one', 'doh3'), 'Lookups go encrypted over HTTP/3 to Cloudflare.');
   assert.equal(
-    describe('encrypted', cloudflare, google, 'parallel'),
-    'Each lookup goes encrypted to Cloudflare and Google at once; the first answer is used.',
+    describe('encrypted', cloudflare, google, 'parallel', 'dot'),
+    'Each lookup goes encrypted over TLS to Cloudflare and Google at once; the first answer is used.',
   );
   assert.equal(
-    describe('encrypted', cloudflare, google, 'fallback'),
-    'Lookups go encrypted to Cloudflare, and to Google only when Cloudflare fails or is slow.',
+    describe('encrypted', cloudflare, google, 'fallback', 'doh3'),
+    'Lookups go encrypted over HTTP/3 to Cloudflare, and to Google only when Cloudflare fails or is slow.',
   );
   assert.equal(
-    describe('static', cloudflare, google, 'fallback'),
+    describe('static', cloudflare, google, 'fallback', 'doh3'),
     'Lookups go unencrypted to Cloudflare, and to Google only when Cloudflare doesn’t answer.',
   );
+});
+
+test('what lookups are carried over: said only when both servers use it', () => {
+  assert.equal(carrierOf(pick('adguard', 'Default'), 'doq', undefined), 'QUIC');
+  assert.equal(carrierOf(cloudflare, 'doh3', quad9), 'HTTP/3');
+  // OpenDNS falls back to DoH
+  assert.equal(carrierOf(cloudflare, 'doh3', pick('opendns', 'Standard')), undefined);
+  assert.equal(carrierOf(pick('custom', '', 'h3://dns.example/dns-query'), 'doh', quad9), 'HTTP/3');
+  assert.equal(carrierOf(pick('custom', '', 'sdns://AQcAAAAAAAAA'), 'doh', undefined), undefined);
+  assert.equal(carrierOf(pick('custom', '', ''), 'doh', undefined), undefined);
 });
 
 test('the encryption note names a second server that falls back to DNS over HTTPS, only then', () => {
   const adguard = pick('adguard', 'Default');
   const google = pick('google', 'Default');
   assert.equal(protoNote(adguard, google, 'doq'), 'Google doesn’t offer DNS over QUIC, so it uses DNS over HTTPS.');
+  assert.equal(
+    protoNote(cloudflare, pick('opendns', 'Standard'), 'doh3'),
+    'OpenDNS doesn’t offer DNS over HTTP/3, so it uses DNS over HTTPS.',
+  );
+  assert.equal(protoNote(cloudflare, google, 'doh3'), undefined);
   assert.equal(protoNote(adguard, pick('controld', 'Malware'), 'doq'), undefined);
   assert.equal(protoNote(cloudflare, google, 'dot'), undefined);
   assert.equal(protoNote(adguard, undefined, 'doq'), undefined);

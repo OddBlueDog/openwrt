@@ -31,6 +31,7 @@ import { formatBytes } from '@/lib/format';
 import { pageLink, type PageLink, tabFrom, tabLink, useSubPath } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import type { LogKind, LogStatus } from './api';
+import { severity } from './lines';
 import { logsQueries } from './queries';
 import { LogSettingsCard } from './settings';
 
@@ -57,12 +58,6 @@ const placeholders: Record<LogKind, string> = {
 };
 
 const DIAGNOSTICS = pageLink('tuning', 'diagnostics');
-
-function severity(line: string): 'error' | 'warning' | undefined {
-  if (/\.(err|crit|alert|emerg)\b|\berror\b|\bfailed\b|BUG:|Oops|Kernel panic/i.test(line)) return 'error';
-  if (/\.warn\b|\bwarning\b|WARNING:|RADAR-DETECTED/i.test(line)) return 'warning';
-  return undefined;
-}
 
 function debugOn(status: LogStatus | undefined): boolean {
   return status?.counters === true || status?.snapshot === true;

@@ -10,6 +10,8 @@ import { ModePage } from '@/features/mode/page';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
 
+const router = vi.hoisted(() => ({ vlanNetworks: [] as { id: string; name: string }[] }));
+
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
   return {
@@ -26,6 +28,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
           uplink: { up: true, ipaddr: '192.168.0.23', prefix: 24, gateway: '192.168.0.1' },
           bridge_offload: false,
           bridge_offload_available: true,
+          vlan_networks: router.vlanNetworks,
         }),
       );
     },
@@ -33,6 +36,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 afterEach(async () => {
+  router.vlanNetworks = [];
   await cleanup();
 });
 
@@ -58,4 +62,23 @@ test('a fixed address: checked as it’s typed, the switch off until it’s righ
   await go.click();
   await expect.element(screen.getByRole('heading', { name: 'Switch to access point mode?' })).toBeVisible();
   await expect.element(screen.getByText(/answers at http:\/\/192\.168\.0\.2/)).toBeVisible();
+});
+
+test('subnets first: which to take away, and no switch until they’re gone', async () => {
+  router.vlanNetworks = [
+    { id: 'net1', name: 'Cameras' },
+    { id: 'guest', name: 'Guests' },
+  ];
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <ModePage />
+    </TooltipProvider>,
+  );
+  await screen.getByRole('radio', { name: /Access point/ }).click();
+  await expect.element(screen.getByRole('heading', { name: 'Subnets are for router mode' })).toBeVisible();
+  await expect.element(screen.getByText('On Subnets & VLANs, remove Cameras and take Guests off its ports first.')).toBeVisible();
+  await expect
+    .element(screen.getByRole('link', { name: 'Open Subnets & VLANs' }))
+    .toHaveAttribute('href', expect.stringMatching(/#\/subnets$/));
+  expect(screen.getByRole('button', { name: 'Switch to access point mode' }).query()).toBeNull();
 });

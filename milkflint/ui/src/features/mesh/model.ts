@@ -3,7 +3,7 @@
 // auto_config='0') so nothing runs in the background until opted in.
 import { z } from 'zod';
 import { bool, type Change, type Section, str } from '@/lib/api/uci';
-import { isGuestIface } from '../wifi-guest/guest';
+import { isExtraIface } from '../networks';
 
 export const MESH_ROLES = ['main-auto', 'main-fixed', 'peer'] as const;
 export type MeshRole = (typeof MESH_ROLES)[number];
@@ -192,7 +192,7 @@ export function gateEncryptionOf(encryption: string | undefined): GateEncryption
  * household already uses.
  */
 export function homeAp(wireless: readonly Section[]): Section | undefined {
-  const aps = wireless.filter((s) => s['.type'] === 'wifi-iface' && (str(s, 'mode') ?? 'ap') === 'ap' && !isGuestIface(s));
+  const aps = wireless.filter((s) => s['.type'] === 'wifi-iface' && (str(s, 'mode') ?? 'ap') === 'ap' && !isExtraIface(s));
   return aps.find((s) => !bool(s, 'disabled')) ?? aps[0];
 }
 

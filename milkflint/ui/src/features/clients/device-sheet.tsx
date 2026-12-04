@@ -1,8 +1,11 @@
-// A device's side sheet, opened from its row: how it's connected now, its
-// name and reserved address (a DHCP host section), its Device control state
-// (paused, off until…) with the way there, and its data usage.
+// A device's side sheet, opened from its row: how it's connected now and its
+// addresses (IPv4, IPv6, MAC and DHCPv6 DUID, each with a copy button), its
+// name and reserved address (a DHCP host section), its speed limit (router
+// mode: ./limits.ts), its Device control state (paused, off until…) with the
+// way there, and its data usage.
 import { useQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo, useState } from 'react';
+import { CopyButton } from '@/components/copy-button';
 import { DeviceLive } from '@/components/device-live';
 import { InfoRow } from '@/components/card-heading';
 import { SignalReading } from '@/components/charts/signal-bars';
@@ -17,41 +20,104 @@ import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { pageLink } from '@/lib/router';
 import { SwitchRow } from '../firewall/parts';
 import { GoLink } from '@/components/page-kit';
-import type { ClientsData, Device } from './api';
+import type { ClientsData, Device, LimitsData } from './api';
+import { hwOffloadOffChanges, limitChanges, limitSection, mbitText, subnetLimitOf } from './limits';
 import { connectionText, deviceFormSchema, deviceLabel, editChanges, reservedIp } from './model';
 import { clientsQueries } from './queries';
+import { DeviceSpeedLimit } from './speed-limit';
+
+/** A row of addresses, each with its copy button, one under another when there are several; `empty` when there are none. */
+function AddressRow({
+  label,
+  values,
+  copyLabel,
+  empty = '—',
+}: {
+  label: string;
+  values: readonly string[];
+  /** what the copy button copies, e.g. "IPv6 address" */
+  copyLabel: string;
+  empty?: string;
+}): ReactElement {
+  return (
+    <div className="flex items-baseline justify-between gap-4 border-b py-2.5 text-sm last:border-b-0">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      {values.length === 0 ? (
+        <span className="text-muted-foreground">{empty}</span>
+      ) : (
+        <span className="flex min-w-0 flex-col items-end gap-1">
+          {values.map((v) => (
+            <span key={v} className="flex max-w-full items-center gap-1.5">
+              <span className="min-w-0 text-right font-mono font-medium break-all">{v}</span>
+              <CopyButton value={v} label={values.length === 1 ? copyLabel : `${copyLabel} ${v}`} />
+            </span>
+          ))}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export function DeviceSheet({
   device,
   data,
   links,
+  limits,
+  wed,
   onClose,
   onSave,
 }: {
   device: Device;
   data: ClientsData;
-  /** the Firewall and Data usage pages are there (router mode) */
+  /** the Firewall and Data usage pages are there, and speed limits apply (router mode) */
   links: boolean;
+  /** the devices' speed limits and what their notes need; undefined while they load, null if they couldn't */
+  limits: LimitsData | null | undefined;
+  /** hardware offloading with WED: a limit saved turns it off; known once read */
+  wed: { on: boolean; known: boolean; offChanges: () => Change[] };
   onClose: () => void;
   onSave: (changes: Change[]) => void;
 }): ReactElement {
-  const schema = useMemo(() => deviceFormSchema(device.mac, data), [device.mac, data]);
   // what the sheet opened with: the list refreshing under it doesn't change what's being typed
-  const [saved] = useState(() => ({
+  const [opened] = useState(() => ({
     name: device.name ?? '',
     reserve: reservedIp(device.reservation) !== undefined,
     ip: device.ip ?? '',
   }));
+  // its speed limit as the router has it (read once, and again after a save: what's typed stays)
+  const limit = limits?.limits.get(device.mac);
+  const saved = useMemo(
+    () => ({ ...opened, downMbit: mbitText(limit?.down ?? 0), upMbit: mbitText(limit?.up ?? 0) }),
+    [opened, limit?.down, limit?.up],
+  );
+  const schema = useMemo(() => deviceFormSchema(device.mac, data, saved), [device.mac, data, saved]);
   const settings = useSettingsForm({
     schema,
     saved,
     onSave: (f) => {
-      onSave(editChanges(device.reservation?.['.name'], device.mac, f.name, f.reserve, f.ip));
+      const changes = editChanges(device.reservation?.['.name'], device.mac, f.name, f.reserve, f.ip);
+      if (
+        links &&
+        wed.known &&
+        limits !== undefined &&
+        limits !== null &&
+        (f.downMbit !== saved.downMbit || f.upMbit !== saved.upMbit)
+      ) {
+        changes.push(...limitChanges(device.mac, limit, f.downMbit, f.upMbit));
+        // hardware offloading forwards past the limit's queue: a limit turns it off (WED as a subnet's limit does)
+        if (f.downMbit !== '' || f.upMbit !== '') {
+          if (wed.on) changes.unshift(...wed.offChanges());
+          if (wed.on || limits.hwOffload) changes.push(...hwOffloadOffChanges(limits.firewall));
+        }
+      }
+      onSave(changes);
     },
   });
   const { form } = settings;
   const values = useFormValues(form);
-  const valid = Object.keys(formErrors(schema, values)).length === 0;
+  const errors = formErrors(schema, values);
+  const valid = Object.keys(errors).length === 0;
+  const subnet = limits === undefined || limits === null ? undefined : subnetLimitOf(device.ip, limits);
   // when the router first saw it, read once the sheet opens
   const seen = useQuery(clientsQueries.seen()).data;
   const firstSeen = seen === undefined ? undefined : firstSeenText(seen, device.mac);
@@ -61,7 +127,7 @@ export function DeviceSheet({
   return (
     <EditorSheet
       title={deviceLabel(device.name)}
-      description={<span className="font-mono break-all">{device.mac}</span>}
+      description="How it’s connected, its addresses, its name on your network and its speed limit."
       onClose={onClose}
       actions={
         <>
@@ -79,7 +145,10 @@ export function DeviceSheet({
           Now
         </h3>
         <InfoRow label="Connection">{connectionText(device)}</InfoRow>
-        <InfoRow label="Address">{device.ip === undefined ? 'None yet' : <span className="font-mono">{device.ip}</span>}</InfoRow>
+        <AddressRow label="IPv4" values={device.ip === undefined ? [] : [device.ip]} copyLabel="IPv4 address" empty="None yet" />
+        <AddressRow label="IPv6" values={device.ipv6} copyLabel="IPv6 address" empty="None seen" />
+        <AddressRow label="MAC" values={[device.mac]} copyLabel="MAC address" />
+        <AddressRow label="DUID" values={device.duids} copyLabel="DUID" empty="No DHCPv6 lease" />
         {device.wifi !== undefined && (
           <>
             <InfoRow label="Signal">
@@ -146,6 +215,31 @@ export function DeviceSheet({
               />
             )}
           </form.Field>
+        )}
+        {!links ? (
+          <p className="text-sm text-muted-foreground">
+            Speed limits work in router mode. As an access point, the main router does the routing: set them there.
+          </p>
+        ) : limits === null ? (
+          <p className="text-sm text-muted-foreground">Its speed limit couldn’t be read: reload the page to try again.</p>
+        ) : limits === undefined || !wed.known ? (
+          // a limit saved before WED is known couldn't turn it off
+          <p className="text-sm text-muted-foreground">Reading its speed limit…</p>
+        ) : (
+          <DeviceSpeedLimit
+            section={limit?.section ?? limitSection(device.mac)}
+            down={values.downMbit}
+            up={values.upMbit}
+            error={errors['downMbit'] ?? errors['upMbit']}
+            changed={values.downMbit !== saved.downMbit || values.upMbit !== saved.upMbit}
+            subnet={subnet}
+            wedOn={wed.on}
+            hwOffload={limits.hwOffload}
+            onChange={({ down, up }) => {
+              form.setFieldValue('downMbit', down);
+              form.setFieldValue('upMbit', up);
+            }}
+          />
         )}
       </div>
       {links && (

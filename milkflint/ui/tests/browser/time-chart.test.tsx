@@ -173,3 +173,49 @@ test('a sparkline with a single sample draws a visible point instead of an empty
     expect(circles.length).toBeGreaterThan(0);
   });
 });
+
+test('an area chart with a gap and out-of-order samples renders separate forward-only segments', async () => {
+  await renderWithProviders(
+    <div style={{ width: 400 }} className="bg-card">
+      <TimeChart
+        lines={[
+          {
+            label: 'Devices',
+            color: 'var(--chart-1)',
+            area: true,
+            points: [
+              [from, 4],
+              [from + 2, 4],
+              [from + 4, 4],
+              [from + 16, 5],
+              [from + 12, 5],
+              [from + 14, 5],
+            ],
+          },
+        ]}
+        from={from}
+        to={from + 16}
+        max={6}
+        step={2}
+        format={String}
+        label="Interrupted devices"
+        className="h-24 w-full"
+        bare
+      />
+    </div>,
+  );
+  await vi.waitFor(() => {
+    const areas = [...document.querySelectorAll<SVGPathElement>('svg[aria-label="Interrupted devices"] .ts-chart__area path')];
+    // Gap between +4 and +12 (> 2.5 * 2 = 5 s) must split into two clean area segments
+    expect(areas.length).toBe(2);
+    for (const p of areas) {
+      const d = p.getAttribute('d') ?? '';
+      const coords = [...d.matchAll(/[ML](-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+      // First half of area polygon is the top edge (strictly non-decreasing x)
+      const half = coords.length / 2;
+      for (let i = 1; i < half; i++) {
+        expect(coords[i]).toBeGreaterThanOrEqual(coords[i - 1] ?? 0);
+      }
+    }
+  });
+});

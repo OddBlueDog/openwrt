@@ -7,6 +7,7 @@ import {
   addressText,
   type ApForm,
   apAddress,
+  firstSteps,
   initialForm,
   modeName,
   netmaskOf,
@@ -105,4 +106,23 @@ test('an address with its prefix, as the page shows it', () => {
   assert.equal(addressText(undefined), undefined);
   assert.equal(modeName('ap'), 'access point');
   assert.equal(modeName('router'), 'router');
+});
+
+test('what to do before access point mode: remove VLAN networks, take guest networks off their ports', () => {
+  const n = (id: string, name: string): { id: string; name: string } => ({ id, name });
+  assert.equal(firstSteps([n('net1', 'Cameras')]), 'On Subnets & VLANs, remove Cameras first.');
+  assert.equal(
+    firstSteps([n('net1', 'Cameras'), n('net2', 'IoT'), n('guest', 'Guests')]),
+    'On Subnets & VLANs, remove Cameras and IoT and take Guests off its ports first.',
+  );
+  assert.equal(
+    firstSteps([n('guest', 'Guests'), n('guest2', 'Visitors')]),
+    'On Subnets & VLANs, take Guests and Visitors off their ports first.',
+  );
+  // a network set up in LuCI on one of br-lan's VLANs: the VLANs page can't remove it
+  assert.equal(
+    firstSteps([n('net1', 'Cameras'), n('iot', 'iot')]),
+    'On Subnets & VLANs, remove Cameras first. In LuCI, remove iot (Network → Interfaces) first.',
+  );
+  assert.equal(firstSteps([n('iot', 'iot')]), 'In LuCI, remove iot (Network → Interfaces) first.');
 });

@@ -18,7 +18,17 @@ import { ChannelCrowding } from './crowding';
 import { NetworkSheet } from './detail';
 import { NetworkList } from './list';
 import { useStartWifiScan, wifiScanQueries } from './queries';
-import { ago, allowedChannels, blockLabel, ownChannelsOf, quietestLabel, type Radio, scannedBands, STALE_AFTER_S } from './model';
+import {
+  ago,
+  allowedChannels,
+  blockLabel,
+  ownChannelsOf,
+  quietestLabel,
+  type Radio,
+  scanFailure,
+  scannedBands,
+  STALE_AFTER_S,
+} from './model';
 import { type Blip, type OwnChannel, Radar } from './radar';
 import { bandLabel, bandOrder, channelLoads, emptyNarrower, layoutSectors, overlapMhz, quietest, spanOf } from './spectrum';
 
@@ -43,7 +53,8 @@ export function NearbyNetworks(): ReactElement {
   const [hover, setHover] = useState<string>();
   const [selected, setSelected] = useState<string>();
   const country = radios.find((r) => r.country !== undefined)?.country;
-  const rules = useLive(wifiScanQueries.regulatory(country)).data?.rules;
+  const reg = useLive(wifiScanQueries.regulatory(country)).data;
+  const rules = reg?.rules;
 
   const state = scan.data;
   const running = state?.state === 'running';
@@ -138,7 +149,11 @@ export function NearbyNetworks(): ReactElement {
         <Alert variant="warning">
           <TriangleAlertIcon />
           <AlertTitle>Not every band scanned</AlertTitle>
-          <AlertDescription>{failed.map((r) => `${bandLabel(r.band ?? r.phy)}: ${r.error ?? ''}`).join('. ')}</AlertDescription>
+          <AlertDescription>
+            {failed.map((r) => (
+              <p key={r.phy}>{scanFailure(r, reg)}</p>
+            ))}
+          </AlertDescription>
         </Alert>
       )}
       {radiosPoll.data !== undefined && scannable.length === 0 && (

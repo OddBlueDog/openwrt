@@ -1,7 +1,8 @@
 // Data usage's By device list in a real browser, against the pretend
 // router's busy household: busiest first, each figure and the name sort
-// from their headings (an unnamed device last), and a long list comes 50 at
-// a time with Show more instead of being cut.
+// from their headings (an unnamed device last), each device's IPv4 address
+// and MAC with their copy buttons, and a long list comes 50 at a time with
+// Show more instead of being cut.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -102,4 +103,15 @@ test('a long list: 50 at a time with Show more, sorted as a whole', async () => 
   expect(document.querySelector(`${TABLE} tbody tr`)?.textContent).toContain('10.0.0.60');
   await screen.getByRole('button', { name: 'Show 10 more' }).click();
   expect(firstCells()).toHaveLength(60);
+});
+
+test('each device shows its IPv4 address and MAC, each with a copy button that doesn’t open anything', async () => {
+  const screen = await draw();
+  const row = screen.getByRole('row').filter({ hasText: '5c:e9:1e:00:00:a0' });
+  await expect.element(row.getByText('192.168.1.100')).toBeVisible();
+  await row.getByRole('button', { name: 'Copy lounge-apple-tv-4k IP address' }).click();
+  await expect.element(row.getByRole('button', { name: 'Copied lounge-apple-tv-4k IP address' })).toBeVisible();
+  await row.getByRole('button', { name: 'Copy lounge-apple-tv-4k MAC address' }).click();
+  await expect.element(row.getByRole('button', { name: 'Copied lounge-apple-tv-4k MAC address' })).toBeVisible();
+  expect(window.location.hash).toBe('#/data-statistics');
 });

@@ -16,6 +16,7 @@ export const featureIds = [
   'clients',
   'device-control',
   'lan',
+  'subnets',
   'ipv6',
   'remote-access',
   'vpn-client',

@@ -6,7 +6,7 @@
 // page on to the new address.
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import type { ReactElement } from 'react';
+import { type ReactElement, useMemo } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { explain } from '@/components/explain';
@@ -30,7 +30,7 @@ import { type LanTab, lanTabs } from './leases';
 import {
   hostCount,
   type LanForm,
-  lanFormSchema,
+  lanSchema,
   leaseLabel,
   leaseTimes,
   moreSummary,
@@ -106,9 +106,11 @@ export function LanPage(): ReactElement {
 
 function LanSettings(): ReactElement {
   const { data: saved } = useSuspenseQuery(lanQueries.settings());
+  const { data: taken } = useSuspenseQuery(lanQueries.taken());
+  const schema = useMemo(() => lanSchema(saved, taken), [saved, taken]);
   const { state, apply, applyAndMove } = useApply();
   const settings = useSettingsForm({
-    schema: lanFormSchema,
+    schema,
     saved,
     onSave: (values) =>
       moves(values, saved) ? applyAndMove(toChanges(values, saved), routerUrl(values.ipaddr)) : apply(toChanges(values, saved)),
@@ -117,7 +119,7 @@ function LanSettings(): ReactElement {
   const values = useFormValues(form);
   const moving = moves(values, saved);
   const r = range(values);
-  const errors = formErrors(lanFormSchema, values);
+  const errors = formErrors(schema, values);
   const prefixOptions = [
     ...prefixes.map((p) => ({
       value: p,

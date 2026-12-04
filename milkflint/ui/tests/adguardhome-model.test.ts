@@ -100,12 +100,13 @@ test('a blocked share: one decimal under 10%', () => {
   assert.equal(blockedShare(null), undefined);
 });
 
-test('networks by subnet: home, guests by their label, Remote access; the subnet, not the router’s address', () => {
+test('networks by subnet: home, guests by their label, both Remote access servers; the subnet, not the router’s address', () => {
   assert.equal(networkOf('192.168.1.1/24'), '192.168.1.0/24');
   assert.equal(networkOf('10.99.0.1/16'), '10.99.0.0/16');
   assert.equal(networkOf('not an address'), 'not an address');
   const rows = networkRows(
     [
+      { interface: 'ovpn_in', zone: 'ovpn_in', ipv4: ['10.8.0.1/24'], ipv6: [] },
       { interface: 'wg_in', zone: 'wg_in', ipv4: ['10.7.0.1/24'], ipv6: [] },
       { interface: 'guest', zone: 'guest', ipv4: ['192.168.9.1/24'], ipv6: [] },
       { interface: 'lan', zone: 'lan', ipv4: ['192.168.1.1/24'], ipv6: ['fd16:3d2d:bca1::/60'] },
@@ -116,7 +117,8 @@ test('networks by subnet: home, guests by their label, Remote access; the subnet
   assert.deepEqual(rows, [
     { label: 'Home network', subnets: ['192.168.1.0/24', 'fd16:3d2d:bca1::/60'] },
     { label: 'Visitors', subnets: ['192.168.9.0/24'] },
-    { label: 'Remote access', subnets: ['10.7.0.0/24'] },
+    { label: 'Remote access (WireGuard)', subnets: ['10.7.0.0/24'] },
+    { label: 'Remote access (OpenVPN)', subnets: ['10.8.0.0/24'] },
   ]);
 });
 

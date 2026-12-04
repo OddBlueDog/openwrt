@@ -119,6 +119,16 @@ const pairs: Record<Pair, { label: string; hint: (mode: Mode) => string }> = {
   },
 };
 
+// The encryption types: the first sentence shows under the field's label,
+// the rest behind "Why?". Each keeps lookups private; they differ in how
+// easily a network can block them.
+const protoHints: Record<Proto, string> = {
+  doh: 'Looks like ordinary web traffic, so it works on almost any network. It goes as HTTPS over TCP port 443, the way websites do.',
+  doh3: 'DNS over HTTPS on the newer HTTP/3, which a few networks block. HTTP/3 runs over QUIC (UDP port 443) instead of TCP, so a lost packet holds up only its own lookup, not the ones behind it. The router doesn’t fall back to HTTP/2: if your connection blocks HTTP/3, the servers using it stop answering, so choose DNS over HTTPS instead.',
+  dot: 'Has a port of its own (853), so a network can spot it and block it. It goes over TLS, as DNS over HTTPS does, without the web part.',
+  doq: 'Has a port of its own (853), so a network can spot it and block it. It goes over QUIC (UDP), so a lost packet holds up only its own lookup.',
+};
+
 /** What each server slot is called, and the line under it, for one server or two. */
 function slotTitles(pair: Pair): [string, string] {
   return pair === 'one' ? ['Server', ''] : pair === 'parallel' ? ['Server 1', 'Server 2'] : ['Main server', 'Backup server'];
@@ -224,7 +234,7 @@ function ServerSlot({
         {custom
           ? mode === 'static'
             ? 'IPv4 or IPv6 addresses, separated by commas.'
-            : 'DoH (https://), DoT (tls://), DoQ (quic://), or a DNS stamp (sdns://) for DNSCrypt.'
+            : 'DoH (https://), DoH3 (h3://), DoT (tls://), DoQ (quic://), or a DNS stamp (sdns://) for DNSCrypt.'
           : server === undefined
             ? ''
             : serverHint(server)}
@@ -394,7 +404,7 @@ function DnsSettings(): ReactElement {
               <Card>
                 <CardHeading
                   title="DNS servers"
-                  status={outsideWarning?.status ?? describe(form.mode, main, backup, form.pair)}
+                  status={outsideWarning?.status ?? describe(form.mode, main, backup, form.pair, form.proto)}
                 />
                 <CardContent className="flex flex-col gap-5">
                   {outsideWarning !== undefined && (
@@ -510,12 +520,11 @@ function DnsSettings(): ReactElement {
                           <Field
                             id="dns-proto"
                             label="Encryption"
-                            {...explain(
-                              backup === undefined
-                                ? 'All three keep lookups private; DNS over HTTPS is the hardest for a network to block.'
-                                : 'Used for both servers. All three keep lookups private; DNS over HTTPS is the hardest for a network to block.',
-                              ['milkflint.dns.proto'],
-                            )}
+                            {...explain(protoHints[form.proto], [
+                              'milkflint.dns.proto',
+                              'dnsproxy.servers.upstream',
+                              ...(backup !== undefined && form.pair === 'fallback' ? ['dnsproxy.servers.fallback'] : []),
+                            ])}
                           >
                             <Select
                               value={form.proto}
@@ -534,7 +543,10 @@ function DnsSettings(): ReactElement {
                                 ))}
                               </SelectContent>
                             </Select>
-                            {protoFallback !== undefined && <p className="text-xs text-muted-foreground">{protoFallback}</p>}
+                            {/* with two servers: both use it, or the one that can't uses DoH */}
+                            {(protoFallback !== undefined || backup !== undefined) && (
+                              <p className="text-xs text-muted-foreground">{protoFallback ?? 'Used for both servers.'}</p>
+                            )}
                           </Field>
                         )}
                       </div>

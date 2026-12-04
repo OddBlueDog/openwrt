@@ -26,7 +26,7 @@ import { type Actions, rowClick } from './forms';
 import { defaultsChanges, defaultsFormOf, defaultsFormSchema, zoneChanges, zoneForm, zoneFormSchema } from './zone-form';
 import {
   type FirewallConfig,
-  managedBy,
+  managerOf,
   type Policy,
   SYN_RATE_FW4,
   SYN_RATE_MILKFLINT,
@@ -159,7 +159,7 @@ function ZoneSheet({
     }
     return [];
   });
-  const managed = zone === undefined ? undefined : managedBy[zone.section];
+  const managed = zone === undefined ? undefined : managerOf(zone.section);
 
   return (
     <Sheet
@@ -601,7 +601,7 @@ const DEFAULTS_KEY = 'the defaults';
 const DEFAULTS: ZoneRow = { kind: 'defaults' };
 
 function ZoneName({ z, cfg }: { z: Zone; cfg: FirewallConfig }): ReactElement {
-  const managed = managedBy[z.section];
+  const managed = managerOf(z.section);
   const title = zoneTitle(z.name, cfg) === z.name ? '' : zoneTitle(z.name, cfg);
   return (
     <span className="flex flex-col">

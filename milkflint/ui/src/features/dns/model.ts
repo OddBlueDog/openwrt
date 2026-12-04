@@ -51,7 +51,7 @@ const dnsFields = z.object({
   mode: z.enum(['auto', 'static', 'encrypted']),
   provider: providerOrCustom,
   server: z.string(),
-  proto: z.enum(['doh', 'dot', 'doq']),
+  proto: z.enum(['doh', 'doh3', 'dot', 'doq']),
   custom: z.string(),
   /** One server, or two and how they're used (milkflint.dns.backup 'none', else backup_use). */
   pair: z.enum(['one', 'parallel', 'fallback']),
@@ -133,7 +133,7 @@ const NAME = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Z
 type FormErrors = Partial<Record<'custom' | 'backup' | 'backupCustom' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>>;
 
 const ADDRESS_LIST = 'One or more IP addresses, separated by commas.';
-const ENCRYPTED_URL = 'An address starting https://, tls://, quic:// or sdns://.';
+const ENCRYPTED_URL = 'An address starting https://, h3://, tls://, quic:// or sdns://.';
 
 /** The form's checks against the settings as loaded (the router's address and network, for your own DNS server). */
 export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {

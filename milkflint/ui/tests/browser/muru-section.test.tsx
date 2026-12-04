@@ -70,6 +70,7 @@ function Harness({ band = {}, now = DEFAULT_NOW }: { band?: Partial<RadioForm>; 
             htmodes: undefined,
             dfs: [],
             cacMs: {},
+            dfsState: {},
             spr: undefined,
             twtLimits: false,
             muru: now,

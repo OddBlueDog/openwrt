@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { getConfig, type Section, str } from '@/lib/api/uci';
 import { homeDhcp, readDeviceDns } from '../dns/device-dns';
-import { SERVER } from '../remote-access/sections';
-import { guestLabels, isGuestNetwork } from '../wifi-guest/guest';
+import { OVPN, SERVER } from '../remote-access/sections';
+import { extraLabels, isExtraNetwork } from '../networks';
 import { call } from '@/lib/ubus';
 
 /** A setting the DNS chain needs that's not as MilkFlint wrote it (changed in AdGuard Home's own web interface, or by hand). */
@@ -194,11 +194,14 @@ export async function loadAround(): Promise<Around> {
     getConfig('firewall'),
     getConfig('milkflint').catch((): Section[] => []),
   ]);
-  const zone = firewall.find((s) => s['.type'] === 'zone' && str(s, 'name') === SERVER);
-  const labels = guestLabels(milkflint);
+  // Remote access's devices may open the router's pages: both servers' zones share the switch
+  const zone =
+    firewall.find((s) => s['.type'] === 'zone' && str(s, 'name') === SERVER) ??
+    firewall.find((s) => s['.type'] === 'zone' && str(s, 'name') === OVPN);
+  const labels = extraLabels(milkflint);
   return {
     ownServer: readDeviceDns(homeDhcp(dhcp)).own,
     remoteAdmin: zone === undefined ? undefined : str(zone, 'input') === 'ACCEPT',
-    guestLabel: (z) => (isGuestNetwork(z) ? labels[z] : undefined),
+    guestLabel: (z) => (isExtraNetwork(z) ? labels[z] : undefined),
   };
 }

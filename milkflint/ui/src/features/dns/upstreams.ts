@@ -10,6 +10,7 @@ import {
   blockLabels,
   type DnsServer,
   type Proto,
+  protoCarriers,
   protoLabels,
   protoOf,
   type ProviderId,
@@ -65,7 +66,22 @@ export function encryptedUrl(pick: ServerPick, proto: Proto): string | undefined
 export function backupProto(main: ServerPick, proto: Proto): Proto {
   if (main.provider !== 'custom') return proto;
   const p = protoOf(main.custom.trim());
-  return p === 'dot' || p === 'doq' ? p : 'doh';
+  return p === undefined || p === 'sdns' ? 'doh' : p;
+}
+
+/**
+ * What the lookups are carried over ("HTTP/3"), from the addresses dnsproxy
+ * is given; undefined when the two servers differ (one falls back to DNS over
+ * HTTPS) or an address doesn't say (a DNS stamp).
+ */
+export function carrierOf(main: ServerPick, proto: Proto, backup: ServerPick | undefined): string | undefined {
+  const of = (url: string | undefined): Proto | undefined => {
+    const p = url === undefined ? undefined : protoOf(url);
+    return p === 'sdns' ? undefined : p;
+  };
+  const a = of(encryptedUrl(main, proto));
+  const b = backup === undefined ? a : of(encryptedUrl(backup, backupProto(main, proto)));
+  return a === undefined || a !== b ? undefined : protoCarriers[a];
 }
 
 export interface ProxyServers {
@@ -176,15 +192,17 @@ export function suggestBackup(main: ServerPick): { provider: ProviderId; server:
   return { provider: first, server: matchingServer(first, blocks) };
 }
 
-/** What happens to a lookup, in a sentence: the DNS page's summary. */
+/** What happens to a lookup, in a sentence: the DNS page's summary; `proto`, the encryption type chosen. */
 export function describe(
   mode: 'auto' | 'static' | 'encrypted',
   main: ServerPick,
   backup: ServerPick | undefined,
   pair: Pair,
+  proto: Proto,
 ): string {
   if (mode === 'auto') return 'Lookups go to your internet provider’s DNS servers.';
-  const how = mode === 'encrypted' ? 'encrypted' : 'unencrypted';
+  const carrier = mode === 'encrypted' ? carrierOf(main, proto, pair === 'one' ? undefined : backup) : undefined;
+  const how = mode === 'encrypted' ? (carrier === undefined ? 'encrypted' : `encrypted over ${carrier}`) : 'unencrypted';
   const a = shortName(main);
   if (backup === undefined || pair === 'one') return `Lookups go ${how} to ${a}.`;
   const b = shortName(backup);

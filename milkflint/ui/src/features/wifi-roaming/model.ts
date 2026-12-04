@@ -3,7 +3,7 @@
 // OpenWrt's usteer daemon (/etc/config/usteer, option enabled).
 import { z } from 'zod';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
-import { isGuestIface } from '../wifi-guest/guest';
+import { isExtraIface } from '../networks';
 
 export interface ApIface {
   name: string;
@@ -56,7 +56,7 @@ export function listApIfaces(wireless: readonly Section[]): ApIface[] {
   }
   return wireless
     .filter((s) => s['.type'] === 'wifi-iface' && (str(s, 'mode') ?? 'ap') === 'ap')
-    .filter((s) => !isGuestIface(s))
+    .filter((s) => !isExtraIface(s))
     .map((s) => {
       const device = str(s, 'device') ?? '';
       const encryption = str(s, 'encryption') ?? 'none';

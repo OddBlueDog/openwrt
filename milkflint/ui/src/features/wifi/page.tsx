@@ -23,10 +23,11 @@ import {
   bandLabel,
   bandOrder,
   impactLines,
+  keepsRadarChecks,
   networkChanged,
   networkChanges,
   networkImpacts,
-  radarCheckSeconds,
+  networkRadarSeconds,
   radarNote,
   networkErrors,
   type RadioForm,
@@ -105,12 +106,15 @@ function WifiSettings(): ReactElement {
   const forms = values.radios;
   const country = values.country;
   const countryDirty = country !== data.country;
-  const rules = useLive(wifiQueries.regulatory(country)).data?.rules;
+  const regulatory = useLive(wifiQueries.regulatory(country)).data;
+  const rules = regulatory?.rules;
+  // a radar check outlasts a restart on the same channels under ETSI rules, until the country changes
+  const keepsChecks = !countryDirty && keepsRadarChecks(regulatory?.dfs_region);
   const dirty = countryDirty || forms.some((f, i) => networkChanged(f, saved.radios[i]));
   const invalid = forms.some((f) => Object.keys(networkErrors(f)).length > 0);
 
   // what the save does to devices, said beside Save before it's pressed
-  const impacts = networkImpacts(forms, saved.radios, countryDirty, data.options);
+  const impacts = networkImpacts(forms, saved.radios, countryDirty, data.options, keepsChecks);
   const allOff = forms.length > 0 && forms.every((f) => !f.enabled) && saved.radios.some((f) => f.enabled);
   const warnings = impactLines(impacts, allOff);
   const turningOff = impacts.filter((im) => im.kind === 'off').map((im) => bandLabel(im.band));
@@ -139,14 +143,9 @@ function WifiSettings(): ReactElement {
     if (countryChanged && country !== '') {
       for (const radio of data.radios) changes.push({ op: 'set', config: 'wireless', section: radio, values: { country } });
     }
-    // A radio that restarts on radar channels stays off for its radar check:
-    // say so, as devices on it are gone for that long.
-    const radarS = Math.max(
-      0,
-      ...radios.map((f, i) =>
-        countryChanged || networkChanged(f, saved.radios[i]) ? radarCheckSeconds(f, data.options[f.radio]) : 0,
-      ),
-    );
+    // A radio that starts on radar channels not checked yet stays off for its
+    // radar check: say so, as devices on it are gone for that long.
+    const radarS = networkRadarSeconds(radios, saved.radios, countryChanged, data.options, keepsChecks);
     const note = radarNote(radarS);
     await apply(changes, note === undefined ? undefined : { note });
   };

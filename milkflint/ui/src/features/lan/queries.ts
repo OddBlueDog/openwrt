@@ -1,7 +1,8 @@
 // What the LAN & DHCP page reads (see ARCHITECTURE.md).
 import { type AddressName, loadAddressNames } from '@/lib/api/names';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
-import { loadLan } from './api';
+import type { NamedRange } from '@/lib/api/network';
+import { loadLan, loadTaken } from './api';
 import { type Connections, getConnections } from './connections-api';
 import { pollDelay } from './connections';
 import { loadLeases } from './leases';
@@ -12,6 +13,8 @@ export type ConnectionsArgs = Parameters<typeof getConnections>[0];
 
 export const lanQueries = {
   settings: (): RouterQuery<LanForm> => settingsQuery(['lan', 'settings'], loadLan),
+  /** every other network's range, which a new address for the router stays clear of */
+  taken: (): RouterQuery<NamedRange[]> => settingsQuery(['lan', 'taken'], loadTaken),
   /** who holds an address now, every 30 s */
   leases: (): LiveQuery<Leases> => liveQuery(['lan', 'leases'], loadLeases, 30_000),
   /** names for addresses, to label connections */

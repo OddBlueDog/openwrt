@@ -14,18 +14,21 @@ import { PageBoundary } from '@/components/page-boundary';
 import { useApply } from '@/hooks/use-apply';
 import { sectionChanges } from '@/lib/api/uci';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
+import { useLive } from '@/lib/query/use-live';
 import { BeamformingCard } from '../wifi/beamforming';
 import {
   bandOrder,
   driverChanged,
   driverChanges,
   driverImpacts,
+  driverRadarSeconds,
   driverSection,
   impactLines,
-  radarCheckSeconds,
+  keepsRadarChecks,
   radarNote,
   type RadioForm,
 } from '../wifi/model';
+import { wifiQueries } from '../wifi/queries';
 import { SaveArea } from '@/components/save-area';
 import { driverFormSchema } from './model';
 import { driverQueries } from './queries';
@@ -59,6 +62,8 @@ function WifiDriver(): ReactElement {
   const saved = useMemo(() => [...data.forms].sort((a, b) => bandOrder(a.band) - bandOrder(b.band)), [data]);
   const savedForm = useMemo(() => ({ radios: saved }), [saved]);
   const { state, apply } = useApply();
+  // a radar check outlasts a restart on the same channels under ETSI rules
+  const keepsChecks = keepsRadarChecks(useLive(wifiQueries.regulatory(data.country)).data?.dfs_region);
   const settings = useSettingsForm({
     schema: driverFormSchema,
     saved: savedForm,
@@ -68,21 +73,15 @@ function WifiDriver(): ReactElement {
         return before === undefined || !driverChanged(f, before) ? [] : driverChanges(f, before);
       });
       changes.push(...sectionChanges('milkflint', data.milkflint, 'wifi', driverSection(forms)));
-      // a radio its save restarts on radar channels stays off for its radar check
-      const radarS = Math.max(
-        0,
-        ...forms.map((f, i) => {
-          const before = saved[i];
-          return before !== undefined && driverChanges(f, before).length > 0 ? radarCheckSeconds(f, data.options[f.radio]) : 0;
-        }),
-      );
+      // a radio its save restarts on radar channels not checked yet stays off for its radar check
+      const radarS = driverRadarSeconds(forms, saved, data.options, keepsChecks);
       const note = radarNote(radarS);
       return apply(changes, note === undefined ? undefined : { note });
     },
   });
   const { form } = settings;
   const forms = useFormValues(form).radios;
-  const warnings = impactLines(driverImpacts(forms, saved, data.options));
+  const warnings = impactLines(driverImpacts(forms, saved, data.options, keepsChecks));
 
   const set =
     (f: RadioForm) =>

@@ -166,6 +166,15 @@ test('encrypted: dnsmasq asks dnsproxy, which is switched on; off again when it�
   assert.ok(off.some((c) => c.op === 'unset' && c.config === 'dhcp' && c.options.includes('server')));
 });
 
+test('DoH3: dnsproxy gets the h3:// address, and it’s kept as the encryption type', () => {
+  const changes = toChanges(form({ mode: 'encrypted', proto: 'doh3' }), data());
+  assert.deepEqual(set(changes, 'dnsproxy', 'servers')['upstream'], ['h3://cloudflare-dns.com/dns-query']);
+  assert.equal(set(changes, 'milkflint', 'dns')['proto'], 'doh3');
+  // OpenDNS has no DoH3: its DoH address
+  const open = toChanges(form({ mode: 'encrypted', provider: 'opendns', proto: 'doh3' }), data());
+  assert.deepEqual(set(open, 'dnsproxy', 'servers')['upstream'], ['https://dns.opendns.com/dns-query']);
+});
+
 test('dnsproxy isn’t installed: nothing written for it', () => {
   assert.ok(
     !toChanges(form({ mode: 'encrypted' }), data(form(), { proxyInstalled: false })).some((c) => c.config === 'dnsproxy'),
@@ -213,6 +222,10 @@ test('its checks', () => {
   assert.notEqual(errors(form({ mode: 'encrypted', provider: 'custom', custom: 'http://x' })).form.custom, undefined);
   assert.equal(
     errors(form({ mode: 'encrypted', provider: 'custom', custom: 'https://dns.example/dns-query' })).form.custom,
+    undefined,
+  );
+  assert.equal(
+    errors(form({ mode: 'encrypted', provider: 'custom', custom: 'h3://dns.example/dns-query' })).form.custom,
     undefined,
   );
   assert.notEqual(errors(form({ mode: 'static', pair: 'parallel', provider: 'quad9', backup: 'quad9' })).form.backup, undefined);

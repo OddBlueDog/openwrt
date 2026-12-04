@@ -3,8 +3,8 @@ import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { type AdGuardStatus, getAdGuardStatus } from '../adguardhome/api';
-import { SERVER } from '../remote-access/sections';
-import { type GuestId, isGuestNetwork } from '../wifi-guest/guest';
+import { OVPN, SERVER } from '../remote-access/sections';
+import { type ExtraId, isExtraNetwork } from '../networks';
 import { homeDhcp, readDeviceDns } from './device-dns';
 import { INTERCEPT_SECTIONS, interceptOn } from './intercept';
 import { cacheRrTypes, DEFAULT_CACHE_SIZE, type DnsData, isHttpsRr } from './model';
@@ -60,7 +60,7 @@ export async function loadDns(): Promise<DnsData> {
       mode: mode === 'static' || mode === 'encrypted' ? mode : 'auto',
       provider,
       server: str(rf, 'server') ?? '',
-      proto: proto === 'dot' || proto === 'doq' ? proto : 'doh',
+      proto: proto === 'doh3' || proto === 'dot' || proto === 'doq' ? proto : 'doh',
       custom: str(rf, 'custom') ?? '',
       pair: hasBackup ? (str(rf, 'backup_use') === 'fallback' ? 'fallback' : 'parallel') : 'one',
       backup: hasBackup ? backup : suggestion.provider,
@@ -94,14 +94,15 @@ export async function loadDns(): Promise<DnsData> {
       .map((s) => ({ section: s['.name'], enabled: bool(s, 'enabled', true) })),
     interceptZones: [
       'lan',
-      ...firewall.flatMap((s): GuestId[] => {
+      ...firewall.flatMap((s): ExtraId[] => {
         const name = str(s, 'name');
-        return s['.type'] === 'zone' && isGuestNetwork(name) ? [name] : [];
+        return s['.type'] === 'zone' && isExtraNetwork(name) ? [name] : [];
       }),
-      // Remote access's zone while it's on (off, the page turns its redirect off with the rest)
-      ...firewall.flatMap((s): (typeof SERVER)[] =>
-        s['.type'] === 'zone' && str(s, 'name') === SERVER && bool(s, 'enabled', true) ? [SERVER] : [],
-      ),
+      // Remote access's zones while they're on (off, the page turns its redirects off with the rest)
+      ...firewall.flatMap((s): (typeof SERVER | typeof OVPN)[] => {
+        const name = str(s, 'name');
+        return s['.type'] === 'zone' && (name === SERVER || name === OVPN) && bool(s, 'enabled', true) ? [name] : [];
+      }),
     ],
     proxyInstalled: proxy.some((s) => s['.name'] === 'global'),
     proxyEnabled: bool(

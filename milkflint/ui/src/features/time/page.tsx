@@ -22,6 +22,9 @@ import { pageLink } from '@/lib/router';
 import { serversOf, type TimeForm, timeFormSchema, toChanges } from './model';
 import { timeQueries, useSetClock } from './queries';
 
+/** When the clock is read again after a new zone is saved (procd's reload waits 1 s, then runs). */
+const ZONE_SETTLE_MS = [1500, 3000, 6000];
+
 /** A fact beside the clock: its label above, its value below. */
 function Fact({ label, children }: { label: string; children: ReactNode }): ReactElement {
   return (
@@ -35,11 +38,30 @@ function Fact({ label, children }: { label: string; children: ReactNode }): Reac
 /** The answer: the router's clock ticking, whether it agrees with this device, and what it's set to. */
 function RouterClock({ saved }: { saved: TimeForm | undefined }): ReactElement {
   const polled = useLive(timeQueries.clock());
+  const { refresh } = polled;
   const setClock = useSetClock();
   const [synced, setSynced] = useState(false);
   const drift = synced ? 0 : polled.data?.drift;
   const zone = polled.data?.zone;
   const [now, setNow] = useState(() => Date.now());
+
+  // A new zone reaches the router's clock when procd reloads its system
+  // service, a second after the save: the read the save itself made is
+  // usually too soon, and the next would be 30 s away. Read it again shortly.
+  const zonename = saved?.zonename;
+  const [zoneSeen, setZoneSeen] = useState(zonename);
+  const [zoneChanges, setZoneChanges] = useState(0);
+  if (zonename !== zoneSeen) {
+    setZoneSeen(zonename);
+    setZoneChanges((n) => n + 1);
+  }
+  useEffect(() => {
+    if (zoneChanges === 0) return;
+    const timers = ZONE_SETTLE_MS.map((ms) => window.setTimeout(refresh, ms));
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+    };
+  }, [zoneChanges, refresh]);
 
   useEffect(() => {
     const t = window.setInterval(() => {

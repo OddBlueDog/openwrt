@@ -2,10 +2,12 @@
 // PHYs) with its reading now, a graph of the last 10 minutes or hour, and its
 // lowest and highest in that time. The history is recorded on the router
 // (every 10 s, kept in RAM), so it's there when the page opens; the current
-// reading comes with the dashboard's own poll. A row of its own on Home.
-import { type ReactElement, useState } from 'react';
+// reading comes with the dashboard's own poll. A row of its own on Home. Which
+// time it shows is kept in this browser.
+import type { ReactElement } from 'react';
 import { Sparkline } from '@/components/charts/sparkline';
 import { Segmented } from '@/components/ui/segmented';
+import { storedValue } from '@/lib/stored';
 import { cn } from '@/lib/utils';
 import { CHIP_LIMIT_C, HOT_C, WARM_C, temperatureLevel } from './model';
 import { sampleSensors, sensorLabel, slotted, STEP_S, useSensorHistory } from './sensors';
@@ -18,6 +20,11 @@ const windows = {
   '60': { minutes: 60, label: '1 hour', description: 'Last hour' },
 } as const;
 type WindowKey = keyof typeof windows;
+const shownWindow = storedValue<WindowKey>(
+  'milkflint.home.temperatures',
+  (v) => (v === '60' ? '60' : '10'),
+  () => '10',
+);
 /** Warm and hot by how close a chip is to protecting itself (model.ts), said in words too, not by colour alone. */
 function heat(c: number): { tone: string; word?: string } {
   const level = temperatureLevel(c);
@@ -27,7 +34,7 @@ function heat(c: number): { tone: string; word?: string } {
 }
 
 export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
-  const [range, setRange] = useState<WindowKey>('10');
+  const range = shownWindow.use();
   const sensors = d.stats.temperatures;
   const sample = sampleSensors(sensors);
   const history = useSensorHistory(sensors);
@@ -66,7 +73,9 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
           label="Time shown"
           value={range}
           options={(Object.keys(windows) as WindowKey[]).map((key) => ({ value: key, label: windows[key].label }))}
-          onChange={setRange}
+          onChange={(key) => {
+            shownWindow.save(key);
+          }}
         />
       }
     >

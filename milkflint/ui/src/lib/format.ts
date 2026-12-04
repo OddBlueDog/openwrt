@@ -1,4 +1,4 @@
-// Number formatting for the UI. Units follow what people expect from routers:
+// Formatting for the UI. Units follow what people expect from routers:
 // bytes in binary (MiB shown as "MB"), link and traffic rates in decimal bits.
 
 const oneDecimal = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 1 });
@@ -73,4 +73,9 @@ export function formatPercent(fraction: number): string {
 
 export function formatNumber(value: number, decimals = 0): string {
   return new Intl.NumberFormat('en-GB', { maximumFractionDigits: decimals }).format(value);
+}
+
+/** Words in a sentence: "A", "A and B", "A, B and C". */
+export function listText(items: readonly string[]): string {
+  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items.at(-1) ?? ''}`;
 }

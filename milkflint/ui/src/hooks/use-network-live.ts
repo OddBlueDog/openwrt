@@ -9,7 +9,7 @@ import { useLive } from '@/lib/query/use-live';
 import { hookQueries } from './queries';
 import { queueCpu } from '@/lib/network-lanes';
 import { isVpnShaper } from '@/features/vpn-client/sections';
-import { isGuestShaper } from '@/features/wifi-guest/guest';
+import { isSubnetShaper } from '@/features/wifi-guest/guest';
 
 /** clock ticks per second in /proc/<pid>/stat (USER_HZ) */
 const TICKS = 100;
@@ -227,7 +227,7 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
   const xps = new Map(p.xps.map((d) => [d.dev, d.queues]));
   const queues: QueueNow[] = [];
   // the internet's queues: Guest Wi-Fi's speed limit is a CAKE too
-  for (const root of qdiscs.filter((q) => !isGuestShaper(q.dev) && !isVpnShaper(q.dev))) {
+  for (const root of qdiscs.filter((q) => !isSubnetShaper(q.dev) && !isVpnShaper(q.dev))) {
     const download = root.dev.startsWith('ifb');
     if (root.kind === 'cake_mq') {
       const major = root.handle ?? '';

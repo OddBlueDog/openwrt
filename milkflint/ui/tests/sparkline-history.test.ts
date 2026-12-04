@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isolatedPoints, sparklineAxis } from '@/components/charts/time-axis';
-import { HISTORY, mergeHistory, type Sample, seedSamples } from '@/features/dashboard/readings';
+import { chartRows, isolatedPoints, sparklineAxis } from '@/components/charts/time-axis';
+import { appendSample, HISTORY, mergeHistory, type Sample, seedSamples } from '@/features/dashboard/readings';
 
 test('sparklineAxis extrapolates leading empty slots without mixing epoch seconds and slot 0', () => {
   const now = 1_796_203_532;
@@ -147,5 +147,74 @@ test('mergeHistory keeps every sample of two series interleaved a second or so a
   assert.deepEqual(
     filled.map((s) => s.t),
     [96.2, 98.2, 100, 102, 104.2, 106.2, 108.2, 110.2, 112, 114, 116.2],
+  );
+});
+
+test('appendSample keeps chronological order when a stalled reading arrives behind router history', () => {
+  const mk = (t: number, devices: number): Sample => ({
+    t,
+    cpu: 0.1,
+    memory: 0.4,
+    wanDown: 1000,
+    wanUp: 500,
+    wifiDown: 400,
+    wifiUp: 200,
+    devices,
+    conntrack: 100,
+  });
+  // Router history already filled up to t=115; a stalled live reading arrives with t=110
+  const seeded = [mk(109, 4), mk(111, 4), mk(113, 4), mk(115, 5)];
+  const afterLate = appendSample(seeded, mk(110, 5));
+  assert.deepEqual(
+    afterLate.map((s) => s.t),
+    [109, 111, 113, 115],
+  );
+  // A stalled reading falling in a gap before the end is inserted in order, never appended backwards
+  const gappy = [mk(100, 4), mk(115, 5)];
+  const inserted = appendSample(gappy, mk(108, 5));
+  assert.deepEqual(
+    inserted.map((s) => s.t),
+    [100, 108, 115],
+  );
+  // Replacing a tail sample within tolerance never steps backwards past the prior sample
+  const close = [mk(100, 4), mk(104.5, 4), mk(105.5, 5)];
+  const replaced = appendSample(close, mk(104.2, 5));
+  assert.deepEqual(
+    replaced.map((s) => s.t),
+    [100, 104.5, 105.5],
+  );
+});
+
+test('chartRows sorts out-of-order points so area fills never fold backwards', () => {
+  const rows = chartRows(
+    {
+      label: 'Devices',
+      points: [
+        [100, 4],
+        [102, 4],
+        [115, 5],
+        [110, 5],
+        [117, 5],
+      ],
+    },
+    100,
+    120,
+    10,
+    5,
+  );
+  // Timestamps must be strictly increasing, with a clean null break across 102..110
+  for (let i = 1; i < rows.length; i++) {
+    assert.ok((rows[i]?.t ?? 0) > (rows[i - 1]?.t ?? 0));
+  }
+  assert.deepEqual(
+    rows.map((r) => [r.t, r.v]),
+    [
+      [100, 4],
+      [102, 4],
+      [106, null],
+      [110, 5],
+      [115, 5],
+      [117, 5],
+    ],
   );
 });

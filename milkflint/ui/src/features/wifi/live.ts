@@ -8,7 +8,7 @@ import { stationSnr } from '@/lib/api/wireless';
 import type { HomeHistory } from '../dashboard/api';
 import { dashboardQueries } from '../dashboard/queries';
 import type { LiveSample } from './api';
-import { onGuestNetwork } from '../wifi-guest/guest';
+import { onExtraNetwork } from '../networks';
 import { blockAround, blockOf, widthOf } from './channels';
 import { wifiQueries } from './queries';
 
@@ -166,10 +166,10 @@ export function liveStep(
     ([, r]) => r.disabled !== true || (r.interfaces ?? []).some((i) => (i.config?.mode ?? 'ap') === 'ap'),
   );
   const bands = used.map(([radio, r]): LiveBand => {
-    // the band's own network for what it runs on; traffic and devices of its guest network too
+    // the band's own network for what it runs on; traffic and devices of its guest and VLAN networks too
     const mine = aps.filter((a) => a.radio === radio);
-    const ap = mine.find((a) => !onGuestNetwork(a.networks)) ?? mine[0];
-    const guestAps = mine.filter((a) => onGuestNetwork(a.networks));
+    const ap = mine.find((a) => !onExtraNetwork(a.networks)) ?? mine[0];
+    const guestAps = mine.filter((a) => onExtraNetwork(a.networks));
     const info = ap?.info;
     const counters = mine.flatMap((a) => devices[a.ifname]?.statistics ?? []);
     const stats =

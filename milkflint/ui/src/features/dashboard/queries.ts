@@ -3,6 +3,7 @@
 // make one call.
 import { useMutation, useQueryClient, type UseMutationResult } from '@tanstack/react-query';
 import { type BuiltinPort, getBuiltinPorts, getNeighbors } from '@/lib/api/network';
+import type { OvpnStatus } from '@/lib/api/openvpn';
 import type { WgStatus } from '@/lib/api/wireguard';
 import { type Every, type LiveQuery, liveQuery, type RouterQuery, settingsQuery, staticQuery } from '@/lib/query/options';
 import type { AdGuardStatus } from '../adguardhome/api';
@@ -10,14 +11,27 @@ import { adguardQueries } from '../adguardhome/queries';
 import type { BanipStatus } from '../banip/api';
 import { banipQueries } from '../banip/queries';
 import { type DcStatus, getStatus as getDeviceControlStatus, pause, resume } from '../device-control/api';
-import { wgStatusQuery } from '../remote-access/queries';
+import { ovpnStatusQuery, wgStatusQuery } from '../remote-access/queries';
 import type { Task } from '../schedules/model';
-import { loadAllGuests, loadGuest } from '../wifi-guest/api';
-import type { GuestData } from '../wifi-guest/model';
+import { loadVlans } from '../vlans/api';
+import type { VlanData } from '../vlans/model';
+import { loadAllGuests } from '../wifi-guest/api';
 import { getHomeHistory, getSensorHistory, type HomeHistory, type SensorHistory } from './api';
 import { type ConnectionsSummary, readConnections } from './connections-summary';
 import { getReadings, NEIGHBORS_MS, type Neighbors, POLL_MS, type Readings } from './readings';
-import { loadPeople, loadTasks, loadUsage, type People, peerNames, timeZoneChosen, type Usage, vpnKillSwitch } from './reads';
+import {
+  loadPeople,
+  loadTasks,
+  loadUsage,
+  type OvpnServer,
+  ovpnServer,
+  peerNames,
+  type People,
+  timeZoneChosen,
+  type Usage,
+  type VpnTunnel,
+  vpnTunnels,
+} from './reads';
 
 type Guests = Awaited<ReturnType<typeof loadAllGuests>>;
 
@@ -41,7 +55,8 @@ export const dashboardQueries = {
     liveQuery(['dashboard', 'device-control-status'], getDeviceControlStatus, 15_000),
   tasks: (): RouterQuery<Task[]> => settingsQuery(['dashboard', 'tasks'], loadTasks),
   usage: (): LiveQuery<Usage | 'off' | 'missing'> => liveQuery(['dashboard', 'usage'], loadUsage, 60_000),
-  guest: (): RouterQuery<GuestData> => settingsQuery(['dashboard', 'guest'], loadGuest),
+  /** the guest networks, as Subnets & VLANs and Guest Wi-Fi read them */
+  guest: (): RouterQuery<VlanData> => settingsQuery(['dashboard', 'guest'], loadVlans),
   guestDevices: (): LiveQuery<Guests> => liveQuery(['dashboard', 'guest-devices'], loadAllGuests, 30_000),
   /** shared with banIP's page, read here every 30 s */
   banip: (): LiveQuery<BanipStatus> => banipQueries.statusEvery30s(),
@@ -49,8 +64,13 @@ export const dashboardQueries = {
   adguard: (): LiveQuery<AdGuardStatus> => adguardQueries.status(30_000),
   /** shared with Remote access and the VPN pages, read here every 10 s */
   tunnels: (): LiveQuery<WgStatus> => wgStatusQuery(10_000),
-  vpnKillSwitch: (): RouterQuery<boolean> => settingsQuery(['dashboard', 'vpn-kill-switch'], vpnKillSwitch),
+  /** the VPN page's tunnels, in order, with their names */
+  vpnTunnels: (): RouterQuery<VpnTunnel[]> => settingsQuery(['dashboard', 'vpn-tunnels'], vpnTunnels),
   peerNames: (): RouterQuery<Map<string, string>> => settingsQuery(['dashboard', 'peer-names'], peerNames),
+  /** Remote access's OpenVPN server and its devices */
+  ovpnServer: (): RouterQuery<OvpnServer> => settingsQuery(['dashboard', 'ovpn-server'], ovpnServer),
+  /** shared with Remote access and the VPN pages, read here every 10 s while there's an OpenVPN server or tunnel */
+  ovpnStatus: (): LiveQuery<OvpnStatus> => ovpnStatusQuery(10_000),
   timeZoneChosen: (): RouterQuery<boolean> => settingsQuery(['dashboard', 'time-zone-chosen'], timeZoneChosen),
   /** the recorded temperatures, at the recorder's pace (10 s); `load` is the sample one under `pnpm dev` without sensors */
   sensorHistory: (sample: boolean, load: () => Promise<SensorHistory>): LiveQuery<SensorHistory> =>

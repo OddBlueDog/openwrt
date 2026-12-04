@@ -181,7 +181,11 @@ function LiveStats({ b }: { b: LiveBand }): ReactElement {
         </figure>
       </div>
       <dl className="grid grid-cols-3 gap-x-4 gap-y-2.5">
-        <Stat label="Devices" value={b.clients} sub={b.guests === undefined ? undefined : `${String(b.guests)} on guest`} />
+        <Stat
+          label="Devices"
+          value={b.clients}
+          sub={b.guests === undefined ? undefined : `${String(b.guests)} on other networks`}
+        />
         <Stat
           label="Weakest signal"
           value={weakest === undefined ? '—' : `${String(weakest.signal)} dBm`}

@@ -3,7 +3,7 @@
 import type { ReactElement } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { isGuestShaper } from '../wifi-guest/guest';
+import { isSubnetShaper } from '../wifi-guest/guest';
 import { aqlTotalValue, ecnDropLabel, l4sLabel, retriesLabel, rxDelayLabel, voAggrLabel } from './knobs';
 import {
   aqlLabel,
@@ -18,12 +18,17 @@ import {
 } from './model';
 import { speedsText, wedEffects, wedRestores } from './wed';
 
-/** "Smart Queue on eth1 (600 / 60 Mbit/s)", "a guest network’s speed limit (25 Mbit/s down)" */
+/** "Smart Queue on eth1 (600 / 60 Mbit/s)", "a subnet’s speed limit (25 Mbit/s down)" */
 function queueText(q: { device: string; download: number; upload: number }): string {
   // on a guest network's bridge the queue's upload is what its devices download
-  const speeds = isGuestShaper(q.device) ? speedsText(q.upload, q.download) : speedsText(q.download, q.upload);
-  const what = isGuestShaper(q.device) ? 'A guest network’s speed limit' : `Smart Queue on ${q.device}`;
+  const speeds = isSubnetShaper(q.device) ? speedsText(q.upload, q.download) : speedsText(q.download, q.upload);
+  const what = isSubnetShaper(q.device) ? 'A subnet’s speed limit' : `Smart Queue on ${q.device}`;
   return speeds === '' ? what : `${what} (${speeds})`;
+}
+
+/** "The speed limit of 1 device", "The speed limits of 3 devices" */
+function devicesLimited(n: number): string {
+  return n === 1 ? 'The speed limit of 1 device' : `The speed limits of ${String(n)} devices`;
 }
 
 /** What connections the hardware forwards pass by, in the words of the pages that set it. */
@@ -76,10 +81,13 @@ export function WedDialog({
             <div>
               <p className="font-medium">Turned off, and back on when WED is turned off:</p>
               <ul className="list-disc pl-5 text-muted-foreground">
-                {effects.queues.length === 0 ? (
-                  <li>Nothing: Smart Queue and the guest speed limits are off already.</li>
+                {effects.queues.length === 0 && effects.deviceLimits === 0 ? (
+                  <li>Nothing: Smart Queue and the speed limits are off already.</li>
                 ) : (
                   effects.queues.map((q) => <li key={q.section}>{queueText(q)}</li>)
+                )}
+                {effects.deviceLimits > 0 && (
+                  <li>{devicesLimited(effects.deviceLimits)} (All devices): kept, and not applied while WED is on.</li>
                 )}
               </ul>
             </div>
@@ -112,11 +120,14 @@ export function WedDialog({
               <ul className="list-disc pl-5 text-muted-foreground">
                 {restores.queues.map((q) => (
                   <li key={q.section}>
-                    {isGuestShaper(q.device) ? 'A guest network’s speed limit' : `Smart Queue on ${q.device}`}, with its settings.
+                    {isSubnetShaper(q.device) ? 'A subnet’s speed limit' : `Smart Queue on ${q.device}`}, with its settings.
                   </li>
                 ))}
                 {restores.offloadHw === false && <li>The firewall’s hardware flow offloading: off.</li>}
-                {restores.queues.length === 0 && restores.offloadHw === undefined && <li>Nothing else was changed by it.</li>}
+                {restores.deviceLimits > 0 && <li>{devicesLimited(restores.deviceLimits)} (All devices), applied again.</li>}
+                {restores.queues.length === 0 && restores.offloadHw === undefined && restores.deviceLimits === 0 && (
+                  <li>Nothing else was changed by it.</li>
+                )}
               </ul>
             </div>
           </div>

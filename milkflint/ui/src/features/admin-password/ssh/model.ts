@@ -55,10 +55,10 @@ export function serversOf(sections: readonly Section[]): SshServer[] {
     });
 }
 
-/** Another server, on the first free port from 2222. */
-export function newServer(existing: readonly SshServer[]): SshServer {
+/** Another server, on the first free port from 2222: none of the servers' here, nor one of `taken`. */
+export function newServer(existing: readonly SshServer[], taken: readonly number[]): SshServer {
   let port = 2222;
-  while (existing.some((s) => s.port === String(port))) port++;
+  while (existing.some((s) => s.port === String(port)) || taken.includes(port)) port++;
   return {
     section: undefined,
     enabled: true,
@@ -108,11 +108,17 @@ export function serverChanges(sections: readonly Section[], draft: readonly SshS
   ];
 }
 
-export function portError(server: SshServer, all: readonly SshServer[]): string | undefined {
+/**
+ * A server's port: a port, its own among the servers here, and not one of
+ * `taken` (what else on the router listens: sharing a port with a service
+ * the firewall opens to the internet would put SSH there).
+ */
+export function portError(server: SshServer, all: readonly SshServer[], taken: readonly number[]): string | undefined {
   const n = Number(server.port);
   if (!/^\d+$/.test(server.port) || n < 1 || n > 65535) return 'A port is a number from 1 to 65535.';
   if (server.enabled && all.some((o) => o !== server && o.enabled && o.port === server.port))
     return 'This port is taken by another SSH server here.';
+  if (server.enabled && taken.includes(n)) return 'Something else on the router already uses this port.';
   return undefined;
 }
 
@@ -130,13 +136,16 @@ export function lockoutError(servers: readonly SshServer[], keys: number): strin
 /**
  * The SSH tab's form: every server, each port valid and its own, and no
  * saving SSH into a state nothing could sign in with (`keys`: the keys that
- * sign in now).
+ * sign in now; `taken`: ports something else on the router listens on).
  */
-export function sshServersSchema(keys: number): z.ZodType<{ servers: SshServer[] }, { servers: SshServer[] }> {
+export function sshServersSchema(
+  keys: number,
+  taken: readonly number[],
+): z.ZodType<{ servers: SshServer[] }, { servers: SshServer[] }> {
   return z.object({ servers: z.array(sshServerSchema) }).superRefine(({ servers }, ctx) => {
     const lockout = lockoutError(servers, keys);
     servers.forEach((s, i) => {
-      const port = portError(s, servers);
+      const port = portError(s, servers, taken);
       if (port !== undefined) ctx.addIssue({ code: 'custom', path: ['servers', i, 'port'], message: port });
       if (lockout !== undefined && s.enabled && !s.passwords)
         ctx.addIssue({ code: 'custom', path: ['servers', i, 'passwords'], message: lockout });

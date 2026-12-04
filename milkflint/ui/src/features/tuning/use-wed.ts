@@ -11,6 +11,8 @@ import { wedOffChanges, wedOn } from './wed';
 export interface Wed {
   /** the setting is on; false until it's known */
   on: boolean;
+  /** the setting has been read */
+  known: boolean;
   /** the changes that turn it off and put back what it turned off, for a page's own save */
   offChanges: (options?: { keepFirewall?: boolean }) => Change[];
   /** read the settings again (a save already does) */
@@ -27,5 +29,5 @@ export function useWed(): Wed {
   const reload = useCallback(() => {
     void refetch();
   }, [refetch]);
-  return { on: data !== undefined && wedOn(data.milkflint), offChanges, reload };
+  return { on: data !== undefined && wedOn(data.milkflint), known: data !== undefined, offChanges, reload };
 }

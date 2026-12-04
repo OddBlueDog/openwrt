@@ -18,6 +18,7 @@ import {
   WifiIcon,
 } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { type ReactElement, useCallback, useEffect, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
@@ -45,6 +46,7 @@ import {
   type ApForm,
   apAddress,
   apFormSchema,
+  firstSteps,
   initialForm,
   modeName,
   netmaskOf,
@@ -465,6 +467,24 @@ function SwitchStatus({
   return null;
 }
 
+/** Access point mode waits until the networks only a router runs are gone. */
+function RouterOnly({ networks }: { networks: readonly { id: string; name: string }[] }): ReactElement {
+  return (
+    <Card>
+      <CardHeading
+        title="Subnets are for router mode"
+        description="An access point joins one network, its main router’s, so networks of its own, with their addresses and firewall zones, can’t come along."
+      />
+      <CardContent className="flex flex-col items-start gap-3">
+        <p className="text-sm">{firstSteps(networks)}</p>
+        <Button asChild variant="outline">
+          <Link {...pageLink('subnets')}>Open Subnets &amp; VLANs</Link>
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function ModePage(): ReactElement {
   const query = useQuery(modeQueries.status());
   const { data, refetch } = query;
@@ -502,6 +522,7 @@ export function ModePage(): ReactElement {
   const status = following ? (live.data ?? data) : data;
   const current = status?.mode ?? 'router';
   const selected = choice ?? current;
+  const blocking = status?.vlan_networks ?? [];
   const busy = progress.phase === 'starting' || progress.phase === 'started' || status?.switching === true;
 
   const start = (target: RouterMode, form?: ApForm): void => {
@@ -551,7 +572,8 @@ export function ModePage(): ReactElement {
                 <ModeChoice value={selected} current={current} disabled={busy} onChange={setChoice} />
               </CardContent>
             </Card>
-            {selected === 'ap' && current === 'router' && (
+            {selected === 'ap' && current === 'router' && blocking.length > 0 && <RouterOnly networks={blocking} />}
+            {selected === 'ap' && current === 'router' && blocking.length === 0 && (
               <ToAccessPoint
                 status={status}
                 busy={busy}

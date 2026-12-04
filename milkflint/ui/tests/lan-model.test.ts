@@ -8,6 +8,7 @@ import {
   hostCount,
   type LanForm,
   lanFormSchema,
+  lanSchema,
   leaseLabel,
   moreSummary,
   moves,
@@ -16,6 +17,7 @@ import {
   toChanges,
 } from '../src/features/lan/model.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
+import { ipToInt, liveRanges, type NetworkInterface } from '../src/lib/api/network.ts';
 
 const validate = (f: LanForm): Partial<Record<keyof LanForm, string>> => formErrors(lanFormSchema, f);
 
@@ -52,6 +54,38 @@ test('the router needs a private address that isn’t the network’s or broadca
   assert.match(validate(form({ ipaddr: '192.168.1.0' })).ipaddr ?? '', /broadcast/);
   assert.match(validate(form({ ipaddr: '192.168.1.255' })).ipaddr ?? '', /broadcast/);
   assert.ok(validate(form({ ipaddr: '172.20.0.1', prefix: '16' })).ipaddr === undefined);
+});
+
+test('a new address stays clear of every other network’s range; one already set blocks nothing', () => {
+  const taken = [
+    { ip: ipToInt('192.168.9.1') ?? 0, prefix: 24, name: 'Guests' },
+    { ip: ipToInt('10.0.0.2') ?? 0, prefix: 8, name: 'wan' },
+  ];
+  const errors = (f: LanForm, saved = form()): Partial<Record<keyof LanForm, string>> => formErrors(lanSchema(saved, taken), f);
+  assert.deepEqual(errors(form({ ipaddr: '192.168.2.1' })), {});
+  assert.equal(errors(form({ ipaddr: '192.168.9.5' })).ipaddr, 'Guests uses that range: pick another.');
+  // a bigger network that would take the guests' in
+  assert.match(errors(form({ prefix: '16' })).ipaddr ?? '', /^Guests uses/);
+  assert.match(errors(form({ ipaddr: '10.9.9.1' })).ipaddr ?? '', /^wan uses/);
+  // already on a range another network has (set in LuCI): a DHCP change still saves
+  const clashing = form({ ipaddr: '192.168.9.5' });
+  assert.deepEqual(errors({ ...clashing, limit: '50' }, clashing), {});
+  // the form's own checks come first
+  assert.match(errors(form({ ipaddr: '8.8.8.8' })).ipaddr ?? '', /private address/);
+});
+
+test('the networks the router has up, as ranges, less the ones a page leaves out', () => {
+  const iface = (name: string, address?: string): NetworkInterface => ({
+    interface: name,
+    up: true,
+    proto: 'static',
+    ...(address === undefined ? {} : { 'ipv4-address': [{ address, mask: 24 }] }),
+  });
+  const up = [iface('lan', '192.168.1.1'), iface('guest', '192.168.9.1'), iface('wan6')];
+  assert.deepEqual(
+    liveRanges(up, (name) => name === 'lan'),
+    [{ ip: ipToInt('192.168.9.1'), prefix: 24, name: 'guest' }],
+  );
 });
 
 test('the pool has to fit in the network', () => {

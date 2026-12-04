@@ -62,6 +62,8 @@ const status = z.object({
   firewall_defaults: z.string().nullish(),
   bridge_offload: z.boolean(),
   bridge_offload_available: z.boolean(),
+  /** the networks access point mode waits for (VLAN networks, a guest network on ports), by name */
+  vlan_networks: z.array(z.object({ id: z.string(), name: z.string() })).optional(),
 });
 export type ModeStatus = z.output<typeof status>;
 

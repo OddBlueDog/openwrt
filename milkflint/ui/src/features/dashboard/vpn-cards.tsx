@@ -1,18 +1,19 @@
-// The VPN pages on Home: Send through a VPN (its tunnel, wg_out) and Remote
-// access (wg_in, a peer per device). Both read WireGuard's live state, only
+// The VPN pages on Home: Send through a VPN (its tunnels, WireGuard and
+// OpenVPN) and Remote access (its servers, a device each). Both read WireGuard's live state, only
 // while they're on Home, every 10 s; Remote access reads its devices' names
 // once.
 import { dashboardQueries } from './queries';
 import { useLive } from '@/lib/query/use-live';
 import { useRead } from '@/lib/query/use-read';
 import type { ReactElement } from 'react';
-import { isConnected, splitEndpoint, type Tunnel, type WgInterface } from '@/lib/api/wireguard';
+import { isConnected, splitEndpoint, type Tunnel, type WgInterface, type WgStatus } from '@/lib/api/wireguard';
 import { formatBytes, formatDurationShort, formatNumber } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { tunnelLine } from '../vpn-client/model';
-import { SERVER } from '../remote-access/sections';
-import { CLIENT } from '../vpn-client/sections';
+import { OVPN, SERVER } from '../remote-access/sections';
+import type { VpnTunnel } from './reads';
 import { cn } from '@/lib/utils';
+import { quietNote, STATE_TONE, STATE_WORD, stateOf, type TunnelState, widgetRows } from './vpn-state';
 import { EMPTY_GOES } from './fit';
 import { Dot, OffNote, StateBadge, Way, Widget, WidgetLink } from './widget';
 
@@ -47,59 +48,113 @@ function Row({ label, children }: { label: string; children: ReactElement | stri
 }
 
 export function VpnCard(): ReactElement {
-  const { iface, now, ready, failed, tunnel } = useTunnel(CLIENT);
-  // the kill switch is network.wg_out_kill, there and not disabled
-  const kill = useRead(dashboardQueries.vpnKillSwitch()).data === true;
+  const { data: status, error } = useLive(dashboardQueries.tunnels());
+  const { data: tunnels } = useRead(dashboardQueries.vpnTunnels());
   const link = <WidgetLink to={pageLink('vpn-client')}>VPN</WidgetLink>;
-  if (!ready) {
+  if (status === undefined || tunnels === undefined) {
     return (
-      <Widget aside={failed ? link : undefined}>
-        <OffNote action={null}>{failed ? 'The router didn’t say how its VPN is.' : 'Reading the VPN’s state…'}</OffNote>
-      </Widget>
-    );
-  }
-  const peer = iface?.peers[0];
-  if (iface === undefined || peer === undefined) {
-    return (
-      <Widget aside={<StateBadge tone="off">Off</StateBadge>}>
-        <OffNote action={<WidgetLink to={pageLink('vpn-client')}>Send through a VPN</WidgetLink>}>
-          Sends your devices’ traffic through a VPN provider’s server.
+      <Widget aside={error === undefined ? undefined : link}>
+        <OffNote action={null}>
+          {error === undefined ? 'Reading the VPN’s state…' : 'The router didn’t say how its VPN is.'}
         </OffNote>
       </Widget>
     );
   }
-  const up = isConnected(peer, now);
+  const { shown, active } = widgetRows(tunnels.map((t) => ({ t, state: stateOf(status, t) })));
+  if (active.length === 0) {
+    return (
+      <Widget aside={<StateBadge tone="off">{shown.length === 0 ? 'Off' : 'Not in use'}</StateBadge>}>
+        <OffNote action={<WidgetLink to={pageLink('vpn-client')}>Send through a VPN</WidgetLink>}>
+          {quietNote(tunnels.length, shown.length)}
+        </OffNote>
+      </Widget>
+    );
+  }
+  const down = active.filter((r) => r.state === 'down').length;
+  const badge =
+    down === 0 ? (
+      <StateBadge tone={active.some((r) => r.state === 'connecting') ? 'info' : 'success'}>
+        {active.some((r) => r.state === 'connecting') ? 'Connecting' : 'Connected'}
+      </StateBadge>
+    ) : (
+      <StateBadge tone="warning">{active.length === 1 ? 'Not answering' : `${String(down)} not answering`}</StateBadge>
+    );
+  const aside = (
+    <>
+      {badge}
+      {link}
+    </>
+  );
+  const only = shown.length === 1 ? active[0] : undefined;
+  if (only === undefined) {
+    return (
+      <Widget aside={aside}>
+        <ul className="flex flex-1 flex-col gap-1.5 px-5 text-sm">
+          {shown.map(({ t, state }) => (
+            <li key={t.name} data-fit className="flex items-baseline justify-between gap-3">
+              <span className="min-w-0 truncate">{t.label}</span>
+              <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                <Dot tone={STATE_TONE[state]} className="self-center" />
+                {STATE_WORD[state]}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </Widget>
+    );
+  }
+  return <OneTunnel tunnel={only.t} state={only.state} status={status} aside={aside} />;
+}
+
+/** One tunnel on: where it connects, its last answer or since when it's up, and what went through it. */
+function OneTunnel({
+  tunnel,
+  state,
+  status,
+  aside,
+}: {
+  tunnel: VpnTunnel;
+  state: TunnelState;
+  status: WgStatus;
+  aside: ReactElement;
+}): ReactElement {
+  const s = status.tunnels[tunnel.name];
+  const watch = s?.state ?? (tunnel.name === 'wg_out' ? status.tunnel : null);
+  const peer = status.interfaces.find((i) => i.name === tunnel.name)?.peers[0];
+  const kill = s?.killswitch ?? false;
   // a short form of the page's line: when it stopped answering, or that its DNS isn't
-  const note = tunnelLine(tunnel, kill, (e) => new Date(e * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  const note = tunnelLine(watch, kill, (e) => new Date(e * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  const server = peer !== undefined && peer.endpoint !== null ? splitEndpoint(peer.endpoint).host : tunnel.server;
   return (
-    <Widget
-      aside={
-        <>
-          <StateBadge tone={up ? 'success' : 'warning'}>{up ? 'Connected' : 'Not answering'}</StateBadge>
-          {link}
-        </>
-      }
-    >
+    <Widget aside={aside}>
       <dl className="flex flex-1 flex-col gap-1.5 px-5 text-sm">
-        <Row label="Server">{peer.endpoint === null ? 'Not known yet' : splitEndpoint(peer.endpoint).host}</Row>
-        <Row label="Last answer">{ago(now, peer.latest_handshake)}</Row>
+        {tunnel.label !== server && <Row label="Tunnel">{tunnel.label}</Row>}
+        <Row label="Server">{server ?? 'Not known yet'}</Row>
+        {peer !== undefined ? (
+          <Row label="Last answer">{ago(status.now, peer.latest_handshake)}</Row>
+        ) : (
+          state === 'up' &&
+          watch !== null && <Row label="Up for">{formatDurationShort(Math.max(0, status.now - watch.since))}</Row>
+        )}
         {note !== undefined && (
           <p data-fit className="text-muted-foreground">
             {note}
           </p>
         )}
         {/* what went through it since it came up, at the widget's foot */}
-        <div data-fit className="mt-auto flex flex-wrap items-baseline justify-between gap-x-3 border-t pt-2">
-          <dt className="text-muted-foreground">Through it</dt>
-          <dd className="ml-auto flex gap-3 font-medium whitespace-nowrap tabular">
-            <span>
-              <Way dir="down" /> {formatBytes(peer.rx_bytes)}
-            </span>
-            <span>
-              <Way dir="up" /> {formatBytes(peer.tx_bytes)}
-            </span>
-          </dd>
-        </div>
+        {peer !== undefined && (
+          <div data-fit className="mt-auto flex flex-wrap items-baseline justify-between gap-x-3 border-t pt-2">
+            <dt className="text-muted-foreground">Through it</dt>
+            <dd className="ml-auto flex gap-3 font-medium whitespace-nowrap tabular">
+              <span>
+                <Way dir="down" /> {formatBytes(peer.rx_bytes)}
+              </span>
+              <span>
+                <Way dir="up" /> {formatBytes(peer.tx_bytes)}
+              </span>
+            </dd>
+          </div>
+        )}
       </dl>
     </Widget>
   );
@@ -108,8 +163,12 @@ export function VpnCard(): ReactElement {
 export function RemoteAccessCard(): ReactElement {
   const { iface, now, ready, failed } = useTunnel(SERVER);
   const { data: names } = useRead(dashboardQueries.peerNames());
+  const ovpn = useRead(dashboardQueries.ovpnServer());
+  const ovpnOn = ovpn.data?.on === true;
+  // OpenVPN's state only while its server is on
+  const ovpnLive = useLive({ ...dashboardQueries.ovpnStatus(), enabled: ovpnOn }).data;
   const link = <WidgetLink to={pageLink('remote-access')}>Remote access</WidgetLink>;
-  if (!ready) {
+  if (!ready || ovpn.loading) {
     return (
       <Widget aside={failed ? link : undefined}>
         <OffNote action={null}>
@@ -118,7 +177,7 @@ export function RemoteAccessCard(): ReactElement {
       </Widget>
     );
   }
-  if (iface === undefined) {
+  if (iface === undefined && !ovpnOn) {
     return (
       <Widget aside={<StateBadge tone="off">Off</StateBadge>}>
         <OffNote action={<WidgetLink to={pageLink('remote-access')}>Set up Remote access</WidgetLink>}>
@@ -127,10 +186,23 @@ export function RemoteAccessCard(): ReactElement {
       </Widget>
     );
   }
-  const peers = iface.peers.map((p) => ({ p, up: isConnected(p, now), name: names?.get(p.public_key) ?? 'A device' }));
-  const connected = peers.filter((x) => x.up);
+  const clients = ovpnLive?.instances[OVPN]?.server?.clients ?? [];
+  // both servers' devices: WireGuard's by their last handshake, OpenVPN's connected or not (its server says nothing of when)
+  const devices = [
+    ...(iface?.peers ?? []).map((p) => ({
+      key: p.public_key,
+      name: names?.get(p.public_key) ?? 'A device',
+      up: isConnected(p, now),
+      seen: p.latest_handshake,
+    })),
+    ...(ovpnOn ? (ovpn.data?.devices ?? []) : []).map((d) => {
+      const c = clients.find((x) => x.name === d.section);
+      return { key: d.section, name: d.name, up: c !== undefined, seen: c === undefined ? -1 : c.since };
+    }),
+  ];
+  const connected = devices.filter((x) => x.up);
   // connected first, then the most recently seen
-  const shown = [...peers].sort((a, b) => (a.up === b.up ? b.p.latest_handshake - a.p.latest_handshake : a.up ? -1 : 1));
+  const shown = [...devices].sort((a, b) => (a.up === b.up ? b.seen - a.seen : a.up ? -1 : 1));
   return (
     <Widget
       aside={
@@ -144,19 +216,19 @@ export function RemoteAccessCard(): ReactElement {
         <span className="text-xs text-muted-foreground">Connected now</span>
         <span className="text-3xl font-semibold tracking-tight tabular">
           {formatNumber(connected.length)}
-          <span className="ml-1 text-base font-normal text-muted-foreground">of {formatNumber(peers.length)}</span>
+          <span className="ml-1 text-base font-normal text-muted-foreground">of {formatNumber(devices.length)}</span>
         </span>
       </div>
       {shown.length > 0 && (
         <ul className={cn('mt-auto flex flex-col gap-1 px-5 text-sm', EMPTY_GOES)} aria-label="Its devices">
-          {shown.slice(0, 3).map(({ p, up, name }) => (
-            <li key={p.public_key} data-fit className="flex items-center justify-between gap-3">
+          {shown.slice(0, 3).map(({ key, up, name, seen }) => (
+            <li key={key} data-fit className="flex items-center justify-between gap-3">
               <span className="flex min-w-0 items-center gap-2">
                 <Dot tone={up ? 'success' : 'off'} />
                 <span className="truncate">{name}</span>
               </span>
               <span className="shrink-0 text-xs text-muted-foreground tabular">
-                {up ? 'connected' : ago(now, p.latest_handshake)}
+                {up ? 'connected' : seen < 0 ? 'not connected' : ago(now, seen)}
               </span>
             </li>
           ))}

@@ -51,6 +51,10 @@ test('dns answer: where lookups go, and whether encrypted', () => {
   assert.equal(two.encrypted, true);
   assert.match(two.value, /^Cloudflare and Quad9/);
   assert.equal(
+    dnsAnswer(form({ mode: 'encrypted', proto: 'doh3' }), '192.168.1.1', false).upstream.text,
+    'Lookups go encrypted over HTTP/3 to Cloudflare.',
+  );
+  assert.equal(
     dnsAnswer(form({ mode: 'static', provider: 'custom', custom: '192.0.2.53' }), '192.168.1.1', false).upstream.value,
     'Your custom server',
   );

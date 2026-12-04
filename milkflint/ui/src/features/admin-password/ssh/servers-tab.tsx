@@ -28,7 +28,7 @@ const EVERY = '*';
 function ServerCard({
   n,
   server,
-  all,
+  portProblem,
   networks,
   lockout,
   onChange,
@@ -36,7 +36,7 @@ function ServerCard({
 }: {
   n: number | undefined;
   server: SshServer;
-  all: readonly SshServer[];
+  portProblem: string | undefined;
   networks: readonly string[];
   lockout: string | undefined;
   onChange: (s: SshServer) => void;
@@ -46,7 +46,6 @@ function ServerCard({
   const set = <K extends keyof SshServer>(key: K, value: SshServer[K]): void => {
     onChange({ ...server, [key]: value });
   };
-  const portProblem = portError(server, all);
   // a network named in the config that's gone stays a choice, so the page shows what's set
   const choices = server.network === '' || networks.includes(server.network) ? networks : [...networks, server.network];
   const unusual = [
@@ -225,7 +224,7 @@ export function ServersTab({
   const interfaces = useQuery(accessQueries.interfaces());
   const networks = (interfaces.data ?? []).map((i) => i.interface).filter((n) => n !== 'loopback');
   const keys = keysOf(data.keys).filter(signsIn).length;
-  const schema = useMemo(() => sshServersSchema(keys), [keys]);
+  const schema = useMemo(() => sshServersSchema(keys, data.portsTaken), [keys, data.portsTaken]);
   const saved = useMemo(() => ({ servers: serversOf(data.sections) }), [data.sections]);
   const settings = useSettingsForm({
     schema,
@@ -238,7 +237,7 @@ export function ServersTab({
   const { servers } = useFormValues(form);
   // the checks as they stand: a lockout or a bad port keeps Save off
   const lockout = lockoutError(servers, keys);
-  const invalid = lockout !== undefined || servers.some((s) => portError(s, servers) !== undefined);
+  const invalid = lockout !== undefined || servers.some((s) => portError(s, servers, data.portsTaken) !== undefined);
   const setServers = (next: SshServer[]): void => {
     form.setFieldValue('servers', next);
   };
@@ -261,7 +260,7 @@ export function ServersTab({
               key={s.section ?? `new-${String(i)}`}
               n={servers.length > 1 ? i + 1 : undefined}
               server={s}
-              all={servers}
+              portProblem={portError(s, servers, data.portsTaken)}
               networks={networks}
               lockout={s.enabled && !s.passwords ? lockout : undefined}
               onChange={(next) => {
@@ -276,7 +275,7 @@ export function ServersTab({
             variant="outline"
             className="w-fit"
             onClick={() => {
-              setServers([...servers, newServer(servers)]);
+              setServers([...servers, newServer(servers, data.portsTaken)]);
             }}
           >
             <PlusIcon /> Add an SSH server

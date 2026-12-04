@@ -260,6 +260,11 @@ export interface RadioOptions {
   dfs: number[];
   /** How long each of those channels' radar check takes, ms by MHz (the kernel's; 60 s if it doesn't say). */
   cacMs: Record<number, number>;
+  /**
+   * Each of those channels' radar state now, by MHz (the kernel's: usable,
+   * available once checked, unavailable after radar); empty when unknown.
+   */
+  dfsState: Record<number, string>;
   /** Spatial reuse on the radio now */
   spr: SpatialReuse | undefined;
   /** The Wi-Fi driver has TWT limits (only a radio's own switch otherwise) */
@@ -395,19 +400,105 @@ export function widthAllowed(
 }
 
 /**
- * Seconds a radar check keeps this radio off when its network (re)starts
- * with these settings: its block's longest check if any of the block needs
- * one (with automatic channel and radar channels allowed, the longest any
- * channel needs), else 0.
+ * The radar channels (MHz) the radio may start on with these settings: its
+ * block's, or with automatic channel and radar channels allowed, all of them.
+ */
+function radarMhz(f: RadioForm, o: Pick<RadioOptions, 'dfs'>): number[] {
+  if (f.band !== '5g' || !f.enabled) return [];
+  if (f.channel === 'auto') return f.allowDfs ? [...o.dfs] : [];
+  const width = Number(f.width);
+  return blockOf(f.band, Number(f.channel), width > 0 ? width : 20)
+    .map((ch) => 5000 + 5 * ch)
+    .filter((mhz) => o.dfs.includes(mhz));
+}
+
+/**
+ * Seconds a radar check takes when this radio starts with these settings on
+ * channels not yet checked: its block's longest check if any of the block
+ * needs one (with automatic channel and radar channels allowed, the longest
+ * any channel needs), else 0.
  */
 export function radarCheckSeconds(f: RadioForm, o: Pick<RadioOptions, 'dfs' | 'cacMs'> | undefined): number {
-  if (o === undefined || f.band !== '5g' || !f.enabled || o.dfs.length === 0) return 0;
-  const cac = (mhz: number): number => (o.cacMs[mhz] ?? 60_000) / 1000;
-  if (f.channel === 'auto') return f.allowDfs ? Math.max(...o.dfs.map(cac)) : 0;
-  const width = Number(f.width);
-  const block = blockOf(f.band, Number(f.channel), width > 0 ? width : 20);
-  const needs = block.map((ch) => 5000 + 5 * ch).filter((mhz) => o.dfs.includes(mhz));
-  return needs.length === 0 ? 0 : Math.max(...needs.map(cac));
+  if (o === undefined) return 0;
+  const needs = radarMhz(f, o);
+  return needs.length === 0 ? 0 : Math.max(...needs.map((mhz) => (o.cacMs[mhz] ?? 60_000) / 1000));
+}
+
+/** Whether the kernel counts every radar channel the radio may start on as checked ('available'). */
+export function radarCleared(f: RadioForm, o: Pick<RadioOptions, 'dfs' | 'dfsState'>): boolean {
+  return radarMhz(f, o).every((mhz) => o.dfsState[mhz] === 'available');
+}
+
+/**
+ * Whether a check stays valid while the radio restarts: under ETSI rules
+ * the kernel keeps a channel checked until radar is heard there; elsewhere
+ * it drops the check 2 s after the radio stops, which a restart can take.
+ */
+export function keepsRadarChecks(dfsRegion: string | undefined): boolean {
+  return dfsRegion === 'ETSI';
+}
+
+/**
+ * What a save does to a band's radio. 'radio': it changes the radio's part
+ * of hostapd's config, so hostapd restarts the radio. 'network': it changes
+ * only a network's part, which hostapd reloads on air (that network's
+ * devices drop and reconnect, the radio stays on). 'none': nothing restarts
+ * (the transmit power is set on the driver directly).
+ */
+export type Restart = 'radio' | 'network' | 'none';
+
+/** Networks & radios' fields in the radio's part, and in the network's (txpower is in neither). */
+export const RADIO_RESTART_FIELDS = [
+  'enabled',
+  'channel',
+  'modePrefix',
+  'width',
+  'requireMode',
+  'allowDfs',
+  'beamforming',
+  'muMimo',
+  // the first network's address can't change on air: hostapd may restart the radio for it
+  'randomBssid',
+] as const satisfies readonly (typeof NETWORK_FIELDS)[number][];
+export const NETWORK_RELOAD_FIELDS = [
+  'ssid',
+  'encryption',
+  'cipher',
+  'key',
+  'hidden',
+] as const satisfies readonly (typeof NETWORK_FIELDS)[number][];
+
+/** What a Networks & radios save does to a band's radio (see Restart). */
+export function networkRestart(f: RadioForm, before: RadioForm): Restart {
+  if (RADIO_RESTART_FIELDS.some((k) => f[k] !== before[k])) return 'radio';
+  if (NETWORK_RELOAD_FIELDS.some((k) => f[k] !== before[k])) return 'network';
+  return 'none';
+}
+
+/** What a Wi-Fi driver save does to a band's radio: by the wireless options it writes (see Restart). */
+export function driverRestart(f: RadioForm, before: RadioForm): Restart {
+  const changes = driverChanges(f, before);
+  if (changes.some((c) => 'section' in c && c.section === f.radio)) return 'radio';
+  return changes.length > 0 ? 'network' : 'none';
+}
+
+/**
+ * Seconds a save keeps a band off for a radar check, 0 for none. A radio
+ * that restarts checks again the channels the kernel no longer counts as
+ * checked, or all of them when the check doesn't outlast a restart
+ * (`keepsChecks` false: not ETSI, or a new country). A network reloaded on
+ * air needs none, unless the radio is in its check now: hostapd then
+ * restarts it and the check starts over.
+ */
+export function saveRadarSeconds(
+  f: RadioForm,
+  restart: Restart,
+  o: Pick<RadioOptions, 'dfs' | 'cacMs' | 'dfsState'> | undefined,
+  keepsChecks: boolean,
+): number {
+  if (o === undefined || restart === 'none') return 0;
+  const checksAgain = !radarCleared(f, o) || (restart === 'radio' && !keepsChecks);
+  return checksAgain ? radarCheckSeconds(f, o) : 0;
 }
 
 /** "about a minute", "about 10 minutes": how long a radar check keeps 5 GHz off */
@@ -636,56 +727,115 @@ export function driverSection(forms: readonly RadioForm[]): Record<string, strin
 
 /**
  * What a save does to the devices on a band: it turns the band off, its
- * devices have to join again (a new name or password, or new security), or
- * its radio restarts and they reconnect by themselves. radarS: how long a
- * radar check then keeps it off.
+ * devices have to join again (a new name or password, or new security), its
+ * radio restarts, or its network reloads on air; in the last two its devices
+ * reconnect by themselves. radarS: how long a radar check then keeps it off.
  */
 export interface Impact {
   band: string;
-  kind: 'off' | 'rejoin' | 'restart';
+  kind: 'off' | 'rejoin' | 'restart' | 'reconnect';
   /** For 'rejoin': what changed that devices must know */
   changed: ('name' | 'password' | 'security')[];
   radarS: number;
 }
 
+/** Each band's radar channels, their checks and their state now, by radio */
+type RadarOptions = Readonly<Record<string, Pick<RadioOptions, 'dfs' | 'cacMs' | 'dfsState'>>>;
+
+/** What a Networks & radios save does to a band's radio: a new country restarts every band. */
+function networkSaveRestart(f: RadioForm, before: RadioForm | undefined, countryChanged: boolean): Restart {
+  return countryChanged || before === undefined ? 'radio' : networkRestart(f, before);
+}
+
 /**
- * The bands a Networks & radios save drops devices from. Every change to a
- * band's settings restarts its radio, and a new country restarts every band;
- * a band that was off has no devices to drop.
+ * The bands a Networks & radios save drops devices from. A change to a
+ * band's radio restarts it, and a new country restarts every band; a new
+ * name, password or security, or a hidden name, reloads the network alone;
+ * a new transmit power drops nobody. A band that was off has no devices to
+ * drop. `keepsChecks`: see saveRadarSeconds.
  */
 export function networkImpacts(
   forms: readonly RadioForm[],
   saved: readonly RadioForm[],
   countryChanged: boolean,
-  options: Readonly<Record<string, Pick<RadioOptions, 'dfs' | 'cacMs'>>>,
+  options: RadarOptions,
+  keepsChecks: boolean,
 ): Impact[] {
   return forms.flatMap((f, i): Impact[] => {
     const before = saved[i];
     if (before?.enabled !== true) return [];
     if (!f.enabled) return [{ band: f.band, kind: 'off', changed: [], radarS: 0 }];
+    const restart = networkSaveRestart(f, before, countryChanged);
+    if (restart === 'none') return [];
     const changed: Impact['changed'] = [];
     if (f.iface !== undefined) {
       if (f.ssid !== before.ssid) changed.push('name');
       if (f.encryption !== 'none' && f.key !== before.key) changed.push('password');
       if (f.encryption !== before.encryption || f.cipher !== before.cipher) changed.push('security');
     }
-    if (!countryChanged && !networkChanged(f, before)) return [];
-    const radarS = radarCheckSeconds(f, options[f.radio]);
-    return [{ band: f.band, kind: changed.length > 0 ? 'rejoin' : 'restart', changed, radarS }];
+    const radarS = saveRadarSeconds(f, restart, options[f.radio], keepsChecks && !countryChanged);
+    const kind = changed.length > 0 ? 'rejoin' : restart === 'radio' ? 'restart' : 'reconnect';
+    return [{ band: f.band, kind, changed, radarS }];
   });
 }
 
-/** The bands a Wi-Fi driver save restarts: those whose wireless config it changes. */
+/** The longest radar check a Networks & radios save leads to, a band it turns on included (0: none). */
+export function networkRadarSeconds(
+  forms: readonly RadioForm[],
+  saved: readonly RadioForm[],
+  countryChanged: boolean,
+  options: RadarOptions,
+  keepsChecks: boolean,
+): number {
+  return Math.max(
+    0,
+    ...forms.map((f, i) =>
+      saveRadarSeconds(f, networkSaveRestart(f, saved[i], countryChanged), options[f.radio], keepsChecks && !countryChanged),
+    ),
+  );
+}
+
+/**
+ * The bands a Wi-Fi driver save drops devices from: those whose wireless
+ * config it changes, restarting the radio (radio options) or reloading the
+ * network (its own options).
+ */
 export function driverImpacts(
   forms: readonly RadioForm[],
   saved: readonly RadioForm[],
-  options: Readonly<Record<string, Pick<RadioOptions, 'dfs' | 'cacMs'>>>,
+  options: RadarOptions,
+  keepsChecks: boolean,
 ): Impact[] {
   return forms.flatMap((f, i): Impact[] => {
     const before = saved[i];
-    if (before?.enabled !== true || driverChanges(f, before).length === 0) return [];
-    return [{ band: f.band, kind: 'restart', changed: [], radarS: radarCheckSeconds(f, options[f.radio]) }];
+    if (before?.enabled !== true) return [];
+    const restart = driverRestart(f, before);
+    if (restart === 'none') return [];
+    return [
+      {
+        band: f.band,
+        kind: restart === 'radio' ? 'restart' : 'reconnect',
+        changed: [],
+        radarS: saveRadarSeconds(f, restart, options[f.radio], keepsChecks),
+      },
+    ];
   });
+}
+
+/** The longest radar check a Wi-Fi driver save leads to (0: none). */
+export function driverRadarSeconds(
+  forms: readonly RadioForm[],
+  saved: readonly RadioForm[],
+  options: RadarOptions,
+  keepsChecks: boolean,
+): number {
+  return Math.max(
+    0,
+    ...forms.map((f, i) => {
+      const before = saved[i];
+      return before === undefined ? 0 : saveRadarSeconds(f, driverRestart(f, before), options[f.radio], keepsChecks);
+    }),
+  );
 }
 
 function list(items: readonly string[]): string {
@@ -738,6 +888,9 @@ export function impactLines(impacts: readonly Impact[], allOff = false): string[
         lines.push(
           `Saving restarts ${bands}: devices on ${one ? 'it' : 'them'} drop and reconnect by themselves, ${thisOne}.${radar}`,
         );
+        break;
+      case 'reconnect':
+        lines.push(`Devices on ${bands} drop and reconnect by themselves, ${thisOne}.${radar}`);
         break;
     }
   }

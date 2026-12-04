@@ -144,7 +144,7 @@ export function TimeChart({
           rect(shown, {
             x1: (b) => Math.max(b.from, from),
             x2: (b) => Math.min(b.to, to),
-            y1: () => 0,
+            y1: () => min,
             y2: () => max,
             fill: 'var(--muted)',
           }),
@@ -175,7 +175,7 @@ export function TimeChart({
                     areaY(data, {
                       id: `area-${String(i)}`,
                       x: 't',
-                      y1: 0,
+                      y1: min,
                       y2: 'v',
                       fill: `url(#area-${String(i)})`,
                       fillOpacity: 1,
@@ -229,8 +229,8 @@ export function TimeChart({
               {
                 x1: (t) => t,
                 x2: (t) => t,
-                y1: () => 0,
-                y2: () => max * 0.1,
+                y1: () => min,
+                y2: () => min + (max - min) * 0.1,
                 stroke: m.color,
                 strokeWidth: 2,
                 lineCap: 'butt',

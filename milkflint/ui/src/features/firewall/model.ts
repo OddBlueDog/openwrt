@@ -11,9 +11,9 @@ import { isPortOrRange } from '@/lib/schemas';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { INTERCEPT_SECTIONS } from '../dns/intercept';
 import type { FeatureId } from '../ids';
-import { SERVER, SERVER_FIREWALL } from '../remote-access/sections';
-import { CLIENT, CLIENT_FIREWALL } from '../vpn-client/sections';
-import { defaultGuestLabel, GUEST_IDS, guestFirewallSections, guestLabels, isGuestNetwork } from '../wifi-guest/guest';
+import { OVPN, SERVER, SERVER_FIREWALL } from '../remote-access/sections';
+import { isTunnelName, SHARED_FIREWALL, TUNNEL_META_TYPE, tunnelOfSection } from '../vpn-client/sections';
+import { defaultExtraLabel, EXTRA_IDS, extraFirewallSections, extraLabels, extraPage, isExtraNetwork } from '../networks';
 
 export type Policy = 'ACCEPT' | 'REJECT' | 'DROP';
 export type Family = 'any' | 'ipv4' | 'ipv6';
@@ -219,7 +219,7 @@ function labelOf(s: Section, index: number): string {
   return str(s, 'name') ?? (s['.anonymous'] === true ? `@${s['.type']}[${String(index)}]` : s['.name']);
 }
 
-/** `milkflint` (/etc/config/milkflint) has the guest networks' labels, for their zones' titles. */
+/** `milkflint` (/etc/config/milkflint) has the guest and VLAN networks' labels, for their zones' titles. */
 export function parseFirewall(sections: readonly Section[], milkflint: readonly Section[] = []): FirewallConfig {
   const d = sections.find((s) => s['.type'] === 'defaults');
   const defaults: Defaults = {
@@ -250,7 +250,16 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
     nats: [],
     ipsets: 0,
     includes: 0,
-    labels: guestLabels(milkflint),
+    labels: {
+      ...extraLabels(milkflint),
+      // the VPN tunnels' names, for their zones
+      ...Object.fromEntries(
+        milkflint.flatMap((s) => {
+          const label = s['.type'] === TUNNEL_META_TYPE ? str(s, 'label') : undefined;
+          return label === undefined ? [] : [[s['.name'], label]];
+        }),
+      ),
+    },
   };
   for (const s of sections) {
     const index = next(s['.type']);
@@ -375,11 +384,19 @@ export function lanZone(cfg: FirewallConfig): Zone | undefined {
   return cfg.zones.find((z) => z.name === 'lan') ?? cfg.zones.find((z) => z.networks.includes('lan'));
 }
 
-const zoneTitles: Record<string, string> = { wan: 'Internet', lan: 'Home network', [SERVER]: 'Remote access', [CLIENT]: 'VPN' };
+const zoneTitles: Record<string, string> = {
+  wan: 'Internet',
+  lan: 'Home network',
+  [SERVER]: 'Remote access (WireGuard)',
+  [OVPN]: 'Remote access (OpenVPN)',
+};
 
-/** "Internet", "Home network", a guest network's label ("Guests", "Smart home"), or the zone's own name. */
+/** "Internet", "Home network", a guest or VLAN network's label ("Guests", "Cameras"), or the zone's own name. */
 export function zoneTitle(name: string, cfg: FirewallConfig): string {
-  return isGuestNetwork(name) ? (cfg.labels[name] ?? defaultGuestLabel(name)) : (zoneTitles[name] ?? name);
+  if (isExtraNetwork(name)) return cfg.labels[name] ?? defaultExtraLabel(name);
+  // a VPN tunnel: the name its page gave it
+  if (isTunnelName(name)) return cfg.labels[name] === undefined ? 'VPN' : `VPN: ${cfg.labels[name]}`;
+  return zoneTitles[name] ?? name;
 }
 
 /** The zone as part of a sentence: "the internet", "your home network". */
@@ -388,9 +405,9 @@ export function zonePhrase(name: string | undefined, end: 'src' | 'dest', cfg: F
   if (name === '*') return end === 'src' ? 'anywhere' : 'any network';
   if (name === 'wan') return 'the internet';
   if (name === 'lan') return 'your home network';
-  if (isGuestNetwork(name)) return zoneTitle(name, cfg);
-  if (name === SERVER) return 'devices on remote access';
-  if (name === CLIENT) return 'the VPN';
+  if (isExtraNetwork(name)) return zoneTitle(name, cfg);
+  if (name === SERVER || name === OVPN) return 'devices on remote access';
+  if (isTunnelName(name)) return cfg.labels[name] === undefined ? 'the VPN' : `the VPN “${cfg.labels[name]}”`;
   return `zone “${name}”`;
 }
 
@@ -415,17 +432,17 @@ export function isBuiltIn(r: Rule): boolean {
   return r.name !== undefined && r.name in builtInRules;
 }
 
+const CLIENT_PAGE = { page: 'vpn-client', title: 'Send through a VPN' } as const;
+
 /** Sections another MilkFlint page made and keeps up. */
 export const managedBy: Record<string, { page: FeatureId; title: string }> = {
-  // every guest network's zone, forwarding and rules
-  ...Object.fromEntries(
-    GUEST_IDS.flatMap(guestFirewallSections).map((section) => [section, { page: 'wifi-guest', title: 'Guest Wi-Fi' }]),
-  ),
+  // every guest and VLAN network's zone, forwardings and rules
+  ...Object.fromEntries(EXTRA_IDS.flatMap((id) => extraFirewallSections(id).map((section) => [section, extraPage(id)] as const))),
   // the DNS page's intercept, one per zone
   ...Object.fromEntries(INTERCEPT_SECTIONS.map((section) => [section, { page: 'dns', title: 'DNS' }])),
   // the VPN pages' zones, open port, forwardings, marks and kill switch
   ...Object.fromEntries(SERVER_FIREWALL.map((section) => [section, { page: 'remote-access', title: 'Remote access' }])),
-  ...Object.fromEntries(CLIENT_FIREWALL.map((section) => [section, { page: 'vpn-client', title: 'Send through a VPN' }])),
+  ...Object.fromEntries(SHARED_FIREWALL.map((section) => [section, CLIENT_PAGE])),
 };
 
 /**
@@ -435,7 +452,10 @@ export const managedBy: Record<string, { page: FeatureId; title: string }> = {
  */
 export function managerOf(section: string): { page: FeatureId; title: string } | undefined {
   return (
-    managedBy[section] ?? (devctlPart(section) === undefined ? undefined : { page: 'device-control', title: 'Device control' })
+    managedBy[section] ??
+    // each VPN tunnel's zone, forwardings, marks and kill switch, known by its name
+    (tunnelOfSection(section) === undefined ? undefined : CLIENT_PAGE) ??
+    (devctlPart(section) === undefined ? undefined : { page: 'device-control', title: 'Device control' })
   );
 }
 
@@ -526,17 +546,24 @@ export function scheduleText(s: Schedule | undefined): string | undefined {
 
 // ---- Rules with a meaning of their own ----
 
+/**
+ * Whether a rule's destination covers the internet: an internet zone, or any
+ * zone ('*'). Only any zone covers what leaves through a VPN tunnel, whose
+ * zone is its own.
+ */
+export function toInternet(dest: string | undefined, cfg: FirewallConfig): boolean {
+  return dest === '*' || cfg.zones.some((z) => z.name === dest && isInternetZone(z));
+}
+
 /** A rule that keeps one device off the internet (what "Block a device" makes). */
 export function isDeviceBlock(r: Rule, cfg: FirewallConfig): boolean {
-  const wan = cfg.zones.filter(isInternetZone).map((z) => z.name);
   return (
     (r.target === 'REJECT' || r.target === 'DROP') &&
     r.srcMac.length === 1 &&
     r.srcIp.length === 0 &&
     r.destIp.length === 0 &&
     r.destPort.length === 0 &&
-    r.dest !== undefined &&
-    wan.includes(r.dest) &&
+    toInternet(r.dest, cfg) &&
     r.proto.includes('all')
   );
 }

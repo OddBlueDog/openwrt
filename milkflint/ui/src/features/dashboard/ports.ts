@@ -66,17 +66,29 @@ const NETWORK_NAMES: Record<string, string> = { wan: 'Internet', wan6: 'Internet
 
 /**
  * The networks a port carries: an interface on the port itself, on one of its
- * VLANs (eth1.911), or on a bridge it's in (br-lan). In the pages' words, each once.
+ * VLANs (eth1.911), on a bridge it's in (br-lan), on a VLAN of a filtering
+ * bridge the port is in (br-lan.1, which Subnets & VLANs moves the LAN onto),
+ * or on a bridge with such a VLAN as its port (a guest or VLAN network's
+ * br-guest, with br-lan.9). In the pages' words, each once.
  */
 export function portNetworks(
   device: string,
   interfaces: readonly NetworkInterface[],
   devices: Readonly<Record<string, NetworkDevice>>,
 ): string[] {
-  const onPort = (dev: string | undefined): boolean => dev === device || (dev?.startsWith(`${device}.`) ?? false);
+  const carries = (dev: string | undefined, seen: ReadonlySet<string>): boolean => {
+    if (dev === undefined || seen.has(dev)) return false;
+    if (dev === device || dev.startsWith(`${device}.`)) return true;
+    const next = new Set([...seen, dev]);
+    if ((devices[dev]?.['bridge-members'] ?? []).some((m) => carries(m, next))) return true;
+    // br-lan.30: VLAN 30 of a filtering bridge, as netifd runs it ("lan1:*", "lan2:t")
+    const m = /^(.+)\.(\d+)$/.exec(dev);
+    const vlan = m === null ? undefined : devices[m[1] ?? '']?.['bridge-vlans']?.find((v) => String(v.id) === m[2]);
+    return vlan?.ports.some((p) => p.split(':')[0] === device) === true;
+  };
   const names = interfaces
     .filter((i) => i.interface !== 'loopback')
-    .filter((i) => onPort(i.device) || (devices[i.device ?? '']?.['bridge-members'] ?? []).some(onPort))
+    .filter((i) => carries(i.device, new Set()))
     .map((i) => NETWORK_NAMES[i.interface] ?? i.interface);
   return [...new Set(names)];
 }

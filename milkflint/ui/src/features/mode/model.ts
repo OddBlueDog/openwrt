@@ -4,6 +4,8 @@
 // it gets. Plain functions without the app's imports, so ui/tests can run
 // them.
 import { z } from 'zod';
+import { listText } from '@/lib/format';
+import { isGuestNetwork } from '../wifi-guest/guest';
 
 /** An interface's address with its prefix, as netifd has it ("192.168.0.2/24"); none: undefined. */
 export function addressText(
@@ -120,4 +122,24 @@ export function toRequest(f: ApForm): ApRequest {
 /** Where to open MilkFlint once it has switched to access point mode: its fixed address, if it has one. */
 export function apAddress(f: ApForm): string | undefined {
   return f.proto === 'static' ? f.ipaddr.trim() : undefined;
+}
+
+/**
+ * What to do first: remove the VLAN networks, take a guest network off its
+ * ports (it keeps its Wi-Fi), and remove a network LuCI put on one of the
+ * LAN bridge's VLANs there, as Subnets & VLANs can't.
+ */
+export function firstSteps(networks: readonly { id: string; name: string }[]): string {
+  const names = (keep: (id: string) => boolean): string[] => networks.filter((n) => keep(n.id)).map((n) => n.name);
+  const guests = names(isGuestNetwork);
+  const vnets = names((id) => /^net[1-8]$/.test(id));
+  const luci = names((id) => !isGuestNetwork(id) && !/^net[1-8]$/.test(id));
+  const steps = [
+    ...(vnets.length > 0 ? [`remove ${listText(vnets)}`] : []),
+    ...(guests.length > 0 ? [`take ${listText(guests)} off ${guests.length === 1 ? 'its' : 'their'} ports`] : []),
+  ];
+  return [
+    ...(steps.length > 0 ? [`On Subnets & VLANs, ${steps.join(' and ')} first.`] : []),
+    ...(luci.length > 0 ? [`In LuCI, remove ${listText(luci)} (Network → Interfaces) first.`] : []),
+  ].join(' ');
 }

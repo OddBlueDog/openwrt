@@ -1,14 +1,35 @@
-// VPN profiles: named presets ("USA", "France") of the whole client form
-// except its on/off switch, kept as milkflint vpn_profile sections, with one
-// of them active. The live config (network, firewall, sqm) is the active
-// profile, edited on the page; activating another writes its form there in
-// one apply, together with the pointer. Saving the page while a profile is
-// active writes that profile too, so it never differs from what runs.
+// VPN profiles: named presets ("USA", "France") of a WireGuard tunnel's
+// settings (its server and keys, who uses it, its protection), kept as
+// milkflint vpn_profile sections. Any WireGuard tunnel can run one; the
+// pointer (milkflint.vpn_profiles: active for wg_out, active_<tunnel> for the
+// others) says which one each runs, and a profile runs in one tunnel at most.
+// A tunnel's sheet switches to another profile; saving a tunnel that runs one
+// writes that profile too, so it never differs from what runs.
 import { type Change, list, type Section, str } from '@/lib/api/uci';
-import { blankForm, type ClientData, type ClientForm, serverText, toChanges, whoSummary, type Who } from './model';
-import { PROFILE_PREFIX, PROFILE_TYPE, PROFILES_POINTER, PROFILES_POINTER_TYPE } from './sections';
+import { blankTunnel, type ClientData, serverText, toChanges, type TunnelForm, whoSummary, type Who, withTunnel } from './model';
+import { pointerOption, PROFILE_PREFIX, PROFILE_TYPE, PROFILES_POINTER, PROFILES_POINTER_TYPE } from './sections';
 
-export type ProfileForm = Omit<ClientForm, 'enabled'>;
+const PROFILE_KEYS = [
+  'privateKey',
+  'addresses',
+  'mtu',
+  'publicKey',
+  'presharedKey',
+  'endpointHost',
+  'endpointPort',
+  'keepalive',
+  'who',
+  'macs',
+  'guests',
+  'killSwitch',
+  'useVpnDns',
+  'dns',
+  'shaper',
+  'downMbit',
+  'upMbit',
+] as const satisfies readonly (keyof TunnelForm)[];
+
+export type ProfileForm = Pick<TunnelForm, (typeof PROFILE_KEYS)[number]>;
 export interface Profile {
   id: string;
   name: string;
@@ -22,11 +43,14 @@ const flag = (b: boolean): string => (b ? '1' : '0');
 const isOn = (v: string | undefined, fallback: boolean): boolean =>
   v === undefined ? fallback : ['1', 'true', 'yes', 'on', 'enabled'].includes(v);
 
-/** A form without its on/off switch. */
-export function formOf(f: ClientForm): ProfileForm {
-  const out: Partial<ClientForm> = { ...f };
-  delete out.enabled;
-  return out as ProfileForm;
+/** What of a tunnel a profile keeps. */
+export function formOf(t: TunnelForm): ProfileForm {
+  return Object.fromEntries(PROFILE_KEYS.map((k) => [k, t[k]])) as ProfileForm;
+}
+
+/** A tunnel switched to a profile: its settings, the tunnel's name, slot, label and switch as they were. */
+export function withProfile(t: TunnelForm, p: Profile): TunnelForm {
+  return { ...t, ...p.form };
 }
 
 /** The section's options for a form; an option without a value (uci can't keep an empty one) is left out. */
@@ -50,14 +74,13 @@ export function profileToSection(name: string, f: ProfileForm): Values {
     shaper: flag(f.shaper),
     down_mbit: f.downMbit,
     up_mbit: f.upMbit,
-    direct: f.direct,
   };
   return Object.fromEntries(Object.entries(all).filter(([, v]) => v !== '' && !(Array.isArray(v) && v.length === 0)));
 }
 
-/** A stored section as a profile: options it lacks take a blank form's values, guest networks that are gone are dropped. */
+/** A stored section as a profile: options it lacks take a blank tunnel's values, networks that are gone are dropped. */
 export function sectionToProfile(s: Section, d: Pick<ClientData, 'guestZones' | 'wanRates' | 'sqm'>): Profile {
-  const b = formOf(blankForm(d));
+  const b = formOf(blankTunnel('wireguard', 'wg_out', 1, d));
   const who = str(s, 'who');
   const known = d.guestZones.map((g) => g.id);
   return {
@@ -74,14 +97,13 @@ export function sectionToProfile(s: Section, d: Pick<ClientData, 'guestZones' | 
       keepalive: str(s, 'keepalive') ?? b.keepalive,
       who: WHO.find((w) => w === who) ?? b.who,
       macs: list(s, 'macs').map((m) => m.toLowerCase()),
-      guests: list(s, 'guests').filter((g): g is ClientForm['guests'][number] => known.some((k) => k === g)),
+      guests: list(s, 'guests').filter((g): g is TunnelForm['guests'][number] => known.some((k) => k === g)),
       killSwitch: isOn(str(s, 'kill_switch'), b.killSwitch),
       useVpnDns: isOn(str(s, 'use_vpn_dns'), b.useVpnDns),
       dns: list(s, 'dns'),
       shaper: isOn(str(s, 'shaper'), b.shaper),
       downMbit: str(s, 'down_mbit') ?? b.downMbit,
       upMbit: str(s, 'up_mbit') ?? b.upMbit,
-      direct: list(s, 'direct'),
     },
   };
 }
@@ -98,33 +120,40 @@ export function nameError(name: string, others: readonly Profile[], self?: strin
   return undefined;
 }
 
+/** Every id a pointer names, whether or not a profile has it. */
+function pointedIds(d: Pick<ClientData, 'present'>): string[] {
+  const pointer = d.present.milkflint.find((s) => s['.name'] === PROFILES_POINTER);
+  return Object.entries(pointer ?? {})
+    .filter(([k, v]) => (k === 'active' || k.startsWith('active_')) && typeof v === 'string')
+    .map(([, v]) => v as string);
+}
+
+/** The id the tunnel's pointer names, whether or not a profile has it. */
+export function pointedId(d: Pick<ClientData, 'present'>, tunnel: string): string | undefined {
+  return str(
+    d.present.milkflint.find((s) => s['.name'] === PROFILES_POINTER),
+    pointerOption(tunnel),
+  );
+}
+
 /**
- * vpnp_<n> with the smallest n that isn't taken. `avoid` is the id the
- * pointer names, which isn't taken by a profile when the pointer is stale: it
- * isn't reused either, or the new profile would silently become the active one.
+ * vpnp_<n> with the smallest n that isn't taken, nor named by a pointer (a
+ * stale one would make the new profile the active one without a word).
  */
-export function nextProfileId(existing: readonly Profile[], avoid?: string): string {
-  const used = new Set(existing.map((p) => p.id));
-  if (avoid !== undefined) used.add(avoid);
+export function nextProfileId(existing: readonly Profile[], avoid: readonly string[] = []): string {
+  const used = new Set([...existing.map((p) => p.id), ...avoid]);
   let n = 1;
   while (used.has(`${PROFILE_PREFIX}${String(n)}`)) n++;
   return `${PROFILE_PREFIX}${String(n)}`;
 }
 
-/** The id the pointer names, whether or not a profile has it. */
-export function pointedId(d: Pick<ClientData, 'present'>): string | undefined {
-  return str(
-    d.present.milkflint.find((s) => s['.name'] === PROFILES_POINTER),
-    'active',
-  );
-}
-
 /** The id a new profile gets. */
-export const newProfileId = (d: Pick<ClientData, 'profiles' | 'present'>): string => nextProfileId(d.profiles, pointedId(d));
+export const newProfileId = (d: Pick<ClientData, 'profiles' | 'present'>): string => nextProfileId(d.profiles, pointedIds(d));
 
-export function createChanges(name: string, f: ProfileForm, existing: readonly Profile[], avoid?: string): Change[] {
-  const id = nextProfileId(existing, avoid);
-  return [{ op: 'add', config: 'milkflint', type: PROFILE_TYPE, name: id, values: profileToSection(name.trim(), f) }];
+export function createChanges(name: string, f: ProfileForm, d: Pick<ClientData, 'profiles' | 'present'>): Change[] {
+  return [
+    { op: 'add', config: 'milkflint', type: PROFILE_TYPE, name: newProfileId(d), values: profileToSection(name.trim(), f) },
+  ];
 }
 
 export function renameChanges(p: Profile, name: string): Change[] {
@@ -144,63 +173,63 @@ export function updateChanges(p: Profile, f: ProfileForm): Change[] {
   return out;
 }
 
-export function deleteChanges(p: Profile): Change[] {
-  return [{ op: 'delete', config: 'milkflint', section: p.id }];
+/** The tunnel whose pointer names the profile: the one it runs in. */
+export function runsIn(p: Profile, d: Pick<ClientData, 'present' | 'tunnels'>): string | undefined {
+  return d.tunnels.find((t) => pointedId(d, t.name) === p.id)?.name;
 }
 
-/** The pointer set to `id`: added when there's none yet, nothing when it names `id` already. */
-export function pointerChanges(id: string, d: Pick<ClientData, 'present'>): Change[] {
+/** A profile deleted, and a pointer to it with it. */
+export function deleteChanges(p: Profile, d: Pick<ClientData, 'present' | 'tunnels'>): Change[] {
+  const out: Change[] = [{ op: 'delete', config: 'milkflint', section: p.id }];
+  const tunnel = runsIn(p, d);
+  if (tunnel !== undefined)
+    out.push({ op: 'unset', config: 'milkflint', section: PROFILES_POINTER, options: [pointerOption(tunnel)] });
+  return out;
+}
+
+/** The tunnel's pointer set to `id`: added when there's none yet, nothing when it names `id` already. */
+export function pointerChanges(id: string, tunnel: string, d: Pick<ClientData, 'present'>): Change[] {
+  const option = pointerOption(tunnel);
   const pointer = d.present.milkflint.find((s) => s['.name'] === PROFILES_POINTER);
   if (pointer === undefined)
-    return [{ op: 'add', config: 'milkflint', type: PROFILES_POINTER_TYPE, name: PROFILES_POINTER, values: { active: id } }];
-  return str(pointer, 'active') === id
+    return [{ op: 'add', config: 'milkflint', type: PROFILES_POINTER_TYPE, name: PROFILES_POINTER, values: { [option]: id } }];
+  return str(pointer, option) === id
     ? []
-    : [{ op: 'set', config: 'milkflint', section: PROFILES_POINTER, values: { active: id } }];
-}
-
-/** The profile's form as the live config (switched on, or as `enabled` says), and the pointer to it: one apply. */
-export function activateChanges(p: Profile, d: ClientData, enabled = true): Change[] {
-  return [...toChanges({ ...p.form, enabled }, d), ...pointerChanges(p.id, d)];
-}
-
-/** "New profile" from the settings running now, when none is active: the copy becomes the active one, as Save-as does. */
-export function copyLiveChanges(name: string, f: ProfileForm, d: ClientData): Change[] {
-  return [
-    ...createChanges(name, f, d.profiles, pointedId(d)),
-    ...(d.active === undefined ? pointerChanges(newProfileId(d), d) : []),
-  ];
+    : [{ op: 'set', config: 'milkflint', section: PROFILES_POINTER, values: { [option]: id } }];
 }
 
 /**
- * "Save these settings as a profile": a new profile holding `f`, made the
- * active one, since it's what runs. The page's own save of `f`, when it has
- * unsaved changes, goes before these in the same apply.
+ * "Save as a profile": a new profile of the tunnel `t` (as it will be
+ * saved), made the one it runs. The tunnel's own save goes before these in
+ * the same apply.
  */
-export function saveAsChanges(name: string, f: ClientForm, d: ClientData): Change[] {
-  return [...createChanges(name, formOf(f), d.profiles, pointedId(d)), ...pointerChanges(newProfileId(d), d)];
+export function saveAsChanges(name: string, t: TunnelForm, d: ClientData): Change[] {
+  return [...createChanges(name, formOf(t), d), ...pointerChanges(newProfileId(d), t.name, d)];
 }
 
-/** The page's save, and the active profile's section kept in step with it. */
-export function saveWithProfile(f: ClientForm, d: ClientData, active: Profile | undefined): Change[] {
-  const changes: Change[] = toChanges(f, d);
-  if (active === undefined) return changes;
-  return [...changes, ...updateChanges(active, formOf(f))];
+/**
+ * A tunnel's save, with the profile it runs (one it switched to, or the one
+ * it ran) pointed at and kept in step with it; none: only the tunnel.
+ */
+export function saveWithProfile(t: TunnelForm, d: ClientData, profile: Profile | undefined): Change[] {
+  const changes: Change[] = toChanges(withTunnel(d.tunnels, t), d.direct, d);
+  if (profile === undefined) return changes;
+  return [...changes, ...pointerChanges(profile.id, t.name, d), ...updateChanges(profile, formOf(t))];
 }
 
 /** The devices that matter: only "only" and "except" use the list, the readback leaves it empty otherwise. */
-export const macsOf = (f: Pick<ClientForm, 'who' | 'macs'>): string[] =>
+export const macsOf = (f: Pick<TunnelForm, 'who' | 'macs'>): string[] =>
   f.who === 'only' || f.who === 'except' ? f.macs.map((m) => m.toLowerCase()) : [];
 
-/** Whether the live form isn't what the profile holds, `enabled` aside, compared as the config reads back. */
-export function differs(p: Profile, live: ClientForm, d: Pick<ClientData, 'sqm' | 'nftset'>): boolean {
+/** Whether the tunnel isn't what the profile holds, compared as the config reads back. */
+export function differs(p: Profile, live: TunnelForm, d: Pick<ClientData, 'sqm'>): boolean {
   return JSON.stringify(canonical(p.form, d)) !== JSON.stringify(canonical(formOf(live), d));
 }
 
 /** A form as the page reads it back after a save: what a setting leaves unused isn't there. */
-function canonical(f: ProfileForm, d: Pick<ClientData, 'sqm' | 'nftset'>): [string, string | string[]][] {
+function canonical(f: ProfileForm, d: Pick<ClientData, 'sqm'>): [string, string | string[]][] {
   // the queue is written only while it's on, and without Smart Queue installed it can't be
   const queue = f.shaper && d.sqm;
-  // nor the sites that go direct without a dnsmasq that can fill their sets
   const rate = (v: string): string => (Number.isFinite(Number(v)) && v.trim() !== '' ? String(Number(v)) : v.trim());
   const s = profileToSection('', {
     ...f,
@@ -208,9 +237,8 @@ function canonical(f: ProfileForm, d: Pick<ClientData, 'sqm' | 'nftset'>): [stri
     shaper: queue,
     downMbit: queue ? rate(f.downMbit) : '',
     upMbit: queue ? rate(f.upMbit) : '',
-    direct: d.nftset === true ? f.direct : [],
   });
-  for (const k of ['macs', 'guests', 'direct']) {
+  for (const k of ['macs', 'guests']) {
     const v = s[k];
     if (Array.isArray(v)) s[k] = [...v].sort();
   }
@@ -224,8 +252,8 @@ export function needsServer(p: Profile): boolean {
 }
 
 /** "vpn.example.com:51820 · Every home device · Kill switch on", or "Needs a server". */
-export function profileSummary(p: Profile, d: Pick<ClientData, 'guestZones'>): string {
+export function profileSummary(p: Profile, d: Pick<ClientData, 'guestZones' | 'wanRates' | 'sqm'>): string {
   if (needsServer(p)) return 'Needs a server';
-  const f: ClientForm = { ...p.form, enabled: true };
-  return [serverText(f), whoSummary(f, d), f.killSwitch ? 'Kill switch on' : 'Kill switch off'].join(' · ');
+  const t = withProfile(blankTunnel('wireguard', 'wg_out', 1, d), p);
+  return [serverText(t), whoSummary(t, d), t.killSwitch ? 'Kill switch on' : 'Kill switch off'].join(' · ');
 }

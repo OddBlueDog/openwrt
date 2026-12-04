@@ -1,5 +1,7 @@
 // A select with a search box, for long lists (countries, time zones): type to filter by
-// label, value or keywords; arrow keys, Enter and Escape as in a combobox.
+// label, value or keywords; arrow keys, Enter and Escape as in a combobox. Opening it
+// keeps the choice in the box, selected, so typing replaces it and the whole list shows
+// until then (as a plain select keeps showing its value).
 import { CheckIcon, ChevronsUpDownIcon } from 'lucide-react';
 import { type KeyboardEvent, type ReactElement, useEffect, useRef, useState } from 'react';
 import { Input } from '@/components/ui/input';
@@ -25,11 +27,13 @@ export function SearchSelect({
   onChange: (value: string) => void;
   placeholder?: string;
 }): ReactElement {
-  // null: not searching, the box shows the chosen option
+  const [open, setOpen] = useState(false);
+  // null: nothing typed since it opened, so the box shows the chosen option and the list every one
   const [query, setQuery] = useState<string | null>(null);
   const [active, setActive] = useState(0);
   const list = useRef<HTMLDivElement>(null);
-  const open = query !== null;
+  // a click that focused the box: its mouseup would put the caret where it landed, undoing selectAll
+  const focusedByClick = useRef(false);
   const selected = options.find((o) => o.value === value);
   const q = (query ?? '').trim().toLowerCase();
   const shown = q === '' ? options : options.filter((o) => `${o.label} ${o.value} ${o.keywords ?? ''}`.toLowerCase().includes(q));
@@ -40,7 +44,8 @@ export function SearchSelect({
   }, [open, active, q]);
 
   const openList = (): void => {
-    setQuery('');
+    setOpen(true);
+    setQuery(null);
     setActive(
       Math.max(
         options.findIndex((o) => o.value === value),
@@ -49,15 +54,29 @@ export function SearchSelect({
     );
   };
 
+  // the whole choice, so typing replaces it (setSelectionRange: select() leaves nothing selected on iOS)
+  const selectAll = (box: HTMLInputElement): void => {
+    box.setSelectionRange(0, box.value.length);
+  };
+
+  const close = (): void => {
+    setOpen(false);
+    setQuery(null);
+  };
+
   const choose = (o: SearchOption | undefined): void => {
     if (o !== undefined) onChange(o.value);
-    setQuery(null);
+    close();
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      if (!open) setQuery('');
+      // closed: open on the chosen option, as a click does
+      if (!open) {
+        openList();
+        return;
+      }
       const step = e.key === 'ArrowDown' ? 1 : -1;
       setActive((a) => Math.min(Math.max(a + step, 0), Math.max(shown.length - 1, 0)));
     } else if (e.key === 'Enter' && open) {
@@ -65,7 +84,7 @@ export function SearchSelect({
       choose(shown[active]);
     } else if (e.key === 'Escape' && open) {
       e.preventDefault();
-      setQuery(null);
+      close();
     }
   };
 
@@ -83,23 +102,31 @@ export function SearchSelect({
         className="pr-9"
         placeholder={open ? 'Type to search' : placeholder}
         value={query ?? selected?.label ?? ''}
+        onMouseDown={(e) => {
+          focusedByClick.current = document.activeElement !== e.currentTarget;
+        }}
+        onMouseUp={(e) => {
+          if (focusedByClick.current) e.preventDefault();
+          focusedByClick.current = false;
+        }}
         onFocus={(e) => {
           openList();
-          e.target.select();
+          selectAll(e.target);
         }}
         // a click on the box (or its arrows) while it already has the focus: a choice
         // made with the mouse closed the list but left the focus here
-        onClick={() => {
-          if (!open) openList();
+        onClick={(e) => {
+          if (open) return;
+          openList();
+          selectAll(e.currentTarget);
         }}
         onChange={(e) => {
+          setOpen(true);
           setQuery(e.target.value);
           setActive(0);
         }}
         onKeyDown={onKeyDown}
-        onBlur={() => {
-          setQuery(null);
-        }}
+        onBlur={close}
       />
       <ChevronsUpDownIcon className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-muted-foreground" />
       {open && (

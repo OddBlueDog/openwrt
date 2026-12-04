@@ -8,7 +8,9 @@
 // off. Turning it on
 // - turns off every Smart Queue queue but the VPN's (sqm's enabled "0"): the
 //   internet port's and the guest networks' speed limits, which a
-//   hardware-forwarded packet never meets;
+//   hardware-forwarded packet never meets; the devices' speed limits (All
+//   devices) stop applying too, kept as they are (the router's speed-limits
+//   tool leaves them out while WED is on);
 // - turns on the firewall's flow offloading, software and hardware
 //   (flow_offloading, flow_offloading_hw), which it needs;
 // - remembers both in a milkflint section, wed: sqm, the queues it turned off
@@ -18,9 +20,8 @@
 // driver takes the setting when the router next starts.
 // Shared by the pages whose settings it turns off or passes by.
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
-
-/** The VPN's queue is inside its tunnel, whose traffic is never hardware-forwarded. */
-const VPN_DEVICE = 'wg_out';
+import { readLimits } from '../clients/limits';
+import { isTunnelName } from '../vpn-client/sections';
 
 export interface WedConfig {
   milkflint: readonly Section[];
@@ -37,9 +38,9 @@ export function wedOn(milkflint: readonly Section[]): boolean {
   return str(section(milkflint, 'wifi'), 'wed') === '1';
 }
 
-/** Smart Queue's queues that hardware-forwarded traffic passes by: every one but the VPN's. */
+/** Smart Queue's queues that hardware-forwarded traffic passes by: every one but the VPN tunnels' (inside a tunnel, never hardware-forwarded). */
 export function queuesPassedBy(sqm: readonly Section[]): Section[] {
-  return sqm.filter((s) => s['.type'] === 'queue' && str(s, 'interface') !== VPN_DEVICE);
+  return sqm.filter((s) => s['.type'] === 'queue' && !isTunnelName(str(s, 'interface')));
 }
 
 /** The queues turning WED on turns off: those that are on now. */
@@ -63,6 +64,8 @@ export interface WedEffects {
   /** the firewall's flow offloading it turns on */
   offload: boolean;
   offloadHw: boolean;
+  /** how many devices have a speed limit, which stops applying */
+  deviceLimits: number;
 }
 
 /** a queue's speed in kbit/s; 0 for none or anything that isn't a number */
@@ -82,6 +85,7 @@ export function wedEffects(cfg: WedConfig): WedEffects {
     })),
     offload: fw !== undefined && !bool(fw, 'flow_offloading'),
     offloadHw: fw !== undefined && !bool(fw, 'flow_offloading_hw'),
+    deviceLimits: readLimits(cfg.milkflint).size,
   };
 }
 
@@ -136,6 +140,8 @@ export interface WedRestores {
   /** the firewall's options it puts back, and to what */
   offload: boolean | undefined;
   offloadHw: boolean | undefined;
+  /** how many devices have a speed limit, which applies again */
+  deviceLimits: number;
 }
 
 /** a firewall offloading option back to what it was; undefined: as it is */
@@ -158,6 +164,7 @@ export function wedRestores(cfg: WedConfig): WedRestores {
       .map((q) => ({ section: q['.name'], device: str(q, 'interface') ?? '' })),
     offload: sw === undefined ? undefined : sw === '1',
     offloadHw: hw === undefined ? undefined : hw === '1',
+    deviceLimits: readLimits(cfg.milkflint).size,
   };
 }
 

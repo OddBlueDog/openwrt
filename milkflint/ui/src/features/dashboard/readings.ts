@@ -94,6 +94,23 @@ export function mergeHistory(existing: readonly Sample[], incoming: readonly Sam
   ).slice(-HISTORY);
 }
 
+/**
+ * Appends a live reading to `existing` while preserving strict chronological order
+ * (even when a stalled poll's timestamp is older than a freshly merged router history).
+ */
+export function appendSample(existing: readonly Sample[], sample: Sample): Sample[] {
+  const last = existing[existing.length - 1];
+  if (last === undefined || sample.t > last.t + MERGE_TOLERANCE_S) {
+    return [...existing, sample].slice(-HISTORY);
+  }
+  if (sample.t >= last.t - MERGE_TOLERANCE_S) {
+    return [...existing.slice(0, -1), { ...sample, t: Math.max(sample.t, last.t) }].slice(-HISTORY);
+  }
+  // A stalled poll arrived with a timestamp behind what router history already filled:
+  // merge it into its chronological position instead of appending backwards.
+  return mergeHistory(existing, [sample]);
+}
+
 export interface Radio {
   name: string;
   /** phy0, …: what its temperature sensor is under */
@@ -407,11 +424,7 @@ export function nextDashboard(
     devices: clients.length + (wired ?? 0),
     conntrack: stats.conntrack.count ?? undefined,
   };
-  const lastStored = carry.history[carry.history.length - 1];
-  const history =
-    lastStored !== undefined && Math.abs(sample.t - lastStored.t) <= MERGE_TOLERANCE_S
-      ? [...carry.history.slice(0, -1), sample].slice(-HISTORY)
-      : [...carry.history, sample].slice(-HISTORY);
+  const history = appendSample(carry.history, sample);
 
   return {
     dashboard: { board, info, stats, cpu: effectiveCpu, cores, wan, wan6, lan, radios, clients, wired, ports, cake, history },

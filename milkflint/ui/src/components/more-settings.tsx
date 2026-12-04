@@ -11,12 +11,15 @@ import { cn } from '@/lib/utils';
  * sheet (`layout="stacked"`) its fields are spaced like the sheet's others.
  */
 export function MoreSettings({
+  title = 'More settings',
   summary,
   forceOpen = false,
   layout = 'row',
   className,
   children,
 }: {
+  /** what the fold holds, when it isn't the usual "More settings" */
+  title?: string;
   summary: string | undefined;
   forceOpen?: boolean;
   /** 'row' around a settings card's rows (the default), 'stacked' around a sheet's fields. */
@@ -43,7 +46,7 @@ export function MoreSettings({
           className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-fast', open && 'rotate-180')}
           aria-hidden
         />
-        More settings
+        {title}
         {summary !== undefined && (
           <span className="min-w-0 flex-1 text-right text-xs font-normal text-pretty text-muted-foreground">{summary}</span>
         )}

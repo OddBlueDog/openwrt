@@ -1,29 +1,43 @@
-// The Remote access page's sections, from its settings: moving the tunnel,
-// the checks on its port and addresses, what each switch opens, and off
-// against Remove.
+// The Remote access page's sections, from its settings: moving the tunnels,
+// the checks on the ports and addresses, what each switch opens for both
+// servers (WireGuard's and OpenVPN's), the guest and VLAN networks, OpenVPN's
+// devices and a server written in LuCI, and off against Remove.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   confFileName,
+  describe,
   drift,
   freeAddress,
+  isTcpProto,
+  managedPush,
+  moveOvpnTo,
   moveTo,
+  newOvpnSection,
   newPeerSection,
+  nextOvpnIp,
   nextPeerIp,
+  type OvpnDeviceForm,
+  ovpnTarget,
+  parseServer,
   peerConfig,
   type PeerForm,
+  rangeOf,
   reachOf,
   removal,
   type ServerData,
   serverErrors,
   type ServerForm,
   subnetOf,
+  summary,
   toChanges,
   wanted,
 } from '../src/features/remote-access/model.ts';
 import { ipToInt } from '../src/lib/api/network.ts';
+import { deviceConfig } from '../src/lib/api/openvpn.ts';
 import type { Wanted } from '../src/lib/api/owned.ts';
 import { applied, presentOf, section } from './uci-fixture.ts';
+import { hostOf } from '../src/features/remote-access/rows.ts';
 
 // the form's checks, by the keys the page shows them under
 const validate = serverErrors;
@@ -43,6 +57,14 @@ const peer = (over: Partial<PeerForm> = {}): PeerForm => ({
   ...over,
 });
 
+const device = (over: Partial<OvpnDeviceForm> = {}): OvpnDeviceForm => ({
+  section: 'ovpn_in_0a1b2c3d',
+  name: 'Laptop',
+  ip: '10.43.9.2',
+  enabled: true,
+  ...over,
+});
+
 const form = (over: Partial<ServerForm> = {}): ServerForm => ({
   enabled: true,
   address: '10.42.17.1',
@@ -52,29 +74,50 @@ const form = (over: Partial<ServerForm> = {}): ServerForm => ({
   endpoint: '',
   internet: true,
   lan: true,
+  networks: [],
   admin: false,
   between: false,
   privateKey: KEY,
   peers: [peer()],
+  ovpnEnabled: false,
+  ovpnPort: '1194',
+  ovpnTcp: false,
+  ovpnAddress: '10.43.9.1',
+  ovpnPrefix: 24,
+  ovpnExtraPush: [],
+  ovpnDevices: [],
   ...over,
 });
+
+/** Both servers on, an OpenVPN device each. */
+const both = (over: Partial<ServerForm> = {}): ServerForm => form({ ovpnEnabled: true, ovpnDevices: [device()], ...over });
 
 const data = (f: ServerForm = form(), over: Partial<ServerData> = {}): ServerData => ({
   installed: true,
   exists: false,
+  ovpnInstalled: true,
+  ovpnExists: false,
   form: f,
   publicKey: OTHER,
-  present: { network: [], firewall: [], milkflint: [] },
+  present: { network: [], firewall: [], milkflint: [], openvpn: [] },
   wanZone: 'wan',
   lanZone: 'lan',
   lan: { ip: ipToInt('192.168.1.1') ?? 0, prefix: 24 },
+  extras: [],
   taken: [{ ip: ipToInt('10.64.0.1') ?? 0, prefix: 16, name: 'VPN' }],
   wan: { ipv4: '203.0.113.5', ipv6: undefined, gateway: undefined },
   dnsIntercept: false,
-  portsInUse: [],
+  portsInUse: { udp: [], tcp: [] },
   forwards: [],
+  tunnels: [],
   ...over,
 });
+
+/** A guest network and a VLAN network, as the Guest Wi-Fi and VLANs pages make them. */
+const EXTRAS: ServerData['extras'] = [
+  { id: 'guest', label: 'Visitors', range: { ip: ipToInt('192.168.9.1') ?? 0, prefix: 24 } },
+  { id: 'net1', label: 'Cameras', range: { ip: ipToInt('192.168.20.1') ?? 0, prefix: 24 } },
+];
 
 const get = (w: readonly Wanted[], name: string, config?: string): Wanted => {
   const s = w.find((x) => x.name === name && (config === undefined || x.config === config));
@@ -83,7 +126,12 @@ const get = (w: readonly Wanted[], name: string, config?: string): Wanted => {
 };
 const onRouter = (f: ServerForm, over: Partial<ServerData> = {}): ServerData['present'] => {
   const p = presentOf(wanted(f, data(f, over)));
-  return { network: p['network'] ?? [], firewall: p['firewall'] ?? [], milkflint: p['milkflint'] ?? [] };
+  return {
+    network: p['network'] ?? [],
+    firewall: p['firewall'] ?? [],
+    milkflint: p['milkflint'] ?? [],
+    openvpn: p['openvpn'] ?? [],
+  };
 };
 
 test('moving the tunnel keeps each device’s host number', () => {
@@ -113,7 +161,7 @@ test('its UDP port can’t be one in use, or one a port forward sends on', () =>
     validate(form(f), data(form(f), d))['port'];
   assert.equal(error({}), undefined);
   for (const port of ['0', '65536', 'x', '']) assert.notEqual(error({ port }), undefined, port);
-  assert.match(error({}, { portsInUse: [51820] }) ?? '', /already uses/);
+  assert.match(error({}, { portsInUse: { udp: [51820], tcp: [] } }) ?? '', /already uses/);
   for (const spec of ['51820', '51000-52000', '51000:52000', '80 51820']) {
     assert.match(error({}, { forwards: [{ name: 'Game', port: spec }] }) ?? '', /“Game”/, spec);
   }
@@ -193,7 +241,7 @@ test('Remove deletes every part, what LuCI added included, and nothing else', ()
   present.firewall.push(section('rule', 'Allow-Ping'));
   present.milkflint.push(section('dns', 'dns'));
   const left = applied(
-    { network: present.network, firewall: present.firewall, milkflint: present.milkflint },
+    { network: present.network, firewall: present.firewall, milkflint: present.milkflint, openvpn: present.openvpn },
     removal(data(f, { present })),
   );
   assert.deepEqual(
@@ -228,8 +276,9 @@ test('a device with no private key here, or paused, is written as it is', () => 
 test('the DNS page’s intercept comes along while it’s on, and goes with the zone', () => {
   const on = wanted(form(), data(form(), { dnsIntercept: true }));
   assert.equal(get(on, 'milkflint_dns_intercept_wg_in').values['src'], 'wg_in');
+  // with the server off it isn't there, as the DNS page has it (that page deletes one turned off)
   const off = wanted(form({ enabled: false }), data(form(), { dnsIntercept: true }));
-  assert.equal(get(off, 'milkflint_dns_intercept_wg_in').values['enabled'], '0');
+  assert.ok(!off.some((s) => s.name === 'milkflint_dns_intercept_wg_in'));
   const f = form();
   const present = onRouter(f, { dnsIntercept: true });
   assert.deepEqual(toChanges(f, data(f, { present })), [
@@ -271,7 +320,9 @@ test('a new tunnel’s network is free, and a new device gets the next free addr
   assert.equal(nextPeerIp(form({ address: '10.42.17.2', peers: [] })), '10.42.17.1');
   assert.equal(nextPeerIp(form({ address: '10.42.17.1', prefix: 30, peers: [peer({ ip: '10.42.17.2' })] })), undefined);
   assert.equal(nextPeerIp(form({ address: 'x' })), undefined);
-  const d = data(form(), { present: { network: [section('wireguard_wg_in', 'wg_in_device2')], firewall: [], milkflint: [] } });
+  const d = data(form(), {
+    present: { network: [section('wireguard_wg_in', 'wg_in_device2')], firewall: [], milkflint: [], openvpn: [] },
+  });
   assert.equal(newPeerSection(form(), d), 'wg_in_device3');
 });
 
@@ -314,4 +365,420 @@ test('names and subnets', () => {
   assert.equal(confFileName(peer({ name: 'Tom’s phone (new one!)' })), 'Tom-s-phone-new.conf');
   assert.equal(confFileName(peer({ name: '', ip: '10.0.0.2' })), 'Device-10.0.0.2.conf');
   assert.equal(confFileName(peer({ name: '💥' })), 'home.conf');
+});
+
+// ---- OpenVPN ----
+
+const OPENVPN_DIR = '/etc/openvpn/ovpn_in';
+
+test('the OpenVPN server as OpenWrt’s init runs it: its own tun device, certificates, and DNS and routes pushed', () => {
+  const f = both();
+  const w = wanted(f, data(f));
+  const v = get(w, 'ovpn_in', 'openvpn').values;
+  assert.equal(get(w, 'ovpn_in', 'openvpn').type, 'openvpn');
+  assert.deepEqual(
+    {
+      enabled: v['enabled'],
+      dev: v['dev'],
+      dev_type: v['dev_type'],
+      port: v['port'],
+      proto: v['proto'],
+      topology: v['topology'],
+      server: v['server'],
+      dh: v['dh'],
+      ccd_exclusive: v['ccd_exclusive'],
+      explicit_exit_notify: v['explicit_exit_notify'],
+      multihome: v['multihome'],
+      persist_key: v['persist_key'],
+      status: v['status'],
+      status_version: v['status_version'],
+    },
+    {
+      enabled: '1',
+      dev: 'ovpn_in',
+      dev_type: 'tun',
+      port: '1194',
+      proto: 'udp6',
+      topology: 'subnet',
+      server: '10.43.9.0 255.255.255.0 nopool',
+      dh: 'none',
+      ccd_exclusive: '1',
+      explicit_exit_notify: '1',
+      // answers from the address asked (a device at home asking the WAN address)
+      multihome: '1',
+      // OpenVPN 2.7 keeps keys anyway and warns of it
+      persist_key: undefined,
+      status: '/var/run/openvpn.ovpn_in.status 5',
+      status_version: '2',
+    },
+  );
+  assert.equal(v['ca'], `${OPENVPN_DIR}/ca.crt`);
+  assert.equal(v['cert'], `${OPENVPN_DIR}/server.crt`);
+  assert.equal(v['key'], `${OPENVPN_DIR}/server.key`);
+  assert.equal(v['tls_crypt_v2'], `${OPENVPN_DIR}/tc2-server.key`);
+  assert.equal(v['client_config_dir'], `${OPENVPN_DIR}/ccd`);
+  assert.equal(v['user'], 'nobody');
+  assert.equal(v['group'], 'nogroup');
+  assert.deepEqual(v['push'], ['dhcp-option DNS 10.43.9.1', 'route 192.168.1.0 255.255.255.0']);
+  // so fw4 and LuCI see its device
+  assert.deepEqual(get(w, 'ovpn_in', 'network').values, { proto: 'none', device: 'ovpn_in', disabled: undefined });
+  const zone = get(w, 'ovpn_in', 'firewall').values;
+  assert.deepEqual(zone['network'], ['ovpn_in']);
+  assert.equal(get(w, 'ovpn_in_port').values['proto'], 'udp');
+  assert.equal(get(w, 'ovpn_in_port').values['dest_port'], '1194');
+  assert.equal(get(w, 'ovpn_in_port').values['src'], 'wan');
+  assert.equal(get(w, 'ovpn_in_dns').values['dest_port'], '53');
+  assert.equal(get(w, 'ovpn_in_wan').values['dest'], 'wan');
+  assert.equal(get(w, 'ovpn_in_lan').values['dest'], 'lan');
+});
+
+test('one set of switches for both servers’ zones', () => {
+  const f = both({ admin: true, between: true, internet: false, lan: false });
+  const w = wanted(f, data(f));
+  for (const z of ['wg_in', 'ovpn_in']) {
+    assert.equal(get(w, z, 'firewall').values['input'], 'ACCEPT', z);
+    assert.equal(get(w, z, 'firewall').values['forward'], 'ACCEPT', z);
+  }
+  // each zone's policy covers its own devices; a forwarding each way lets one server's reach the other's
+  assert.deepEqual(
+    w.filter((s) => s.type === 'forwarding').map((s) => [s.name, s.values['src'], s.values['dest']]),
+    [
+      ['wg_in_ovpn_in', 'wg_in', 'ovpn_in'],
+      ['ovpn_in_wg_in', 'ovpn_in', 'wg_in'],
+    ],
+  );
+  // a route to WireGuard's tunnel, none to a home network they can't reach
+  assert.deepEqual(get(w, 'ovpn_in', 'openvpn').values['push'], ['dhcp-option DNS 10.43.9.1', 'route 10.42.17.0 255.255.255.0']);
+  // and WireGuard's devices, sent only home's networks, get OpenVPN's tunnel
+  const conf = peerConfig(peer(), f, data(f), false) ?? '';
+  assert.match(conf, /AllowedIPs = 10\.42\.17\.0\/24, 10\.43\.9\.0\/24/);
+});
+
+test('the two servers’ devices reach each other only while both run and Each other is on', () => {
+  for (const over of [{ between: false }, { enabled: false }, { ovpnEnabled: false }]) {
+    const f = both({ between: true, internet: false, lan: false, ...over });
+    const w = wanted(f, data(f));
+    assert.ok(!w.some((s) => s.type === 'forwarding'), JSON.stringify(over));
+    assert.ok(!JSON.stringify(get(w, 'ovpn_in', 'openvpn').values['push']).includes('10.42.17.0'), JSON.stringify(over));
+    // the forwardings a save made while both ran are deleted
+    const before = both({ between: true, internet: false, lan: false });
+    const present = onRouter(before);
+    const changes = toChanges(f, data(f, { present, exists: true, ovpnExists: true }));
+    assert.ok(
+      changes.some((c) => c.op === 'delete' && 'section' in c && c.section === 'wg_in_ovpn_in'),
+      JSON.stringify(over),
+    );
+  }
+});
+
+test('over TCP: tcp6-server, its rule TCP, no exit notification or multihome', () => {
+  const f = both({ ovpnTcp: true, ovpnPort: '8443' });
+  const w = wanted(f, data(f));
+  assert.equal(get(w, 'ovpn_in', 'openvpn').values['proto'], 'tcp6-server');
+  assert.equal(get(w, 'ovpn_in', 'openvpn').values['explicit_exit_notify'], undefined);
+  assert.equal(get(w, 'ovpn_in', 'openvpn').values['multihome'], undefined);
+  assert.equal(get(w, 'ovpn_in_port').values['proto'], 'tcp');
+  assert.equal(get(w, 'ovpn_in_port').values['dest_port'], '8443');
+});
+
+test('OpenVPN’s port: free for its protocol, not WireGuard’s, not the router’s own TCP ports', () => {
+  const error = (f: Partial<ServerForm>, d: Partial<ServerData> = {}): string | undefined =>
+    validate(both(f), data(both(f), d))['ovpnPort'];
+  assert.equal(error({}), undefined);
+  for (const ovpnPort of ['0', '65536', 'x']) assert.notEqual(error({ ovpnPort }), undefined, ovpnPort);
+  assert.match(error({ ovpnPort: '51820' }) ?? '', /WireGuard/);
+  // over TCP the same number is another port; and with WireGuard off nothing clashes
+  assert.equal(error({ ovpnPort: '51820', ovpnTcp: true }), undefined);
+  assert.equal(error({ ovpnPort: '51820', enabled: false }), undefined);
+  // over TCP: whatever the router listens on, named when it's one of its usual ports
+  const listening = { portsInUse: { udp: [], tcp: [22, 443, 2222] } };
+  assert.match(error({ ovpnTcp: true, ovpnPort: '443' }, listening) ?? '', /web interface/);
+  assert.match(error({ ovpnTcp: true, ovpnPort: '22' }, listening) ?? '', /SSH/);
+  // a second SSH server's port: opened for OpenVPN, it would be SSH answering the internet
+  assert.match(error({ ovpnTcp: true, ovpnPort: '2222' }, listening) ?? '', /already uses this TCP port/);
+  assert.equal(error({ ovpnPort: '2222' }, listening), undefined, 'a TCP listener isn’t a UDP port');
+  // the web interface moved off 443: free for OpenVPN
+  assert.equal(error({ ovpnTcp: true, ovpnPort: '443' }, { portsInUse: { udp: [], tcp: [22] } }), undefined);
+  assert.match(error({}, { portsInUse: { udp: [1194], tcp: [] } }) ?? '', /already uses this UDP port/);
+  assert.equal(error({ ovpnTcp: true }, { portsInUse: { udp: [1194], tcp: [] } }), undefined, 'a UDP socket isn’t a TCP port');
+  // a port forward only for its protocol
+  assert.match(error({}, { forwards: [{ name: 'Game', port: '1194', proto: ['udp'] }] }) ?? '', /“Game”/);
+  assert.equal(error({}, { forwards: [{ name: 'Web', port: '1194', proto: ['tcp'] }] }), undefined);
+  assert.match(error({ ovpnTcp: true }, { forwards: [{ name: 'Web', port: '1194', proto: ['tcp'] }] }) ?? '', /“Web”/);
+  assert.match(error({}, { forwards: [{ name: 'Any', port: '1000-2000' }] }) ?? '', /“Any”/);
+  // WireGuard's check only counts forwards that carry UDP
+  assert.equal(validate(form(), data(form(), { forwards: [{ name: 'Web', port: '51820', proto: ['tcp'] }] }))['port'], undefined);
+});
+
+test('OpenVPN’s tunnel: the router at its first address, apart from WireGuard’s and the other networks', () => {
+  const error = (over: Partial<ServerForm>): string | undefined => validate(both(over), data(both(over)))['ovpnAddress'];
+  assert.equal(error({}), undefined);
+  assert.match(error({ ovpnAddress: '10.43.9.7', ovpnDevices: [] }) ?? '', /first address: 10\.43\.9\.1/);
+  assert.match(error({ ovpnAddress: '192.168.1.1' }) ?? '', /home network/);
+  assert.match(error({ ovpnAddress: '8.8.8.1' }) ?? '', /A private address/);
+  assert.match(error({ ovpnAddress: '10.42.17.1', ovpnDevices: [] }) ?? '', /WireGuard’s tunnel/);
+  assert.match(
+    validate(both({ ovpnAddress: '10.42.17.1', ovpnDevices: [] }), data())['address'] ?? '',
+    /OpenVPN’s tunnel/,
+    'both fields say so',
+  );
+  // not checked on an image without OpenVPN that has none set up
+  assert.equal(validate(form({ ovpnAddress: '10.42.17.1' }), data(form(), { ovpnInstalled: false }))['ovpnAddress'], undefined);
+});
+
+test('OpenVPN’s devices: a section each, named for its certificate; paused is enabled 0', () => {
+  const f = both({
+    ovpnDevices: [device(), device({ section: 'ovpn_in_ffff0000', name: ' ', ip: '10.43.9.3', enabled: false })],
+  });
+  const w = wanted(f, data(f));
+  const a = get(w, 'ovpn_in_0a1b2c3d', 'openvpn');
+  assert.equal(a.type, 'ovpn_device');
+  assert.deepEqual(a.values, { server: 'ovpn_in', name: 'Laptop', ip: '10.43.9.2', enabled: undefined });
+  assert.deepEqual(get(w, 'ovpn_in_ffff0000', 'openvpn').values, {
+    server: 'ovpn_in',
+    name: undefined,
+    ip: '10.43.9.3',
+    enabled: '0',
+  });
+});
+
+test('one list of devices: names unique across both kinds, each address in its own tunnel', () => {
+  const errors = (devices: OvpnDeviceForm[]): Record<string, string | undefined> =>
+    validate(both({ ovpnDevices: devices }), data(both({ ovpnDevices: devices })));
+  assert.deepEqual(errors([device()]), {});
+  assert.match(errors([device({ name: 'phone' })])['ovpn-ovpn_in_0a1b2c3d-name'] ?? '', /Another device/);
+  assert.match(errors([device(), device({ section: 'ovpn_in_2', name: 'B' })])['ovpn-ovpn_in_2-ip'] ?? '', /Another device/);
+  for (const ip of ['10.42.17.5', '10.43.9.1', '10.43.9.0', '10.43.9.255', 'x'])
+    assert.notEqual(errors([device({ ip })])['ovpn-ovpn_in_0a1b2c3d-ip'], undefined, ip);
+  // the same host number in the other tunnel is fine
+  assert.equal(errors([device({ ip: '10.43.9.2' })])['peer-wg_in_device1-ip'], undefined);
+});
+
+test('a new OpenVPN device: the next free address, and a section name never had before', () => {
+  assert.equal(nextOvpnIp(both()), '10.43.9.3');
+  assert.equal(nextOvpnIp(form()), '10.43.9.2');
+  const ids = ['0a1b2c3d', 'deadbeef', '12345678'];
+  const d = data(both(), {
+    present: { network: [], firewall: [], milkflint: [], openvpn: [section('ovpn_device', 'ovpn_in_deadbeef')] },
+  });
+  // one in the form and one on the router are both skipped
+  assert.equal(
+    newOvpnSection(both(), d, () => ids.shift() ?? 'ffffffff'),
+    'ovpn_in_12345678',
+  );
+});
+
+test('guest and VLAN networks: a forwarding from each server, a route for OpenVPN, in WireGuard’s home-only config', () => {
+  const f = both({ networks: ['guest', 'net1', 'guest3'] });
+  const d = data(f, { extras: EXTRAS });
+  const w = wanted(f, d);
+  for (const server of ['wg_in', 'ovpn_in'])
+    for (const zone of ['guest', 'net1']) {
+      const fwd = get(w, `${server}_${zone}`);
+      assert.equal(fwd.type, 'forwarding');
+      assert.deepEqual(fwd.values, { src: server, dest: zone, enabled: undefined });
+    }
+  // one that has no zone any more gets nothing
+  assert.ok(!w.some((s) => s.name.endsWith('_guest3')));
+  assert.deepEqual(get(w, 'ovpn_in', 'openvpn').values['push'], [
+    'dhcp-option DNS 10.43.9.1',
+    'route 192.168.1.0 255.255.255.0',
+    'route 192.168.9.0 255.255.255.0',
+    'route 192.168.20.0 255.255.255.0',
+  ]);
+  const split = peerConfig(peer(), f, d, false) ?? '';
+  assert.match(split, /AllowedIPs = 10\.42\.17\.0\/24, 192\.168\.1\.0\/24, 192\.168\.9\.0\/24, 192\.168\.20\.0\/24/);
+  // turning one off takes both servers' forwardings out, and its route
+  const less = both({ networks: ['guest'] });
+  const changes = toChanges(
+    less,
+    data(less, { extras: EXTRAS, present: onRouter(f, { extras: EXTRAS }), exists: true, ovpnExists: true }),
+  );
+  assert.deepEqual(
+    changes
+      .filter((c) => c.op === 'delete')
+      .map((c) => ('section' in c ? c.section : ''))
+      .sort(),
+    ['ovpn_in_net1', 'wg_in_net1'],
+  );
+  assert.ok(changes.some((c) => c.op === 'set' && c.config === 'openvpn' && c.section === 'ovpn_in'));
+  // the summary names it
+  assert.ok(summary(f, less, d).includes('Devices can no longer reach Cameras.'));
+  assert.ok(describe(f, d).some((l) => l.ok && l.text === 'Devices can reach Visitors and Cameras.'));
+});
+
+test('OpenVPN off keeps every part, turned off, and closes its port; WireGuard isn’t written until it’s used', () => {
+  const f = both({ ovpnEnabled: false, enabled: false, peers: [] });
+  const w = wanted(f, data(f, { ovpnExists: true }));
+  assert.equal(get(w, 'ovpn_in', 'openvpn').values['enabled'], '0');
+  assert.equal(get(w, 'ovpn_in', 'network').values['disabled'], '1');
+  assert.equal(get(w, 'ovpn_in', 'firewall').values['enabled'], '0');
+  assert.equal(get(w, 'ovpn_in_port').values['enabled'], '0');
+  assert.equal(get(w, 'ovpn_in_wan').values['enabled'], '0');
+  get(w, 'ovpn_in_0a1b2c3d');
+  assert.ok(!w.some((s) => s.name.startsWith('wg_in')), 'no WireGuard parts for a server never used');
+  const on = both();
+  const changes = toChanges(f, data(f, { present: onRouter(on), exists: true, ovpnExists: true }));
+  assert.ok(!changes.some((c) => c.op === 'delete' && c.config !== 'network'), 'off deletes nothing of OpenVPN’s');
+});
+
+test('an OpenVPN server written in LuCI or by hand keeps what this page doesn’t manage', () => {
+  const f = both({ ovpnExtraPush: ['dhcp-option DOMAIN lan'] });
+  const present = onRouter(f);
+  const server = present.openvpn.find((s) => s['.name'] === 'ovpn_in');
+  assert.ok(server !== undefined);
+  // LuCI's spelling of the same protocol and network, a louder log, an option of its own
+  server['proto'] = 'udp';
+  server['server'] = '10.43.9.0 255.255.255.0';
+  server['verb'] = '5';
+  server['keepalive'] = '20 120';
+  server['max_clients'] = '10';
+  const d = data(f, { present, exists: true, ovpnExists: true });
+  assert.deepEqual(toChanges(f, d), []);
+  assert.deepEqual(drift(d), []);
+  // a change of protocol does write it, the rest stays
+  const tcp = both({ ovpnExtraPush: ['dhcp-option DOMAIN lan'], ovpnTcp: true });
+  const set = toChanges(tcp, d).find((c) => c.op === 'set' && c.config === 'openvpn' && c.section === 'ovpn_in');
+  assert.ok(set?.op === 'set');
+  assert.equal(set.values['proto'], 'tcp6-server');
+  assert.equal(set.values['verb'], undefined);
+  assert.equal(set.values['max_clients'], undefined);
+});
+
+test('reading OpenVPN’s settings back', () => {
+  assert.deepEqual(parseServer('10.43.9.0 255.255.255.0 nopool'), { address: '10.43.9.1', prefix: 24 });
+  assert.deepEqual(parseServer('10.8.0.0 255.255.0.0'), { address: '10.8.0.1', prefix: 16 });
+  assert.equal(parseServer(undefined), undefined);
+  assert.equal(parseServer('nonsense'), undefined);
+  for (const p of ['tcp', 'tcp-server', 'tcp6-server', 'TCP4-server']) assert.ok(isTcpProto(p), p);
+  for (const p of ['udp', 'udp6', undefined]) assert.ok(!isTcpProto(p), String(p));
+  assert.ok(managedPush('route 192.168.1.0 255.255.255.0'));
+  assert.ok(managedPush('dhcp-option DNS 10.43.9.1'));
+  assert.ok(!managedPush('dhcp-option DOMAIN lan'));
+  assert.ok(!managedPush('redirect-gateway def1'));
+  assert.deepEqual(rangeOf(section('interface', 'guest', { ipaddr: '192.168.9.1/24' })), {
+    ip: ipToInt('192.168.9.1'),
+    prefix: 24,
+  });
+  assert.deepEqual(rangeOf(section('interface', 'net1', { ipaddr: '192.168.20.1', netmask: '255.255.254.0' })), {
+    ip: ipToInt('192.168.20.1'),
+    prefix: 23,
+  });
+  assert.equal(rangeOf(section('interface', 'x')), undefined);
+});
+
+test('the next save with the same settings changes nothing, with OpenVPN too', () => {
+  for (const f of [
+    both(),
+    both({ ovpnEnabled: false }),
+    both({ ovpnTcp: true, ovpnPort: '8443', enabled: false }),
+    both({ networks: ['guest', 'net1'], admin: true, between: true }),
+    form({ enabled: false, peers: [], ovpnEnabled: true }),
+  ]) {
+    for (const dnsIntercept of [false, true]) {
+      const over = { extras: EXTRAS, dnsIntercept };
+      const present = onRouter(f, over);
+      const exists = present.network.some((s) => s['.name'] === 'wg_in');
+      const d = data(f, { ...over, present, exists, ovpnExists: present.openvpn.some((s) => s['.name'] === 'ovpn_in') });
+      assert.deepEqual(toChanges(f, d), []);
+      assert.deepEqual(drift(d), []);
+    }
+  }
+});
+
+test('the DNS page’s intercept covers OpenVPN’s zone too', () => {
+  const f = both();
+  const w = wanted(f, data(f, { dnsIntercept: true }));
+  assert.equal(get(w, 'milkflint_dns_intercept_ovpn_in').values['src'], 'ovpn_in');
+  assert.equal(get(w, 'milkflint_dns_intercept_ovpn_in').values['name'], 'Intercept DNS Remote access OpenVPN (MilkFlint)');
+});
+
+test('Remove deletes both servers, OpenVPN’s devices included, and leaves other OpenVPN instances be', () => {
+  const f = both({ networks: ['guest'] });
+  const over = { extras: EXTRAS, dnsIntercept: true };
+  const present = onRouter(f, over);
+  present.openvpn.push(
+    section('openvpn', 'my_client', { config: '/etc/openvpn/my.ovpn' }),
+    section('ovpn_device', 'ovpn_in_dead0001', { server: 'ovpn_in' }),
+  );
+  const left = applied(
+    { network: present.network, firewall: present.firewall, milkflint: present.milkflint, openvpn: present.openvpn },
+    removal(data(f, { ...over, present, exists: true, ovpnExists: true })),
+  );
+  assert.deepEqual(
+    left['openvpn']?.map((s) => s['.name']),
+    ['my_client'],
+  );
+  assert.deepEqual(left['network'], []);
+  assert.deepEqual(left['firewall'], []);
+});
+
+test('moving OpenVPN’s tunnel keeps each device’s host number', () => {
+  const moved = moveOvpnTo(both({ ovpnDevices: [device({ ip: '10.43.9.7' })] }), '10.50.1.1');
+  assert.equal(moved.ovpnAddress, '10.50.1.1');
+  assert.equal(moved.ovpnDevices[0]?.ip, '10.50.1.7');
+  assert.equal(moveOvpnTo(both(), '10.5').ovpnDevices[0]?.ip, '10.43.9.2');
+});
+
+test('a new tunnel stays off the other server’s', () => {
+  const wg = { ip: ipToInt('10.42.17.1') ?? 0, prefix: 8 };
+  // with the whole of 10/8 taken by the other tunnel, nothing in it is free
+  assert.equal(freeAddress(data(), wg), '10.77.0.1');
+  const near = { ip: ipToInt('10.42.17.1') ?? 0, prefix: 24 };
+  for (let i = 0; i < 50; i++) assert.notEqual(subnetOf(freeAddress(data(), near), 24), '10.42.17.0/24');
+});
+
+test('what a save did, for both servers', () => {
+  const before = form({ peers: [] });
+  const after = both({ ovpnDevices: [device()] });
+  const lines = summary(before, after, data(after));
+  assert.ok(lines.includes('Opened UDP port 1194 for OpenVPN, to the router only.'));
+  assert.ok(lines.includes('Added Laptop (OpenVPN): open it for its file.'));
+  const tcp = summary(after, both({ ovpnTcp: true, ovpnPort: '8443' }), data(after));
+  assert.ok(tcp.some((l) => l.startsWith('Moved OpenVPN from UDP 1194 to TCP 8443')));
+  const gone = summary(after, both({ ovpnDevices: [] }), data(after));
+  assert.ok(gone.includes('Removed Laptop: its certificate no longer gets in.'));
+  const off = summary(after, both({ ovpnEnabled: false }), data(after));
+  assert.ok(off.some((l) => l.startsWith('Closed UDP port 1194')));
+  assert.deepEqual(describe(form({ enabled: false }), data()), [
+    { ok: false, text: 'Off: no port is open on the internet side, and no device can connect.' },
+  ]);
+  assert.ok(describe(both({ ovpnTcp: true }), data()).some((l) => l.text.startsWith('Opens TCP port 1194 for OpenVPN')));
+});
+
+test('an OpenVPN device’s file connects to the address devices use, on the server’s port and protocol', () => {
+  assert.deepEqual(ovpnTarget(device(), both({ ovpnTcp: true, ovpnPort: '8443' }), data()), {
+    host: '203.0.113.5',
+    port: '8443',
+    tcp: true,
+    name: 'Laptop',
+  });
+  assert.equal(ovpnTarget(device(), both({ endpoint: 'home.example.com' }), data())?.host, 'home.example.com');
+  assert.equal(
+    ovpnTarget(device(), both(), data(both(), { wan: { ipv4: undefined, ipv6: undefined, gateway: undefined } })),
+    undefined,
+  );
+});
+
+test('where a device connects from: its address alone, from WireGuard’s endpoint or OpenVPN’s status', () => {
+  assert.equal(hostOf('203.0.113.7:41489'), '203.0.113.7');
+  assert.equal(hostOf('[2001:db8::5]:51820'), '2001:db8::5');
+  // OpenVPN writes IPv6 unbracketed, with its port and protocol
+  assert.equal(hostOf('udp6:2001:db8::5:1194'), '2001:db8::5');
+  assert.equal(hostOf('2001:db8::5:1194'), '2001:db8::5');
+  assert.equal(hostOf('::ffff:198.51.100.2:5000'), '198.51.100.2');
+});
+
+test('an OpenVPN device’s name stays on its one line of the file', () => {
+  const pem = '-----BEGIN X-----\nAA==\n-----END X-----';
+  const conf = deviceConfig({
+    files: { ca: pem, cert: pem, key: pem, tlsCryptV2: pem, serverCn: 'milkflint-ovpn_in' },
+    host: 'home.example.com',
+    port: '1194',
+    tcp: false,
+    everything: false,
+    name: 'Laptop\nredirect-gateway def1\r\nup /bin/sh',
+  });
+  assert.ok(!conf.split('\n').some((l) => l.startsWith('redirect-gateway') || l.startsWith('up ')));
+  assert.ok(conf.includes('setenv FRIENDLY_NAME "Laptop redirect-gateway def1 up /bin/sh"\n'));
 });

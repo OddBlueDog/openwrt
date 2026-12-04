@@ -3,7 +3,7 @@
 // writes. The sheet that edits it is rule-sheet.tsx.
 import { z } from 'zod';
 import { list, type Section, str } from '@/lib/api/uci';
-import { isGuestNetwork } from '../wifi-guest/guest';
+import { isExtraNetwork } from '../networks';
 import { bedtime, type RulePreset, scheduleError, scheduleForm, scheduleFormSchema, scheduleValues } from './forms';
 import {
   type FirewallConfig,
@@ -171,7 +171,7 @@ export type Errors = Partial<Record<'name' | 'path' | 'proto' | 'open' | 'limit'
 
 /**
  * Who an accept with nothing narrowing it opens every port to: the internet,
- * any zone, or a guest network. A new rule starts as "from the internet to
+ * any zone, or a guest or VLAN network. A new rule starts as "from the internet to
  * the router, accept", so it takes ports, or a tick, before it opens every
  * one. Undefined when the rule names its ports or who it's from, or matches
  * only protocols without ports (icmp, esp…).
@@ -180,7 +180,7 @@ export function opensEverything(f: SheetForm, cfg: FirewallConfig): { from: stri
   if (f.target !== 'ACCEPT' || f.src === ROUTER) return undefined;
   const zone = (name: string): Zone | undefined => cfg.zones.find((z) => z.name === name);
   const src = zone(f.src);
-  const outside = f.src === ANY || (src !== undefined && (isInternetZone(src) || isGuestNetwork(src.name)));
+  const outside = f.src === ANY || (src !== undefined && (isInternetZone(src) || isExtraNetwork(src.name)));
   const dest = zone(f.dest);
   if (!outside || (dest !== undefined && isInternetZone(dest))) return undefined;
   if (f.proto.length > 0 && !f.proto.some((p) => p === 'all' || PORT_PROTOS.includes(p))) return undefined;

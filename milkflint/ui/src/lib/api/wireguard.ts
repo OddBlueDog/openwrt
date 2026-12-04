@@ -2,7 +2,7 @@
 // (milkflint.vpn, source/feed/milkflint-ui/files/features/vpn/), and the
 // .conf format (wg-quick's) that the phone apps and VPN providers use.
 import { z } from 'zod';
-import { call, exec, UbusError, UbusStatus } from '@/lib/ubus';
+import { call, UbusError, UbusStatus } from '@/lib/ubus';
 
 const peerSchema = z.object({
   public_key: z.string(),
@@ -29,7 +29,7 @@ const tunnelSchema = z.object({
   up: z.boolean(),
   /** epoch seconds */
   since: z.number(),
-  reason: z.enum(['interface', 'no-answer', 'no-handshake']).nullable(),
+  reason: z.enum(['interface', 'no-answer', 'no-handshake']).nullable().catch(null),
   dns_ok: z.boolean().nullable(),
 });
 /** The VPN watcher's verdict on the tunnel (/var/run/milkflint/vpn-tunnel.json). */
@@ -43,6 +43,21 @@ const statusSchema = z.object({
   tunnel: tunnelSchema.nullable().default(null),
   /** dnsmasq can fill nftables sets (dnsmasq-full), as the VPN's sites that go direct need; missing on an older image */
   nftset: z.boolean().optional(),
+  /** every client tunnel the router knows, by interface: its watcher's verdict among the rest (none on an older image) */
+  tunnels: z
+    .record(
+      z.string(),
+      z.object({
+        kind: z.enum(['wireguard', 'openvpn']).catch('wireguard'),
+        slot: z.number(),
+        on: z.boolean().default(false),
+        wanted: z.boolean().default(false),
+        killswitch: z.boolean().default(false),
+        state: tunnelSchema.nullable().default(null),
+        forwarder: z.boolean().default(false),
+      }),
+    )
+    .default({}),
 });
 export type WgStatus = z.output<typeof statusSchema>;
 
@@ -53,7 +68,7 @@ export async function getWgStatus(): Promise<WgStatus> {
   } catch (err) {
     // an image without the VPN pages' plugin
     if (err instanceof UbusError && err.code === UbusStatus.notFound)
-      return { installed: false, now: Date.now() / 1000, interfaces: [], tunnel: null };
+      return { installed: false, now: Date.now() / 1000, interfaces: [], tunnel: null, tunnels: {} };
     throw err;
   }
 }
@@ -88,20 +103,6 @@ export async function publicKeyOf(privateKey: string): Promise<string | undefine
   if (!isKey(privateKey)) return undefined;
   const res = await call('milkflint.vpn', 'pubkey', { private_key: privateKey }, z.object({ public_key: z.string().nullable() }));
   return res.public_key ?? undefined;
-}
-
-/** The UDP ports something on the router listens on (WireGuard's own included). */
-export async function udpPortsInUse(): Promise<number[]> {
-  return (await call('milkflint.vpn', 'udp_ports', {}, z.object({ ports: z.array(z.number()) }))).ports;
-}
-
-/**
- * netifd's reload doesn't see changes made only to an interface's peers
- * (its wireguard_<name> sections, as LuCI also finds): renewing the
- * interface applies them (wg syncconf), and connected peers stay connected.
- */
-export async function renewInterface(name: string): Promise<void> {
-  await exec(`network.interface.${name}`, 'renew');
 }
 
 /** A WireGuard key: 32 bytes in base64. */

@@ -36,6 +36,9 @@ export function applied(
         section(c.type, c.name ?? `cfg${String(sections.length)}`, Object.fromEntries(Object.entries(c.values).filter(kept))),
       );
     } else if (c.op === 'delete') {
+      // uci refuses deleting a section that isn't there (a second delete of one, say): notFound
+      if (!sections.some((s) => s['.name'] === c.section))
+        throw new Error(`delete of a section that isn't there: ${c.config}.${c.section}`);
       out[c.config] = sections.filter((s) => s['.name'] !== c.section);
     } else if (c.op === 'order') {
       sections.sort((a, b) => c.sections.indexOf(a['.name']) - c.sections.indexOf(b['.name']));

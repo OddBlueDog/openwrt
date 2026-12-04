@@ -2,7 +2,7 @@
 // for the dashboard's Smart Queue card.
 import type { CakeQdisc, CakeTin } from '@/lib/api/stats';
 import { isVpnShaper } from '../vpn-client/sections';
-import { isGuestShaper } from '../wifi-guest/guest';
+import { isSubnetShaper } from '../wifi-guest/guest';
 
 // One direction of shaping: a plain cake, or a cake_mq root with its
 // per-transmit-queue cakes.
@@ -17,7 +17,7 @@ export interface Direction {
 export function directionsOf(qdiscs: readonly CakeQdisc[]): Direction[] {
   const out: Direction[] = [];
   for (const root of qdiscs) {
-    if (isGuestShaper(root.dev) || isVpnShaper(root.dev)) continue;
+    if (isSubnetShaper(root.dev) || isVpnShaper(root.dev)) continue;
     if (root.kind === 'cake_mq') {
       const major = root.handle ?? '';
       const queues = qdiscs.filter((q) => q.kind === 'cake' && q.dev === root.dev && q.parent?.startsWith(major) === true);

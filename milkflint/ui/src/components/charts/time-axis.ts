@@ -26,6 +26,7 @@ export function clockText(t: number, seconds: boolean): string {
 /**
  * A line's rows as drawn: within [from, to], clamped to [0, max], and a null
  * wherever the recording has a gap longer than `gap` (so the line breaks).
+ * Guarantees non-decreasing timestamps so area fills never fold backwards.
  */
 export function chartRows(
   l: { label: string; points: readonly TimePoint[] },
@@ -35,12 +36,27 @@ export function chartRows(
   gap: number,
   min = 0,
 ): ChartRow[] {
+  let ordered = l.points;
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1];
+    const cur = ordered[i];
+    if (prev !== undefined && cur !== undefined && cur[0] < prev[0]) {
+      ordered = [...ordered].sort((a, b) => a[0] - b[0]);
+      break;
+    }
+  }
   const out: ChartRow[] = [];
   let last: number | undefined;
-  for (const [t, v] of l.points) {
-    if (t < from || t > to) continue;
+  for (const [t, v] of ordered) {
+    if (!Number.isFinite(t) || t < from || t > to) continue;
+    const clamped = v === null || !Number.isFinite(v) ? null : Math.min(Math.max(v, min), max);
+    if (last !== undefined && t === last) {
+      const prevRow = out[out.length - 1];
+      if (prevRow !== undefined && clamped !== null) prevRow.v = clamped;
+      continue;
+    }
     if (last !== undefined && t - last > gap) out.push({ t: (t + last) / 2, v: null, line: l.label });
-    out.push({ t, v: v === null ? null : Math.min(Math.max(v, min), max), line: l.label });
+    out.push({ t, v: clamped, line: l.label });
     last = t;
   }
   return out;

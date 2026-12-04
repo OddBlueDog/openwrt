@@ -76,7 +76,12 @@ function ago(s: number | undefined): string | undefined {
   return `seen ${String(Math.round(s / 86400))} days ago`;
 }
 
-/** The devices as a checklist (one choice for a device on its own), with a search box once there are many. */
+/**
+ * The devices as a checklist (one choice for a device on its own), with a
+ * search box once there are many. Those chosen when the sheet opened come
+ * first, and one typed in by its MAC; a tick or a pick leaves its row where
+ * it is.
+ */
 function DeviceChecklist({
   id,
   devices,
@@ -97,9 +102,12 @@ function DeviceChecklist({
 }): ReactElement {
   const [q, setQ] = useState('');
   const query = q.trim().toLowerCase();
+  // what the list opened with: a device chosen then, or chosen since but not listed then (typed in), goes first
+  const [opened] = useState(() => ({ chosen: new Set(chosen), listed: new Set(devices.map((d) => d.mac)) }));
+  const first = (mac: string): boolean => opened.chosen.has(mac) || (chosen.includes(mac) && !opened.listed.has(mac));
   const sorted = [...devices].sort((a, b) => {
-    const ca = chosen.includes(a.mac) ? 0 : 1;
-    const cb = chosen.includes(b.mac) ? 0 : 1;
+    const ca = first(a.mac) ? 0 : 1;
+    const cb = first(b.mac) ? 0 : 1;
     if (ca !== cb) return ca - cb;
     if ((a.online ?? false) !== (b.online ?? false)) return a.online === true ? -1 : 1;
     return (a.name ?? a.ip ?? a.mac).localeCompare(b.name ?? b.ip ?? b.mac);
@@ -127,9 +135,11 @@ function DeviceChecklist({
         {shown.map((d) => {
           const on = chosen.includes(d.mac);
           const other = takenBy.get(d.mac);
+          const title = d.name ?? d.ip ?? d.mac;
           const details = [
             d.online === true ? 'online' : ago(d.seen),
-            d.ip,
+            d.ip === title ? undefined : d.ip,
+            d.mac === title ? undefined : d.mac,
             d.guest ? 'on Guest Wi-Fi' : undefined,
             d.privateMac ? 'private address' : undefined,
             d.mac === me ? 'this device' : undefined,
@@ -163,8 +173,8 @@ function DeviceChecklist({
                     d.online === true ? 'bg-success' : 'border border-muted-foreground',
                   )}
                 />
-                <span className="truncate text-sm font-medium">{d.name ?? d.ip ?? d.mac}</span>
-                <span className="col-start-3 truncate text-xs text-muted-foreground">{details.join(' · ')}</span>
+                <span className="truncate text-sm font-medium">{title}</span>
+                <span className="col-start-3 text-xs break-words text-muted-foreground">{details.join(' · ')}</span>
               </label>
             </li>
           );

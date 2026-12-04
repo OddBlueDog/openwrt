@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import { inSubnet } from '@/lib/api/network';
 import { type Change, type Section, str } from '@/lib/api/uci';
+import { SPEED_ERROR, speedOk } from '../speed-limit';
 import type { Device } from './api';
 
 /** What a device without a name is called, wherever devices are listed; its address goes beside or under it. */
@@ -80,10 +81,69 @@ export function connectionText(d: Pick<Device, 'online' | 'wifi'>): string {
   return d.online ? 'Wired' : 'Offline';
 }
 
-/** Whether a device matches what's typed in the search: its name, address, MAC or Wi-Fi network. */
-export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi'>, query: string): boolean {
+/** Which devices the list shows: all, those on Wi-Fi now, or those online on a cable (as the answer counts them). */
+export type DeviceKind = 'all' | 'wifi' | 'wired';
+
+export function ofKind(d: Pick<Device, 'online' | 'wifi'>, kind: DeviceKind): boolean {
+  if (kind === 'all') return true;
+  return kind === 'wifi' ? d.wifi !== undefined : d.online && d.wifi === undefined;
+}
+
+/** What the search found that a device's row doesn't show. */
+export interface HiddenMatch {
+  label: 'IPv6' | 'DUID';
+  value: string;
+}
+
+/** A MAC or DUID as bare hex digits, so "AA-BB-…", "aa:bb:…" and "aabb…" compare the same. */
+const bareHex = (s: string): string => s.toLowerCase().replace(/[:-]/g, '');
+
+/** An IPv6 address written out in full (eight groups of four digits), so a shortened one compares the same; undefined when `s` isn't one. */
+export function fullIpv6(s: string): string | undefined {
+  const a = s.trim().toLowerCase();
+  if (!/^[0-9a-f:]+$/.test(a)) return undefined;
+  const halves = a.split('::');
+  if (halves.length > 2) return undefined;
+  const groups = (h: string): string[] => (h === '' ? [] : h.split(':'));
+  const head = groups(halves[0] ?? '');
+  const tail = groups(halves[1] ?? '');
+  const gap = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  if (halves.length === 2 && gap < 1) return undefined;
+  const all = [...head, ...Array<string>(gap).fill('0'), ...tail];
+  if (all.length !== 8 || all.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return all.map((g) => g.padStart(4, '0')).join(':');
+}
+
+/**
+ * Whether a device matches what's typed in the search, and where: 'shown'
+ * when its name, IPv4 address, MAC or Wi-Fi network does (what its row
+ * shows), else the IPv6 address or DUID that does. A MAC or DUID matches
+ * however it's written (colons, dashes or neither) and an IPv6 address in
+ * full or shortened. Those two need four characters or more, so a few
+ * digits typed towards an IPv4 address don't find every device by them.
+ * Undefined: no match.
+ */
+export function searchMatch(
+  d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids'>,
+  query: string,
+): 'shown' | HiddenMatch | undefined {
   const q = query.trim().toLowerCase();
-  return q === '' || [d.name, d.ip, d.mac, d.wifi?.ssid].some((v) => v?.toLowerCase().includes(q) === true);
+  if (q === '') return 'shown';
+  const has = (v: string | undefined): boolean => v?.toLowerCase().includes(q) === true;
+  const hex = /^[0-9a-f:-]+$/.test(q) && bareHex(q).length >= 4 ? bareHex(q) : undefined;
+  const hexHas = (v: string): boolean => hex !== undefined && bareHex(v).includes(hex);
+  if ([d.name, d.ip, d.mac, d.wifi?.ssid].some(has) || hexHas(d.mac)) return 'shown';
+  if (q.length < 4) return undefined;
+  const full = fullIpv6(q);
+  const v6 = d.ipv6.find((a) => has(a) || (full !== undefined && fullIpv6(a) === full));
+  if (v6 !== undefined) return { label: 'IPv6', value: v6 };
+  const duid = d.duids.find((x) => has(x) || hexHas(x));
+  return duid === undefined ? undefined : { label: 'DUID', value: duid };
+}
+
+/** Whether a device matches what's typed in the search (searchMatch, anywhere). */
+export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids'>, query: string): boolean {
+  return searchMatch(d, query) !== undefined;
 }
 
 /** A name a device can have: it becomes its local name on the network. */
@@ -113,16 +173,40 @@ export interface DeviceFormData {
   prefix: number;
 }
 
-/** The sheet's checks for the device `mac` against the router's other devices and network. */
-export function deviceFormSchema(mac: string, data: DeviceFormData): z.ZodType<DeviceForm, DeviceForm> {
+/** A speed limit as typed in the sheet: '' (none) or Mbit/s, to a tenth, from 0.5 to 10,000 (a subnet's are the same). */
+export function speedError(v: string): string | undefined {
+  return speedOk(v) ? undefined : SPEED_ERROR;
+}
+
+/**
+ * The sheet's checks for the device `mac` against the router's other
+ * devices and network. A speed limit is checked once it's changed from
+ * what the router has (one set by hand may not fit the boxes' tenths).
+ */
+export function deviceFormSchema(
+  mac: string,
+  data: DeviceFormData,
+  saved?: Pick<DeviceForm, 'downMbit' | 'upMbit'>,
+): z.ZodType<DeviceForm, DeviceForm> {
   return deviceFields.superRefine((f, ctx) => {
     const name = nameError(f.name);
     if (name !== undefined) ctx.addIssue({ code: 'custom', path: ['name'], message: name });
     const ip = f.reserve ? reserveError(f.ip, mac, data) : undefined;
     if (ip !== undefined) ctx.addIssue({ code: 'custom', path: ['ip'], message: ip });
+    for (const way of ['downMbit', 'upMbit'] as const) {
+      const e = f[way] === saved?.[way] ? undefined : speedError(f[way]);
+      if (e !== undefined) ctx.addIssue({ code: 'custom', path: [way], message: e });
+    }
   });
 }
 
-const deviceFields = z.object({ name: z.string(), reserve: z.boolean(), ip: z.string() });
+const deviceFields = z.object({
+  name: z.string(),
+  reserve: z.boolean(),
+  ip: z.string(),
+  /** its speed limits, Mbit/s; '' is none that way */
+  downMbit: z.string(),
+  upMbit: z.string(),
+});
 
 export type DeviceForm = z.infer<typeof deviceFields>;

@@ -6,7 +6,8 @@
 // after its interface: guest (the first, as the page has always made it),
 // guest2 and guest3. Shared by the Wi-Fi, SQM and Firewall pages, which
 // leave the guest networks' parts out of their own settings.
-import { list, type Section, str } from '@/lib/api/uci';
+import { type Section, str } from '@/lib/api/uci';
+import { VNET_IDS } from '../vlans/ids';
 
 /** The guest networks' interface names, in the order they're offered. */
 export const GUEST_IDS = ['guest', 'guest2', 'guest3'] as const;
@@ -14,11 +15,6 @@ export type GuestId = (typeof GUEST_IDS)[number];
 
 export function isGuestNetwork(name: string | undefined): name is GuestId {
   return GUEST_IDS.some((id) => id === name);
-}
-
-/** br-guest, br-guest2…: each guest network's own bridge. */
-export function guestBridge(id: GuestId): string {
-  return `br-${id}`;
 }
 
 /** "Guests", "Guest network 2"…: a guest network's label when it has none of its own. */
@@ -40,24 +36,11 @@ export function guestLabels(milkflint: readonly Section[]): Record<GuestId, stri
 }
 
 /**
- * A guest network's speed limit is an SQM queue on its bridge (Network →
- * SQM QoS in LuCI), so the bridge and its ingress IFB carry CAKE too: the
- * Smart Queue page, which is about the internet port, leaves them out.
+ * A subnet's speed limit (a guest network's, or another's) is an SQM queue on
+ * its bridge (Network → SQM QoS in LuCI), so the bridge and its ingress IFB
+ * carry CAKE too: the Smart Queue page, which is about the internet port,
+ * leaves them out.
  */
-export function isGuestShaper(device: string | undefined): boolean {
-  return GUEST_IDS.some((id) => device === guestBridge(id) || device === `ifb4${guestBridge(id)}`);
-}
-
-/** A wifi-iface (from UCI, or netifd's status) on a guest network. */
-export function onGuestNetwork(networks: readonly string[] | undefined): boolean {
-  return networks?.some(isGuestNetwork) === true;
-}
-
-export function isGuestIface(s: Section): boolean {
-  return s['.type'] === 'wifi-iface' && onGuestNetwork(list(s, 'network'));
-}
-
-/** The firewall sections a guest network's page made and keeps up, by section name. */
-export function guestFirewallSections(id: GuestId): string[] {
-  return [id, `${id}_wan`, `${id}_dns`, `${id}_dhcp`];
+export function isSubnetShaper(device: string | undefined): boolean {
+  return [...GUEST_IDS, ...VNET_IDS].some((id) => device === `br-${id}` || device === `ifb4br-${id}`);
 }

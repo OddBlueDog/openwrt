@@ -16,6 +16,7 @@ export function EditorSheet({
   status,
   actions,
   onClose,
+  focusSheet = false,
 }: {
   title: string;
   description: ReactNode;
@@ -24,6 +25,12 @@ export function EditorSheet({
   status?: ReactNode;
   actions: ReactNode;
   onClose: () => void;
+  /**
+   * Opens with the sheet itself focused rather than its first field, which
+   * Radix would select (one key press would replace a saved name). Tab
+   * still goes into the form.
+   */
+  focusSheet?: boolean;
 }): ReactElement {
   const id = useId();
   return (
@@ -33,7 +40,15 @@ export function EditorSheet({
         if (!open) onClose();
       }}
     >
-      <SheetContent aria-describedby={`${id}-desc`}>
+      <SheetContent
+        aria-describedby={`${id}-desc`}
+        {...(focusSheet && {
+          onOpenAutoFocus: (e: Event) => {
+            e.preventDefault();
+            if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus();
+          },
+        })}
+      >
         <div className="border-b px-6 py-4">
           <SheetTitle>{title}</SheetTitle>
           <SheetDescription id={`${id}-desc`} className="mt-0.5 pr-6">

@@ -9,7 +9,7 @@ import { cpuText } from '@/lib/network-text';
 import { cakeTargetMs, GSO, takesWhole, type Whole, wholeOf, wholeValue, withOpts, words } from '../sqm/gso';
 import { multiQueueValue, usesMultiQueue } from '../sqm/multi-queue';
 import { isVpnShaper } from '../vpn-client/sections';
-import { isGuestShaper } from '../wifi-guest/guest';
+import { isSubnetShaper } from '../wifi-guest/guest';
 import type { GroPort } from './api';
 import {
   AQL_OWN_TOTAL,
@@ -239,7 +239,7 @@ export function tuningData({
   const groMax = str(gro, 'max_size') ?? '';
   // the internet port's queue: Guest Wi-Fi's speed limit is one too
   const queue = sqm.find(
-    (s) => s['.type'] === 'queue' && !isGuestShaper(str(s, 'interface')) && !isVpnShaper(str(s, 'interface')),
+    (s) => s['.type'] === 'queue' && !isSubnetShaper(str(s, 'interface')) && !isVpnShaper(str(s, 'interface')),
   );
   return {
     form: {

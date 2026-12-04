@@ -17,14 +17,17 @@ import { formatNumber } from '@/lib/format';
 import { wifiQrText } from '@/lib/qr';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
-import { type GuestData, joinCodes } from '../wifi-guest/model';
+import type { VlanData } from '../vlans/model';
+import { joinCodesOf } from '../vlans/vnet';
+import { type GuestId, isGuestNetwork } from '../wifi-guest/guest';
+import type { JoinCode } from '../wifi-guest/model';
 import { Dot, OffNote, StateBadge, Widget, WidgetLink } from './widget';
 import { useWidgetInfo } from './widget-info';
 
 // one call for every Guest Wi-Fi widget on Home
 
-type Net = GuestData['nets'][number];
-type Code = ReturnType<typeof joinCodes>[number];
+type Net = VlanData['nets'][number];
+type Code = JoinCode;
 
 /** The networks in the order of their names, as people read a list. */
 function byName(nets: readonly Net[]): Net[] {
@@ -48,7 +51,7 @@ export function GuestCard(): ReactElement {
       </Widget>
     );
   }
-  const nets = byName(data.nets);
+  const nets = byName(data.nets.filter((n) => isGuestNetwork(n.id)));
   if (nets.length === 0) {
     return (
       <Widget aside={<StateBadge tone="off">None</StateBadge>}>
@@ -110,8 +113,8 @@ export function GuestCard(): ReactElement {
           <Network
             key={net.form.id}
             net={net}
-            code={joinCodes(net.form, data.radios)[0]}
-            devices={guests?.[net.form.id].length}
+            code={joinCodesOf(net.form, data.ctx.radios)[0]}
+            devices={guests?.[net.form.id as GuestId].length}
             onJoin={(code) => {
               setJoining({ label: net.form.label, code });
             }}
@@ -168,13 +171,13 @@ function Network({
           {f.label}
         </Link>
         <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <Dot tone={f.enabled ? 'success' : 'off'} />
-          {f.enabled ? 'On' : 'Off'}
+          <Dot tone={f.wifi.enabled ? 'success' : 'off'} />
+          {f.wifi.enabled ? 'On' : 'Off'}
         </span>
       </div>
       <p className="truncate text-muted-foreground" title={code?.ssid}>
-        {code?.ssid ?? (f.enabled ? 'Not on the air' : 'Off the air')}
-        {f.enabled && ` · ${devices === undefined ? '…' : `${formatNumber(devices)} device${devices === 1 ? '' : 's'}`}`}
+        {code?.ssid ?? (f.wifi.enabled ? 'Not on the air' : 'Off the air')}
+        {f.wifi.enabled && ` · ${devices === undefined ? '…' : `${formatNumber(devices)} device${devices === 1 ? '' : 's'}`}`}
       </p>
       {code !== undefined && (
         <div className="flex min-w-0 items-center gap-1">

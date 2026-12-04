@@ -2,16 +2,16 @@
 // The queries over them are in queries.ts.
 import { getHostHints, hintName } from '@/lib/api/network';
 import { loadNames } from '@/lib/api/names';
-import { bool, getConfig, type Section, str } from '@/lib/api/uci';
+import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { getPeriods, getUsage, loadRouterIps } from '../data-statistics/api';
 import { deviceRules, parsePeople } from '../device-control/model';
 import { entries } from '../device-control/view';
 import { parseFirewall } from '../firewall/model';
-import { SERVER } from '../remote-access/sections';
+import { OVPN, OVPN_DEVICE_TYPE, SERVER } from '../remote-access/sections';
 import { readCrontab } from '../schedules/api';
 import { type Task, tasksFrom } from '../schedules/model';
 import { zoneChosen } from '../time/zone';
-import { CLIENT } from '../vpn-client/sections';
+import { isTunnelName, kindOfName, ORDER_SECTION, peerType, type TunnelKind, TUNNEL_META_TYPE } from '../vpn-client/sections';
 
 export interface Usage {
   /** the current accounting period's start (YYYY-MM-DD) */
@@ -53,9 +53,63 @@ export async function peerNames(): Promise<Map<string, string>> {
   );
 }
 
-/** Whether the VPN's kill switch is on: network.wg_out_kill, there and not disabled. */
-export async function vpnKillSwitch(): Promise<boolean> {
-  return (await getConfig('network')).some((s) => s['.name'] === `${CLIENT}_kill` && !bool(s, 'disabled'));
+export interface OvpnServer {
+  /** openvpn.ovpn_in is there and enabled */
+  on: boolean;
+  /** its devices that may connect: their sections (their certificates' names) and names */
+  devices: { section: string; name: string }[];
+}
+
+/** Remote access's OpenVPN server and its devices, from /etc/config/openvpn (off without OpenVPN in the image). */
+export async function ovpnServer(): Promise<OvpnServer> {
+  const sections = await getConfig('openvpn').catch((): Section[] => []);
+  const server = sections.find((s) => s['.type'] === 'openvpn' && s['.name'] === OVPN);
+  return {
+    on: server !== undefined && (bool(server, 'enabled') || bool(server, 'enable')),
+    devices: sections
+      .filter((s) => s['.type'] === OVPN_DEVICE_TYPE && str(s, 'server') === OVPN && bool(s, 'enabled', true))
+      .map((s) => ({ section: s['.name'], name: str(s, 'name') ?? `Device ${str(s, 'ip') ?? ''}`.trim() })),
+  };
+}
+
+export interface VpnTunnel {
+  name: string;
+  kind: TunnelKind;
+  /** its name on the VPN page, or its server's */
+  label: string;
+  /** where it connects, for one tunnel on its own: the server's host */
+  server: string | undefined;
+}
+
+/** The VPN page's tunnels, first first, with their names: Home's VPN widget lists them. */
+export async function vpnTunnels(): Promise<VpnTunnel[]> {
+  const [network, milkflint] = await Promise.all([getConfig('network'), getConfig('milkflint').catch((): Section[] => [])]);
+  const order = list(
+    milkflint.find((s) => s['.name'] === ORDER_SECTION),
+    'order',
+  );
+  const rank = (n: string): number => (order.includes(n) ? order.indexOf(n) : order.length);
+  return network
+    .filter((s) => s['.type'] === 'interface' && isTunnelName(s['.name']))
+    .map((s) => s['.name'])
+    .sort((a, b) => rank(a) - rank(b))
+    .map((name) => {
+      const kind = kindOfName(name);
+      const meta = milkflint.find((s) => s['.type'] === TUNNEL_META_TYPE && s['.name'] === name);
+      const server =
+        kind === 'openvpn'
+          ? str(meta, 'server')?.split(/\s+/)[0]
+          : str(
+              network.find((s) => s['.type'] === peerType(name)),
+              'endpoint_host',
+            );
+      return {
+        name,
+        kind,
+        label: str(meta, 'label') ?? server ?? (kind === 'openvpn' ? 'OpenVPN tunnel' : 'WireGuard tunnel'),
+        server,
+      };
+    });
 }
 
 export interface People {

@@ -1,7 +1,10 @@
-import { type ReactElement, useState } from 'react';
+// Throughput: download and upload over the last minutes, on the internet port
+// or to and from Wi-Fi devices; which one is kept in this browser.
+import type { ReactElement } from 'react';
 import { niceCeil } from '@/components/charts/scale';
 import { formatBitrate } from '@/lib/format';
 import { Segmented } from '@/components/ui/segmented';
+import { storedValue } from '@/lib/stored';
 import { cn } from '@/lib/utils';
 import { agoLabels } from './model';
 import { TimeChart } from '@/components/charts/time-chart';
@@ -16,13 +19,18 @@ const views = {
   wifi: { label: 'Wi-Fi', down: 'wifiDown', up: 'wifiUp', hint: 'Traffic to and from Wi-Fi devices' },
 } as const;
 type View = keyof typeof views;
+const shownView = storedValue<View>(
+  'milkflint.home.traffic',
+  (v) => (v === 'wifi' ? 'wifi' : 'internet'),
+  () => 'internet',
+);
 
 // download and upload keep the colours they have on every page
 const DOWN = 'var(--chart-2)';
 const UP = 'var(--chart-1)';
 
 export function TrafficCard({ d }: { d: Dashboard }): ReactElement {
-  const [view, setView] = useState<View>('internet');
+  const view = shownView.use();
   const tall = useWidgetInfo().size.h === 2;
   const v = views[view];
   const last = d.history[d.history.length - 1];
@@ -48,7 +56,9 @@ export function TrafficCard({ d }: { d: Dashboard }): ReactElement {
           label="Traffic shown"
           value={view}
           options={(Object.keys(views) as View[]).map((key) => ({ value: key, label: views[key].label }))}
-          onChange={setView}
+          onChange={(key) => {
+            shownView.save(key);
+          }}
         />
       }
     >

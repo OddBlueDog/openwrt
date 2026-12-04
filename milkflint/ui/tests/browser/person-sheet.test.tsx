@@ -2,7 +2,8 @@
 // household: a time added from a preset and one removed go through the
 // form's list, the save is held back until there's a name and a device, and
 // a save that fails keeps the sheet open with the failure while one that
-// goes through hands the changes over once.
+// goes through hands the changes over once. A device ticked stays where it
+// is in the list, which shows each one's MAC after its address.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -109,4 +110,36 @@ test('a save that goes through hands the changes over once', async () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
   expect(screen.getByText('The router is not responding').elements()).toHaveLength(0);
+});
+
+const listed = (): string[] =>
+  [...document.querySelectorAll('ul[aria-label="Devices"] li label > span.truncate')].map((s) => s.textContent);
+
+test('a device ticked stays where it is in the list, and each shows its MAC after its address', async () => {
+  const screen = await draw(vi.fn<(changes: Change[]) => Promise<string | undefined>>());
+  await vi.waitFor(() => {
+    expect(listed().length).toBeGreaterThanOrEqual(2);
+  });
+  const before = listed();
+  // the last one that can be ticked (a device in Sam's or Alex's group can't)
+  const boxes = [...document.querySelectorAll<HTMLInputElement>('ul[aria-label="Devices"] input[type="checkbox"]')];
+  const last = boxes.findLastIndex((b) => !b.disabled);
+  expect(last).toBeGreaterThan(0);
+  await screen.getByRole('checkbox').nth(last).click();
+  await expect.element(screen.getByRole('checkbox').nth(last)).toBeChecked();
+  expect(listed()).toEqual(before);
+  const data = await loadDeviceControl();
+  const withIp = data.devices.find((d) => d.ip !== undefined && d.name !== undefined);
+  expect(withIp).toBeDefined();
+  if (withIp?.ip !== undefined)
+    await expect.element(screen.getByText(new RegExp(`${withIp.ip.replaceAll('.', '\\.')} · ${withIp.mac}`))).toBeVisible();
+});
+
+test('a device typed in by its MAC comes first, so it can be seen', async () => {
+  const screen = await draw(vi.fn<(changes: Change[]) => Promise<string | undefined>>());
+  await screen.getByLabelText('A device’s MAC address').fill('02:00:00:00:00:99');
+  await screen.getByRole('button', { name: 'Add', exact: true }).first().click();
+  await vi.waitFor(() => {
+    expect(listed()[0]).toBe('02:00:00:00:00:99');
+  });
 });

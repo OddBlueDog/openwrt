@@ -40,6 +40,10 @@ const deviceSchema = z.object({
   'link-partner-advertising': z.array(z.string()).optional(),
   macaddr: z.string().optional(),
   'bridge-members': z.array(z.string()).optional(),
+  /** a VLAN-filtering bridge's VLANs now: each one's ports as netifd lists them ("lan1:*", "lan2:t", "lan3") */
+  'bridge-vlans': z
+    .array(z.object({ id: z.number(), local: z.boolean().optional(), ports: z.array(z.string()) }).loose())
+    .optional(),
   statistics: z
     .object({
       rx_bytes: z.number(),
@@ -220,6 +224,25 @@ export function wanInterfaces(interfaces: readonly NetworkInterface[]): NetworkI
   return ['wan6', 'wan_6', 'wan'].flatMap((name) => interfaces.filter((i) => i.interface === name));
 }
 
+/** 24 -> "255.255.255.0". */
+export function netmaskOf(prefix: number): string {
+  return intToIp(prefix === 0 ? 0 : (2 ** 32 - 2 ** (32 - prefix)) >>> 0);
+}
+
+/**
+ * An interface's first IPv4 address as uci has it: "192.168.1.1/24", or
+ * "192.168.1.1" with its size in `netmask` (OpenWrt's own default style).
+ * `cidr`: written with the prefix in the address.
+ */
+export function ifaceAddress(
+  ipaddr: string | undefined,
+  netmask: string | undefined,
+): { ip: string; prefix: number; cidr: boolean } | undefined {
+  if (ipaddr === undefined) return undefined;
+  const [ip = '', cidr] = ipaddr.split('/');
+  return cidr === undefined ? { ip, prefix: prefixLength(netmask), cidr: false } : { ip, prefix: Number(cidr), cidr: true };
+}
+
 /** "192.168.1.1" + "255.255.255.0" or "24" -> prefix length. */
 export function prefixLength(netmask: string | undefined): number {
   if (netmask === undefined) return 24;
@@ -251,6 +274,31 @@ export function ipToInt(ip: string): number | undefined {
 
 export function intToIp(n: number): string {
   return [24, 16, 8, 0].map((s) => String(Math.floor(n / 2 ** s) % 256)).join('.');
+}
+
+/** An IPv4 network a page keeps others clear of: an address in it as a number, its prefix length, what it's called. */
+export interface NamedRange {
+  ip: number;
+  prefix: number;
+  name: string;
+}
+
+/** The IPv4 networks netifd has up, named by their interface, less the interfaces `skip` names. */
+export function liveRanges(interfaces: readonly NetworkInterface[], skip: (name: string) => boolean): NamedRange[] {
+  return interfaces.flatMap((i) =>
+    skip(i.interface)
+      ? []
+      : (i['ipv4-address'] ?? []).flatMap((a) => {
+          const ip = ipToInt(a.address);
+          return ip === undefined ? [] : [{ ip, prefix: a.mask, name: i.interface }];
+        }),
+  );
+}
+
+/** Whether two IPv4 networks (an address of each as a number, and its prefix length) share addresses. */
+export function overlaps(a: number, aPrefix: number, b: number, bPrefix: number): boolean {
+  const block = 2 ** (32 - Math.min(aPrefix, bPrefix));
+  return Math.floor(a / block) === Math.floor(b / block);
 }
 
 /** Whether `ip` is a usable host address in the subnet of `routerIp`/`prefix`. */

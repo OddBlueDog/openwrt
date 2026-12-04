@@ -11,10 +11,12 @@
 // picked. Each rule skips devices given extra time (the devctl_extra set);
 // pausing puts devices in devctl_paused, which one rule blocks. Both sets are
 // filled at runtime by the router (milkflint.devicecontrol), never by a save.
+// The rules block a device's way to any zone, not only the internet port's:
+// a device sent through a VPN tunnel leaves by the tunnel's zone.
 import { type Values, type Wanted, reconcile, type Owned } from '@/lib/api/owned';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { GUEST_IDS } from '../wifi-guest/guest';
-import { type FirewallConfig, isInternetZone, normalizeDay, type Rule, WEEKDAYS, wanZone } from '../firewall/model';
+import { type FirewallConfig, normalizeDay, type Rule, toInternet, WEEKDAYS, wanZone } from '../firewall/model';
 import {
   devctlPart,
   type DevctlPart,
@@ -242,10 +244,15 @@ function labelOf(name: string | undefined): string {
   return label === '' || label === 'always off' ? DEFAULT_LABEL : label;
 }
 
+/** Where the rules block to: any zone, so the internet port and every VPN tunnel. */
+const ANYWHERE = '*';
+
 function plain(s: Section, wan: string, kind: 'person' | 'guest', person: Person | undefined, zone?: string): boolean {
   const keys = Object.keys(s).filter((k) => !k.startsWith('.'));
   if (keys.some((k) => !RULE_OPTIONS.has(k))) return false;
-  if (str(s, 'dest') !== wan || str(s, 'target') !== 'REJECT') return false;
+  // to the internet zone only: as written before tunnels counted, and rewritten by the next save
+  const dest = str(s, 'dest');
+  if ((dest !== ANYWHERE && dest !== wan) || str(s, 'target') !== 'REJECT') return false;
   const proto = list(s, 'proto');
   if (proto.length !== 1 || proto[0] !== 'all') return false;
   if (kind === 'person') {
@@ -453,7 +460,7 @@ export interface SaveContext {
   deviceName: (mac: string) => string | undefined;
 }
 
-function globals(wan: string): Wanted[] {
+function globals(): Wanted[] {
   const set = (name: string): Wanted => ({
     config: 'firewall',
     type: 'ipset',
@@ -470,7 +477,7 @@ function globals(wan: string): Wanted[] {
       values: {
         name: 'Device control: paused',
         src: '*',
-        dest: wan,
+        dest: ANYWHERE,
         ipset: PAUSED_SET,
         proto: 'all',
         target: 'REJECT',
@@ -496,7 +503,6 @@ const GLOBAL_OWNED: Owned[] = GLOBAL_SECTIONS.map((name) => ({ config: 'firewall
  */
 export function personChanges(id: string, form: PersonForm | undefined, ctx: SaveContext): Change[] {
   const { cfg, firewall, milkflint } = ctx;
-  const wan = wanZone(cfg)?.name ?? 'wan';
   const people = parsePeople(milkflint);
   const before = people.find((p) => p.id === id);
   const existing = before === undefined ? undefined : personRules(cfg, firewall, before);
@@ -526,7 +532,7 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
     const base = (name: string): Values => ({
       name,
       src: '*',
-      dest: wan,
+      dest: ANYWHERE,
       src_mac: devices,
       ipset: `!${EXTRA_SET}`,
       proto: 'all',
@@ -567,7 +573,7 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
             values: {
               name: ruleName(who, `${label}, ${guestZones.length > 1 ? z.name : 'Guest Wi-Fi'}`),
               src: z.name,
-              dest: wan,
+              dest: ANYWHERE,
               src_mac: undefined,
               ipset: undefined,
               proto: 'all',
@@ -583,7 +589,7 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
   }
   // the shared sections: there while anyone is set up, gone with the last
   const anyoneLeft = people.some((p) => p.id !== id) || form !== undefined;
-  const globalWanted = anyoneLeft ? globals(wan) : [];
+  const globalWanted = anyoneLeft ? globals() : [];
   return reconcile([...globalWanted, ...wanted], [...owned, ...GLOBAL_OWNED], { firewall, milkflint });
 }
 
@@ -607,15 +613,14 @@ export interface DeviceRule {
 
 /**
  * Every rule on that blocks particular devices' internet: any zone (or one)
- * to the internet, by MAC, all traffic, reject or drop, maybe at set times.
- * Rules that also need an address, a port or a protocol only block part of
- * a device's traffic, so they don't count.
+ * to the internet or to any zone, by MAC, all traffic, reject or drop, maybe
+ * at set times. Rules that also need an address, a port or a protocol only
+ * block part of a device's traffic, so they don't count.
  */
 export function deviceRules(cfg: FirewallConfig): DeviceRule[] {
-  const wan = new Set(cfg.zones.filter(isInternetZone).map((z) => z.name));
   return cfg.rules.flatMap((r: Rule): DeviceRule[] => {
     if (!r.enabled || (r.target !== 'REJECT' && r.target !== 'DROP')) return [];
-    if (r.dest === undefined || !wan.has(r.dest) || r.srcMac.length === 0) return [];
+    if (!toInternet(r.dest, cfg) || r.srcMac.length === 0) return [];
     if (r.srcIp.length > 0 || r.destIp.length > 0 || r.destPort.length > 0 || r.srcPort.length > 0) return [];
     if (!r.proto.includes('all') || r.limit !== undefined) return [];
     if (r.extra.some((o) => o !== 'ipset')) return [];

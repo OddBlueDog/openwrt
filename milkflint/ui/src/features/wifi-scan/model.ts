@@ -3,8 +3,8 @@
 // whether a clearly quieter place exists at its width. Pure, so it's tested
 // (tests/wifi-scan-model.test.ts).
 import type { RegRule } from '@/lib/api/wireless';
-import type { ScannedNetwork, ScanState } from './api';
-import { bandChannels, type BandId, channelMhz, emptyNarrower, overlapMhz, quietest, spanOf } from './spectrum';
+import type { ScannedNetwork, ScannedRadio, ScanState } from './api';
+import { bandChannels, type BandId, bandLabel, channelMhz, emptyNarrower, overlapMhz, quietest, spanOf } from './spectrum';
 
 /** One of this router's radios, as it runs now. */
 export interface Radio {
@@ -95,6 +95,39 @@ export function scannedBands(scan: ScanState | undefined): Set<string> {
   if (scan?.state !== 'done') return new Set();
   if (scan.radios === undefined) return new Set(['2g', '5g', '6g']);
   return new Set(scan.radios.flatMap((r) => (r.error === null && r.band !== null ? [r.band] : [])));
+}
+
+/** Where every region's radar channels are (52–64 and 100–144), for when the country's rules aren't known. */
+const RADAR_MHZ = { start: 5250, end: 5730 };
+
+/** Whether the radio's channel, as it was while it scanned, needs radar checks (DFS), in part or whole. */
+function onRadarChannel(r: ScannedRadio, rules: readonly RegRule[] | undefined): boolean {
+  if (r.mhz === null) return false;
+  const width = r.width ?? 20;
+  const center = r.center ?? r.mhz;
+  const span: [number, number] = [center - width / 2, center + width / 2];
+  return (rules?.filter((x) => x.dfs) ?? [RADAR_MHZ]).some((x) => overlapMhz(span, [x.start, x.end]) > 0);
+}
+
+/**
+ * Why a band didn't scan, in words. The router refuses a scan as busy (the
+ * kernel's EBUSY) while another runs, and on a radar (DFS) channel, which
+ * Linux lets a radio leave to scan only under ETSI rules, and not even then
+ * during its radar check (about a minute after it starts). Under ETSI the
+ * page can't tell which it was, so it names both.
+ */
+export function scanFailure(r: ScannedRadio, reg: { dfs_region: string; rules: readonly RegRule[] } | undefined): string {
+  const band = bandLabel(r.band ?? r.phy);
+  const error = r.error ?? '';
+  // "busy", or the kernel's own words from firmware before it was named
+  if (error !== 'busy' && !/resource busy/i.test(error)) return error === '' ? `${band} didn’t scan.` : `${band}: ${error}.`;
+  if (!onRadarChannel(r, reg?.rules)) return `${band} was busy with another scan. Try again in a moment.`;
+  const lead = `${band} couldn’t leave its radar (DFS) channel to scan`;
+  if (reg?.dfs_region === 'ETSI')
+    return `${lead}: it was still checking the channel for radar, which it does for about a minute after it starts, or another scan was running. Try again in a minute.`;
+  if (reg?.dfs_region === 'FCC' || reg?.dfs_region === 'JP')
+    return `${lead}: under this country’s radar rules a radio never leaves a radar channel to scan. On a channel without radar checks it could.`;
+  return `${lead} while it listens there for radar.`;
 }
 
 /**

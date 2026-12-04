@@ -50,7 +50,8 @@ export function useApply(onApplied?: () => void): {
   state: ApplyState;
   /** resolves with how it ended (done or failed), for a sheet that closes only once its save went through */
   apply: (changes: readonly Change[], options?: ApplyOptions) => Promise<ApplyState>;
-  applyAndMove: (changes: readonly Change[], newUrl: string) => Promise<void>;
+  /** resolves with how it ended (moved or failed), for a sheet that closes only once the move went through */
+  applyAndMove: (changes: readonly Change[], newUrl: string) => Promise<ApplyState>;
   reset: () => void;
 } {
   const client = useQueryClient();
@@ -92,13 +93,16 @@ export function useApply(onApplied?: () => void): {
   // Changes that move the router (new LAN address): the user continues at
   // the new address.
   const applyAndMove = useCallback(
-    async (changes: readonly Change[], newUrl: string): Promise<void> => {
+    async (changes: readonly Change[], newUrl: string): Promise<ApplyState> => {
+      let end: ApplyState;
       try {
         await move(changes);
-        setState({ phase: 'moved', url: newUrl });
+        end = { phase: 'moved', url: newUrl };
       } catch (err) {
-        setState({ phase: 'failed', message: errorMessage(err) });
+        end = { phase: 'failed', message: errorMessage(err) };
       }
+      setState(end);
+      return end;
     },
     [move],
   );
