@@ -171,6 +171,17 @@ pub fn wan_port(board: Option<&Value>, config_device: Option<&UciValue>) -> Opti
     (end > 0).then(|| dev.get(..end).unwrap_or_default().to_owned())
 }
 
+/// A VLAN-filtering bridge's VLAN device as its bridge and VLAN ID: the
+/// VLANs page moves the LAN onto `br-lan.1`. `None` for anything else.
+pub fn vlan_device(dev: &str) -> Option<(&str, &str)> {
+    let (bridge, vid) = dev.rsplit_once('.')?;
+    let ok = !bridge.is_empty()
+        && (1..=4).contains(&vid.len())
+        && vid.bytes().all(|b| b.is_ascii_digit())
+        && vid.parse::<u16>().is_ok_and(|n| (1..=4094).contains(&n));
+    ok.then_some((bridge, vid))
+}
+
 /// `^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`.
 pub fn dotted_quad(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
@@ -276,6 +287,23 @@ mod tests {
             wan_port(None, Some(&UciValue::Single(".x".to_owned()))),
             None
         );
+    }
+
+    #[test]
+    fn vlan_devices() {
+        assert_eq!(vlan_device("br-lan.1"), Some(("br-lan", "1")));
+        assert_eq!(vlan_device("br-lan.4094"), Some(("br-lan", "4094")));
+        for d in [
+            "br-lan",
+            "br-lan.0",
+            "br-lan.4095",
+            "br-lan.12345",
+            "br-lan.x",
+            ".5",
+            "br-lan.",
+        ] {
+            assert_eq!(vlan_device(d), None, "{d}");
+        }
     }
 
     /// What the watchdog's ucode wrote in the VM, `finished` at 1796067142.

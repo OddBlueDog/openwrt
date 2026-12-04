@@ -136,18 +136,34 @@ const TOOLS: &[(&str, Tool)] = &[
     ("pkg-update", |args| {
         Some(milkflint_system::pkg_update::updater::main(args))
     }),
-    // the VPN's forwarder (`args`, `nft`, `hotplug`) and its sites that
-    // go direct; the watcher's one-shot commands (the loop is a daemon)
+    // the VPN tunnels' forwarders (`tunnels`, `args`, `nft`, `hotplug`,
+    // `addresses`) and their sites that go direct; the watchers' one-shot
+    // commands (the loop, `run <tunnel>`, is a daemon)
     ("vpn-dns", |args| {
         let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
         Some(vpn_cli::vpn_dns_main(args, &mut out, &mut err))
     }),
     ("vpn-direct", |_| Some(vpn_cli::vpn_direct_main())),
+    // each device's speed limits (All devices), put in place with tc
+    ("speed-limits", |args| {
+        let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
+        Some(milkflint_network::speed_limits::main(
+            args, &mut out, &mut err,
+        ))
+    }),
     ("vpn-watch", |args| {
         let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
         args.first()
-            .is_some_and(|a| a == "probe" || a == "wanted")
+            .is_some_and(|a| a == "probe" || a == "wanted" || a == "tidy")
             .then(|| vpn_cli::vpn_watch_main(args, &mut out, &mut err))
+    }),
+    // OpenVPN: the settings' files and restarts (milkflint-openvpn's init),
+    // and a client tunnel's state (its hotplug script)
+    ("ovpn-sync", |args| {
+        Some(milkflint_network::openvpn::cli::ovpn_sync_main(args))
+    }),
+    ("ovpn-event", |_| {
+        Some(milkflint_network::openvpn::cli::ovpn_event_main())
     }),
     // AdGuard Home's init: the VPN devices' dnsproxy's arguments
     ("adguardhome-monitor", |args| {
@@ -380,9 +396,7 @@ fn zones_inside() -> u8 {
     let Ok(firewall) = uci.load("firewall") else {
         return 1;
     };
-    let mut nets: Vec<String> = milkflint_network::zones::inside_networks(firewall.as_ref())
-        .into_iter()
-        .collect();
+    let mut nets = milkflint_sys::zones::inside_networks(firewall.as_ref());
     nets.sort();
     let mut out = io::stdout().lock();
     for n in nets {

@@ -66,7 +66,7 @@ async fn status_without_wireguard() {
     let s = setup(runner, false).await;
     assert_eq!(
         call(&s, "status", json!({})).await,
-        json!({ "installed": false, "now": 1_800_000_000, "interfaces": [], "tunnel": null, "nftset": true })
+        json!({ "installed": false, "now": 1_800_000_000, "interfaces": [], "tunnel": null, "tunnels": {}, "nftset": true })
     );
     assert_eq!(
         call(&s, "keys", json!({})).await,
@@ -93,7 +93,28 @@ async fn status_with_interfaces_and_the_tunnel() {
     let s = setup(runner.clone(), true).await;
     write(
         &s.root,
-        model::STATE_FILE,
+        "/etc/config/network",
+        "config interface 'wg_out'\n\toption proto 'wireguard'\n\
+         config rule 'wg_out_kill'\n\toption action 'unreachable'\n\
+         config interface 'ovpn_out3'\n\toption proto 'none'\n\
+         config rule 'ovpn_out3_via'\n\toption mark '0x30000000/0xf0000000'\n",
+        0o644,
+    );
+    write(
+        &s.root,
+        "/etc/config/firewall",
+        "config rule 'ovpn_out3_mark_lan'\n\toption src 'lan'\n",
+        0o644,
+    );
+    write(
+        &s.root,
+        "/etc/config/openvpn",
+        "config openvpn 'ovpn_out3'\n\toption enabled '1'\n",
+        0o644,
+    );
+    write(
+        &s.root,
+        "/var/run/milkflint/vpn-tunnel-wg_out.json",
         r#"{"up":false,"since":7,"reason":"interface","dns_ok":true}"#,
         0o644,
     );
@@ -103,6 +124,17 @@ async fn status_with_interfaces_and_the_tunnel() {
             { "public_key": "PEER", "endpoint": "203.0.113.5:51820", "allowed_ips": ["0.0.0.0/0"],
               "latest_handshake": 1_799_999_990, "rx_bytes": 5, "tx_bytes": 6, "keepalive": 25 } ] } ],
         "tunnel": { "up": false, "since": 7, "reason": "interface", "dns_ok": true },
+        "tunnels": {
+            "wg_out": {
+                "kind": "wireguard", "slot": 1, "on": true, "wanted": false, "killswitch": true,
+                "state": { "up": false, "since": 7, "reason": "interface", "dns_ok": true },
+                "forwarder": false
+            },
+            "ovpn_out3": {
+                "kind": "openvpn", "slot": 3, "on": true, "wanted": true, "killswitch": false,
+                "state": null, "forwarder": false
+            }
+        },
         "nftset": false
     });
     assert_eq!(call(&s, "status", json!({})).await, want);
@@ -175,6 +207,16 @@ async fn udp_ports_from_proc() {
         call(&s, "udp_ports", json!({})).await,
         json!({ "ports": [53, 51821] })
     );
+    write(
+        &s.root,
+        "/proc/net/tcp",
+        "  sl  local_address rem_address st\n 0: 00000000:0016 00000000:0000 0A\n 1: 0101A8C0:0050 0201A8C0:D431 01\n",
+        0o444,
+    );
+    assert_eq!(
+        call(&s, "tcp_ports", json!({})).await,
+        json!({ "ports": [22] })
+    );
 }
 
 #[tokio::test]
@@ -215,12 +257,7 @@ async fn the_forwarders_table_loaded_or_taken_away() {
         "config vpn_client 'vpn_client'\n\toption use_vpn_dns '1'\n\toption dns '10.64.0.1'\n",
         0o600,
     );
-    write(
-        &root,
-        PASSWD,
-        "adguardvpn:x:854:854::/var/run/adguardvpn:/bin/false\n",
-        0o644,
-    );
+    write(&root, PASSWD, "root:x:0:0:root:/root:/bin/ash\n", 0o644);
     std::fs::create_dir_all(root.path("/var/run")).unwrap();
     let runner = FakeRunner::new()
         .answer(
@@ -236,16 +273,29 @@ async fn the_forwarders_table_loaded_or_taken_away() {
         runner: Arc::new(runner.clone()),
         clock: Arc::new(FakeClock::new(1)),
     };
+    // no account for the forwarders: none runs, no table
+    assert!(!apply_nft(&env, &bus, &env.configs(), false).await);
+    write(
+        &root,
+        PASSWD,
+        "root:x:0:0:root:/root:/bin/ash\ndnsmasq:x:453:453:dnsmasq:/var/run/dnsmasq:/bin/false\n",
+        0o644,
+    );
     assert!(apply_nft(&env, &bus, &env.configs(), false).await);
     let text = env.read(dns::NFT_FILE).unwrap();
     assert!(text.contains("\tset home {\n\t\ttype ifname\n\t\telements = { \"br-lan\" }\n\t}\n"));
-    assert!(text.contains("meta skuid 854 meta mark set"));
+    assert!(text.contains(
+        "meta mark & 0xf0000000 == 0x10000000 meta l4proto { tcp, udp } th dport 53 iifname @home"
+    ));
+    assert!(text.contains("redirect to :5455"));
+    assert!(!text.contains("skuid"));
     // Use VPN's DNS off: the table goes
     write(&root, "/etc/config/milkflint", "", 0o600);
     assert!(!apply_nft(&env, &bus, &env.configs(), false).await);
     assert_eq!(
         runner.seen().iter().map(Cmd::display).collect::<Vec<_>>(),
         [
+            "/usr/sbin/nft delete table inet milkflint_vpn_dns",
             "/usr/sbin/nft -f /var/run/milkflint/vpn-dns.nft",
             "/usr/sbin/nft delete table inet milkflint_vpn_dns"
         ]

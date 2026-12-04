@@ -1,7 +1,8 @@
 //! The page's object (`milkflint.vpn`, from `rpcd.uc`) and the VPN's I/O
 //! its tools share: files, programs and ubus, through milkflint-sys.
 //!
-//! The object: WireGuard's live state, new keys, the public key of a
+//! The object: WireGuard's live state, each client tunnel's (its watcher's
+//! verdict, its kill switch and forwarder), new keys, the public key of a
 //! private one, the UDP ports in use, and whether dnsmasq can fill the
 //! sites-that-go-direct sets. Keys only travel through pipes, never on a
 //! command line, and the state it returns has no private or preshared
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::dns::{self, Configs, Mode};
-use super::model::{self, loose_true};
+use super::model::{self, IFACE, Tunnel, loose_true};
 use super::wire::{self, PubkeyArgs};
 
 /// WireGuard's tool.
@@ -160,14 +161,30 @@ pub async fn instances(bus: &Bus, name: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The forwarder (milkflint-vpn's instance `dns`) runs.
-pub async fn forwarder_running(bus: &Bus) -> bool {
+/// A tunnel's forwarder's procd instance.
+pub fn forwarder_instance(name: &str) -> String {
+    format!("dns_{name}")
+}
+
+/// Whether milkflint-vpn's `instances` say tunnel `name`'s forwarder runs.
+pub fn forwarder_in(instances: &Value, name: &str) -> bool {
     loose_true(
-        instances(bus, "milkflint-vpn")
-            .await
-            .get("dns")
+        instances
+            .get(forwarder_instance(name))
             .and_then(|d| d.get("running")),
     )
+}
+
+/// Some tunnel's forwarder (milkflint-vpn's instances `dns_<tunnel>`)
+/// runs.
+pub async fn any_forwarder_running(bus: &Bus) -> bool {
+    instances(bus, "milkflint-vpn")
+        .await
+        .as_object()
+        .is_some_and(|o| {
+            o.iter()
+                .any(|(k, v)| k.starts_with("dns_") && loose_true(v.get("running")))
+        })
 }
 
 /// `zone_devices`: the inside zones' devices and the intercepted ones.
@@ -212,36 +229,51 @@ fn addresses_of(root: &Root, macs: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `vpn_device_addresses`: the addresses of the devices using the VPN
-/// client now, for cutting their connections, sorted.
+/// `vpn_device_addresses`: the addresses of the devices using tunnel `t`
+/// now (`None`: every tunnel that's wanted), for cutting their
+/// connections, sorted.
 pub async fn vpn_device_addresses<R: Runner>(
     env: &Env<R>,
     bus: &Bus,
     cfg: &Configs,
+    t: Option<&Tunnel>,
 ) -> Vec<String> {
     let dump = interface_dump(bus).await;
     let l3 = dns::l3_devices(cfg, dump.as_ref());
-    let m = dns::marked(cfg, &l3);
+    let tunnels = t.map_or_else(|| cfg.wanted_tunnels(), |t| vec![t.clone()]);
     let mut out: BTreeSet<String> = BTreeSet::new();
-    for macs in &m.macs {
-        out.extend(addresses_of(&env.root, macs));
-    }
-    for (devs, skip) in &m.zones {
-        let not: BTreeSet<String> = addresses_of(&env.root, skip).into_iter().collect();
-        for d in devs.iter().filter_map(Value::as_str) {
-            out.extend(
-                neighbours_on(&env.root, &d.replace('\'', ""))
-                    .into_iter()
-                    .filter(|a| !not.contains(a)),
-            );
+    for tun in &tunnels {
+        let m = dns::marked(cfg, &l3, tun);
+        for macs in &m.macs {
+            out.extend(addresses_of(&env.root, macs));
+        }
+        for (devs, skip) in &m.zones {
+            let not: BTreeSet<String> = addresses_of(&env.root, skip).into_iter().collect();
+            for d in devs.iter().filter_map(Value::as_str) {
+                out.extend(
+                    neighbours_on(&env.root, &d.replace('\'', ""))
+                        .into_iter()
+                        .filter(|a| !not.contains(a)),
+                );
+            }
         }
     }
     out.into_iter().collect()
 }
 
-/// The forwarder's mode, from the watcher's state file.
-pub fn forwarder_mode<R: Runner>(env: &Env<R>, cfg: &Configs) -> Mode {
-    dns::forwarder_mode(cfg, env.read(model::STATE_FILE).as_deref())
+/// A tunnel's forwarder's mode, from its watcher's state file.
+pub fn forwarder_mode<R: Runner>(env: &Env<R>, cfg: &Configs, t: &Tunnel) -> Mode {
+    dns::forwarder_mode(cfg, t, env.read(&t.state_file()).as_deref())
+}
+
+/// The tunnels whose forwarder runs, with their modes, when the account
+/// the forwarders run as is there (else none can).
+pub fn forwarders<R: Runner>(env: &Env<R>, cfg: &Configs) -> Vec<(Tunnel, Mode)> {
+    let passwd = env.read(PASSWD).unwrap_or_default();
+    if !dns::has_user(&passwd, milkflint_sys::vpn::FORWARDER_USER) {
+        return Vec::new();
+    }
+    dns::forwarders(cfg, |t| env.read(&t.state_file()))
 }
 
 /// `clear_nft`: the forwarder's table gone.
@@ -252,23 +284,20 @@ pub async fn clear_nft<R: Runner>(env: &Env<R>) {
     );
 }
 
-/// `apply_nft`: the forwarder's table loaded for its mode, or taken away.
+/// `apply_nft`: the forwarders' table loaded, a redirect for each that
+/// runs, or taken away.
 ///
 /// Taken away when no forwarder runs; returns whether `nft` loaded it.
 /// nft's own output goes to this process's when `pass` (the init script's
 /// and hotplug's calls).
 pub async fn apply_nft<R: Runner>(env: &Env<R>, bus: &Bus, cfg: &Configs, pass: bool) -> bool {
-    let mode = forwarder_mode(env, cfg);
-    let uid = dns::vpn_uid(&env.read(PASSWD).unwrap_or_default());
-    let (Some(uid), true) = (
-        uid.as_deref(),
-        dns::ruleset_wanted(cfg, mode, uid.as_deref()),
-    ) else {
+    let tunnels: Vec<Tunnel> = forwarders(env, cfg).into_iter().map(|(t, _)| t).collect();
+    if tunnels.is_empty() {
         clear_nft(env).await;
         return false;
-    };
+    }
     let (home, intercept) = zone_devices(bus, cfg).await;
-    let text = dns::ruleset(uid, &home, &intercept);
+    let text = dns::ruleset(&tunnels, &home, &intercept);
     env.mkdir(RUN_DIR, 0o755);
     drop(env.root.write_atomic(dns::NFT_FILE, text.as_bytes(), 0o644));
     let out = env.run(Env::<R>::nft(["-f", dns::NFT_FILE])).await;
@@ -337,11 +366,42 @@ impl<R: Runner> Obj<R> {
     }
 }
 
-async fn status<R: Runner>(s: Arc<Obj<R>>) -> Result<Value, HandlerError> {
+/// Every client tunnel as the page sees it, `{ <tunnel>: { kind, slot,
+/// on, wanted, killswitch, state, forwarder } }`: `state` its watcher's
+/// verdict (`null` without one), `forwarder` its DNS forwarder running.
+pub fn tunnels_status<R: Runner>(env: &Env<R>, cfg: &Configs, instances: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for t in cfg.tunnels() {
+        let state = model::tunnel_state(env.read(&t.state_file()).as_deref());
+        let v = json!({
+            "kind": t.kind.as_str(),
+            "slot": t.slot,
+            "on": cfg.on(&t),
+            "wanted": cfg.wanted(&t),
+            "killswitch": cfg.killswitch(&t),
+            "state": state,
+            "forwarder": forwarder_in(instances, &t.name),
+        });
+        drop(out.insert(t.name, v));
+    }
+    Value::Object(out)
+}
+
+async fn status<R: Runner>(s: Arc<Obj<R>>, bus: &Bus) -> Result<Value, HandlerError> {
+    let cfg = s.env.configs();
+    let inst = instances(bus, "milkflint-vpn").await;
+    let tunnels = tunnels_status(&s.env, &cfg, &inst);
+    // wg_out's watcher's, for the readers from before there were several
+    let tunnel = model::tunnel_state(
+        s.env
+            .read(&milkflint_sys::vpn::state_file(IFACE))
+            .as_deref(),
+    );
+    let now = s.env.now();
     if !s.installed() {
-        let now = s.env.now();
         return Ok(json!({
-            "installed": false, "now": now, "interfaces": [], "tunnel": null, "nftset": s.nftset().await
+            "installed": false, "now": now, "interfaces": [], "tunnel": tunnel, "tunnels": tunnels,
+            "nftset": s.nftset().await
         }));
     }
     let dump = Zeroizing::new(
@@ -350,10 +410,9 @@ async fn status<R: Runner>(s: Arc<Obj<R>>) -> Result<Value, HandlerError> {
             .await,
     );
     let interfaces = model::interfaces(&dump);
-    let now = s.env.now();
-    let tunnel = model::tunnel_state(s.env.read(model::STATE_FILE).as_deref());
     Ok(json!({
-        "installed": true, "now": now, "interfaces": interfaces, "tunnel": tunnel, "nftset": s.nftset().await
+        "installed": true, "now": now, "interfaces": interfaces, "tunnel": tunnel, "tunnels": tunnels,
+        "nftset": s.nftset().await
     }))
 }
 
@@ -387,10 +446,18 @@ async fn pubkey<R: Runner>(s: Arc<Obj<R>>, args: PubkeyArgs) -> Result<Value, Ha
     Ok(json!({ "public_key": s.public_key(&k).await }))
 }
 
-fn udp_ports<R: Runner>(s: &Obj<R>) -> Value {
-    let v4 = s.env.read("/proc/net/udp").unwrap_or_default();
-    let v6 = s.env.read("/proc/net/udp6").unwrap_or_default();
-    json!({ "ports": model::udp_ports(&[&v4, &v6]) })
+/// `udp_ports` and `tcp_ports`: the ports of `/proc/net/<proto>` and its
+/// `6` table that `ports` picks.
+fn ports_in_use<R: Runner>(s: &Obj<R>, proto: &str, ports: fn(&[&str]) -> Vec<u16>) -> Value {
+    let v4 = s
+        .env
+        .read(&format!("/proc/net/{proto}"))
+        .unwrap_or_default();
+    let v6 = s
+        .env
+        .read(&format!("/proc/net/{proto}6"))
+        .unwrap_or_default();
+    json!({ "ports": ports(&[&v4, &v6]) })
 }
 
 /// The object, its files and programs under `env`.
@@ -401,11 +468,24 @@ pub fn objects<R: Runner + 'static>(env: Env<R>) -> Vec<Object> {
     });
     vec![
         Object::new("milkflint.vpn")
-            .method_on(&state, "status", NO_ARGS, |s, _: Call, (): ()| status(s))
+            .method_on(&state, "status", NO_ARGS, |s, c: Call, (): ()| async move {
+                status(s, c.bus()).await
+            })
             .method_on(&state, "keys", NO_ARGS, |s, _: Call, (): ()| keys(s))
             .method_on(&state, "pubkey", wire::PUBKEY, |s, _: Call, a| pubkey(s, a))
             .method_on(&state, "udp_ports", NO_ARGS, |s, _: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(udp_ports(&s)))
+                std::future::ready(Ok::<_, HandlerError>(ports_in_use(
+                    &s,
+                    "udp",
+                    model::udp_ports,
+                )))
+            })
+            .method_on(&state, "tcp_ports", NO_ARGS, |s, _: Call, (): ()| {
+                std::future::ready(Ok::<_, HandlerError>(ports_in_use(
+                    &s,
+                    "tcp",
+                    model::tcp_ports,
+                )))
             }),
     ]
 }

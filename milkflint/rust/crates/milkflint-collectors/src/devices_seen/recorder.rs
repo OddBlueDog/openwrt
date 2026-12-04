@@ -186,7 +186,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
     /// The devices of the inside networks.
     async fn inside_devices(&self) -> Vec<String> {
         let firewall = Uci::new(self.root.clone()).load("firewall").ok().flatten();
-        let nets = model::inside_networks(firewall.as_ref());
+        let nets = milkflint_sys::zones::inside_networks(firewall.as_ref());
         let bus = self
             .bus
             .get_or_init(async || {

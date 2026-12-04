@@ -1,16 +1,19 @@
-//! The VPN feature's pure logic: the tunnel watcher's rules
+//! The VPN feature's pure logic: the tunnel watchers' rules
 //! (`bin/vpn-watch.uc`) and what the page's object reads (`rpcd.uc`).
 //!
-//! Interface state can't see a dead WireGuard server: `wg_out` stays up in
-//! netifd while nothing comes back. So the watcher, every [`INTERVAL`]:
+//! Interface state can't see a dead server: a WireGuard tunnel stays up in
+//! netifd while nothing comes back, and an OpenVPN one can too. So each
+//! client tunnel's watcher, every [`INTERVAL`]:
 //!
-//! - samples `wg show wg_out dump` and netifd's up flag ([`sample`]);
+//! - samples the tunnel: WireGuard's `wg show <tunnel> dump`, or an
+//!   OpenVPN device's byte counters, and netifd's up flag ([`sample`],
+//!   [`sample_dev`]);
 //! - suspects the server ([`judge`]) when netifd has the interface down
 //!   (`interface`), when data went out with nothing back for [`NO_RX`]
 //!   (`no-answer`: keepalives alone aren't data waiting for an answer),
-//!   when the latest handshake is over [`HS_MAX`] old with persistent
-//!   keepalive set (`no-answer`), or with no handshake at all [`NO_HS`]
-//!   after the interface came up (`no-handshake`);
+//!   and for WireGuard when the latest handshake is over [`HS_MAX`] old
+//!   with persistent keepalive set (`no-answer`), or with no handshake at
+//!   all [`NO_HS`] after the interface came up (`no-handshake`);
 //! - confirms a suspicion, and checks every time while down, with a probe:
 //!   a DNS query through the tunnel only, which counts as answered if the
 //!   DNS answers, the peer's rx grows or a newer handshake appears in its
@@ -28,10 +31,9 @@ use std::fmt::Write as _;
 use milkflint_core::uc::{self, Num, plus};
 use serde_json::{Map, Value};
 
-pub use milkflint_sys::vpn::{IFACE, STATE_FILE, VPN_DNS_PORT, VPN_MARK, VPN_MASK};
-
-/// The down table.
-pub const TABLE: &str = "milkflint_vpn_down";
+pub use milkflint_sys::vpn::{
+    IFACE, Kind, LEGACY_DOWN_TABLE, LEGACY_STATE_FILE, Tunnel, VPN_DNS_PORT, VPN_MASK,
+};
 /// Seconds between checks.
 pub const INTERVAL: i64 = 10;
 /// Data out with nothing back this long is suspect.
@@ -208,14 +210,21 @@ pub fn interfaces(dump: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The UDP ports in use, from `/proc/net/udp` and `udp6` (the local port
-/// in hex after the address's colon), each once, in order.
-pub fn udp_ports(tables: &[&str]) -> Vec<u16> {
+/// The local ports in `/proc/net/udp`, `tcp` and their `6` tables (in hex
+/// after the local address's colon), each once, in order; with `state`,
+/// only the sockets in that state (the fourth column).
+fn local_ports(tables: &[&str], state: Option<&str>) -> Vec<u16> {
     let mut seen: Vec<u16> = Vec::new();
     for text in tables {
         for line in text.split('\n') {
-            let t = uc::trim(line);
-            let local = t.split([' ', '\t']).filter(|w| !w.is_empty()).nth(1);
+            let mut words = uc::trim(line)
+                .split([' ', '\t'])
+                .filter(|w| !w.is_empty())
+                .skip(1);
+            let local = words.next();
+            if state.is_some_and(|want| words.nth(1) != Some(want)) {
+                continue;
+            }
             let port = local
                 .and_then(|l| l.len().checked_sub(5).and_then(|at| l.get(at..)))
                 .and_then(|tail| tail.strip_prefix(':'))
@@ -230,6 +239,17 @@ pub fn udp_ports(tables: &[&str]) -> Vec<u16> {
     }
     seen.sort_unstable();
     seen
+}
+
+/// The UDP ports in use, from `/proc/net/udp` and `udp6`.
+pub fn udp_ports(tables: &[&str]) -> Vec<u16> {
+    local_ports(tables, None)
+}
+
+/// The TCP ports something listens on, from `/proc/net/tcp` and `tcp6`
+/// (state `0A`, listening): a connection's own port isn't in use.
+pub fn tcp_ports(tables: &[&str]) -> Vec<u16> {
+    local_ports(tables, Some("0A"))
 }
 
 /// The watcher's verdict as the page reads it: `null` without a state
@@ -279,11 +299,13 @@ pub fn tunnel_state(raw: Option<&str>) -> Value {
 // ---- the watcher (vpn-watch.uc) --------------------------------------------
 
 /// One check's look at the tunnel: its peers' counters summed and their
-/// newest handshake.
+/// newest handshake (WireGuard), or its device's counters (OpenVPN).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
-    /// `wg_out` is in the kernel and netifd has it up.
+    /// The tunnel is in the kernel and netifd has it up.
     pub up_if: bool,
+    /// Handshakes count (WireGuard; OpenVPN has none to see).
+    pub handshakes: bool,
     /// The newest handshake (0: none).
     pub hs: i64,
     /// Bytes received.
@@ -296,12 +318,15 @@ pub struct Sample {
     pub at: i64,
 }
 
-/// `wg show wg_out dump` (an interface line of 4 fields, a peer's 8) or
-/// `wg show all dump` (each with the interface's name first: 5 and 9) and
-/// netifd's up flag, at `now`. No `wg_out` in the kernel is down.
-pub fn sample(dump: Option<&str>, iface_up: bool, now: i64) -> Sample {
+/// A WireGuard tunnel's sample, at `now`.
+///
+/// From `wg show <name> dump` (an interface line of 4 fields, a peer's 8)
+/// or `wg show all dump` (each with the interface's name first: 5 and 9)
+/// and netifd's up flag. No such interface in the kernel is down.
+pub fn sample(name: &str, dump: Option<&str>, iface_up: bool, now: i64) -> Sample {
     let mut s = Sample {
         up_if: false,
+        handshakes: true,
         hs: 0,
         rx: 0,
         tx: 0,
@@ -313,7 +338,7 @@ pub fn sample(dump: Option<&str>, iface_up: bool, now: i64) -> Sample {
         let all: Vec<&str> = line.split('\t').collect();
         let f: &[&str] = match all.len() {
             5 | 9 => {
-                if all.first() != Some(&IFACE) {
+                if all.first() != Some(&name) {
                     continue;
                 }
                 all.get(1..).unwrap_or_default()
@@ -348,6 +373,24 @@ pub fn sample(dump: Option<&str>, iface_up: bool, now: i64) -> Sample {
     }
     s.up_if = found && iface_up;
     s
+}
+
+/// An OpenVPN tunnel's sample: its device's byte counters (`None`: no such
+/// device, which is down) and netifd's up flag, at `now`. No handshakes.
+pub const fn sample_dev(counters: Option<(i64, i64)>, iface_up: bool, now: i64) -> Sample {
+    let (up_if, rx, tx) = match counters {
+        Some((rx, tx)) => (iface_up, rx, tx),
+        None => (false, 0, 0),
+    };
+    Sample {
+        up_if,
+        handshakes: false,
+        hs: 0,
+        rx,
+        tx,
+        keepalive: None,
+        at: now,
+    }
 }
 
 /// Why the server is suspect, if it is: `interface`, `no-handshake` or
@@ -395,7 +438,7 @@ pub fn judge(hist: &mut Vec<Sample>, now: i64) -> Option<&'static str> {
         first = first.saturating_sub(1);
     }
     let first_at = hist.get(first).map_or(now, |s| s.at);
-    if cur.hs == 0 && now.saturating_sub(first_at) >= NO_HS {
+    if cur.handshakes && cur.hs == 0 && now.saturating_sub(first_at) >= NO_HS {
         return Some("no-handshake");
     }
 
@@ -619,15 +662,19 @@ pub(super) fn ifname_ok(d: &Value) -> Option<&str> {
     })
 }
 
-/// The down table, replacing any loaded one in the same transaction.
+/// A tunnel's down table, replacing any loaded one in the same
+/// transaction; it matches only that tunnel's mark, and sends lookups to
+/// its forwarder's port.
 ///
 /// `ifaces`: the inside interfaces the VPN's devices come in on;
 /// `direct`: how many sites go direct (only counted in a comment: the
 /// forwarder's refuse mode answers them).
-pub fn down_ruleset(killswitch: bool, ifaces: &[Value], direct: usize) -> String {
+pub fn down_ruleset(tun: &Tunnel, killswitch: bool, ifaces: &[Value], direct: usize) -> String {
     let names: Vec<&str> = ifaces.iter().filter_map(ifname_ok).collect();
-    let mark = format!("meta mark & {VPN_MASK} == {VPN_MARK}");
-    let mut t = format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
+    let mark = tun.mark_match();
+    let table = tun.down_table();
+    let port = tun.dns_port();
+    let mut t = format!("table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n");
     t.push_str("\tset ifaces {\n\t\ttype ifname\n");
     if !names.is_empty() {
         let list: Vec<String> = names.iter().map(|d| format!("\"{d}\"")).collect();
@@ -644,9 +691,9 @@ pub fn down_ruleset(killswitch: bool, ifaces: &[Value], direct: usize) -> String
         t.push_str(
             "\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat - 6; policy accept;\n",
         );
-        writeln!(t, "\t\tiifname @ifaces {mark} meta l4proto {{ tcp, udp }} th dport 53 counter redirect to :{VPN_DNS_PORT} comment \"MilkFlint: VPN down, kill switch on: lookups go to the forwarder, which answers {sites}\"").unwrap_or(());
+        writeln!(t, "\t\tiifname @ifaces {mark} meta l4proto {{ tcp, udp }} th dport 53 counter redirect to :{port} comment \"MilkFlint: VPN down, kill switch on: lookups go to the forwarder, which answers {sites}\"").unwrap_or(());
         t.push_str("\t}\n\tchain input {\n\t\ttype filter hook input priority filter - 1; policy accept;\n");
-        writeln!(t, "\t\tiifname @ifaces {mark} meta l4proto {{ tcp, udp }} th dport != {VPN_DNS_PORT} ct original proto-dst 53 counter drop comment \"MilkFlint: VPN down, kill switch on: no lookups on connections opened before\"").unwrap_or(());
+        writeln!(t, "\t\tiifname @ifaces {mark} meta l4proto {{ tcp, udp }} th dport != {port} ct original proto-dst 53 counter drop comment \"MilkFlint: VPN down, kill switch on: no lookups on connections opened before\"").unwrap_or(());
         writeln!(t, "\t\t{mark} meta l4proto {{ tcp, udp }} th dport 853 counter reject comment \"MilkFlint: VPN down, kill switch on: no DNS over TLS to the router\"").unwrap_or(());
         t.push_str("\t}\n\tchain forward {\n\t\ttype filter hook forward priority filter - 1; policy accept;\n");
         writeln!(t, "\t\t{mark} meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} counter drop comment \"MilkFlint: VPN down, kill switch on: no DNS to other networks\"").unwrap_or(());

@@ -188,6 +188,10 @@ impl<R: Runner> Env<R> {
             "firewall_defaults": defaults.as_ref().map(|d| d.name.clone()),
             "bridge_offload": defaults.as_ref().and_then(|d| d.get_str("flow_offloading_bridge")) == Some("1"),
             "bridge_offload_available": self.bridge_offload_available(),
+            "vlan_networks": super::switch::blocking_networks(&mut c)
+                .into_iter()
+                .map(|(id, name)| json!({ "id": id, "name": name }))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -210,6 +214,9 @@ impl<R: Runner> Env<R> {
             };
             if self.wan_port(&mut c).is_none() {
                 return error("no WAN port");
+            }
+            if !super::switch::blocking_networks(&mut c).is_empty() {
+                return error("VLAN networks are for router mode");
             }
             drop(request.insert("proto".into(), json!(proto)));
             let offload = a

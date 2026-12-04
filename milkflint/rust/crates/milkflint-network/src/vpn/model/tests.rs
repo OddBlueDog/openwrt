@@ -8,6 +8,10 @@ use super::*;
 
 const T: i64 = 1_764_000_000;
 
+fn wg() -> Tunnel {
+    Tunnel::legacy()
+}
+
 /// A sample as [`sample`] makes them.
 fn s(at: i64, rx: i64, tx: i64, hs: i64, ka: Option<i64>) -> Sample {
     s_up(at, rx, tx, hs, ka, true)
@@ -16,6 +20,7 @@ fn s(at: i64, rx: i64, tx: i64, hs: i64, ka: Option<i64>) -> Sample {
 fn s_up(at: i64, rx: i64, tx: i64, hs: i64, ka: Option<i64>, up_if: bool) -> Sample {
     Sample {
         up_if,
+        handshakes: true,
         hs,
         rx,
         tx,
@@ -28,7 +33,7 @@ fn s_up(at: i64, rx: i64, tx: i64, hs: i64, ka: Option<i64>, up_if: bool) -> Sam
 fn sample_reads_both_dumps() {
     let one = "cHJpdmF0ZQ==\tcHVibGlj\t51820\toff\n\
                cGVlcg==\t(none)\t203.0.113.5:51820\t0.0.0.0/0,::/0\t1764000000\t9000\t20000\t25\n";
-    let x = sample(Some(one), true, T + 5);
+    let x = sample("wg_out", Some(one), true, T + 5);
     assert_eq!(
         (x.hs, x.rx, x.tx, x.keepalive),
         (1_764_000_000, 9000, 20000, Some(25))
@@ -41,7 +46,7 @@ fn sample_reads_both_dumps() {
                wg_out\tcHJpdmF0ZQ==\tcHVibGlj\t0\t0x2000\n\
                wg_out\tcGVlcg==\t(none)\t203.0.113.5:51820\t0.0.0.0/0\t1763999000\t100\t200\toff\n\
                wg_out\tc2Vjb25k\tcHNr\t203.0.113.6:51820\t::/0\t1763999500\t1000\t2000\t30\n";
-    let x = sample(Some(all), true, T);
+    let x = sample("wg_out", Some(all), true, T);
     // only wg_out's peers, rx and tx summed, the newest handshake
     assert_eq!((x.rx, x.tx, x.hs), (1100, 2200, 1_763_999_500));
     // a peer's keepalive, the other's off
@@ -49,16 +54,16 @@ fn sample_reads_both_dumps() {
 
     let never =
         "cHJpdmF0ZQ==\tcHVibGlj\t51820\toff\ncGVlcg==\t(none)\t(none)\t0.0.0.0/0\t0\t0\t0\toff\n";
-    let x = sample(Some(never), true, T);
+    let x = sample("wg_out", Some(never), true, T);
     assert_eq!((x.keepalive, x.hs), (None, 0));
     // no wg_out in the kernel is down, whatever netifd says
-    let x = sample(Some(""), true, T);
+    let x = sample("wg_out", Some(""), true, T);
     assert_eq!((x.up_if, x.rx, x.tx, x.hs), (false, 0, 0, 0));
-    assert!(!sample(Some(one), false, T).up_if);
-    assert!(!sample(None, true, T).up_if);
+    assert!(!sample("wg_out", Some(one), false, T).up_if);
+    assert!(!sample("wg_out", None, true, T).up_if);
     // junk numbers count as nothing, negative ones too
     let junk = "a\tb\t1\toff\np\t(none)\t(none)\t(none)\tx\t-5\t1.5\t-3\n";
-    let x = sample(Some(junk), true, T);
+    let x = sample("wg_out", Some(junk), true, T);
     assert_eq!((x.hs, x.rx, x.tx, x.keepalive), (0, 0, 1, None));
 }
 
@@ -402,8 +407,8 @@ fn names(v: &[&str]) -> Vec<Value> {
 
 #[test]
 fn the_down_tables() {
-    let off = down_ruleset(false, &names(&["br-lan", "br-guest"]), 0);
-    assert!(off.contains("table inet milkflint_vpn_down {"));
+    let off = down_ruleset(&wg(), false, &names(&["br-lan", "br-guest"]), 0);
+    assert!(off.contains("table inet milkflint_vpn_down_wg_out {"));
     assert!(off.contains(r#""br-lan", "br-guest""#));
     assert!(off.contains("type filter hook prerouting priority mangle + 1;"));
     assert!(off.contains(
@@ -413,8 +418,8 @@ fn the_down_tables() {
         assert!(!off.contains(none));
     }
 
-    let on = down_ruleset(true, &names(&["br-lan"]), 2);
-    assert!(on.contains("table inet milkflint_vpn_down {"));
+    let on = down_ruleset(&wg(), true, &names(&["br-lan"]), 2);
+    assert!(on.contains("table inet milkflint_vpn_down_wg_out {"));
     assert!(on.contains("type nat hook prerouting priority dstnat - 6;"));
     assert!(on.contains("redirect to :5455"));
     assert!(line_with(&on, "redirect").contains(
@@ -432,10 +437,11 @@ fn the_down_tables() {
     assert!(line_with(&on, "redirect").contains("2 direct sites"));
     assert!(!on.contains("meta mark set"));
     assert!(!on.contains("priority mangle"));
-    assert!(down_ruleset(true, &[], 1).contains("only the 1 direct site\""));
-    assert!(down_ruleset(true, &[], 0).contains("which answers nothing\""));
+    assert!(down_ruleset(&wg(), true, &[], 1).contains("only the 1 direct site\""));
+    assert!(down_ruleset(&wg(), true, &[], 0).contains("which answers nothing\""));
 
     let odd = down_ruleset(
+        &wg(),
         false,
         &[
             json!("br-lan"),
@@ -449,11 +455,11 @@ fn the_down_tables() {
         0,
     );
     assert!(odd.contains(r#"elements = { "br-lan", "eth0.2" }"#));
-    assert!(!down_ruleset(true, &[], 0).contains("elements"));
+    assert!(!down_ruleset(&wg(), true, &[], 0).contains("elements"));
     // the whole of one, byte for byte
     assert_eq!(
-        down_ruleset(false, &names(&["br-lan"]), 0),
-        "table inet milkflint_vpn_down\ndelete table inet milkflint_vpn_down\ntable inet milkflint_vpn_down {\n\
+        down_ruleset(&wg(), false, &names(&["br-lan"]), 0),
+        "table inet milkflint_vpn_down_wg_out\ndelete table inet milkflint_vpn_down_wg_out\ntable inet milkflint_vpn_down_wg_out {\n\
          \tset ifaces {\n\t\ttype ifname\n\t\telements = { \"br-lan\" }\n\t}\n\
          \tchain prerouting {\n\t\ttype filter hook prerouting priority mangle + 1; policy accept;\n\
          \t\tiifname @ifaces meta mark & 0xf0000000 == 0x10000000 meta mark set meta mark & 0x0fffffff counter comment \"MilkFlint: VPN down, no kill switch: its devices go out directly\"\n\
@@ -536,6 +542,14 @@ fn the_pages_readers() {
                2: 00000000:CA6D 00000000:0000 07\n";
     let udp6 = "  sl  local_address\n 3: 00000000000000000000000000000000:0043 x\n 4: junk\n";
     assert_eq!(udp_ports(&[udp, udp6]), vec![53, 67, 51821]);
+    // TCP: only what listens (0A); a connection to the web interface (01) isn't a port in use
+    let tcp = "  sl  local_address rem_address   st tx_queue\n\
+               0: 00000000:0016 00000000:0000 0A 00000000:00000000\n\
+               1: 0101A8C0:0050 0201A8C0:D431 01 00000000:00000000\n\
+               2: 0101A8C0:D432 5DB8D822:01BB 01 00000000:00000000\n";
+    let tcp6 = "  sl  local_address\n\
+                3: 00000000000000000000000000000000:08AE 00000000000000000000000000000000:0000 0A\n 4: junk\n";
+    assert_eq!(tcp_ports(&[tcp, tcp6]), vec![22, 2222]);
 
     assert_eq!(tunnel_state(None), Value::Null);
     assert_eq!(tunnel_state(Some("{\"up\":fal")), Value::Null);
@@ -605,16 +619,83 @@ fn resuming_from_a_state_file() {
     );
 }
 
+#[test]
+fn openvpn_samples_and_judging() {
+    // the device's counters, netifd's flag; no device is down
+    let x = sample_dev(Some((5000, 20000)), true, T);
+    assert_eq!(
+        (x.up_if, x.handshakes, x.rx, x.tx, x.hs, x.keepalive),
+        (true, false, 5000, 20000, 0, None)
+    );
+    assert!(!sample_dev(Some((1, 2)), false, T).up_if);
+    let gone = sample_dev(None, true, T);
+    assert_eq!((gone.up_if, gone.rx, gone.tx), (false, 0, 0));
+    let o = |at: i64, rx: i64, tx: i64| sample_dev(Some((rx, tx)), true, at);
+    // no handshakes to wait for: an idle tunnel long after it came up is fine
+    let mut h = vec![
+        o(T, 0, 0),
+        o(T + 10, 0, 0),
+        o(T + 20, 0, 0),
+        o(T + 40, 0, 0),
+    ];
+    assert_eq!(judge(&mut h, T + 40), None);
+    // ... but data out with nothing back is suspect, as WireGuard's
+    let mut h = vec![o(T, 5000, 20000), o(T + 16, 5000, 30000)];
+    assert_eq!(judge(&mut h, T + 16), Some("no-answer"));
+    let mut h = vec![
+        o(T, 5000, 20000),
+        o(T + 10, 5600, 30000),
+        o(T + 20, 5600, 30000),
+    ];
+    assert_eq!(judge(&mut h, T + 20), None);
+    // the device gone is the interface
+    let mut h = vec![o(T, 5000, 20000), sample_dev(None, true, T + 10)];
+    assert_eq!(judge(&mut h, T + 10), Some("interface"));
+    // a probe's window: rx grew
+    assert!(answered(
+        Some(&o(T, 5000, 20000)),
+        Some(&o(T + 2, 5092, 20148)),
+        false
+    ));
+    assert!(!answered(
+        Some(&o(T, 5000, 20000)),
+        Some(&o(T + 2, 5000, 20148)),
+        false
+    ));
+}
+
+#[test]
+fn a_second_tunnels_down_table() {
+    let two = Tunnel {
+        name: "ovpn_out2".into(),
+        kind: Kind::OpenVpn,
+        slot: 3,
+    };
+    let on = down_ruleset(&two, true, &names(&["br-lan"]), 0);
+    assert!(on.starts_with(
+        "table inet milkflint_vpn_down_ovpn_out2\ndelete table inet milkflint_vpn_down_ovpn_out2\ntable inet milkflint_vpn_down_ovpn_out2 {\n"
+    ));
+    assert!(line_with(&on, "redirect").contains(
+        "iifname @ifaces meta mark & 0xf0000000 == 0x30000000 meta l4proto { tcp, udp } th dport 53 counter redirect to :5457 "
+    ));
+    assert!(line_with(&on, "ct original proto-dst 53").contains("th dport != 5457 "));
+    assert!(!on.contains("0x10000000") && !on.contains("5455"));
+    let off = down_ruleset(&two, false, &names(&["br-lan"]), 0);
+    assert!(off.contains(
+        "iifname @ifaces meta mark & 0xf0000000 == 0x30000000 meta mark set meta mark & 0x0fffffff"
+    ));
+}
+
 proptest! {
     #[test]
     fn readers_never_panic(text in ".{0,400}", tabs in proptest::collection::vec("[^\n]{0,20}", 0..12)) {
         let line = tabs.join("\t");
         let dump = format!("{text}\n{line}\nwg_out\t{line}");
-        let _ = sample(Some(&dump), true, T);
+        let _ = sample("wg_out", Some(&dump), true, T);
         let _ = interfaces(&dump);
         let _ = udp_ports(&[&text, &line]);
         let _ = tunnel_state(Some(&text));
-        let mut h = vec![sample(Some(&dump), true, T), sample(Some(&line), false, T + 10)];
+        let mut h = vec![sample("wg_out", Some(&dump), true, T), sample("wg_out", Some(&line), false, T + 10)];
         let _ = judge(&mut h, T + 20);
         let _ = probe_reply(text.as_bytes(), 7);
     }

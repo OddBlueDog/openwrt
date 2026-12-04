@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::model::{self, Owner, Reader, Where};
-use crate::zones;
 
 /// `{ family: 'ipv4', addrs: [ 'router' ], rows: 0, search: [ … ] }`.
 pub const LIST: &Policy = &[
@@ -81,7 +80,10 @@ fn router_addresses() -> HashSet<String> {
 /// The prefixes of the networks whose zone doesn't masquerade, and
 /// `fe80::/10`.
 async fn inside_prefixes(call: &Call, uci: &Uci) -> Vec<model::Prefix> {
-    let nets = zones::inside_networks(uci.load("firewall").ok().flatten().as_ref());
+    let nets: HashSet<String> =
+        milkflint_sys::zones::inside_networks(uci.load("firewall").ok().flatten().as_ref())
+            .into_iter()
+            .collect();
     let (masters, relay) = model::relay_masters(uci.load("dhcp").ok().flatten().as_ref());
     let dump: Option<Value> = call
         .bus()

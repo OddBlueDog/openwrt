@@ -7,11 +7,12 @@ pub mod core_stats;
 pub mod ddns;
 pub mod diagnostics;
 pub mod mode;
+pub mod openvpn;
 pub mod processes;
+pub mod speed_limits;
 pub mod tuning;
 pub mod upnp;
 pub mod vpn;
-pub mod zones;
 
 #[cfg(test)]
 use proptest as _;

@@ -33,6 +33,7 @@ pub mod tz;
 pub mod uci;
 pub mod udp;
 pub mod vpn;
+pub mod zones;
 
 pub use clock::{Clock, FakeClock, SystemClock, system_monotonic, system_realtime};
 pub use process::{

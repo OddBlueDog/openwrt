@@ -241,32 +241,8 @@ pub fn reserved(dhcp: Option<&Package>) -> Vec<String> {
         .collect()
 }
 
-/// The firewall's inside networks: every zone that doesn't masquerade and
-/// isn't disabled (the connections reader's `zones.uc`).
-pub fn inside_networks(firewall: Option<&Package>) -> Vec<String> {
-    let Some(p) = firewall else {
-        return Vec::new();
-    };
-    let mut nets = Vec::new();
-    for (_, z) in p.of_type("zone") {
-        if z.get_str("masq") == Some("1") || z.get_str("enabled") == Some("0") {
-            continue;
-        }
-        let names: Vec<String> = match z.get("network") {
-            Some(UciValue::List(l)) => l.clone(),
-            Some(UciValue::Single(s)) => s.split(' ').map(str::to_owned).collect(),
-            None => Vec::new(),
-        };
-        for n in names.into_iter().filter(|n| !n.is_empty()) {
-            if !nets.contains(&n) {
-                nets.push(n);
-            }
-        }
-    }
-    nets
-}
-
-/// The devices of those networks, from `network.interface dump`.
+/// The devices of the inside networks (`milkflint_sys::zones`), from
+/// `network.interface dump`.
 pub fn inside_devices(dump: &Value, nets: &[String]) -> Vec<String> {
     dump.get("interface")
         .and_then(Value::as_array)
@@ -492,7 +468,7 @@ mod tests {
             "config zone\n\toption name 'lan'\n\toption network 'lan'\n\nconfig zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan6'\n\toption masq '1'\n\nconfig zone\n\toption name 'guest'\n\toption network 'guest  vpn'\n\nconfig zone\n\toption network 'off'\n\toption enabled '0'\n",
         )
         .unwrap();
-        let nets = inside_networks(Some(&fw));
+        let nets = milkflint_sys::zones::inside_networks(Some(&fw));
         assert_eq!(nets, ["lan", "guest", "vpn"]);
         let dump = json!({"interface": [
             {"interface": "lan", "l3_device": "br-lan"},

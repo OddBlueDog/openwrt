@@ -3,7 +3,7 @@
 //!
 //! Replaces `features/connections/rpcd.uc` and its `bin/conntrack.uc` (the
 //! reader: [`model`]; `addresses_of` and `cut`: [`milkflint_sys::conntrack`])
-//! and `bin/zones.uc` ([`crate::zones`]).
+//! and `bin/zones.uc` ([`milkflint_sys::zones`]).
 //!
 //! `list { family?, addrs?, rows?, search? }` answers as before: the
 //! summary always describes the whole table (up to 16,384 lines, then

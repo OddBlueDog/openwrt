@@ -439,9 +439,10 @@ fn as_list(v: Option<&UciValue>) -> Vec<String> {
     }
 }
 
-/// An encrypted DNS server's host: `(https|tls|quic)://<[A-Za-z0-9.-]+>`.
+/// An encrypted DNS server's host: `(https|h3|tls|quic)://<[A-Za-z0-9.-]+>`
+/// (`h3://` is dnsproxy's DNS over HTTPS on HTTP/3 only).
 fn url_host(url: &str) -> Option<&str> {
-    let rest = ["https://", "tls://", "quic://"]
+    let rest = ["https://", "h3://", "tls://", "quic://"]
         .iter()
         .find_map(|p| url.strip_prefix(p))?;
     let n = rest
@@ -1434,6 +1435,10 @@ mod tests {
         assert_eq!(
             url_host("https://dns.google:443/dns-query"),
             Some("dns.google")
+        );
+        assert_eq!(
+            url_host("h3://freedns.controld.com/p1"),
+            Some("freedns.controld.com")
         );
         assert_eq!(url_host("sdns://AQ"), None);
         assert_eq!(url_host("https://[2606::1]/"), None);

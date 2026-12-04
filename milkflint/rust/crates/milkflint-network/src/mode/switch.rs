@@ -368,8 +368,103 @@ fn device_section(c: &mut Cursor, name: Option<&str>) -> Option<String> {
         .map(|s| s.name)
 }
 
-/// The LAN's bridge device's name: `lan.device`, or br-lan (a list is no
-/// name).
+/// The LAN's bridge: its device section, and with the LAN on one of the
+/// bridge's VLANs (`br-lan.1`, as the VLANs page sets it up) that VLAN's
+/// bridge-vlan section, which the WAN port joins in access point mode.
+struct LanBridge {
+    brsec: String,
+    vlan: Option<String>,
+    /// the bridge has VLANs (bridge-vlan sections): the LAN must be on one
+    filtered: bool,
+}
+
+fn lan_bridge(c: &mut Cursor) -> Option<LanBridge> {
+    let dev = lan_device(c)?;
+    let vlans_of = |cur: &mut Cursor, bridge: &str| -> Vec<Section> {
+        cur.of_type("network", "bridge-vlan")
+            .into_iter()
+            .filter(|s| s.get_str("device") == Some(bridge))
+            .collect()
+    };
+    if let Some(brsec) = device_section(c, Some(&dev)) {
+        let filtered = !vlans_of(c, &dev).is_empty();
+        return Some(LanBridge {
+            brsec,
+            vlan: None,
+            filtered,
+        });
+    }
+    let (bridge, vid) = model::vlan_device(&dev)?;
+    let brsec = device_section(c, Some(bridge))?;
+    let vlans = vlans_of(c, bridge);
+    let vlan = vlans
+        .iter()
+        .find(|s| s.get_str("vlan") == Some(vid))
+        .map(|s| s.name.clone());
+    Some(LanBridge {
+        brsec,
+        vlan,
+        filtered: !vlans.is_empty(),
+    })
+}
+
+/// The networks access point mode waits for: their ids and names.
+///
+/// They're what only router mode runs on the LAN's ports and Wi-Fi: the
+/// VLANs page's networks, a guest network it gave ports (its bridge has
+/// one of the LAN bridge's VLAN devices), and a network LuCI put on one of
+/// those VLAN devices itself. They go first.
+pub fn blocking_networks(c: &mut Cursor) -> Vec<(String, String)> {
+    let mut ids: Vec<String> = c
+        .of_type("milkflint", "vlan_network")
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    if let Some(lan) = lan_device(c) {
+        let base = model::vlan_device(&lan)
+            .map_or(lan.as_str(), |(b, _)| b)
+            .to_owned();
+        let on_vlan = |p: &str| p != lan && model::vlan_device(p).is_some_and(|(b, _)| b == base);
+        let bridges: Vec<String> = c
+            .of_type("network", "device")
+            .into_iter()
+            .filter(|d| as_list(d.get("ports")).iter().any(|p| on_vlan(p)))
+            .filter_map(|d| d.get_str("name").map(str::to_owned))
+            .collect();
+        for i in c.of_type("network", "interface") {
+            let on = i
+                .get_str("device")
+                .is_some_and(|d| on_vlan(d) || bridges.iter().any(|b| b == d));
+            if on && !ids.contains(&i.name) {
+                ids.push(i.name);
+            }
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            let name = match c.get("milkflint", &id, "label") {
+                Some(UciValue::Single(l)) if !l.trim().is_empty() => l.trim().to_owned(),
+                _ => default_label(&id),
+            };
+            (id, name)
+        })
+        .collect()
+}
+
+/// A network's name when it has no label, as the pages call it: Guests,
+/// Guest network 2, Network 1 (net1).
+fn default_label(id: &str) -> String {
+    match id {
+        "guest" => "Guests".to_owned(),
+        _ => match (id.strip_prefix("guest"), id.strip_prefix("net")) {
+            (Some(n), _) if !n.is_empty() => format!("Guest network {n}"),
+            (_, Some(n)) if !n.is_empty() => format!("Network {n}"),
+            _ => id.to_owned(),
+        },
+    }
+}
+
+/// The LAN's device's name: `lan.device`, or br-lan (a list is no name).
 fn lan_device(c: &mut Cursor) -> Option<String> {
     match c.get("network", "lan", "device") {
         None => Some("br-lan".to_owned()),
@@ -461,20 +556,29 @@ pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str>
     }
     let mut c = Cursor::new(env.root.clone());
     let port = env.wan_port(&mut c);
-    let dev = lan_device(&mut c);
-    let brsec = device_section(&mut c, dev.as_deref());
+    let lan = lan_bridge(&mut c);
     let fw = defaults_section(&mut c);
-    let (Some(port), Some(brsec)) = (port, brsec) else {
+    let (Some(port), Some(lan)) = (port, lan) else {
         return Some("no WAN port or LAN bridge");
     };
-    let kept = keep_router_mode(&mut c, &brsec, &port);
-    let mut ports = kept.ports;
+    if !blocking_networks(&mut c).is_empty() {
+        return Some("VLAN networks are for router mode: remove them first");
+    }
+    // a bridge with VLANs takes the WAN port on the LAN's VLAN; with none to join, it would carry nothing
+    if lan.filtered && lan.vlan.is_none() {
+        return Some("the LAN isn't on one of its bridge's VLANs, so the WAN port can't join it");
+    }
+    let brsec = lan.brsec;
+    let kept = keep_router_mode(&mut c, &brsec, lan.vlan.as_deref(), &port);
 
     // access point mode
-    if !ports.contains(&port) {
-        ports.push(port.clone());
-    }
-    let _ = c.set_list("network", &brsec, "ports", &ports);
+    join_bridge(
+        &mut c,
+        &brsec,
+        lan.vlan.as_deref(),
+        &port,
+        kept.ports.clone(),
+    );
     for o in LAN_ADDRESSING {
         let _ = c.delete("network", "lan", Some(o));
     }
@@ -516,6 +620,63 @@ pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str>
     None
 }
 
+/// Access point mode's bridge: the WAN port is one more of the LAN
+/// bridge's `ports`, and on the LAN's VLAN if it has one.
+fn join_bridge(
+    c: &mut Cursor,
+    brsec: &str,
+    vlan: Option<&str>,
+    port: &str,
+    mut ports: Vec<String>,
+) {
+    if !ports.iter().any(|p| p == port) {
+        ports.push(port.to_owned());
+    }
+    let _ = c.set_list("network", brsec, "ports", &ports);
+    if let Some(v) = vlan {
+        join_vlan(c, v, port);
+    }
+}
+
+/// Router mode's bridge back, as [`keep_router_mode`] kept it: the LAN's
+/// VLAN without the WAN port, and the bridge's ports.
+fn put_back_bridge(c: &mut Cursor, port: Option<&UciValue>) {
+    let m = c.section(SAVED, "mode");
+    let mget = |k: &str| m.as_ref().and_then(|s| s.get(k)).cloned();
+    let brsec = match mget("bridge") {
+        Some(UciValue::Single(b)) => Some(b),
+        Some(UciValue::List(_)) => None,
+        None => lan_bridge(c).map(|l| l.brsec),
+    };
+    if let Some(UciValue::Single(v)) = mget("vlan")
+        && c.section_type("network", &v).is_some()
+    {
+        let _ = put_back_section(c, "network_vlan", "network", &v);
+    }
+    if let Some(brsec) = brsec.filter(|b| c.section_type("network", b).is_some()) {
+        let port_text = port.and_then(UciValue::as_str);
+        let ports = mget("ports").map_or_else(
+            || {
+                as_list(c.get("network", &brsec, "ports").as_ref())
+                    .into_iter()
+                    .filter(|p| Some(p.as_str()) != port_text)
+                    .collect()
+            },
+            |p| as_list(Some(&p)),
+        );
+        set_list(c, "network", &brsec, "ports", &ports);
+    }
+}
+
+/// The LAN on a VLAN: the WAN port joins it, untagged and as its primary
+/// VLAN, so the main router's network reaches the LAN as before.
+fn join_vlan(c: &mut Cursor, vsec: &str, port: &str) {
+    let mut members = as_list(c.get("network", vsec, "ports").as_ref());
+    members.retain(|m| m.split(':').next() != Some(port));
+    members.push(format!("{port}:u*"));
+    let _ = c.set_list("network", vsec, "ports", &members);
+}
+
 /// What [`keep_router_mode`] found: the bridge's ports, and the Smart
 /// Queue queues, `UPnP` setting and Wi-Fi networks access point mode turns
 /// off.
@@ -527,9 +688,17 @@ struct Kept {
 }
 
 /// What router mode has, kept in `milkflint_router` for switching back.
-fn keep_router_mode(c: &mut Cursor, brsec: &str, port: &str) -> Kept {
+fn keep_router_mode(c: &mut Cursor, brsec: &str, vlan: Option<&str>, port: &str) -> Kept {
     for s in ["lan", "wan", "wan6"] {
         let _ = copy(c, "network", s, SAVED, &format!("network_{s}"));
+    }
+    match vlan {
+        Some(v) => {
+            let _ = copy(c, "network", v, SAVED, "network_vlan");
+        }
+        None => {
+            let _ = c.delete(SAVED, "network_vlan", None);
+        }
     }
     let _ = copy(c, "dhcp", "lan", SAVED, "dhcp_lan");
     let _ = c.delete(SAVED, "mode", None);
@@ -538,6 +707,9 @@ fn keep_router_mode(c: &mut Cursor, brsec: &str, port: &str) -> Kept {
     let _ = c.set(SAVED, "mode", "bridge", brsec);
     set_list(c, SAVED, "mode", "ports", &ports);
     let _ = c.set(SAVED, "mode", "port", port);
+    if let Some(v) = vlan {
+        let _ = c.set(SAVED, "mode", "vlan", v);
+    }
     let dotted = format!("{port}.");
     let queues: Vec<String> = c
         .of_type("sqm", "queue")
@@ -624,8 +796,18 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
     let port = mget("port").or_else(|| env.wan_port(&mut c).map(UciValue::Single));
     for s in ["lan", "wan", "wan6"] {
         if !put_back_section(&mut c, &format!("network_{s}"), "network", s) {
+            // an access point set up by hand with its LAN on one of the
+            // bridge's VLANs: it stays there (on the bridge itself, with
+            // the VLANs still filtered, nothing would reach the router)
+            let on_vlan = (s == "lan")
+                .then(|| lan_device(&mut c))
+                .flatten()
+                .filter(|d| model::vlan_device(d).is_some());
             let _ = c.delete("network", s, None);
             router_default(&mut c, s, port.as_ref());
+            if let Some(d) = on_vlan {
+                let _ = c.set("network", "lan", "device", &d);
+            }
         }
     }
     if !put_back_section(&mut c, "dhcp_lan", "dhcp", "lan") {
@@ -648,27 +830,7 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
         let flags = ["managed-config".to_owned(), "other-config".to_owned()];
         let _ = c.set_list("dhcp", "lan", "ra_flags", &flags);
     }
-    let brsec = match mget("bridge") {
-        Some(UciValue::Single(b)) => Some(b),
-        Some(UciValue::List(_)) => None,
-        None => {
-            let dev = lan_device(&mut c);
-            device_section(&mut c, dev.as_deref())
-        }
-    };
-    if let Some(brsec) = brsec.filter(|b| c.section_type("network", b).is_some()) {
-        let port_text = port.as_ref().and_then(UciValue::as_str);
-        let ports = mget("ports").map_or_else(
-            || {
-                as_list(c.get("network", &brsec, "ports").as_ref())
-                    .into_iter()
-                    .filter(|p| Some(p.as_str()) != port_text)
-                    .collect()
-            },
-            |p| as_list(Some(&p)),
-        );
-        set_list(&mut c, "network", &brsec, "ports", &ports);
-    }
+    put_back_bridge(&mut c, port.as_ref());
     // the bridge fast path is for access point mode only
     if let Some(fw) = defaults_section(&mut c) {
         let _ = c.delete("firewall", &fw, Some("flow_offloading_bridge"));
@@ -693,6 +855,7 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
         "network_lan",
         "network_wan",
         "network_wan6",
+        "network_vlan",
         "dhcp_lan",
         "mode",
     ] {
@@ -750,6 +913,134 @@ mod tests {
             env.root.read(STATE).unwrap().as_deref(),
             Some("nonsense"),
             "left alone"
+        );
+    }
+
+    /// A Flint 2 after the VLANs page: the LAN on VLAN 1, a cameras network
+    /// and, if asked, the guest network on ports through VLAN 9.
+    fn vlan_root(guest_on_ports: bool, cameras: bool) -> (tempfile::TempDir, Cursor) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc/config")).unwrap();
+        let guest_ports = if guest_on_ports {
+            "\tlist ports 'br-lan.9'\n"
+        } else {
+            ""
+        };
+        let network = format!(
+            "config device 'cfg030f15'\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\tlist ports 'lan2'\n\toption vlan_filtering '1'\n\n\
+             config bridge-vlan 'vlan1'\n\toption device 'br-lan'\n\toption vlan '1'\n\tlist ports 'lan1:u*'\n\n\
+             config bridge-vlan 'vlan9'\n\toption device 'br-lan'\n\toption vlan '9'\n\tlist ports 'lan2:u*'\n\n\
+             config interface 'lan'\n\toption device 'br-lan.1'\n\toption proto 'static'\n\n\
+             config device 'guest_dev'\n\toption name 'br-guest'\n\toption type 'bridge'\n{guest_ports}\n\
+             config interface 'guest'\n\toption device 'br-guest'\n\toption proto 'static'\n\n\
+             config interface 'wan'\n\toption device 'eth1'\n\toption proto 'dhcp'\n"
+        );
+        std::fs::write(dir.path().join("etc/config/network"), network).unwrap();
+        let mut milkflint =
+            String::from("config guest_network 'guest'\n\toption label 'Visitors'\n\n");
+        if cameras {
+            milkflint.push_str(
+                "config vlan_network 'net1'\n\toption label 'Cameras'\n\toption vid '30'\n",
+            );
+        }
+        std::fs::write(dir.path().join("etc/config/milkflint"), milkflint).unwrap();
+        std::fs::write(dir.path().join(format!("etc/config/{SAVED}")), "").unwrap();
+        let c = Cursor::new(Root::at(dir.path()));
+        (dir, c)
+    }
+
+    #[test]
+    fn vlan_networks_wait_for_router_mode() {
+        let (_both, mut both) = vlan_root(true, true);
+        let named = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+        assert_eq!(
+            blocking_networks(&mut both),
+            [named("net1", "Cameras"), named("guest", "Visitors")]
+        );
+        assert_eq!(
+            [
+                default_label("guest"),
+                default_label("guest2"),
+                default_label("net3"),
+                default_label("iot")
+            ],
+            ["Guests", "Guest network 2", "Network 3", "iot"]
+        );
+        let (_lan, mut lan) = vlan_root(false, false);
+        assert_eq!(
+            blocking_networks(&mut lan),
+            Vec::<(String, String)>::new(),
+            "the LAN on VLAN 1 alone is fine"
+        );
+        // a network LuCI put on a VLAN's device itself (no bridge of its own); one sharing the LAN's device isn't one
+        let _ = lan.set_type("network", "iot", "interface");
+        let _ = lan.set("network", "iot", "device", "br-lan.9");
+        let _ = lan.set_type("network", "lan6", "interface");
+        let _ = lan.set("network", "lan6", "device", "br-lan.1");
+        assert_eq!(blocking_networks(&mut lan), [named("iot", "iot")]);
+    }
+
+    #[test]
+    fn a_lan_off_its_bridges_vlans_is_seen() {
+        let (_d, mut c) = vlan_root(false, false);
+        // the LAN on VLAN 5, which the bridge has no section for
+        let _ = c.set("network", "lan", "device", "br-lan.5");
+        let on5 = lan_bridge(&mut c).unwrap();
+        assert_eq!((on5.vlan, on5.filtered), (None, true));
+        // on the bridge itself, while it has VLANs
+        let _ = c.set("network", "lan", "device", "br-lan");
+        let on_bridge = lan_bridge(&mut c).unwrap();
+        assert_eq!((on_bridge.vlan, on_bridge.filtered), (None, true));
+        // a plain bridge
+        let _ = c.delete("network", "vlan1", None);
+        let _ = c.delete("network", "vlan9", None);
+        let plain = lan_bridge(&mut c).unwrap();
+        assert_eq!((plain.vlan, plain.filtered), (None, false));
+    }
+
+    #[test]
+    fn the_wan_port_joins_the_lans_vlan_and_leaves_it_again() {
+        let (_d, mut c) = vlan_root(false, false);
+        let lan = lan_bridge(&mut c).unwrap();
+        assert_eq!(lan.brsec, "cfg030f15");
+        assert_eq!(lan.vlan.as_deref(), Some("vlan1"));
+        let ports =
+            |cur: &mut Cursor, sec: &str| as_list(cur.get("network", sec, "ports").as_ref());
+        let kept = keep_router_mode(&mut c, &lan.brsec, lan.vlan.as_deref(), "eth1");
+
+        // access point mode: one more port, on VLAN 1 untagged as its primary
+        join_bridge(&mut c, &lan.brsec, lan.vlan.as_deref(), "eth1", kept.ports);
+        assert_eq!(ports(&mut c, "cfg030f15"), ["lan1", "lan2", "eth1"]);
+        assert_eq!(ports(&mut c, "vlan1"), ["lan1:u*", "eth1:u*"]);
+        assert_eq!(
+            ports(&mut c, "vlan9"),
+            ["lan2:u*"],
+            "the other VLANs as they were"
+        );
+        assert_eq!(
+            as_list(c.get(SAVED, "network_vlan", "ports").as_ref()),
+            ["lan1:u*"],
+            "as router mode had it"
+        );
+        assert_eq!(
+            c.get(SAVED, "mode", "vlan")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("vlan1")
+        );
+        // joining again doesn't add it twice
+        join_vlan(&mut c, "vlan1", "eth1");
+        assert_eq!(ports(&mut c, "vlan1"), ["lan1:u*", "eth1:u*"]);
+
+        // router mode again: as before
+        put_back_bridge(&mut c, Some(&UciValue::Single("eth1".to_owned())));
+        assert_eq!(ports(&mut c, "cfg030f15"), ["lan1", "lan2"]);
+        assert_eq!(ports(&mut c, "vlan1"), ["lan1:u*"]);
+        assert_eq!(
+            c.get("network", "vlan1", "device")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("br-lan")
         );
     }
 }

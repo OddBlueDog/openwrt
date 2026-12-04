@@ -1,4 +1,5 @@
-//! `vpn-direct`: the VPN client's sites that go direct, kept in step.
+//! `vpn-direct`: the VPN client tunnels' sites that go direct (one list for
+//! every tunnel), kept in step.
 //!
 //! From `bin/vpn-direct.uc`. `/etc/init.d/milkflint-vpn` runs it at
 //! every start and reload, and its reload triggers include dhcp, where the
@@ -12,15 +13,15 @@
 //! - a name gone from the list, or the list gone: in this order, so no
 //!   lookup puts a removed site's address back: the router's DNS reloaded
 //!   and answering again; both sets flushed; SIGHUP to the router's DNS
-//!   and to the VPN's forwarder (their caches go, so the sites still listed
-//!   are asked afresh and their addresses go back in the sets);
-//! - no copy yet (the first run since boot), or the VPN in use with both
+//!   and to the tunnels' forwarders (their caches go, so the sites still
+//!   listed are asked afresh and their addresses go back in the sets);
+//! - no copy yet (the first run since boot), or a tunnel in use with both
 //!   sets empty: the SIGHUP alone;
 //! - a name added needs nothing.
 //!
 //! The copy is written last, so a run cut short is done again at the next.
 //! A signal only goes to a dnsmasq that has its handler: the router's
-//! answers on its port first, the forwarder's `SigCgt` says so.
+//! answers on its port first, each forwarder's `SigCgt` says so.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -49,13 +50,13 @@ pub struct DirectPlan {
     pub reload: bool,
     /// Both sets flushed.
     pub flush: bool,
-    /// SIGHUP to the router's DNS and the forwarder.
+    /// SIGHUP to the router's DNS and the forwarders.
     pub hup: bool,
 }
 
 /// What a run does, from the copy (`was`: its names, `None` with no copy),
-/// the list now, whether the VPN is in use, and `empty`: whether both sets
-/// are empty, asked only when it matters.
+/// the list now, whether a tunnel is in use, and `empty`: whether both
+/// sets are empty, asked only when it matters.
 pub async fn plan<F, Fut>(
     was: Option<&[String]>,
     now: &[String],
@@ -121,7 +122,8 @@ pub struct Options {
     pub dnsmasq: String,
     /// Its init script.
     pub init: String,
-    /// The forwarder's procd service (its instance `dns`).
+    /// The forwarders' procd service (its instances `dns_<tunnel>`, or
+    /// `dns`).
     pub forwarder: String,
     /// The router's DNS's port.
     pub port: u16,
@@ -228,7 +230,7 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         .filter(|d| !now.contains(d))
         .cloned()
         .collect();
-    let a = plan(was.as_deref(), &now, cfg.wanted(), || async {
+    let a = plan(was.as_deref(), &now, cfg.any_wanted(), || async {
         set_empty(env, &o.table, SETS[0]).await && set_empty(env, &o.table, SETS[1]).await
     })
     .await;
@@ -262,19 +264,22 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
             let args = json!({ "name": o.dnsmasq, "signal": 1 });
             drop(bus.call::<_, Value>("service", "signal", &args).await);
         }
-        let f = service::instances(bus, &o.forwarder).await;
-        let f = f.get("dns");
-        let (running, pid) = (
-            f.and_then(|f| f.get("running")),
-            f.and_then(|f| f.get("pid")),
-        );
-        if truthy(running)
-            && truthy(pid)
-            && let Some(pid) = pid
-            && catches_hup(&env.root, pid).await
-        {
-            let args = json!({ "name": o.forwarder, "instance": "dns", "signal": 1 });
-            drop(bus.call::<_, Value>("service", "signal", &args).await);
+        let all = service::instances(bus, &o.forwarder).await;
+        let forwarders = all
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| *k == "dns" || k.starts_with("dns_"));
+        for (inst, f) in forwarders {
+            let (running, pid) = (f.get("running"), f.get("pid"));
+            if truthy(running)
+                && truthy(pid)
+                && let Some(pid) = pid
+                && catches_hup(&env.root, pid).await
+            {
+                let args = json!({ "name": o.forwarder, "instance": inst, "signal": 1 });
+                drop(bus.call::<_, Value>("service", "signal", &args).await);
+            }
         }
     }
 

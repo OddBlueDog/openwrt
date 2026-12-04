@@ -246,6 +246,17 @@ fn radios(root: &Root, ifaces: &[nl80211::IfaceInfo], args: &[OsString]) -> Vec<
         .collect()
 }
 
+/// A refused scan's error: `busy` for the kernel's `EBUSY`, which the page
+/// explains (another scan, or a radar (DFS) channel the radio mustn't leave
+/// while it listens for radar); the error's text otherwise.
+fn trigger_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::ResourceBusy {
+        "busy".to_owned()
+    } else {
+        nl80211::error_text(e)
+    }
+}
+
 /// Asks each radio with an access point to scan (again a second later if
 /// it was busy); the ones asked.
 fn trigger(nl: &mut Nl80211, radios: &mut [Radio]) -> Vec<usize> {
@@ -263,7 +274,7 @@ fn trigger(nl: &mut Nl80211, radios: &mut [Radio]) -> Vec<usize> {
         }
         match res {
             Ok(()) => pending.push(i),
-            Err(e) => r.error = Some(nl80211::error_text(&e)),
+            Err(e) => r.error = Some(trigger_error(&e)),
         }
     }
     pending
@@ -540,5 +551,20 @@ mod tests {
             s.results().unwrap(),
             json!({ "state": "none", "now": 1000 })
         );
+    }
+
+    #[test]
+    fn a_busy_radio_is_named_for_the_page() {
+        // EBUSY: another scan, or a radar channel the radio mustn't leave
+        assert_eq!(
+            trigger_error(&std::io::Error::from_raw_os_error(16)),
+            "busy"
+        );
+        // anything else keeps the kernel's words, without "(os error N)"
+        assert_eq!(
+            trigger_error(&std::io::Error::from_raw_os_error(19)),
+            nl80211::error_text(&std::io::Error::from_raw_os_error(19))
+        );
+        assert!(!trigger_error(&std::io::Error::from_raw_os_error(19)).contains("os error"));
     }
 }

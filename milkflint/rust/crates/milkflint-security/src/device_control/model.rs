@@ -356,8 +356,10 @@ pub fn device_rules(firewall: Option<&Package>) -> Vec<DeviceRule> {
         if !target.eq_ignore_ascii_case("REJECT") && !target.eq_ignore_ascii_case("DROP") {
             continue;
         }
+        // to the internet zone, or to any zone: only that covers a device
+        // sent through a VPN tunnel, and it's how Device control writes them
         let dest = r.get("dest").and_then(UciValue::as_str).unwrap_or_default();
-        if !wan.contains(dest) {
+        if dest != "*" && !wan.contains(dest) {
             continue;
         }
         let macs: Vec<String> = as_list(r.get("src_mac"))
@@ -773,7 +775,7 @@ mod tests {
         let fw = Package::parse(
             "firewall",
             "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\
-             config rule\n\toption dest 'wan'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule\n\toption dest '*'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
              \toption proto 'all'\n\toption target 'REJECT'\n\toption ipset '!devctl_extra'\n\
              \toption start_time '21:00'\n\toption weekdays '!Sat Sun'\n\
              config rule\n\toption dest 'wan'\n\toption src_mac 'aa:bb:cc:dd:ee:02'\n\

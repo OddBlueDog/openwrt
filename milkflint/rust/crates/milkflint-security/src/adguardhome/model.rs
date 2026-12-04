@@ -59,9 +59,10 @@ pub const RATELIMIT: u32 = 300;
 pub const LICENSES: &str = "/licenses/adguardhome/";
 /// The redirect's table.
 pub const TABLE: &str = "milkflint_adguardhome";
-/// The VPN devices' own dnsproxy.
+/// The VPN devices' own dnsproxy (one tunnel's: [`served`]).
 pub const VPN_PORT: u16 = 5454;
-/// MilkFlint's clients in it.
+/// MilkFlint's clients in it: `wg_out`'s (another tunnel's has its name
+/// in it, [`vpn_client_name`]).
 pub const VPN_CLIENT: &str = "Through the VPN (MilkFlint)";
 /// The devices excepted from "every device".
 pub const NOVPN_CLIENT: &str = "Not through the VPN (MilkFlint)";
@@ -69,12 +70,6 @@ pub const NOVPN_CLIENT: &str = "Not through the VPN (MilkFlint)";
 pub const ROUTER_CLIENT: &str = "This router (MilkFlint)";
 /// Device control's people with `SafeSearch` on.
 pub const DEVCTL_PREFIX: &str = "Device control: ";
-/// The VPN's mark.
-pub const VPN_MARK: &str = "0x10000000";
-/// ... and its mask.
-pub const VPN_MASK: &str = "0xf0000000";
-/// The VPN tunnel watcher's state.
-pub const TUNNEL_STATE: &str = "/var/run/milkflint/vpn-tunnel.json";
 /// The letters of a token.
 const ABC: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -1296,17 +1291,19 @@ fn nft_set(name: &str, ty: &str, elems: &[String], interval: bool) -> String {
 }
 
 /// The redirect's table for `nft -f`: devices' lookups to AdGuard Home's
-/// port; with the VPN's devices tunnelled, their guard and the forwarder's
-/// mark (`vpn_uid`: the account it runs as, when there is one).
+/// port; with tunnels' devices tunnelled, their guards and the VPN
+/// dnsproxy's mark.
+///
+/// `vpn` is the monitor's `{ <tunnel>: { state, mark, ids, source } }`;
+/// each tunnelled one gets a guard of its own, and the one whose `source`
+/// is `router` (the dnsproxy's, [`served`]) its mark on what the dnsproxy
+/// sends (`vpn_uid`: the account it runs as, when there is one).
 pub fn ruleset(
     home: &[String],
     intercept: &[String],
     vpn: Option<&Value>,
     vpn_uid: Option<&str>,
 ) -> String {
-    let st = uc::prop(vpn, "state").and_then(Value::as_str);
-    let tunnel = matches!(st, Some("tunnel" | "forwarder"));
-    let mark = format!("meta mark & {VPN_MASK} == {VPN_MARK}");
     let mut text =
         format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
     text.push_str(&nft_set("home", "ifname", home, false));
@@ -1316,8 +1313,23 @@ pub fn ruleset(
     text.push_str("\t\tmeta l4proto { tcp, udp } th dport 53 iifname @home fib daddr type local counter redirect to :3053 comment \"MilkFlint: lookups to the router go to AdGuard Home\"\n");
     text.push_str("\t\tmeta l4proto { tcp, udp } th dport 53 iifname @intercept counter redirect to :3053 comment \"MilkFlint: the DNS page's caught lookups go to AdGuard Home\"\n");
     text.push_str("\t}\n");
-    if tunnel {
-        let ids: Vec<String> = uc::prop(vpn, "ids")
+    // the tunnelled ones, by name, with their marks (both checked: they go
+    // into the table's text)
+    let tunnelled: Vec<(&str, u32, &Value)> = vpn
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(n, w)| {
+            vpn::is_tunnel_name(n)
+                && matches!(
+                    uc::prop(Some(*w), "state").and_then(Value::as_str),
+                    Some("tunnel" | "forwarder")
+                )
+        })
+        .filter_map(|(n, w)| Some((n.as_str(), mark_of(w)?, w)))
+        .collect();
+    for (name, _, w) in &tunnelled {
+        let ids: Vec<String> = uc::prop(Some(*w), "ids")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -1325,44 +1337,78 @@ pub fn ruleset(
             .collect();
         let v4: Vec<String> = ids.iter().filter(|a| !a.contains(':')).cloned().collect();
         let v6: Vec<String> = ids.iter().filter(|a| a.contains(':')).cloned().collect();
-        text.push_str(&nft_set("vpn4", "ipv4_addr", &v4, true));
-        text.push_str(&nft_set("vpn6", "ipv6_addr", &v6, true));
+        text.push_str(&nft_set(&format!("vpn4_{name}"), "ipv4_addr", &v4, true));
+        text.push_str(&nft_set(&format!("vpn6_{name}"), "ipv6_addr", &v6, true));
+    }
+    if !tunnelled.is_empty() {
         text.push_str("\tchain vpn_guard {\n");
         text.push_str("\t\ttype filter hook prerouting priority mangle + 10; policy accept;\n");
-        for wh in ["fib daddr type local", "iifname @intercept"] {
-            for (fam, saddr, set) in [("ipv4", "ip", "vpn4"), ("ipv6", "ip6", "vpn6")] {
-                // writing to a String can't fail
-                writeln!(
-                    text,
-                    "\t\t{mark} meta l4proto {{ tcp, udp }} th dport 53 {wh} meta nfproto {fam} {saddr} saddr != @{set} counter reject comment \"MilkFlint: a VPN device AdGuard Home doesn't know yet\""
-                )
-                .unwrap_or(());
+        for (name, mark, _) in &tunnelled {
+            for wh in ["fib daddr type local", "iifname @intercept"] {
+                for (fam, saddr, set) in [("ipv4", "ip", "vpn4"), ("ipv6", "ip6", "vpn6")] {
+                    // writing to a String can't fail
+                    writeln!(
+                        text,
+                        "\t\tmeta mark & {} == {mark:#010x} meta l4proto {{ tcp, udp }} th dport 53 {wh} meta nfproto {fam} {saddr} saddr != @{set}_{name} counter reject comment \"MilkFlint: a device of {name} AdGuard Home doesn't know yet\"",
+                        vpn::VPN_MASK
+                    )
+                    .unwrap_or(());
+                }
             }
         }
         text.push_str("\t}\n");
-        if let Some(uid) = vpn_uid {
-            text.push_str("\tchain vpn_out {\n");
-            text.push_str("\t\ttype route hook output priority mangle; policy accept;\n");
-            text.push_str("\t\tfib daddr type local return\n");
-            writeln!(
-                text,
-                "\t\tmeta skuid {uid} meta mark set meta mark & 0x0fffffff | {VPN_MARK} counter comment \"MilkFlint: the VPN devices' lookups go out through the tunnel\""
-            )
-            .unwrap_or(());
-            text.push_str("\t}\n");
-        }
+    }
+    let served = tunnelled
+        .iter()
+        .find(|(_, _, w)| uc::prop(Some(*w), "source").and_then(Value::as_str) == Some("router"));
+    if let (Some((name, mark, _)), Some(uid)) = (served, vpn_uid) {
+        text.push_str("\tchain vpn_out {\n");
+        text.push_str("\t\ttype route hook output priority mangle; policy accept;\n");
+        text.push_str("\t\tfib daddr type local return\n");
+        writeln!(
+            text,
+            "\t\tmeta skuid {uid} meta mark set meta mark & 0x0fffffff | {mark:#010x} counter comment \"MilkFlint: the VPN devices' lookups go out through {name}\""
+        )
+        .unwrap_or(());
+        text.push_str("\t}\n");
     }
     text.push_str("}\n");
     text
 }
 
+/// A tunnel's mark from the monitor's state (`mark`: `0x<s>0000000`, `s`
+/// a slot).
+fn mark_of(w: &Value) -> Option<u32> {
+    let m = uc::prop(Some(w), "mark").and_then(Value::as_str)?;
+    let slot = vpn::parse_slot(&format!("{m}/{}", vpn::VPN_MASK))?;
+    u32::from(slot).checked_mul(0x1000_0000)
+}
+
 // ---- the devices sent through the VPN ------------------------------------------------
+
+/// The name of tunnel `name`'s client in it: [`VPN_CLIENT`] for `wg_out`.
+pub fn vpn_client_name(name: &str) -> String {
+    if name == vpn::IFACE {
+        VPN_CLIENT.to_owned()
+    } else {
+        format!("Through the VPN {name} (MilkFlint)")
+    }
+}
+
+/// A tunnel's client's name ([`vpn_client_name`]), any tunnel's.
+pub fn is_vpn_client(name: &str) -> bool {
+    name == VPN_CLIENT
+        || name
+            .strip_prefix("Through the VPN ")
+            .and_then(|r| r.strip_suffix(" (MilkFlint)"))
+            .is_some_and(vpn::is_tunnel_name)
+}
 
 /// MilkFlint's own clients in it (the rest were made in its web interface).
 pub fn own_client(name: Option<&Value>) -> bool {
     match name {
         Some(Value::String(n)) => {
-            n == VPN_CLIENT
+            is_vpn_client(n)
                 || n == NOVPN_CLIENT
                 || n == ROUTER_CLIENT
                 || n.starts_with(DEVCTL_PREFIX)
@@ -1371,38 +1417,27 @@ pub fn own_client(name: Option<&Value>) -> bool {
     }
 }
 
-/// What the VPN client page sends through the tunnel (`vpn_devices`).
+/// What the VPN client page sends through a tunnel (`vpn_devices`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnDevices {
     /// `all`, `only` or neither.
     pub home: Option<&'static str>,
     /// `only` those home devices.
     pub macs: Vec<String>,
-    /// `all` but those.
+    /// The devices a zone's rule leaves out (`!<mac>`; `wg_out`'s home
+    /// network also `wg_out_skip`'s): `all` but those.
     pub skip: Vec<String>,
     /// The guest zones (`None` for a source that's a list).
     pub guests: Vec<Option<String>>,
 }
 
-/// `/^wg_out_mark_[a-z0-9_]+$/`.
-fn is_vpn_mark(name: &str) -> bool {
-    name.strip_prefix("wg_out_mark_").is_some_and(|s| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    })
-}
-
-/// `wg_out` is a WireGuard interface that's on.
-fn vpn_on(network: Option<&Package>) -> bool {
-    network
-        .and_then(|n| n.section("wg_out"))
-        .is_some_and(|i| !is(i.get("disabled"), "1") && is(i.get("proto"), "wireguard"))
-}
-
-/// The VPN's devices, `None` with the VPN off or for no one.
-pub fn vpn_devices(network: Option<&Package>, firewall: Option<&Package>) -> Option<VpnDevices> {
-    if !vpn_on(network) {
+/// Tunnel `t`'s devices, `None` with it off or for no one.
+///
+/// From its mark rules (`<tunnel>_mark_<zone>`, matched by the exact
+/// name, and their IPv6 twins): a rule's listed MACs, else its whole zone
+/// but its `!<mac>` ones.
+pub fn vpn_devices(cfg: &vpn::Configs, t: &vpn::Tunnel) -> Option<VpnDevices> {
+    if !cfg.on(t) {
         return None;
     }
     let mut out = VpnDevices {
@@ -1411,37 +1446,127 @@ pub fn vpn_devices(network: Option<&Package>, firewall: Option<&Package>) -> Opt
         skip: Vec::new(),
         guests: Vec::new(),
     };
-    let lc = |v: Option<&UciValue>| {
-        as_list(v)
-            .iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect::<Vec<_>>()
-    };
-    for (_, r) in firewall.into_iter().flat_map(|f| f.of_type("rule")) {
-        if is(r.get("enabled"), "0") {
+    let lc = |l: Vec<String>| -> Vec<String> { l.iter().map(|m| m.to_ascii_lowercase()).collect() };
+    let rules: Vec<_> = cfg.mark_rules(t).collect();
+    for (zone, six, r) in &rules {
+        // a twin marks the same devices as its rule
+        if *six && rules.iter().any(|(z, s, _)| z == zone && !*s) {
             continue;
         }
-        if is_vpn_mark(&r.name) {
-            match r.get("src") {
-                Some(UciValue::Single(s)) if s == "lan" => {
-                    out.macs = lc(r.get("src_mac"));
-                    out.home = Some(if out.macs.is_empty() { "all" } else { "only" });
+        let (only, not) = vpn::split_macs(&as_list(r.get("src_mac")));
+        match r.get("src") {
+            Some(UciValue::Single(s)) if s == "lan" => {
+                if only.is_empty() {
+                    out.home = Some("all");
+                    out.skip.extend(lc(not));
+                    if t.name == vpn::IFACE {
+                        out.skip.extend(lc(cfg.legacy_skip()));
+                    }
+                } else {
+                    out.home = Some("only");
+                    out.macs = lc(only);
                 }
-                Some(UciValue::Single(s)) if !s.is_empty() => out.guests.push(Some(s.clone())),
-                Some(UciValue::List(_)) => out.guests.push(None),
-                _ => {}
             }
-        } else if r.name == "wg_out_skip" {
-            out.skip = lc(r.get("src_mac"));
+            Some(UciValue::Single(s)) if !s.is_empty() => {
+                out.skip.extend(lc(not));
+                if !out.guests.contains(&Some(s.clone())) {
+                    out.guests.push(Some(s.clone()));
+                }
+            }
+            Some(UciValue::List(_)) => out.guests.push(None),
+            _ => {}
         }
     }
+    out.skip = uniq(&out.skip);
     (out.home.is_some() || !out.guests.is_empty()).then_some(out)
 }
 
-/// The tunnel is down (its watcher's state) with the kill switch off: the
-/// VPN's devices may use the router's own DNS meanwhile.
-pub fn tunnel_direct(network: Option<&Package>, state: Option<&str>) -> bool {
-    if vpn::killswitch(network) {
+/// An entry's list of addresses (`ids`, `skip`) as text.
+fn strings_of(w: &Value, key: &str) -> Vec<String> {
+    uc::prop(Some(w), key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|v| uc::template(Some(v)))
+        .collect()
+}
+
+/// One of MilkFlint's VPN clients as it should be: its name, addresses
+/// and upstreams.
+pub type VpnClientPlan = (String, Vec<String>, Value);
+
+/// The VPN tunnels' clients as the monitor's `vpn` needs them.
+///
+/// One a tunnel in priority order (no addresses: not tunnelled), then the
+/// one for the devices they leave out ([`NOVPN_CLIENT`]). An address a
+/// client of its web interface has (`theirs`) stays theirs; one an
+/// earlier tunnel has stays its. Each entry gets its `conflicts`: the
+/// names of the clients of its web interface that have its addresses.
+pub fn vpn_plan(
+    vpn: &mut Map<String, Value>,
+    theirs: &IndexMap<String, Value>,
+    domain: &str,
+    direct: &[String],
+) -> Vec<VpnClientPlan> {
+    let tunnelled = |w: &Value| {
+        matches!(
+            uc::prop(Some(w), "state").and_then(Value::as_str),
+            Some("tunnel" | "forwarder" | "direct")
+        )
+    };
+    let free = |l: &[String]| -> Vec<String> {
+        l.iter()
+            .filter(|id| !theirs.get(*id).is_some_and(uc::truthy))
+            .cloned()
+            .collect()
+    };
+    let mut plan: Vec<VpnClientPlan> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    let mut skips: Vec<String> = Vec::new();
+    for (name, w) in vpn.iter_mut() {
+        let tunnel = tunnelled(w);
+        let w_ids = strings_of(w, "ids");
+        let conflicts: Vec<Value> = if tunnel {
+            let names: Vec<Value> = w_ids
+                .iter()
+                .filter_map(|id| theirs.get(id))
+                .filter(|n| !n.is_null())
+                .cloned()
+                .collect();
+            uniq(&names)
+        } else {
+            Vec::new()
+        };
+        let upstreams = Value::Array(vpn_client_upstreams(w, domain, direct));
+        if let Value::Object(o) = w {
+            drop(o.insert("conflicts".to_owned(), Value::Array(conflicts)));
+        }
+        let ids: Vec<String> = if tunnel {
+            free(&w_ids)
+                .into_iter()
+                .filter(|id| !taken.contains(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        taken.extend(ids.iter().cloned());
+        if tunnel {
+            skips.extend(free(&strings_of(w, "skip")));
+        }
+        plan.push((vpn_client_name(name), ids, upstreams));
+    }
+    let novpn: Vec<String> = uniq(&skips)
+        .into_iter()
+        .filter(|a| !taken.contains(a))
+        .collect();
+    plan.push((NOVPN_CLIENT.to_owned(), novpn, json!([])));
+    plan
+}
+
+/// Tunnel `t` is down (`state`: its watcher's state file) with its kill
+/// switch off: its devices may use the router's own DNS meanwhile.
+pub fn tunnel_direct(cfg: &vpn::Configs, t: &vpn::Tunnel, state: Option<&str>) -> bool {
+    if cfg.killswitch(t) {
         return false;
     }
     let st: Option<Value> = serde_json::from_str(state.unwrap_or("null")).ok();
@@ -1449,6 +1574,22 @@ pub fn tunnel_direct(network: Option<&Package>, state: Option<&str>) -> bool {
         .and_then(Value::as_object)
         .and_then(|o| o.get("up"))
         .is_some_and(|up| loose_eq(up, &Value::Bool(false)))
+}
+
+/// Whether tunnel `t` would have the VPN dnsproxy's answers: on, with
+/// devices, and no forwarder of its own ("Use VPN's DNS" off; a WireGuard
+/// tunnel's on without servers too, as before there were several).
+fn wants_dnsproxy(cfg: &vpn::Configs, t: &vpn::Tunnel) -> bool {
+    cfg.vpn_dns_servers(t).is_none() && (t.kind == vpn::Kind::WireGuard || !cfg.use_vpn_dns(t))
+}
+
+/// The tunnel the VPN dnsproxy serves: the first in priority order that's
+/// on, has devices and wants it (`wants_dnsproxy`). The others without a
+/// forwarder use its normal upstreams.
+pub fn served(cfg: &vpn::Configs) -> Option<vpn::Tunnel> {
+    cfg.tunnels()
+        .into_iter()
+        .find(|t| wants_dnsproxy(cfg, t) && vpn_devices(cfg, t).is_some())
 }
 
 /// `vpn_upstreams`: whether the DNS page's servers answer through a VPN
@@ -1475,9 +1616,11 @@ pub fn vpn_upstreams_on(milkflint: Option<&Package>, dnsproxy: Option<&Package>)
     false
 }
 
-/// The VPN client's upstreams in it: dnsmasq for the home domain and the
-/// direct sites, then the VPN's forwarder (or, while the tunnel is down
-/// without a kill switch, the router's own DNS).
+/// A tunnel's client's upstreams in it.
+///
+/// dnsmasq for the home domain and the direct sites, then its forwarder
+/// or the VPN dnsproxy (`port`; or, while the tunnel is down without a
+/// kill switch, the router's own DNS).
 pub fn vpn_client_upstreams(w: &Value, domain: &str, direct: &[String]) -> Vec<Value> {
     let mut out = vec![json!(format!("[/{domain}/]{DNSMASQ}"))];
     out.extend(direct.iter().map(|d| json!(format!("[/{d}/]{DNSMASQ}"))));
@@ -2018,44 +2161,176 @@ mod tests {
         let r = ruleset(&["br-lan".into()], &[], None, None);
         assert!(r.starts_with("table inet milkflint_adguardhome\ndelete table inet milkflint_adguardhome\ntable inet milkflint_adguardhome {\n\tset home {\n\t\ttype ifname\n\t\telements = { \"br-lan\" }\n\t}\n\tset intercept {\n\t\ttype ifname\n\t}\n"));
         assert!(!r.contains("vpn_guard"));
-        let v = json!({ "state": "tunnel", "ids": ["192.168.1.0/24", "fd00::/64"] });
+        let v = json!({ "wg_out": {
+            "state": "tunnel", "mark": "0x10000000", "source": "router",
+            "ids": ["192.168.1.0/24", "fd00::/64"]
+        } });
         let r = ruleset(&[], &[], Some(&v), Some("854"));
-        assert!(r.contains("\tset vpn4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 192.168.1.0/24 }\n\t}\n"));
-        assert!(r.contains("meta skuid 854 meta mark set"));
+        assert!(r.contains("\tset vpn4_wg_out {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 192.168.1.0/24 }\n\t}\n"));
+        assert!(r.contains(
+            "\t\tmeta skuid 854 meta mark set meta mark & 0x0fffffff | 0x10000000 counter"
+        ));
+        assert!(r.contains("\t\tmeta mark & 0xf0000000 == 0x10000000 meta l4proto { tcp, udp } th dport 53 fib daddr type local meta nfproto ipv4 ip saddr != @vpn4_wg_out counter reject"));
         assert!(r.ends_with("\t}\n}\n"));
+        // two tunnels: a guard each; the dnsproxy's mark is the one it serves
+        let v = json!({
+            "ovpn_out": { "state": "forwarder", "mark": "0x20000000", "source": "vpn", "ids": ["192.168.8.0/24"] },
+            "wg_out3": { "state": "tunnel", "mark": "0x30000000", "source": "router", "ids": ["192.168.1.7"] },
+            "wg_out": { "state": "automatic", "mark": "0x10000000" },
+            "wg_out2": { "state": "direct", "mark": "0x40000000", "ids": ["192.168.1.9"] },
+            "bad": { "state": "tunnel", "mark": "0x50000000", "ids": [] },
+            "wg_out4": { "state": "tunnel", "mark": "0x50000000; drop", "ids": [] }
+        });
+        let r = ruleset(&[], &[], Some(&v), Some("854"));
+        assert_eq!(r.matches("counter reject").count(), 8);
+        assert!(r.contains("@vpn4_ovpn_out") && r.contains("@vpn6_wg_out3"));
+        assert!(r.contains("== 0x20000000 ") && r.contains("== 0x30000000 "));
+        assert!(
+            !r.contains("0x40000000") && !r.contains("0x50000000") && !r.contains("vpn4_wg_out ")
+        );
+        assert!(r.contains("meta mark & 0x0fffffff | 0x30000000 counter comment \"MilkFlint: the VPN devices' lookups go out through wg_out3\""));
+        // without the account, no mark
+        assert!(!ruleset(&[], &[], Some(&v), None).contains("chain vpn_out"));
+    }
+
+    fn vpn_cfg(net: &str, fw: &str, mf: &str) -> vpn::Configs {
+        vpn::Configs {
+            network: Some(pkg("network", net)),
+            firewall: Some(pkg("firewall", fw)),
+            milkflint: Some(pkg("milkflint", mf)),
+            openvpn: Some(pkg(
+                "openvpn",
+                "config openvpn 'ovpn_out'\n\toption enabled '1'\n",
+            )),
+            ..vpn::Configs::default()
+        }
+    }
+
+    #[test]
+    fn a_tunnels_devices_and_the_others() {
+        let net = "config interface 'wg_out'\n\toption proto 'wireguard'\n\
+                   config interface 'ovpn_out'\n\toption proto 'none'\n\
+                   config rule 'ovpn_out_via'\n\toption mark '0x20000000/0xf0000000'\n";
+        // ovpn_out: every home device but two, and the guest network; the
+        // IPv6 twin isn't counted twice. wg_out: one of the two, and its
+        // old every-device-but list doesn't count for ovpn_out
+        let fw = "config rule 'ovpn_out_mark_lan'\n\toption src 'lan'\n\tlist src_mac '!AA:BB:CC:00:00:01'\n\tlist src_mac '!aa:bb:cc:00:00:02'\n\
+                  config rule 'ovpn_out_mark6_lan'\n\toption src 'lan'\n\tlist src_mac '!AA:BB:CC:00:00:01'\n\tlist src_mac '!aa:bb:cc:00:00:02'\n\
+                  config rule 'ovpn_out_mark_guest'\n\toption src 'guest'\n\
+                  config rule 'ovpn_out_mark6_guest'\n\toption src 'guest'\n\
+                  config rule 'wg_out_mark_lan'\n\toption src 'lan'\n\tlist src_mac 'aa:bb:cc:00:00:01'\n\
+                  config rule 'wg_out_skip'\n\tlist src_mac 'aa:bb:cc:00:00:09'\n";
+        let c = vpn_cfg(net, fw, "");
+        let o = c.tunnel("ovpn_out").unwrap();
+        assert_eq!(
+            vpn_devices(&c, &o),
+            Some(VpnDevices {
+                home: Some("all"),
+                macs: Vec::new(),
+                skip: vec!["aa:bb:cc:00:00:01".into(), "aa:bb:cc:00:00:02".into()],
+                guests: vec![Some("guest".into())],
+            })
+        );
+        let w = c.tunnel("wg_out").unwrap();
+        let d = vpn_devices(&c, &w).unwrap();
+        assert_eq!(
+            (d.home, d.macs, d.skip),
+            (
+                Some("only"),
+                vec!["aa:bb:cc:00:00:01".to_owned()],
+                Vec::new()
+            )
+        );
+        // wg_out's every-device-but, from before there were several
+        let old = "config rule 'wg_out_mark_lan'\n\toption src 'lan'\nconfig rule 'wg_out_skip'\n\tlist src_mac 'AA:BB:CC:00:00:09'\n";
+        let c = vpn_cfg(net, old, "");
+        let d = vpn_devices(&c, &c.tunnel("wg_out").unwrap()).unwrap();
+        assert_eq!(
+            (d.home, d.skip),
+            (Some("all"), vec!["aa:bb:cc:00:00:09".to_owned()])
+        );
+        assert_eq!(vpn_devices(&c, &c.tunnel("ovpn_out").unwrap()), None);
+        // the OpenVPN instance off
+        let mut off = vpn_cfg(net, fw, "");
+        off.openvpn = None;
+        assert_eq!(vpn_devices(&off, &o), None);
+    }
+
+    #[test]
+    fn the_clients_of_several_tunnels() {
+        let mut vpn: Map<String, Value> = serde_json::from_value(json!({
+            "wg_out": { "state": "tunnel", "port": 5455, "ids": ["192.168.1.7", "192.168.1.8"], "skip": [] },
+            "ovpn_out": { "state": "forwarder", "port": 5456, "ids": ["192.168.1.0/24", "192.168.1.8", "192.168.9.0/24"],
+                          "skip": ["192.168.1.7", "192.168.1.20", "192.168.1.21"] },
+            "wg_out2": { "state": "automatic", "mark": "0x30000000" }
+        }))
+        .unwrap();
+        let mut theirs = IndexMap::new();
+        drop(theirs.insert("192.168.9.0/24".to_owned(), json!("Kids")));
+        drop(theirs.insert("192.168.1.21".to_owned(), json!("Printer")));
+        let plan = vpn_plan(&mut vpn, &theirs, "lan", &[]);
+        assert_eq!(
+            plan,
+            vec![
+                (
+                    VPN_CLIENT.to_owned(),
+                    vec!["192.168.1.7".to_owned(), "192.168.1.8".to_owned()],
+                    json!(["[/lan/]127.0.0.1:53", "127.0.0.1:5455"])
+                ),
+                (
+                    "Through the VPN ovpn_out (MilkFlint)".to_owned(),
+                    vec!["192.168.1.0/24".to_owned()],
+                    json!(["[/lan/]127.0.0.1:53", "127.0.0.1:5456"])
+                ),
+                (
+                    "Through the VPN wg_out2 (MilkFlint)".to_owned(),
+                    Vec::new(),
+                    json!(["[/lan/]127.0.0.1:53", "127.0.0.1:5454"])
+                ),
+                (
+                    NOVPN_CLIENT.to_owned(),
+                    vec!["192.168.1.20".to_owned()],
+                    json!([])
+                ),
+            ],
+            "an address wg_out has first stays its; theirs stay theirs"
+        );
+        assert_eq!(vpn["ovpn_out"]["conflicts"], json!(["Kids"]));
+        assert_eq!(vpn["wg_out"]["conflicts"], json!([]));
+        assert!(own_client(Some(&json!(
+            "Through the VPN ovpn_out (MilkFlint)"
+        ))));
+        assert!(own_client(Some(&json!(VPN_CLIENT))));
+        assert!(!own_client(Some(&json!(
+            "Through the VPN kids (MilkFlint)"
+        ))));
+        assert!(is_vpn_client("Through the VPN wg_out16 (MilkFlint)"));
+        assert!(!is_vpn_client("Through the VPN wg_out17 (MilkFlint)"));
     }
 
     #[test]
     fn vpn_and_people() {
-        let net = pkg(
-            "network",
-            "config interface 'wg_out'\n\toption proto 'wireguard'\n",
-        );
-        let fw = pkg(
-            "firewall",
-            "config rule 'wg_out_mark_lan'\n\toption src 'lan'\n\tlist src_mac 'AA:BB:CC:DD:EE:FF'\nconfig rule 'wg_out_mark_guest'\n\toption src 'guest'\n",
-        );
-        let d = vpn_devices(Some(&net), Some(&fw)).unwrap();
+        let net = "config interface 'wg_out'\n\toption proto 'wireguard'\n";
+        let fw = "config rule 'wg_out_mark_lan'\n\toption src 'lan'\n\tlist src_mac 'AA:BB:CC:DD:EE:FF'\nconfig rule 'wg_out_mark_guest'\n\toption src 'guest'\n";
+        let c = vpn_cfg(net, fw, "");
+        let t = c.tunnel("wg_out").unwrap();
+        let d = vpn_devices(&c, &t).unwrap();
         assert_eq!(d.home, Some("only"));
         assert_eq!(d.macs, vec!["aa:bb:cc:dd:ee:ff".to_owned()]);
         assert_eq!(d.guests, vec![Some("guest".to_owned())]);
-        assert!(!vpn::killswitch(Some(&net)));
+        assert!(!c.killswitch(&t));
         // ("follow" checks)
-        assert!(tunnel_direct(Some(&net), Some("{\"up\":false}")));
-        assert!(!tunnel_direct(
-            Some(&net),
-            Some("{\"up\":true,\"since\":1}")
-        ));
-        assert!(!tunnel_direct(Some(&net), None));
-        assert!(tunnel_direct(Some(&net), Some("{\"up\":0}")));
-        assert!(!tunnel_direct(Some(&net), Some("not json")));
-        let kill = pkg(
-            "network",
-            "config interface 'wg_out_kill'\n\toption proto 'none'\n",
+        assert!(tunnel_direct(&c, &t, Some("{\"up\":false}")));
+        assert!(!tunnel_direct(&c, &t, Some("{\"up\":true,\"since\":1}")));
+        assert!(!tunnel_direct(&c, &t, None));
+        assert!(tunnel_direct(&c, &t, Some("{\"up\":0}")));
+        assert!(!tunnel_direct(&c, &t, Some("not json")));
+        let kill = vpn_cfg(
+            &format!("{net}config interface 'wg_out_kill'\n\toption proto 'none'\n"),
+            fw,
+            "",
         );
-        assert!(
-            vpn::killswitch(Some(&kill)) && !tunnel_direct(Some(&kill), Some("{\"up\":false}"))
-        );
+        assert!(kill.killswitch(&t) && !tunnel_direct(&kill, &t, Some("{\"up\":false}")));
         let w = json!({ "state": "tunnel", "port": 5455 });
         assert_eq!(
             vpn_client_upstreams(&w, "lan", &["bbc.co.uk".into()]),

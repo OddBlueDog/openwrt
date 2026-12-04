@@ -9,7 +9,7 @@
 //!
 //! Every `TICK` (500 ms) it asks AdGuard Home its health-check name, twice unless
 //! nothing listens on its port (as after a crash). It keeps AdGuard Home's
-//! clients for the devices sent through the VPN and for Device control's
+//! clients for the devices sent through each VPN tunnel and for Device control's
 //! `SafeSearch` people, starts AdGuard Home again after procd gave up on it,
 //! moves its web interface with the router's home address, and keeps its
 //! state in `STATE` for the page and the Dashboard:
@@ -18,6 +18,9 @@
 //! { state: "starting" | "active" | "fallback" | "blocking", since, reason,
 //!   checked, home, intercept, restarts, vpn, answered, devctl }
 //! ```
+//!
+//! `vpn` is `{ <tunnel>: { state, mark, port, source, ids, skip, conflicts } }`
+//! for the tunnels with devices, in priority order.
 //!
 //! The same rules, timings, files, commands and log lines as the ucode it
 //! replaces (`features/adguardhome/bin/adguardhome-monitor`).
@@ -37,8 +40,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use super::api::{self, Alive};
 use super::model::{
-    self, AGH_INIT, CONFIG, DEVCTL_PREFIX, NOVPN_CLIENT, PAUSE, ROUTER_CLIENT, STATE, TABLE,
-    TUNNEL_STATE, VPN_CLIENT, VPN_PORT, WEB_PORT,
+    self, AGH_INIT, CONFIG, DEVCTL_PREFIX, PAUSE, ROUTER_CLIENT, STATE, TABLE, VPN_PORT, WEB_PORT,
 };
 use super::service::{Env, RUN, time_of};
 use super::yaml::{self, Repl};
@@ -53,7 +55,7 @@ const ZONES_EVERY_S: i64 = 30;
 const RETRY_S: i64 = 300;
 /// ... while devices' lookups fail.
 const BLOCK_RETRY_S: i64 = 30;
-/// The VPN's clients kept up this often.
+/// The VPN tunnels' clients kept up this often.
 const VPN_EVERY_S: i64 = 10;
 /// Its API's replies at most: a hung AdGuard Home mustn't hold up the checks.
 const API_S: u64 = 2;
@@ -94,7 +96,7 @@ impl<R: Runner> Monitor<R> {
             ("home", json!([])),
             ("intercept", json!([])),
             ("restarts", json!(0)),
-            ("vpn", json!({ "state": "off" })),
+            ("vpn", json!({})),
         ] {
             drop(state.insert(k.to_owned(), v));
         }
@@ -329,66 +331,84 @@ impl<R: Runner> Monitor<R> {
         model::instance_running(svc.as_ref(), service, inst)
     }
 
-    /// What the VPN client page sends through the tunnel, as AdGuard Home
-    /// needs it: `{ state, port, source, ids, skip }`.
-    async fn vpn_wanted(&self, bus: &Bus) -> Value {
+    /// What the VPN client page sends through each tunnel, as AdGuard Home
+    /// needs it: `{ <tunnel>: { state, mark, port, source, ids, skip } }`,
+    /// in priority order, for the tunnels that are on with devices.
+    ///
+    /// `state`: `automatic` (its devices use its normal upstreams: no
+    /// forwarder of its own, and not the one the VPN dnsproxy serves, or
+    /// the DNS page on the provider's servers), `direct` (down without a
+    /// kill switch), `tunnel`, or `forwarder` (its upstream isn't running
+    /// yet).
+    async fn vpn_wanted(&self, bus: &Bus) -> Map<String, Value> {
         let env = &self.env;
-        let (network, firewall, mf) = (
-            env.uci("network"),
-            env.uci("firewall"),
-            env.uci("milkflint"),
-        );
-        let Some(d) = model::vpn_devices(network.as_ref(), firewall.as_ref()) else {
-            return json!({ "state": "off" });
-        };
-        let use_vpn_dns =
-            vpn::vpn_dns_servers(mf.as_ref(), network.as_ref(), firewall.as_ref()).is_some();
-        if !use_vpn_dns && !model::vpn_upstreams_on(mf.as_ref(), env.uci("dnsproxy").as_ref()) {
-            return json!({ "state": "automatic" });
-        }
-        let port = if use_vpn_dns {
-            vpn::VPN_DNS_PORT
-        } else {
-            VPN_PORT
-        };
-        let ready = if use_vpn_dns {
-            Self::forwarder_up(bus, "milkflint-vpn", "dns").await
-        } else {
-            Self::forwarder_up(bus, "milkflint-adguardhome", "vpn").await
-        };
-        let ifaces = Env::<R>::interfaces(bus).await;
+        let cfg = vpn::Configs::load(&env.root);
+        let served = model::served(&cfg).map(|t| t.name);
+        let upstreams_on =
+            model::vpn_upstreams_on(cfg.milkflint.as_ref(), env.uci("dnsproxy").as_ref());
+        let firewall = cfg.firewall.as_ref();
+        let mut ifaces = None;
         let mut neigh = None;
-        let mut ids: Vec<String> = Vec::new();
-        let mut skip: Vec<String> = Vec::new();
-        match d.home {
-            Some("all") => ids.extend(model::zone_subnets(firewall.as_ref(), Some("lan"), &ifaces)),
-            Some("only") => ids.extend(self.addresses_of(&d.macs, &mut neigh).await),
-            _ => {}
+        let mut out = Map::new();
+        for t in cfg.tunnels() {
+            let Some(d) = model::vpn_devices(&cfg, &t) else {
+                continue;
+            };
+            let own = cfg.vpn_dns_servers(&t).is_some();
+            let dnsproxy = upstreams_on && served.as_deref() == Some(t.name.as_str());
+            if !own && !dnsproxy {
+                let w = json!({ "state": "automatic", "mark": t.mark_hex() });
+                drop(out.insert(t.name, w));
+                continue;
+            }
+            let (port, ready) = if own {
+                let inst = format!("dns_{}", t.name);
+                (
+                    t.dns_port(),
+                    Self::forwarder_up(bus, "milkflint-vpn", &inst).await,
+                )
+            } else {
+                (
+                    VPN_PORT,
+                    Self::forwarder_up(bus, "milkflint-adguardhome", "vpn").await,
+                )
+            };
+            if ifaces.is_none() {
+                ifaces = Some(Env::<R>::interfaces(bus).await);
+            }
+            let ifaces_now = ifaces.clone().unwrap_or_default();
+            let mut ids: Vec<String> = Vec::new();
+            let mut skip: Vec<String> = Vec::new();
+            match d.home {
+                Some("all") => ids.extend(model::zone_subnets(firewall, Some("lan"), &ifaces_now)),
+                Some("only") => ids.extend(self.addresses_of(&d.macs, &mut neigh).await),
+                _ => {}
+            }
+            if !d.skip.is_empty() {
+                skip = self.addresses_of(&d.skip, &mut neigh).await;
+            }
+            for g in &d.guests {
+                ids.extend(model::zone_subnets(firewall, g.as_deref(), &ifaces_now));
+            }
+            let state = env.read(&t.state_file());
+            let st = if model::tunnel_direct(&cfg, &t, state.as_deref()) {
+                "direct"
+            } else if ready {
+                "tunnel"
+            } else {
+                "forwarder"
+            };
+            let w = json!({
+                "state": st,
+                "mark": t.mark_hex(),
+                "port": port,
+                "source": if own { "vpn" } else { "router" },
+                "ids": model::uniq(&ids),
+                "skip": model::uniq(&skip),
+            });
+            drop(out.insert(t.name, w));
         }
-        if d.home == Some("all") && !d.skip.is_empty() {
-            skip = self.addresses_of(&d.skip, &mut neigh).await;
-        }
-        for g in &d.guests {
-            ids.extend(model::zone_subnets(
-                firewall.as_ref(),
-                g.as_deref(),
-                &ifaces,
-            ));
-        }
-        let st = if model::tunnel_direct(network.as_ref(), env.read(TUNNEL_STATE).as_deref()) {
-            "direct"
-        } else if ready {
-            "tunnel"
-        } else {
-            "forwarder"
-        };
-        json!({
-            "state": st,
-            "port": port,
-            "source": if use_vpn_dns { "vpn" } else { "router" },
-            "ids": model::uniq(&ids),
-            "skip": model::uniq(&skip),
-        })
+        out
     }
 
     /// `{ id: client name }` of the clients made in its web interface.
@@ -461,25 +481,30 @@ impl<R: Runner> Monitor<R> {
         self.env.api(method, path, body, API_S).await
     }
 
+    /// An entry's list of addresses (`ids`, `skip`) as text.
+    fn strings(w: &Value, key: &str) -> Vec<String> {
+        uc::prop(Some(w), key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|v| uc::template(Some(v)))
+            .collect()
+    }
+
     /// The clients Device control's people should have (their devices'
-    /// addresses but those the VPN's client or a client of its own web
+    /// addresses but those a VPN tunnel's client or a client of its own web
     /// interface has, which go in `skipped`).
     async fn devctl_wanted(
         &self,
         people: &[model::Person],
-        w: &Value,
+        vpn: &Map<String, Value>,
         theirs: &IndexMap<String, Value>,
     ) -> (IndexMap<String, Vec<String>>, Map<String, Value>) {
-        let vpn: Vec<String> = if Self::tunnelled(w) {
-            uc::prop(Some(w), "ids")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|v| uc::template(Some(v)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let vpn: Vec<String> = vpn
+            .values()
+            .filter(|w| Self::tunnelled(w))
+            .flat_map(|w| Self::strings(w, "ids"))
+            .collect();
         let through_vpn = |a: &str| {
             vpn.iter().any(|c| c == a)
                 || vpn.iter().any(|c| model::in_subnet4(a, c))
@@ -533,12 +558,12 @@ impl<R: Runner> Monitor<R> {
     /// their devices' addresses and `SafeSearch` on.
     async fn devctl_clients(
         &self,
-        w: &Value,
+        vpn: &Map<String, Value>,
         list: &[Value],
         theirs: &IndexMap<String, Value>,
     ) -> (Value, bool) {
         let people = model::people(self.env.uci("milkflint").as_ref());
-        let (wanted, skipped) = self.devctl_wanted(&people, w, theirs).await;
+        let (wanted, skipped) = self.devctl_wanted(&people, vpn, theirs).await;
         let mut changed = false;
         for cl in list {
             let name = uc::prop(Some(cl), "name");
@@ -602,8 +627,8 @@ impl<R: Runner> Monitor<R> {
         )
     }
 
-    /// One of the VPN's two clients as it should be: added, changed (only
-    /// its addresses and upstreams) or removed.
+    /// One of the VPN tunnels' clients as it should be: added, changed
+    /// (only its addresses and upstreams) or removed.
     async fn put(&self, list: &[Value], name: &str, ids: Vec<String>, upstreams: Value) {
         let cur = Self::named(list, name);
         if ids.is_empty() {
@@ -649,10 +674,15 @@ impl<R: Runner> Monitor<R> {
         }
     }
 
-    /// The VPN's clients as `w` needs them; `w` gets its `conflicts` (the
+    /// The VPN tunnels' clients as `vpn` needs them, one a tunnel and one
+    /// for the devices they leave out; each entry gets its `conflicts` (the
     /// addresses another client has already). `false` if its API didn't
     /// answer.
-    async fn vpn_clients(&self, w: &mut Value, cached: Option<&Value>) -> bool {
+    ///
+    /// AdGuard Home refuses an address two clients have, so a tunnel
+    /// earlier in the priority order keeps one another claims too, and a
+    /// client lets go of what it no longer has before any takes it.
+    async fn vpn_clients(&self, vpn: &mut Map<String, Value>, cached: Option<&Value>) -> bool {
         let fetched;
         let have = if let Some(h) = cached {
             h
@@ -672,59 +702,79 @@ impl<R: Runner> Monitor<R> {
         } else {
             uc::template(Some(&domain))
         };
-        let tunnel = Self::tunnelled(w);
-        let w_ids: Vec<String> = uc::prop(Some(w), "ids")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|v| uc::template(Some(v)))
-            .collect();
-        let w_skip: Vec<String> = uc::prop(Some(w), "skip")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|v| uc::template(Some(v)))
-            .collect();
-        let conflicts: Vec<Value> = if tunnel {
-            let names: Vec<Value> = w_ids
-                .iter()
-                .filter_map(|id| theirs.get(id))
-                .filter(|n| !n.is_null())
-                .cloned()
-                .collect();
-            model::uniq(&names)
-        } else {
-            Vec::new()
-        };
-        if let Value::Object(o) = w {
-            drop(o.insert("conflicts".to_owned(), Value::Array(conflicts)));
-        }
-        let free = |l: &[String]| -> Vec<String> {
-            l.iter()
-                .filter(|id| !theirs.get(*id).is_some_and(uc::truthy))
-                .cloned()
-                .collect()
-        };
         let direct = vpn::direct_domains(dhcp.as_ref(), None);
-        let upstreams = Value::Array(model::vpn_client_upstreams(w, &domain, &direct));
-        self.put(
-            &list,
-            VPN_CLIENT,
-            if tunnel { free(&w_ids) } else { Vec::new() },
-            upstreams,
-        )
-        .await;
-        self.put(
-            &list,
-            NOVPN_CLIENT,
-            if tunnel { free(&w_skip) } else { Vec::new() },
-            json!([]),
-        )
-        .await;
+        let plan = model::vpn_plan(vpn, &theirs, &domain, &direct);
+        // the clients of tunnels no longer there
+        for cl in &list {
+            if let Some(n) = uc::prop(Some(cl), "name").and_then(Value::as_str)
+                && model::is_vpn_client(n)
+                && !plan.iter().any(|(p, _, _)| p == n)
+            {
+                let body = json!({ "name": n });
+                drop(
+                    self.api("POST", "/control/clients/delete", Some(&body))
+                        .await,
+                );
+            }
+        }
+        // first what each lets go of, then the rest
+        let mut shrunk = false;
+        // who has which addresses, as the lets-go go
+        let mut held: Vec<(String, Vec<String>)> = list
+            .iter()
+            .map(|o| {
+                let n = uc::prop(Some(o), "name").and_then(Value::as_str);
+                (n.unwrap_or_default().to_owned(), Self::strings(o, "ids"))
+            })
+            .collect();
+        for (name, ids, _) in &plan {
+            let Some(c) = Self::named(&list, name) else {
+                continue;
+            };
+            let cur = Self::strings(c, "ids");
+            let keep: Vec<String> = cur.iter().filter(|a| ids.contains(a)).cloned().collect();
+            if ids.is_empty() || keep.len() < cur.len() {
+                // none of what it has stays (two clients swapping
+                // addresses): what it wants that no other client has, so it
+                // lets go and keeps its settings; with none, it goes, and
+                // comes back below
+                let keep: Vec<String> = if keep.is_empty() {
+                    ids.iter()
+                        .filter(|a| !held.iter().any(|(n, l)| n != name && l.contains(a)))
+                        .cloned()
+                        .collect()
+                } else {
+                    keep
+                };
+                if let Some(h) = held.iter_mut().find(|(n, _)| n == name) {
+                    h.1.clone_from(&keep);
+                }
+                let up = uc::prop(Some(c), "upstreams")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                self.put(&list, name, keep, up).await;
+                shrunk = true;
+            }
+        }
+        let list = if shrunk {
+            match self.api("GET", "/control/clients", None).await {
+                Some(h @ Value::Object(_)) => Self::clients_of(&h),
+                _ => list,
+            }
+        } else {
+            list
+        };
+        for (name, ids, upstreams) in plan {
+            self.put(&list, &name, ids, upstreams).await;
+        }
         // the router's own checks (Network Quality's probe, Test Bench) left
         // out of its figures and query log, which are about the devices
-        let taken = |a: &str| theirs.get(a).is_some_and(uc::truthy);
-        if Self::named(&list, ROUTER_CLIENT).is_none() && !taken("127.0.0.1") && !taken("::1") {
+        let theirs_has = |a: &str| theirs.get(a).is_some_and(uc::truthy);
+        if Self::named(&list, ROUTER_CLIENT).is_none()
+            && !theirs_has("127.0.0.1")
+            && !theirs_has("::1")
+        {
             let data = Self::new_client(
                 ROUTER_CLIENT,
                 &json!(["127.0.0.1", "::1"]),
@@ -738,20 +788,20 @@ impl<R: Runner> Monitor<R> {
     }
 
     async fn vpn_sync(&mut self, bus: &Bus) {
-        let mut w = self.vpn_wanted(bus).await;
-        // Device control's clients first: they let go of what the VPN's takes
+        let mut vpn = self.vpn_wanted(bus).await;
+        // Device control's clients first: they let go of what the VPN's take
         let mut cached = None;
         if let Some(have @ Value::Object(_)) = self.api("GET", "/control/clients", None).await {
             let list = Self::clients_of(&have);
             let theirs = Self::theirs(&list);
-            let (devctl, changed) = self.devctl_clients(&w, &list, &theirs).await;
+            let (devctl, changed) = self.devctl_clients(&vpn, &list, &theirs).await;
             self.set("devctl", devctl);
             if !changed {
                 cached = Some(have);
             }
         }
-        if self.vpn_clients(&mut w, cached.as_ref()).await {
-            self.set("vpn", w);
+        if self.vpn_clients(&mut vpn, cached.as_ref()).await {
+            self.set("vpn", Value::Object(vpn));
             self.vpn_at = self.env.now();
         }
     }
@@ -811,8 +861,15 @@ impl<R: Runner> Monitor<R> {
             self.stopped_at = None;
             self.set("answered", Value::Bool(true));
             self.set_state("active", "answering").await;
-            let forwarder = uc::prop(self.state.get("vpn"), "state").and_then(Value::as_str)
-                == Some("forwarder");
+            let forwarder = self
+                .state
+                .get("vpn")
+                .and_then(Value::as_object)
+                .is_some_and(|v| {
+                    v.values().any(|w| {
+                        uc::prop(Some(w), "state").and_then(Value::as_str) == Some("forwarder")
+                    })
+                });
             let every = if forwarder { 1 } else { VPN_EVERY_S };
             if self.env.now().saturating_sub(self.vpn_at) >= every {
                 self.vpn_sync(bus).await;
@@ -988,5 +1045,113 @@ mod tests {
         assert_eq!(m.state().get("state"), Some(&json!("blocking")));
         assert_eq!(m.state().get("reason"), Some(&json!("stopped")));
         assert!(m.redirect_on);
+    }
+
+    /// A pretend web interface keeping its clients, which refuses an
+    /// address another client has, as AdGuard Home does.
+    async fn clients_web(start: Vec<Value>) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let clients = Arc::new(std::sync::Mutex::new(start));
+        let kept = Arc::clone(&clients);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else {
+                    return;
+                };
+                let mut b = vec![0_u8; 16384];
+                let n = c.read(&mut b).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]).into_owned();
+                let body: Value = req
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str(b).ok())
+                    .unwrap_or(Value::Null);
+                let ok = "HTTP/1.0 200 OK\r\n\r\n".to_owned();
+                let refused = "HTTP/1.0 400 Bad Request\r\n\r\nclash".to_owned();
+                let reply = {
+                    let mut list = kept.lock().unwrap();
+                    let clash = |list: &[Value], me: &str, ids: &Value| {
+                        list.iter().any(|o| {
+                            o["name"] != json!(me)
+                                && ids
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|i| o["ids"].as_array().is_some_and(|l| l.contains(i)))
+                        })
+                    };
+                    if req.starts_with("POST /control/login") {
+                        "HTTP/1.0 200 OK\r\nSet-Cookie: agh_session=00ff00ff00ff00ff00ff00ff00ff00ff; Path=/\r\n\r\n".to_owned()
+                    } else if req.starts_with("GET /control/clients") {
+                        format!("HTTP/1.0 200 OK\r\n\r\n{}", json!({ "clients": *list }))
+                    } else if req.starts_with("POST /control/clients/add") {
+                        let name = body["name"].as_str().unwrap_or_default();
+                        if clash(&list, name, &body["ids"]) {
+                            refused
+                        } else {
+                            list.push(body);
+                            ok
+                        }
+                    } else if req.starts_with("POST /control/clients/update") {
+                        let name = body["name"].as_str().unwrap_or_default().to_owned();
+                        if clash(&list, &name, &body["data"]["ids"]) {
+                            refused
+                        } else {
+                            for o in list.iter_mut() {
+                                if o["name"] == json!(name) {
+                                    *o = body["data"].clone();
+                                }
+                            }
+                            ok
+                        }
+                    } else if req.starts_with("POST /control/clients/delete") {
+                        list.retain(|o| o["name"] != body["name"]);
+                        ok
+                    } else {
+                        ok
+                    }
+                };
+                let _ = c.write_all(reply.as_bytes()).await;
+            }
+        }));
+        (addr, clients)
+    }
+
+    #[tokio::test]
+    async fn swapped_addresses_change_hands() {
+        let dir = tempfile::tempdir().unwrap();
+        router(dir.path(), true, true);
+        let one = model::vpn_client_name("wg_out");
+        let two = model::vpn_client_name("wg_out2");
+        let client = |name: &str, ip: &str| json!({ "name": name, "ids": [ip], "upstreams": [], "safe_search": { "enabled": true } });
+        let (web, clients) = clients_web(vec![
+            client(&one, "192.168.1.10"),
+            client(&two, "192.168.1.20"),
+        ])
+        .await;
+        let m = Monitor::new(env(dir.path(), FakeRunner::new(), Some(web)));
+        // the two tunnels' devices swapped in one save
+        let mut vpn = Map::new();
+        drop(vpn.insert(
+            "wg_out".to_owned(),
+            json!({ "state": "tunnel", "ids": ["192.168.1.20"] }),
+        ));
+        drop(vpn.insert(
+            "wg_out2".to_owned(),
+            json!({ "state": "tunnel", "ids": ["192.168.1.10"], "port": 5456 }),
+        ));
+        assert!(m.vpn_clients(&mut vpn, None).await);
+        let list = clients.lock().unwrap().clone();
+        let ids = |name: &str| {
+            list.iter()
+                .find(|o| o["name"] == json!(name))
+                .map(|o| o["ids"].clone())
+        };
+        assert_eq!(ids(&one), Some(json!(["192.168.1.20"])));
+        assert_eq!(ids(&two), Some(json!(["192.168.1.10"])));
+        // the one that could let go in place kept its settings
+        let kept = list.iter().find(|o| o["name"] == json!(two)).unwrap();
+        assert_eq!(kept["safe_search"], json!({ "enabled": true }));
     }
 }

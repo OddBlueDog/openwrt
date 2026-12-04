@@ -516,16 +516,18 @@ fn ipv4_in_subnet(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     (u32::from(ip) & mask) == (u32::from(net) & mask)
 }
 
-/// Extracts unique reachable wired LAN neighbour MACs (excluding the router's
-/// own LAN address and default gateway).
-pub fn collect_lan_neighbor_macs(
+/// Extracts unique reachable neighbour MACs on the inside networks.
+///
+/// `inside` is the router's address and prefix on each (the LAN, guest
+/// networks, subnets); the router's own addresses and the default gateway
+/// aren't devices.
+pub fn collect_inside_neighbor_macs(
     neighbors: &[Neighbor],
-    lan: (Ipv4Addr, u8),
+    inside: &[(Ipv4Addr, u8)],
     gateway: Option<Ipv4Addr>,
     out: &mut Vec<[u8; 6]>,
 ) {
     out.clear();
-    let (lan_ip, prefix) = lan;
     for n in neighbors {
         if n.state & NUD_REACHABLE_MASK == 0 {
             continue;
@@ -533,7 +535,10 @@ pub fn collect_lan_neighbor_macs(
         let Some(IpAddr::V4(ip)) = n.dst else {
             continue;
         };
-        if ip == lan_ip || gateway == Some(ip) || !ipv4_in_subnet(ip, lan_ip, prefix) {
+        if gateway == Some(ip)
+            || inside.iter().any(|(own, _)| *own == ip)
+            || !inside.iter().any(|(net, p)| ipv4_in_subnet(ip, *net, *p))
+        {
             continue;
         }
         let Some(mac_slice) = n.lladdr.as_deref() else {
@@ -646,7 +651,8 @@ struct WifiIface {
 struct Topology {
     wan_dev: Option<String>,
     wan_prev: Option<(u64, u64)>,
-    lan: Option<(Ipv4Addr, u8)>,
+    /// The router's address and prefix on each inside network, the LAN's first.
+    inside: Vec<(Ipv4Addr, u8)>,
     gateway: Option<Ipv4Addr>,
     wifi: Vec<WifiIface>,
     radios: Vec<String>,
@@ -698,6 +704,32 @@ impl<K: KernelSource> Sampler<K> {
         }
     }
 
+    /// The router's IPv4 address and prefix length on each of `devs`.
+    ///
+    /// Asked of rtnetlink: the LAN's device, then the guest networks' and
+    /// subnets' (the zones that don't masquerade), so wired devices are
+    /// counted on all of them.
+    fn addresses_on(&mut self, devs: &[String]) -> Vec<(Ipv4Addr, u8)> {
+        let ifindexes: Vec<u32> = devs
+            .iter()
+            .filter_map(|dev| {
+                self.root
+                    .read_line(format!("/sys/class/net/{dev}/ifindex"))
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+            .collect();
+        self.kernel
+            .ipv4_addresses()
+            .into_iter()
+            .filter(|a| ifindexes.contains(&a.ifindex))
+            .filter_map(|a| {
+                let raw = a.local.or(a.address)?;
+                let octets: [u8; 4] = raw.as_slice().try_into().ok()?;
+                Some((Ipv4Addr::from(octets), a.prefixlen))
+            })
+            .collect()
+    }
+
     fn refresh_topology(&mut self) {
         self.ticks_since_topo = 0;
         self.wan_missing = false;
@@ -738,21 +770,17 @@ impl<K: KernelSource> Sampler<K> {
         }
         self.topo.gateway = gateway;
 
-        // 3. LAN IPv4 address + prefix length via rtnetlink
-        let lan_ifindex = self
-            .root
-            .read_line(format!("/sys/class/net/{lan_dev}/ifindex"))
-            .and_then(|s| s.parse::<u32>().ok());
-        self.topo.lan = lan_ifindex.and_then(|idx| {
-            self.kernel.ipv4_addresses().into_iter().find_map(|a| {
-                if a.ifindex != idx {
-                    return None;
-                }
-                let raw = a.local.or(a.address)?;
-                let octets: [u8; 4] = raw.as_slice().try_into().ok()?;
-                Some((Ipv4Addr::from(octets), a.prefixlen))
-            })
-        });
+        // 3. The router's IPv4 address + prefix length on each inside network
+        let mut devs = vec![lan_dev];
+        let firewall = Uci::new(self.root.clone()).load("firewall").ok().flatten();
+        for net in milkflint_sys::zones::inside_networks(firewall.as_ref()) {
+            if let Some(dev) = uci_str(&net, "device")
+                && !devs.contains(&dev)
+            {
+                devs.push(dev);
+            }
+        }
+        self.topo.inside = self.addresses_on(&devs);
 
         // 4. Wi-Fi AP interfaces via nl80211
         let ifaces = self.kernel.wifi_interfaces();
@@ -994,11 +1022,16 @@ impl<K: KernelSource> Sampler<K> {
         self.collect_wifi_macs(now_unix);
         if self.ticks_since_neigh >= NEIGHBOR_REFRESH_TICKS {
             self.ticks_since_neigh = 0;
-            if let Some(lan) = self.topo.lan {
-                let neigh = self.kernel.ipv4_neighbors();
-                collect_lan_neighbor_macs(&neigh, lan, self.topo.gateway, &mut self.wired_macs);
-            } else {
+            if self.topo.inside.is_empty() {
                 self.wired_macs.clear();
+            } else {
+                let neigh = self.kernel.ipv4_neighbors();
+                collect_inside_neighbor_macs(
+                    &neigh,
+                    &self.topo.inside,
+                    self.topo.gateway,
+                    &mut self.wired_macs,
+                );
             }
         } else {
             self.ticks_since_neigh = self.ticks_since_neigh.saturating_add(1);
@@ -1243,6 +1276,67 @@ mod tests {
         assert_eq!(radios, vec!["phy1".to_owned()]);
         let last = recorded.last().unwrap().to_wire(1);
         // the station debugfs lists and the wired neighbour (the other neighbour is that station)
+        assert_eq!(last.devices, 2);
+    }
+
+    #[test]
+    fn wired_devices_on_a_subnet_count_as_online_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        std::fs::create_dir_all(root.path("/proc/net")).unwrap();
+        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
+        for (dev, ifindex) in [("br-lan", "5\n"), ("br-net1", "7\n")] {
+            std::fs::create_dir_all(root.path(format!("/sys/class/net/{dev}"))).unwrap();
+            std::fs::write(root.path(format!("/sys/class/net/{dev}/ifindex")), ifindex).unwrap();
+        }
+        std::fs::write(
+            root.path("/etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\
+             config interface 'net1'\n\toption device 'br-net1'\n\
+             config interface 'wan'\n\toption device 'eth1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path("/etc/config/firewall"),
+            "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\
+             config zone\n\toption name 'net1'\n\tlist network 'net1'\n\
+             config zone\n\toption name 'wan'\n\tlist network 'wan'\n\toption masq '1'\n",
+        )
+        .unwrap();
+        let neighbor = |ifindex: i32, ip: [u8; 4], last: u8| Neighbor {
+            family: netlink::AF_INET,
+            ifindex,
+            state: 0x02,
+            dst: Some(IpAddr::V4(Ipv4Addr::from(ip))),
+            lladdr: Some(vec![0x02, 0, 0, 0, 0, last]),
+            confirmed: None,
+        };
+        let address = |ifindex: u32, ip: [u8; 4]| Address {
+            family: netlink::AF_INET,
+            prefixlen: 24,
+            ifindex,
+            address: Some(ip.to_vec()),
+            local: Some(ip.to_vec()),
+        };
+        let kernel = FakeKernel {
+            addresses: vec![address(5, [192, 168, 1, 1]), address(7, [192, 168, 30, 1])],
+            neighbors: vec![
+                neighbor(5, [192, 168, 1, 20], 1),
+                // a camera plugged into a port of the subnet's
+                neighbor(7, [192, 168, 30, 9], 2),
+                // the internet side's router, and the router's own address on the subnet: neither is a device
+                neighbor(3, [10, 0, 0, 1], 3),
+                neighbor(7, [192, 168, 30, 1], 4),
+            ],
+            ifaces: Vec::new(),
+            stations: Vec::new(),
+        };
+        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let mut runner = Sampler::new(root, kernel, Arc::clone(&ring));
+        for i in 0..12_u64 {
+            runner.tick(1_700_000_000 + i * 2, 10_000 + i * 2_000);
+        }
+        let last = ring.lock().unwrap().since(0).last().unwrap().to_wire(0);
         assert_eq!(last.devices, 2);
     }
 

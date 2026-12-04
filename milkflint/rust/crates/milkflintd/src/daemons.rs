@@ -64,11 +64,15 @@ pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
             0
         })
     }),
-    // the VPN client's tunnel watcher (`probe` and `wanted` are tools:
-    // see main.rs); a SIGTERM ends it at once, what it started carries on
-    ("vpn-watch", |name, _| {
+    // a VPN client tunnel's watcher, `run <tunnel>` (`probe`, `wanted` and
+    // `tidy` are tools: see main.rs); a SIGTERM ends it at once, what it
+    // started carries on
+    ("vpn-watch", |name, args| {
+        let Some(tunnel) = milkflint_network::vpn::cli::watch_daemon_tunnel(args) else {
+            return 2;
+        };
         block_on_bus_until(name, |bus, stop| async move {
-            milkflint_network::vpn::watch::run(&bus, stop).await;
+            milkflint_network::vpn::watch::run(&bus, &tunnel, stop).await;
             0
         })
     }),

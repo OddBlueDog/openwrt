@@ -1,18 +1,16 @@
-//! The firewall zones, as the connections reader and the devices-seen
-//! recorder read them (`features/connections/bin/zones.uc` was the ucode
-//! one).
+//! The firewall's zones, as the connections reader, the devices-seen
+//! recorder and Home's device count read them.
 
-use std::collections::HashSet;
+use crate::uci::{Package, UciValue};
 
-use milkflint_sys::uci::{Package, UciValue};
-
-/// The networks of the inside zones.
+/// The networks of the inside zones, each once, in the order met.
 ///
 /// Every zone that doesn't masquerade (`masq` not `'1'`: LAN, guests,
-/// Remote access) and isn't disabled (`enabled` not `'0'`). A zone's
-/// `network` is a list, or one string of names split at single spaces.
-pub fn inside_networks(firewall: Option<&Package>) -> HashSet<String> {
-    let mut nets = HashSet::new();
+/// subnets, Remote access) and isn't disabled (`enabled` not `'0'`). A
+/// zone's `network` is a list, or one string of names split at single
+/// spaces.
+pub fn inside_networks(firewall: Option<&Package>) -> Vec<String> {
+    let mut nets: Vec<String> = Vec::new();
     let Some(fw) = firewall else {
         return nets;
     };
@@ -25,12 +23,11 @@ pub fn inside_networks(firewall: Option<&Package>) -> HashSet<String> {
             Some(UciValue::Single(s)) => s.split(' ').collect(),
             None => Vec::new(),
         };
-        nets.extend(
-            names
-                .into_iter()
-                .filter(|n| !n.is_empty())
-                .map(str::to_owned),
-        );
+        for n in names.into_iter().filter(|n| !n.is_empty()) {
+            if !nets.iter().any(|x| x == n) {
+                nets.push(n.to_owned());
+            }
+        }
     }
     nets
 }
@@ -41,6 +38,7 @@ pub fn inside_networks(firewall: Option<&Package>) -> HashSet<String> {
     clippy::let_underscore_must_use,
     clippy::arithmetic_side_effects,
     clippy::shadow_unrelated,
+    clippy::unwrap_used,
     reason = "tests"
 )]
 mod tests {
@@ -53,12 +51,11 @@ mod tests {
             "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\tlist network 'lan6'\n\
              config zone\n\toption name 'wan'\n\toption masq '1'\n\toption network 'wan wan6'\n\
              config zone\n\toption name 'guest'\n\toption network 'guest  iot'\n\
+             config zone\n\toption name 'again'\n\toption network 'lan'\n\
              config zone\n\toption name 'off'\n\toption enabled '0'\n\toption network 'off'\n",
         )
         .unwrap();
-        let mut got: Vec<String> = inside_networks(Some(&fw)).into_iter().collect();
-        got.sort();
-        assert_eq!(got, ["guest", "iot", "lan", "lan6"]);
-        assert!(inside_networks(None).is_empty());
+        assert_eq!(inside_networks(Some(&fw)), ["lan", "lan6", "guest", "iot"]);
+        assert_eq!(inside_networks(None), Vec::<String>::new());
     }
 }

@@ -92,6 +92,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_collectors::network_quality::objects,
     },
     Feature {
+        name: "openvpn",
+        objects: milkflint_network::openvpn::objects,
+    },
+    Feature {
         name: "pkg-update",
         objects: milkflint_system::pkg_update::objects,
     },
