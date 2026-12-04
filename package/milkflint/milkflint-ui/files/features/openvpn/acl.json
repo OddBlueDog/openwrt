@@ -1,0 +1,11 @@
+{
+	"milkflint-openvpn": {
+		"description": "MilkFlint web interface: OpenVPN (each instance's state, the remote access server's certificates and its devices' files, a VPN provider's file checked and stored)",
+		"read": {
+			"ubus": { "milkflint.openvpn": [ "status" ] }
+		},
+		"write": {
+			"ubus": { "milkflint.openvpn": [ "server_setup", "device_new", "device_files", "client_import" ] }
+		}
+	}
+}

@@ -1,0 +1,6 @@
+# MilkFlint (ui feature "vpn"): a connection that comes in from the internet
+# (a port forward, a UPnP mapping, IPv6 let through to a device) is
+# remembered by a bit of its conntrack mark, so its replies leave the way it
+# came (chain-post/mangle_prerouting takes the tunnel's mark off them). The
+# zone is OpenWrt's wan; with no zone of that name fw4 never reads this.
+ct state new ct mark set ct mark or 0x08000000 comment "MilkFlint: came in from the internet"

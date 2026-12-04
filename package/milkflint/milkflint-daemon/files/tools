@@ -24,3 +24,6 @@ bench-sessions
 vpn-watch
 vpn-dns
 vpn-direct
+ovpn-sync
+ovpn-event
+speed-limits

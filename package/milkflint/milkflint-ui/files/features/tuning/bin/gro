@@ -19,8 +19,8 @@
 # ones. Fraglist GRO groups forwarded UDP (QUIC) anyway.
 # max_size only applies to plain GRO: fraglist GRO always groups up to 64 KB.
 #
-# The port is the one Smart Queue shapes for the internet (not a guest
-# network's or the VPN's), or the wan interface's device without Smart
+# The port is the one Smart Queue shapes for the internet (not a subnet's
+# or the VPN's), or the wan interface's device without Smart
 # Queue, followed down to its hardware port (eth1 under a VLAN). A port that
 # stops being it gets OpenWrt's defaults back. Everything is ethtool -K and
 # ip link set: nothing goes down. milkflint-tuning runs this when the
@@ -56,10 +56,14 @@ has_hw() {
 	[ -e "/sys/class/net/$1/device" ] || [ -n "$(ls -d /sys/class/net/$1/lower_* 2> /dev/null)" ]
 }
 
-# <device>: a guest network's or the VPN's queue, not the internet port's:
-# its download options say nothing about how the port should group
+# <device>: a subnet's (a guest network's too) or a VPN tunnel's queue, not
+# the internet port's: its download options say nothing about how the port
+# should group
 not_internet() {
-	case "$1" in br-guest* | ifb4br-guest* | wg_out | ifb4wg_out) return 0 ;; esac
+	case "$1" in
+	br-guest* | ifb4br-guest* | br-net[1-8] | ifb4br-net[1-8]) return 0 ;;
+	wg_out* | ifb4wg_out* | ovpn_out* | ifb4ovpn_out*) return 0 ;;
+	esac
 	return 1
 }
 

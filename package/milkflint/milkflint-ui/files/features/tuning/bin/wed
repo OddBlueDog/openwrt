@@ -64,10 +64,12 @@ queues() {
 	uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"
 }
 
-# <queue>: whether hardware-forwarded traffic passes it by. Not the VPN's:
-# what goes into the tunnel is never hardware-forwarded
+# <queue>: whether hardware-forwarded traffic passes it by. Not a VPN
+# tunnel's (wg_out*, ovpn_out*): what goes into a tunnel is never
+# hardware-forwarded
 passed_by() {
-	[ "$(uci -q get "sqm.$1.interface")" != wg_out ]
+	case "$(uci -q get "sqm.$1.interface")" in wg_out* | ovpn_out*) return 1 ;; esac
+	return 0
 }
 
 # the firewall's defaults section

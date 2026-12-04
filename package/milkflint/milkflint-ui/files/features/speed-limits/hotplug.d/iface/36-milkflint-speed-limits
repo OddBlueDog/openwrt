@@ -1,0 +1,12 @@
+# MilkFlint (ui feature "clients"): each device's speed limits go on the
+# ports of every local network, and traffic to the local networks passes
+# them, so a network coming up or getting new addresses (an IPv6 prefix from
+# the internet side) puts them in place again
+# (/usr/libexec/milkflint/speed-limits, which does nothing with no limit
+# set), unless the service is disabled. hotplug-call sources this, so it
+# returns rather than exits.
+
+case "$ACTION" in ifup | ifupdate) ;; *) return 0 ;; esac
+[ "$INTERFACE" = loopback ] && return 0
+/etc/init.d/milkflint-speed-limits enabled || return 0
+/usr/libexec/milkflint/speed-limits apply > /dev/null 2>&1 &

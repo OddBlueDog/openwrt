@@ -1,0 +1,19 @@
+# MilkFlint (ui feature "clients"): a Wi-Fi interface (an access point, the
+# mesh link) is made new each time Wi-Fi comes up, without the speed limits'
+# filters, and joins its bridge a moment later, or later still on a busy
+# boot; then they go on it (/usr/libexec/milkflint/speed-limits, which does
+# nothing with no limit set), unless the service is disabled. One that
+# never joins a bridge (a network of its own) gets them after a minute.
+# hotplug-call sources this, so it returns rather than exits.
+
+[ "$ACTION" = add ] && [ "$DEVTYPE" = wlan ] || return 0
+/etc/init.d/milkflint-speed-limits enabled || return 0
+(
+	n=0
+	while [ ! -e "/sys/class/net/$INTERFACE/brport" ] && [ -e "/sys/class/net/$INTERFACE" ] && [ $n -lt 60 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	sleep 1
+	/usr/libexec/milkflint/speed-limits apply
+) > /dev/null 2>&1 &

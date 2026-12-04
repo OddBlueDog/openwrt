@@ -1,0 +1,17 @@
+#!/bin/sh
+# MilkFlint OpenVPN (ui feature "openvpn"): a client tunnel's state for the
+# VPN pages, from OpenVPN's own scripts (OpenWrt's openvpn-hotplug runs
+# /etc/hotplug.d/openvpn/* with ACTION, INSTANCE and OpenVPN's environment).
+# milkflintd's ovpn-event writes /var/run/milkflint/ovpn-<tunnel>.json (its
+# addresses, the DNS servers its server pushed, the server's address) and,
+# when those DNS servers changed and the tunnel uses them, reloads the VPN's
+# service in the background. OpenVPN waits for this, so it returns at once.
+case "$INSTANCE" in
+	ovpn_out|ovpn_out[2-9]|ovpn_out1[0-6]) ;;
+	*) exit 0 ;;
+esac
+case "$ACTION" in
+	up|route-up|down)
+		[ ! -x /usr/libexec/milkflint/ovpn-event ] || /usr/libexec/milkflint/ovpn-event > /dev/null 2>&1
+		;;
+esac

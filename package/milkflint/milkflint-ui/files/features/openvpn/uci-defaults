@@ -1,0 +1,5 @@
+#!/bin/sh
+# MilkFlint OpenVPN (ui feature "openvpn"): enabled so its reload triggers
+# stay registered with procd; it runs no program of its own.
+/etc/init.d/milkflint-openvpn enable
+exit 0

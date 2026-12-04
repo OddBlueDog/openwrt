@@ -1,0 +1,7 @@
+# MilkFlint (ui feature "vpn"): the VPN page's rules mark everything a device
+# sends for its tunnel (the top four bits of the packet's mark), its replies
+# to a connection from the internet too, which would then leave through the
+# tunnel and be lost. Those connections carry a bit of their own
+# (chain-pre/forward_wan): their packets lose the tunnel's mark here, after
+# fw4's rules set it, and follow the main routing table back out.
+ct mark and 0x08000000 == 0x08000000 meta mark set meta mark and 0x0fffffff comment "MilkFlint: replies to the internet leave the way it came in"

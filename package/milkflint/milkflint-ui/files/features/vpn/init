@@ -1,114 +1,158 @@
 #!/bin/sh /etc/rc.common
-# MilkFlint VPN client DNS (ui feature "vpn"): when "Use VPN's DNS" is on
-# (milkflint.vpn_client.use_vpn_dns '1'), runs a lightweight dnsmasq instance
-# on port 5455 as user adguardvpn pointing at the VPN provider's DNS servers
-# and loads nftables table inet milkflint_vpn_dns to redirect marked VPN
-# devices' port-53 lookups to it and mark its outbound traffic into wg_out.
-# Other devices and the router itself keep using the main dnsmasq on port 53.
-# While wg_out is enabled with devices marked for it, it also runs the tunnel
-# watcher (instance watch, milkflintd's /usr/libexec/milkflint/vpn-watch): it writes
-# /var/run/milkflint/vpn-tunnel.json and loads table inet milkflint_vpn_down
-# while the server isn't answering. If the watcher dies, its table stays
-# (procd respawns it, and it carries on from the state file); the table and
-# the state file only go when the service stops or the watcher isn't wanted.
+# MilkFlint VPN client tunnels (ui feature "vpn"): the instances each client
+# tunnel (wg_out, ovpn_out, wg_out2 ... up to slot 15) needs, one set each,
+# so tunnels never wait on or interfere with each other.
+#
+# watch_<tunnel>: while the tunnel is on with devices marked for it, its
+# watcher (milkflintd's /usr/libexec/milkflint/vpn-watch run <tunnel>). It
+# writes /var/run/milkflint/vpn-tunnel-<tunnel>.json and loads table inet
+# milkflint_vpn_down_<tunnel> while the server isn't answering. If the
+# watcher dies, its table stays (procd respawns it, and it carries on from
+# the state file); a table and state file only go when the service stops or
+# their tunnel isn't watched any more (vpn-watch tidy).
+#
+# dns_<tunnel>: its DNS forwarder, while "Use VPN's DNS" is on with servers
+# (or, down with the kill switch on, refusing all but the sites that go
+# direct): dnsmasq on port 5455 + slot - 1, dropping to user dnsmasq, asking the VPN's
+# servers bound to the tunnel's device (<ip>@<tunnel>). Table inet
+# milkflint_vpn_dns redirects each tunnel's marked devices' port-53 lookups
+# to its forwarder. Other devices and the router itself keep using the main
+# dnsmasq on port 53.
+#
 # At every start and reload it first keeps the sites that go direct in step
 # with their list (milkflintd's vpn-direct): a name taken off it, by the VPN
 # page, LuCI or uci, has fw4's sets flushed after dnsmasq has the new list.
-# The forwarder's arguments and table come from milkflintd's vpn-dns.
+# The forwarders' arguments and table come from milkflintd's vpn-dns.
+#
+# wg_sync, on every change to the network config: each WireGuard interface
+# that's up reads its peers again. netifd's reload takes an interface's own
+# options but not a change to its peers alone (a device removed or paused on
+# Remote access, a tunnel's new server or key), so without this a removed
+# device would keep its way in until the interface next restarts. It's wg
+# syncconf underneath: what didn't change stays connected.
 
-START=95
+# Started right after the network (S20), before its interfaces are up: each
+# tunnel's forwarder and its redirect are in place when the first device's
+# lookup arrives, so none is answered by the router's own DNS while the
+# tunnel connects (a forwarder whose tunnel isn't there yet answers nothing,
+# and the iface hotplug starts it again on the tunnel's device).
+START=21
 STOP=06
 USE_PROCD=1
+EXTRA_COMMANDS="wg_sync"
+EXTRA_HELP="	wg_sync	Each WireGuard interface that's up reads its peers again"
 
 TABLE=milkflint_vpn_dns
-DOWN_TABLE=milkflint_vpn_down
-TUNNEL_STATE=/var/run/milkflint/vpn-tunnel.json
-
-vpn_dns_args() {
-	/usr/libexec/milkflint/vpn-dns args 2> /dev/null
-}
+LIB=/usr/libexec/milkflint
 
 apply_nft() {
-	/usr/libexec/milkflint/vpn-dns nft 2> /dev/null
+	$LIB/vpn-dns nft 2> /dev/null
 }
 
 clear_nft() {
 	nft delete table inet $TABLE 2> /dev/null
 }
 
-watch_wanted() {
-	/usr/libexec/milkflint/vpn-watch wanted 2> /dev/null
-}
-
 # fd 1000 is procd's lock for this service (reload holds it): closed here,
 # so dnsmasq's own reload, which vpn-direct can call, takes its own
 direct_sync() {
-	/usr/libexec/milkflint/vpn-direct 1000>&- > /dev/null 2>&1
+	$LIB/vpn-direct 1000>&- > /dev/null 2>&1
 }
 
-clear_down() {
-	nft delete table inet $DOWN_TABLE 2> /dev/null
-	rm -f $TUNNEL_STATE $TUNNEL_STATE.tmp
+# the down tables and state files of the tunnels not watched (all: every
+# one's), and the single tunnel's from before there were several
+tidy() {
+	[ ! -x $LIB/vpn-watch ] || $LIB/vpn-watch tidy "$@" > /dev/null 2>&1
 }
 
-start_service() {
-	local args
-	[ ! -x /usr/libexec/milkflint/vpn-direct ] || direct_sync
-	WATCH=
-	if [ -x /usr/libexec/milkflint/vpn-watch ] && watch_wanted; then
-		WATCH=1
-		procd_open_instance watch
-		procd_set_param command /usr/libexec/milkflint/vpn-watch
-		procd_set_param respawn 3600 5 0
-		procd_set_param stdout 1
-		procd_set_param stderr 1
-		procd_close_instance
-	fi
+wg_sync() {
+	local i
+	for i in $(ubus call network.interface dump 2> /dev/null |
+		jsonfilter -e '@.interface[@.proto="wireguard"].interface'); do
+		# one that's down has nothing to renew: netifd says so, and its next start reads them
+		ubus call "network.interface.$i" renew > /dev/null 2>&1
+	done
+	return 0
+}
 
-	if [ -x /usr/sbin/dnsmasq ] && [ -x /usr/libexec/milkflint/vpn-dns ] && grep -q '^adguardvpn:' /etc/passwd; then
-		args=$(vpn_dns_args)
-	fi
-	if [ -z "$args" ]; then
-		clear_nft
-		return 0
-	fi
+watch_instance() {
+	procd_open_instance "watch_$1"
+	procd_set_param command $LIB/vpn-watch run "$1"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# $1 the tunnel, $2 its forwarder's arguments, one a line
+dns_instance() {
 	local IFS='
 '
-	procd_open_instance dns
-	procd_set_param command /usr/sbin/dnsmasq $args
-	procd_set_param user adguardvpn
-	procd_set_param group adguardvpn
+	procd_open_instance "dns_$1"
+	# started as root and dropping to dnsmasq itself, as OpenWrt's dnsmasq
+	# does: it keeps NET_RAW, which a server bound to a device needs
+	procd_set_param command /usr/sbin/dnsmasq $2 --user=dnsmasq --group=dnsmasq
 	procd_set_param no_new_privs 1
+	# dnsmasq keeps the index the tunnel's device had when it started: the
+	# iface hotplug compares this with the device's when the tunnel comes
+	# up, and starts it again on a device made again (netifd restarting
+	# WireGuard, OpenVPN restarting)
+	procd_set_param env MILKFLINT_TUNNEL_INDEX="$(cat /sys/class/net/$1/ifindex 2> /dev/null)"
 	procd_set_param respawn 3600 5 0
 	procd_set_param stderr 1
 	procd_close_instance
-
-	apply_nft
 }
 
-# the watcher stopped by this start (the VPN turned off, or no device marked
-# any more): its table and state file go with it
+start_service() {
+	local t args
+	[ ! -x $LIB/vpn-direct ] || direct_sync
+	if [ -x $LIB/vpn-watch ]; then
+		for t in $($LIB/vpn-watch wanted 2> /dev/null); do
+			watch_instance "$t"
+		done
+	fi
+
+	# vpn-dns tunnels: none without the dnsmasq account
+	if [ -x /usr/sbin/dnsmasq ] && [ -x $LIB/vpn-dns ]; then
+		for t in $($LIB/vpn-dns tunnels 2> /dev/null); do
+			args=$($LIB/vpn-dns args "$t" 2> /dev/null)
+			[ -z "$args" ] || dns_instance "$t" "$args"
+		done
+		# the redirects for the forwarders that run, or the table taken away
+		apply_nft || clear_nft
+	else
+		clear_nft
+	fi
+	return 0
+}
+
+# the watchers stopped by this start (a tunnel turned off, or no device
+# marked for it any more): their tables and state files go with them
 service_started() {
-	[ -n "$WATCH" ] || clear_down
+	tidy
 	return 0
 }
 
 service_stopped() {
 	clear_nft
-	clear_down
+	tidy all
 	return 0
 }
 
 service_triggers() {
-	procd_add_reload_trigger firewall network milkflint dhcp
+	procd_add_reload_trigger firewall network milkflint dhcp openvpn
+	procd_open_trigger
+	procd_add_config_trigger "config.change" network /etc/init.d/milkflint-vpn wg_sync
+	procd_close_trigger
 }
 
 # Never call `stop` here: `stop` deletes the service and its reload triggers
 # from procd, so a later UCI change wouldn't start it again. Calling `start`
-# replaces the service in place (stopping `dns` or `watch` if no longer
-# wanted and clearing their nftables tables) while keeping its triggers
-# registered. An instance whose command is unchanged keeps running, so the
-# watcher's own reloads (for the forwarder's mode) don't restart it.
+# replaces the service in place (stopping a `dns_<tunnel>` or
+# `watch_<tunnel>` no longer wanted, and clearing their nftables tables)
+# while keeping its triggers registered. An instance whose command is
+# unchanged keeps running, so the watchers' own reloads (for their
+# forwarders' modes) don't restart them.
 reload_service() {
 	start
 }

@@ -194,7 +194,7 @@ mq_threshold() {
 if [ -z "$(uci -q get milkflint.defaults.cake_mq_auto)" ]; then
 	first=1
 	for queue in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
-		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out) continue ;; esac
+		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out* | ovpn_out*) continue ;; esac
 		if [ "$(uci -q get "sqm.$queue.use_mq")" != 1 ]; then
 			[ -z "$first" ] || uci -q batch <<-UCI
 				set milkflint.cake=cake
@@ -222,7 +222,7 @@ fi
 if [ -z "$(uci -q get milkflint.defaults.cake_mq_eth_1g)" ]; then
 	if [ -z "$(uci -q get milkflint.cake.multi_queue)" ]; then
 		for queue in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
-			case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out) continue ;; esac
+			case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out* | ovpn_out*) continue ;; esac
 			[ "$(uci -q get "sqm.$queue.use_mq")" = 1 ] && [ "$(mq_threshold "$queue")" = 1000000 ] || continue
 			[ "$(uci -q get "sqm.$queue.download")" -ge 1000000 ] 2> /dev/null && continue
 			uci set "sqm.$queue.use_mq=0"
@@ -300,7 +300,7 @@ fi
 # no modem under them. Once, like cake_mq.
 if [ -z "$(uci -q get milkflint.defaults.sqm_link)" ]; then
 	for queue in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
-		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out) continue ;; esac
+		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out* | ovpn_out*) continue ;; esac
 		[ "$(uci -q get "sqm.$queue.enabled")" = 1 ] && continue
 		case "$(uci -q get "sqm.$queue.linklayer")" in '' | none) ;; *) continue ;; esac
 		set_link=1
@@ -337,7 +337,7 @@ fi
 # or the VPN's, which have their own. Once, like sqm_link.
 if [ -z "$(uci -q get milkflint.defaults.sqm_fair)" ]; then
 	for queue in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
-		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out) continue ;; esac
+		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | wg_out* | ovpn_out*) continue ;; esac
 		[ "$(uci -q get "sqm.$queue.enabled")" = 1 ] && continue
 		iq=$(uci -q get "sqm.$queue.iqdisc_opts")
 		eq=$(uci -q get "sqm.$queue.eqdisc_opts")

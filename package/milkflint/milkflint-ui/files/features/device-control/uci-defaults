@@ -8,8 +8,15 @@
 /etc/init.d/milkflint-device-control enable
 
 uci -q show milkflint 2> /dev/null | grep -q '^milkflint\.devctl_[a-z0-9]*=person$' || exit 0
-wan=wan
 changed=
+# Its rules block a device's way to any zone. Ones an earlier version wrote
+# name the internet zone, which a device sent through a VPN tunnel never
+# leaves by: those are rewritten.
+for rule in $(uci -q show firewall | sed -n 's/^firewall\.\(devctl_[a-z0-9_]*\)=rule$/\1/p'); do
+	[ "$(uci -q get "firewall.$rule.dest")" = wan ] || continue
+	uci set "firewall.$rule.dest=*"
+	changed=1
+done
 for set in devctl_paused devctl_extra; do
 	[ "$(uci -q get "firewall.$set")" = ipset ] && continue
 	uci -q batch <<-UCI
@@ -26,7 +33,7 @@ if [ "$(uci -q get firewall.devctl_pause)" != rule ]; then
 		set firewall.devctl_pause=rule
 		set firewall.devctl_pause.name='Device control: paused'
 		set firewall.devctl_pause.src='*'
-		set firewall.devctl_pause.dest='$wan'
+		set firewall.devctl_pause.dest='*'
 		set firewall.devctl_pause.ipset='devctl_paused'
 		set firewall.devctl_pause.proto='all'
 		set firewall.devctl_pause.target='REJECT'

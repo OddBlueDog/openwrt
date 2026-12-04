@@ -1,13 +1,42 @@
 #!/bin/sh
 # MilkFlint (ui feature "vpn"): refresh the VPN DNS nftables interface sets
 # when an interface comes up or down (e.g. a guest bridge starting after boot),
-# only while milkflint-vpn's forwarder is running.
+# only while one of milkflint-vpn's forwarders (dns_<tunnel>) is running; and
+# start a tunnel's forwarder again when the tunnel comes up on a new device.
 [ "$INTERFACE" = loopback ] && exit 0
+
+# $1 a tunnel just up: dnsmasq keeps the index its device had when the
+# forwarder started (the init puts it in its environment), so a forwarder
+# started for an earlier device is stopped, and the reload starts it again.
+# (procd restarts an instance for a changed command line every time, but
+# for a changed environment only once.)
+forwarder_follows() {
+	local t="$1" idx pid was i
+	idx=$(cat /sys/class/net/$t/ifindex 2> /dev/null) || return 0
+	pid=$(ubus call service list '{"name":"milkflint-vpn"}' 2> /dev/null |
+		jsonfilter -e "@[\"milkflint-vpn\"].instances[\"dns_$t\"].pid" 2> /dev/null)
+	[ -n "$pid" ] || return 0
+	was=$(tr '\0' '\n' < /proc/$pid/environ 2> /dev/null | sed -n 's/^MILKFLINT_TUNNEL_INDEX=//p')
+	[ "$was" != "$idx" ] || return 0
+	ubus call service delete "{\"name\":\"milkflint-vpn\",\"instance\":\"dns_$t\"}"
+	# its port free again before the reload starts the new one
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -d /proc/$pid ] || break
+		sleep 1
+	done
+	/etc/init.d/milkflint-vpn reload
+}
+
 case "$ACTION" in
 	ifup|ifdown)
 		[ -x /etc/init.d/milkflint-vpn ] && [ -x /usr/libexec/milkflint/vpn-dns ] || exit 0
-		# milkflintd's vpn-dns: its table again, only while the forwarder
-		# runs with Use VPN's DNS on
+		# milkflintd's vpn-dns: its table again, only while a tunnel's
+		# forwarder runs
 		/usr/libexec/milkflint/vpn-dns hotplug 2> /dev/null
+		case "$ACTION:$INTERFACE" in
+			ifup:wg_out|ifup:wg_out[2-9]|ifup:wg_out1[0-6]|ifup:ovpn_out|ifup:ovpn_out[2-9]|ifup:ovpn_out1[0-6])
+				forwarder_follows "$INTERFACE"
+				;;
+		esac
 		;;
 esac

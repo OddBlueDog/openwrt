@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+# Each device's speed limits (ui feature "clients", the All devices page):
+# milkflint.sl_<mac>, type speed_limit, download and upload in kbit/s. The
+# tool /usr/libexec/milkflint/speed-limits puts them in place with tc and
+# says how. It runs at start and on a change to the milkflint, network or
+# firewall config (a limit saved, a network added or removed, the router's
+# mode or WED switched), and the hotplug scripts run it as a network comes
+# up or a Wi-Fi interface appears. A run that finds everything in place
+# changes nothing. Stopping takes every limit away.
+
+START=98
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	/usr/libexec/milkflint/speed-limits apply
+}
+
+stop_service() {
+	/usr/libexec/milkflint/speed-limits clear
+}
+
+reload_service() {
+	/usr/libexec/milkflint/speed-limits apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "milkflint" "network" "firewall"
+}

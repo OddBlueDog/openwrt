@@ -1,0 +1,1 @@
+import{a as e,b as t,h as n,x as r}from"./ubus-McaJcpXR.js";async function i(i){return(await e(`milkflint.vpn`,`${i}_ports`,{},r({ports:n(t())}))).ports}export{i as t};

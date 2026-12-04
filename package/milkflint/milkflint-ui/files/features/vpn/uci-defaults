@@ -1,6 +1,38 @@
 #!/bin/sh
-# MilkFlint VPN client DNS (ui feature "vpn"): enabled so its reload triggers
-# stay registered with procd; it only starts a forwarder and nftables rules
-# while wg_out is enabled with "Use VPN's DNS" on.
+# MilkFlint VPN client tunnels (ui feature "vpn"): enabled so its reload
+# triggers stay registered with procd; it only starts a tunnel's watcher,
+# forwarder and nftables rules while that tunnel is on with devices. Its
+# place in the boot order has moved (right after the network): a link left
+# at the old place by an update in place goes first, as enable only adds one.
+/etc/init.d/milkflint-vpn disable
 /etc/init.d/milkflint-vpn enable
+
+# A tunnel set up by an earlier MilkFlint, before there were several
+# (wg_out without wg_out_out): its DNS forwarder's lookups, bound to the
+# tunnel and not marked, need these rules to reach the tunnel's table, as
+# the VPN page writes them for every tunnel (IPv4 finds the tunnel without
+# them, IPv6 doesn't). The page's next save writes the rest of the layout.
+if [ "$(uci -q get network.wg_out)" = interface ] && [ -z "$(uci -q get network.wg_out_out)" ]; then
+	table=$(uci -q get network.wg_out_via.lookup)
+	prio=$(uci -q get network.wg_out_via.priority)
+	case "$table:$prio" in
+	*[!0-9:]* | :* | *:) ;;
+	*)
+		out_rule() {
+			uci -q batch <<-EOF
+				set network.$1=$2
+				set network.$1.out=wg_out
+				set network.$1.lookup=$table
+				set network.$1.priority=$((prio + 2))
+			EOF
+			[ "$(uci -q get network.wg_out.disabled)" != 1 ] || uci -q set network.$1.disabled=1
+		}
+		out_rule wg_out_out rule
+		case " $(uci -q get network.wg_out.addresses) " in
+		*:*) out_rule wg_out_out6 rule6 ;;
+		esac
+		uci -q commit network
+		;;
+	esac
+fi
 exit 0

@@ -1,15 +1,11 @@
 {
 	"milkflint-vpn": {
-		"description": "MilkFlint web interface: the VPN pages (WireGuard state and keys)",
+		"description": "MilkFlint web interface: the VPN pages (WireGuard state and keys, every client tunnel)",
 		"read": {
-			"ubus": { "milkflint.vpn": [ "status", "pubkey", "udp_ports" ] }
+			"ubus": { "milkflint.vpn": [ "status", "pubkey", "udp_ports", "tcp_ports" ] }
 		},
 		"write": {
-			"ubus": {
-				"milkflint.vpn": [ "keys" ],
-				"network.interface.wg_in": [ "renew" ],
-				"network.interface.wg_out": [ "renew" ]
-			}
+			"ubus": { "milkflint.vpn": [ "keys" ] }
 		}
 	}
 }

@@ -21,11 +21,13 @@ wanted() {
 }
 
 # The VPN devices' own dnsproxy's arguments, one a line (none: not needed):
-# the DNS page's servers (they're asked through the tunnel: its traffic
-# carries the VPN's mark), and while rebinding protection is on, answers
-# with an inside address turned into "no such name", as dnsmasq does
-# (none when "Use VPN's DNS" is on: milkflint-vpn runs the VPN DNS forwarder
-# on port 5455; milkflintd's adguardhome-monitor vpn-args)
+# the DNS page's servers, asked through one VPN client tunnel (the first in
+# priority order that has devices and "Use VPN's DNS" off: its traffic
+# carries that tunnel's mark, from the monitor's table), and while
+# rebinding protection is on, answers with an inside address turned into
+# "no such name", as dnsmasq does. It listens on port 5454 (a tunnel with
+# "Use VPN's DNS" on has milkflint-vpn's forwarder on its own port;
+# milkflintd's adguardhome-monitor vpn-args)
 vpn_args() {
 	/usr/libexec/milkflint/adguardhome-monitor vpn-args 2> /dev/null
 }
@@ -75,7 +77,7 @@ service_stopped() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger adguardhome firewall network milkflint dhcp dnsproxy
+	procd_add_reload_trigger adguardhome firewall network milkflint dhcp dnsproxy openvpn
 }
 
 # A change of zones, networks, the VPN or the DNS page's servers: the VPN's

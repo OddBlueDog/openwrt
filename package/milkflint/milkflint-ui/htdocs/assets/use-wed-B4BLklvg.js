@@ -1,1 +1,0 @@
-import{r as e,t}from"./react-yIOJJ3r4.js";import{t as n}from"./useQuery-BKaihgau.js";import{A as r,k as i,n as a}from"./wed-notice-DkeedDvv.js";var o=e(t(),1);function s(){let{data:e,refetch:t}=n(a.wed()),s=(0,o.useCallback)(t=>e===void 0?[]:i(e,t),[e]),c=(0,o.useCallback)(()=>{t()},[t]);return{on:e!==void 0&&r(e.milkflint),offChanges:s,reload:c}}export{s as t};

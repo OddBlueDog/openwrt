@@ -1,0 +1,46 @@
+#!/bin/sh /etc/rc.common
+# MilkFlint OpenVPN (ui feature "openvpn"): what OpenWrt's openvpn init
+# doesn't keep in step with /etc/config/openvpn, done by milkflintd's
+# ovpn-sync at start and whenever the openvpn or milkflint config changes:
+#
+# - each remote access server's ccd/ (ccd-exclusive): a file per enabled
+#   device with its fixed address, none for a paused or removed one; a
+#   device still connected that may no longer connect, or whose address
+#   changed, has its server soft-restarted (SIGUSR1 through procd), so
+#   every device reconnects and that one is refused or takes its address;
+# - a client tunnel whose username or passwords changed is restarted once
+#   OpenWrt's init has written them to its file (procd restarts an instance
+#   only when its command line or config file changes, and new credentials
+#   change neither);
+# - stored provider files and device files no section uses any more are
+#   removed after 15 minutes unused.
+#
+# No instances of its own: a service for its reload triggers. Before
+# openvpn (START=90), so the servers find their ccd/ files at boot.
+
+START=89
+STOP=11
+USE_PROCD=1
+
+LIB=/usr/libexec/milkflint
+
+# fd 1000 is procd's lock for this service (reload holds it): closed here,
+# so the restart ovpn-sync leaves running in the background doesn't hold it
+sync_openvpn() {
+	[ ! -x $LIB/ovpn-sync ] || $LIB/ovpn-sync 1000>&- > /dev/null 2>&1
+}
+
+start_service() {
+	sync_openvpn
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger openvpn milkflint
+}
+
+# Never call `stop` here: `stop` deletes the service and its reload triggers
+# from procd, so a later UCI change wouldn't run ovpn-sync again.
+reload_service() {
+	start
+}
