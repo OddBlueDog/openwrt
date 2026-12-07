@@ -8,6 +8,7 @@ import type { CakeQdisc, CakeTin } from '@/lib/api/stats';
 import { useLive } from '@/lib/query/use-live';
 import { hookQueries } from './queries';
 import { queueCpu } from '@/lib/network-lanes';
+import { isDeviceShaper } from '@/features/speed-limit';
 import { isVpnShaper } from '@/features/vpn-client/sections';
 import { isSubnetShaper } from '@/features/wifi-guest/guest';
 
@@ -226,8 +227,8 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
     rss?.spreading === true ? rings.find((r) => r.ring === txq)?.cpu : undefined;
   const xps = new Map(p.xps.map((d) => [d.dev, d.queues]));
   const queues: QueueNow[] = [];
-  // the internet's queues: Guest Wi-Fi's speed limit is a CAKE too
-  for (const root of qdiscs.filter((q) => !isSubnetShaper(q.dev) && !isVpnShaper(q.dev))) {
+  // the internet's queues: Guest Wi-Fi's speed limit is a CAKE too, and so is each device's
+  for (const root of qdiscs.filter((q) => !isSubnetShaper(q.dev) && !isVpnShaper(q.dev) && !isDeviceShaper(q.dev))) {
     const download = root.dev.startsWith('ifb');
     if (root.kind === 'cake_mq') {
       const major = root.handle ?? '';

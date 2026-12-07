@@ -12,7 +12,7 @@ import { Badge } from '@/components/ui/badge';
 import { StateMark } from '@/components/ui/state-mark';
 import { Card, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
-import { useFit } from './fit';
+import { useFit, WIDGET_CLIP, WIDGET_ROOT } from './fit';
 import type { Tone } from './model';
 import { useWidgetInfo } from './widget-info';
 
@@ -21,7 +21,9 @@ import { useWidgetInfo } from './widget-info';
  * link on the right. It fills the cell Home gives it, and never more: its
  * body is a box (fit.ts) whose parts marked `data-fit` go when there isn't
  * room for them; the part that can grow (a chart) takes `flex-1` so no blank
- * band is left at its foot.
+ * band is left at its foot. Whatever still doesn't fit (figures from a router
+ * with more than the widget was laid out for) is cut off at the card's edge
+ * (WIDGET_ROOT), never drawn over the widget below or beside it.
  */
 export function Widget({
   icon,
@@ -57,7 +59,7 @@ export function Widget({
   const ask = useAsk();
   const body = useFit<HTMLDivElement>();
   return (
-    <Card aria-labelledby={id} className={cn('@container h-full gap-4', className)}>
+    <Card aria-labelledby={id} {...WIDGET_ROOT} className={cn('@container h-full gap-4', WIDGET_CLIP, className)}>
       {/* one narrow column: the title's group lets its parts into this row, so the badge and arrow sit beside the
           title and the few words go on the line under it, rather than the arrow on a line of its own */}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5">

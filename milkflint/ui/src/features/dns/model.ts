@@ -1,15 +1,17 @@
 // The DNS page's settings and the UCI changes that make them: what dnsmasq
-// and dnsproxy forward to, the devices' DNS server, and the redirects that
-// catch devices with their own DNS.
+// and dnsproxy forward to, the devices' DNS server, the redirects that
+// catch devices with their own DNS, and the rule that blocks their own DNS
+// over TLS and QUIC.
 import { z } from 'zod';
-import { ipToInt } from '@/lib/api/network';
+import { ipToInt, isIpv6 } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import type { Change, Section } from '@/lib/api/uci';
 import { type DeviceDns, deviceDnsChanges, validateDeviceDns } from './device-dns';
-import { addIntercept, type InterceptZone, interceptSection } from './intercept';
+import { addBlockDot, addIntercept, BLOCK_DOT, type InterceptZone, interceptSection } from './intercept';
 import { isProviderId, protoOf, type ProviderId } from './providers';
 import {
   type BackupUse,
+  MAX_SERVERS,
   type Pair,
   plainServers,
   type ProxyServers,
@@ -47,18 +49,29 @@ export type DnsRecord = z.infer<typeof dnsRecordFields>;
 
 const providerOrCustom = z.custom<ProviderId | 'custom'>((v) => v === 'custom' || (typeof v === 'string' && isProviderId(v)));
 
+/** A server after the first: a provider's (by name) or a custom address, keyed for the page's list. */
+const otherFields = z.object({
+  key: z.string(),
+  provider: providerOrCustom,
+  server: z.string(),
+  custom: z.string(),
+});
+export type OtherServer = z.infer<typeof otherFields>;
+
 const dnsFields = z.object({
   mode: z.enum(['auto', 'static', 'encrypted']),
   provider: providerOrCustom,
   server: z.string(),
   proto: z.enum(['doh', 'doh3', 'dot', 'doq']),
   custom: z.string(),
-  /** One server, or two and how they're used (milkflint.dns.backup 'none', else backup_use). */
+  /** One server, or several and how they're used (milkflint.dns.backup 'none', else backup_use). */
   pair: z.enum(['one', 'parallel', 'fallback']),
-  /** The second server: from another provider, or custom; a suggestion while there's one server. */
-  backup: providerOrCustom,
-  backupServer: z.string(),
-  backupCustom: z.string(),
+  /**
+   * The servers after the first, up to MAX_SERVERS in all: other providers',
+   * or custom (milkflint.dns.backup… for the second, milkflint.dns.more for
+   * the rest). While there's one server, the first is a suggestion.
+   */
+  others: z.array(otherFields),
   /** Whether the router caches at all: off is dnsmasq's size 0, and no dnsproxy cache. */
   cacheOn: z.boolean(),
   /** dnsmasq's cache, in answers; empty for the default. */
@@ -70,6 +83,8 @@ const dnsFields = z.object({
   /** how long after expiring an answer may still be given out, in hours (optimistic_max_age; use_stale_cache is in seconds) */
   keepHours: z.string(),
   intercept: z.boolean(),
+  /** Devices' DNS over TLS and QUIC (port 853) to the internet is refused (the firewall rule milkflint_dns_block_dot). */
+  blockDot: z.boolean(),
   rebind: z.boolean(),
   domain: z.string(),
   records: z.array(dnsRecordFields),
@@ -97,6 +112,10 @@ export interface DnsData {
   intercepts: { section: string; enabled: boolean }[];
   /** Where the switch catches devices: the home network and each guest network's zone. */
   interceptZones: InterceptZone[];
+  /** The rule blocking devices' own DNS over TLS and QUIC, if there is one: whether it's on, and the zone it blocks into. */
+  blockDotRule: { enabled: boolean; dest: string | undefined } | undefined;
+  /** The internet zone's name: 'wan', unless renamed (the zone holding wan or wan6). */
+  wanZone: string;
   proxyInstalled: boolean;
   proxyEnabled: boolean;
   /** The home network's DHCP section, where the devices' DNS server is set. */
@@ -107,30 +126,88 @@ export interface DnsData {
 
 export const mainPick = (f: DnsForm): ServerPick => ({ provider: f.provider, server: f.server, custom: f.custom });
 
-export const backupPick = (f: DnsForm): ServerPick | undefined =>
-  f.pair === 'one' ? undefined : { provider: f.backup, server: f.backupServer, custom: f.backupCustom };
+/** The servers after the first that lookups go to: none with one server. */
+export const otherPicks = (f: DnsForm): ServerPick[] =>
+  f.pair === 'one' ? [] : f.others.map(({ provider, server, custom }) => ({ provider, server, custom }));
+
+/** Every server lookups go to, the main one first. */
+export const serverPicks = (f: DnsForm): ServerPick[] => [mainPick(f), ...otherPicks(f)];
+
+/** A server for milkflint.dns.more: "quad9|Recommended", "custom|https://dns.example/dns-query". */
+export const encodeServer = (p: ServerPick): string =>
+  `${p.provider}|${p.provider === 'custom' ? p.custom.trim() : (serverOf(p)?.name ?? p.server)}`;
+
+/** One of milkflint.dns.more's servers; undefined when it isn't one (a provider this firmware doesn't know). */
+export function decodeServer(v: string): ServerPick | undefined {
+  const i = v.indexOf('|');
+  if (i < 0) return undefined;
+  const provider = v.slice(0, i);
+  const rest = v.slice(i + 1);
+  if (provider === 'custom') return { provider, server: '', custom: rest };
+  return isProviderId(provider) ? { provider, server: rest, custom: '' } : undefined;
+}
 
 export const backupUseOf = (pair: Pair): BackupUse => (pair === 'fallback' ? 'fallback' : 'parallel');
 
-const isIpv6 = (v: string): boolean => /^[0-9a-f:]+$/i.test(v) && v.includes(':');
-const splitList = (v: string): string[] => v.split(/[\s,]+/).filter((s) => s !== '');
-const isEncryptedUrl = (v: string): boolean => protoOf(v.trim()) !== undefined && !/\s/.test(v.trim());
+export const splitList = (v: string): string[] => v.split(/[\s,]+/).filter((s) => s !== '');
+/** An encrypted DNS address with something after its scheme (dnsproxy won't start on a bare "https://"). */
+export const isEncryptedUrl = (v: string): boolean => {
+  const t = v.trim();
+  return protoOf(t) !== undefined && /^[a-z0-9]+:\/\/[^\s/?#]+/i.test(t) && !/\s/.test(t);
+};
+export const isAddress = (v: string): boolean => ipToInt(v) !== undefined || isIpv6(v);
+
+/** A private address: on your own network (RFC 1918, link-local, unique-local IPv6). */
+function isPrivate(ip: string): boolean {
+  const n = ipToInt(ip);
+  if (n !== undefined) {
+    const a = Math.floor(n / 2 ** 24);
+    const b = Math.floor(n / 2 ** 16) % 256;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  return isIpv6(ip) && /^(f[cd]|fe[89ab])/i.test(ip);
+}
+
+/** An encrypted address's host when it's written as an address: tls://192.168.1.53:853, https://[fd00::53]/dns-query. */
+function urlAddress(url: string): string | undefined {
+  const m = /^[a-z0-9]+:\/\/(?:\[([^\]]+)\]|([^/:?#\s]+))/i.exec(url.trim());
+  return m?.[1] ?? m?.[2];
+}
+
+/**
+ * The servers the router asks that are on your own network (a Pi-hole, an
+ * Unbound box): blocking port 853 would block that server's own encrypted
+ * lookups, and so everyone's.
+ */
+export function localServers(f: DnsForm): string[] {
+  if (f.mode === 'auto') return [];
+  const addresses =
+    f.mode === 'static'
+      ? plan(f).dnsmasq
+      : serverPicks(f).flatMap((p) => {
+          const a = p.provider === 'custom' ? urlAddress(p.custom) : undefined;
+          return a === undefined ? [] : [a];
+        });
+  return [...new Set(addresses.filter(isPrivate))];
+}
+
+/** Whether devices' own DNS over TLS and QUIC is blocked: switched on, and no DNS server of the network's own would be caught too. */
+export const blockDotOn = (f: DnsForm): boolean => f.blockDot && !f.devices.own && localServers(f).length === 0;
 const isAddressList = (v: string): boolean => {
   const ips = splitList(v);
-  return ips.length > 0 && ips.every((ip) => ipToInt(ip) !== undefined || isIpv6(ip));
+  return ips.length > 0 && ips.every(isAddress);
 };
 
 /** What dnsmasq forwards to (plain: the servers; encrypted: dnsproxy), and what dnsproxy uses. */
 export function plan(f: DnsForm): { dnsmasq: string[]; proxy: ProxyServers | undefined } {
-  if (f.mode === 'static') return { dnsmasq: plainServers(mainPick(f), backupPick(f)), proxy: undefined };
-  if (f.mode === 'encrypted')
-    return { dnsmasq: [PROXY], proxy: proxyServers(mainPick(f), f.proto, backupPick(f), backupUseOf(f.pair)) };
+  if (f.mode === 'static') return { dnsmasq: plainServers(serverPicks(f)), proxy: undefined };
+  if (f.mode === 'encrypted') return { dnsmasq: [PROXY], proxy: proxyServers(serverPicks(f), f.proto, backupUseOf(f.pair)) };
   return { dnsmasq: [], proxy: undefined };
 }
 
 const NAME = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
-type FormErrors = Partial<Record<'custom' | 'backup' | 'backupCustom' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>>;
+type FormErrors = Partial<Record<'custom' | 'others' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>>;
 
 const ADDRESS_LIST = 'One or more IP addresses, separated by commas.';
 const ENCRYPTED_URL = 'An address starting https://, h3://, tls://, quic:// or sdns://.';
@@ -149,10 +226,22 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
       const message = f.mode === 'static' ? ADDRESS_LIST : ENCRYPTED_URL;
       if (f.provider === 'custom' && !ok(f.custom)) issue(['custom'], message);
       if (f.pair !== 'one') {
-        if (f.backup === 'custom' && !ok(f.backupCustom)) issue(['backupCustom'], message);
-        if (f.backup !== 'custom' && f.backup === f.provider) {
-          issue(['backup'], 'Pick another provider: an outage usually takes all of one provider’s servers down together.');
-        }
+        if (f.others.length + 1 > MAX_SERVERS) issue(['others'], `Up to ${String(MAX_SERVERS)} servers.`);
+        // each provider once, each custom address once
+        const providersSeen: string[] = f.provider === 'custom' ? [] : [f.provider];
+        const customsSeen = f.provider === 'custom' ? [splitList(f.custom).join(',')] : [];
+        f.others.forEach((o, i) => {
+          if (o.provider === 'custom') {
+            const same = splitList(o.custom).join(',');
+            if (!ok(o.custom)) issue(['others', i], message);
+            else if (customsSeen.includes(same)) issue(['others', i], 'This server is in the list already.');
+            customsSeen.push(same);
+          } else {
+            if (providersSeen.includes(o.provider))
+              issue(['others', i], 'Pick another provider: an outage usually takes all of one provider’s servers down together.');
+            providersSeen.push(o.provider);
+          }
+        });
       }
     }
     if (!/^[A-Za-z0-9-]{1,63}$/.test(f.domain)) issue(['domain'], 'One word: letters, digits and hyphens.');
@@ -170,11 +259,14 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
   });
 }
 
-/** The schema's verdict as the page shows it: the form's fields by name, and each custom name's by its key. */
-export function dnsErrors(f: DnsForm, data: DnsData): { form: FormErrors; records: Record<string, string> } {
+/** The schema's verdict as the page shows it: the form's fields by name, each server after the first and each custom name by its key. */
+export function dnsErrors(
+  f: DnsForm,
+  data: DnsData,
+): { form: FormErrors; others: Record<string, string>; records: Record<string, string> } {
   const e = formErrors(dnsFormSchema(data), f);
   const form: FormErrors = {};
-  for (const key of ['custom', 'backup', 'backupCustom', 'domain', 'cacheSize'] as const) {
+  for (const key of ['custom', 'others', 'domain', 'cacheSize'] as const) {
     const message = e[key];
     if (message !== undefined) form[key] = message;
   }
@@ -182,30 +274,37 @@ export function dnsErrors(f: DnsForm, data: DnsData): { form: FormErrors; record
   const own6 = e['devices.ipv6'];
   if (own4 !== undefined) form.ownIpv4 = own4;
   if (own6 !== undefined) form.ownIpv6 = own6;
+  const others: Record<string, string> = {};
+  f.others.forEach((o, i) => {
+    const message = e[`others[${String(i)}]`];
+    if (message !== undefined) others[o.key] = message;
+  });
   const records: Record<string, string> = {};
   f.records.forEach((r, i) => {
     const message = e[`records[${String(i)}]`];
     if (message !== undefined) records[r.key] = message;
   });
-  return { form, records };
+  return { form, others, records };
 }
 
 export function toChanges(f: DnsForm, data: DnsData): Change[] {
   const changes: Change[] = [];
   const p = plan(f);
+  // the second server where it always was (backup…), the rest in a list
+  const [second, ...more] = otherPicks(f);
   const rf = {
     mode: f.mode,
     provider: f.provider,
     server: serverOf(mainPick(f))?.name ?? '',
     proto: f.proto,
     custom: f.custom.trim(),
-    backup: f.pair === 'one' ? 'none' : f.backup,
-    backup_server:
-      f.backup === 'custom' ? '' : (serverOf({ provider: f.backup, server: f.backupServer, custom: '' })?.name ?? ''),
-    backup_custom: f.backupCustom.trim(),
+    backup: second === undefined ? 'none' : second.provider,
+    backup_server: second === undefined || second.provider === 'custom' ? '' : (serverOf(second)?.name ?? ''),
+    backup_custom: second?.provider === 'custom' ? second.custom.trim() : '',
     backup_use: backupUseOf(f.pair),
-    // the dnsmasq servers this page added, so it can take them out again
     // (an empty list can't be set: rpcd rejects it, so it's unset below)
+    ...(more.length > 0 ? { more: more.map(encodeServer) } : {}),
+    // the dnsmasq servers this page added, so it can take them out again
     ...(p.dnsmasq.length > 0 ? { managed: p.dnsmasq } : {}),
   };
   changes.push(
@@ -213,13 +312,14 @@ export function toChanges(f: DnsForm, data: DnsData): Change[] {
       ? { op: 'set', config: 'milkflint', section: 'dns', values: rf }
       : { op: 'add', config: 'milkflint', type: 'dns', name: 'dns', values: rf },
   );
-  if (p.dnsmasq.length === 0) changes.push({ op: 'unset', config: 'milkflint', section: 'dns', options: ['managed'] });
+  const unsetRf = [...(more.length === 0 ? ['more'] : []), ...(p.dnsmasq.length === 0 ? ['managed'] : [])];
+  if (unsetRf.length > 0) changes.push({ op: 'unset', config: 'milkflint', section: 'dns', options: unsetRf });
 
   if (data.dnsmasq !== undefined) {
     const others = data.servers.filter((s) => !data.managed.includes(s));
     const servers = [...others, ...p.dnsmasq];
-    // plain DNS with two servers: dnsmasq asks them all at once (allservers)
-    // or strictly in order, the backup's last (strictorder)
+    // plain DNS with several servers: dnsmasq asks them all at once
+    // (allservers) or strictly in order, the backups after the main one (strictorder)
     const two = f.mode === 'static' && f.pair !== 'one';
     const hadTwo = data.form.mode === 'static' && data.form.pair !== 'one';
     const cacheRr = [...data.cacheRr.filter((t) => !isHttpsRr(t)), ...(f.cacheHttps ? ['HTTPS'] : [])];
@@ -312,6 +412,15 @@ export function toChanges(f: DnsForm, data: DnsData): Change[] {
   const keep = new Set(wanted.map(interceptSection));
   for (const s of data.intercepts)
     if (!keep.has(s.section)) changes.push({ op: 'delete', config: 'firewall', section: s.section });
+
+  // devices' own DNS over TLS and QUIC refused: off, like the intercept, while
+  // devices or the router use a server on the network, whose own encrypted lookups it would block
+  const block = blockDotOn(f);
+  const rule = data.blockDotRule;
+  if (block && rule === undefined) changes.push(addBlockDot(data.wanZone));
+  else if (block && (rule?.enabled !== true || rule.dest !== data.wanZone))
+    changes.push({ op: 'set', config: 'firewall', section: BLOCK_DOT, values: { enabled: '1', dest: data.wanZone } });
+  else if (!block && rule !== undefined) changes.push({ op: 'delete', config: 'firewall', section: BLOCK_DOT });
 
   const kept = new Set(f.records.flatMap((r) => (r.section === undefined ? [] : [r.section])));
   for (const r of data.form.records)

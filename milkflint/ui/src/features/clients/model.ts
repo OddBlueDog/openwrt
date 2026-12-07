@@ -4,10 +4,11 @@
 // device's name, the same on every page that lists devices (All devices,
 // Data usage, Home).
 import { z } from 'zod';
-import { inSubnet } from '@/lib/api/network';
-import { type Change, type Section, str } from '@/lib/api/uci';
+import { intToIp, ipToInt } from '@/lib/api/network';
+import { type Change, list, type Section, str } from '@/lib/api/uci';
+import { listText } from '@/lib/format';
 import { SPEED_ERROR, speedOk } from '../speed-limit';
-import type { Device } from './api';
+import { type Device, type Network, networkOf } from './api';
 
 /** What a device without a name is called, wherever devices are listed; its address goes beside or under it. */
 export const UNNAMED_DEVICE = 'Unnamed device';
@@ -153,24 +154,101 @@ export function nameError(name: string): string | undefined {
     : undefined;
 }
 
-/** What's wrong with reserving `ip` for the device `mac`, if anything. */
+/** A network as "192.168.1.1/24": the router's address on it and its size. */
+const networkText = (n: Network): string => `${n.ip}/${String(n.prefix)}`;
+
+/** "a, b or c". */
+const orText = (items: readonly string[]): string =>
+  items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} or ${items.at(-1) ?? ''}`;
+
+/** What's wrong with reserving `ip` for the device `mac`, if anything: it must be in one of the networks the router hands addresses out on. */
 export function reserveError(
   ip: string,
   mac: string,
-  data: { devices: readonly Pick<Device, 'mac' | 'name' | 'reservation'>[]; routerIp: string; prefix: number },
+  data: { devices: readonly Pick<Device, 'mac' | 'name' | 'reservation'>[]; networks: readonly Network[] },
 ): string | undefined {
-  if (!inSubnet(ip, data.routerIp, data.prefix))
-    return `Use an address in your network (${data.routerIp}/${String(data.prefix)}).`;
-  if (ip === data.routerIp) return 'That’s the router’s own address.';
+  if (data.networks.some((n) => n.ip === ip)) return 'That’s the router’s own address.';
+  if (networkOf(ip, data.networks) === undefined) {
+    const nets = data.networks.map(networkText);
+    return nets.length === 1
+      ? `Use an address in your network (${nets[0] ?? ''}).`
+      : `Use an address in one of your networks (${orText(nets)}).`;
+  }
   const takenBy = data.devices.find((d) => d.mac !== mac && reservedIp(d.reservation) === ip);
   return takenBy === undefined ? undefined : `Already reserved for ${takenBy.name ?? takenBy.mac}.`;
+}
+
+/** "192.168.20.0/24": the network a router address is on. */
+function networkAddress(n: Network): string {
+  const size = 2 ** (32 - n.prefix);
+  return `${intToIp(Math.floor((ipToInt(n.ip) ?? 0) / size) * size)}/${String(n.prefix)}`;
+}
+
+/**
+ * A word on a reservation for a device online on another network than the
+ * address's: dnsmasq gives it only on the address's own network, so it
+ * moves once the device joins that one (its Wi-Fi or port). Undefined: no
+ * word needed.
+ */
+export function reserveNote(ip: string, device: Pick<Device, 'ip' | 'online'>, networks: readonly Network[]): string | undefined {
+  const to = networkOf(ip, networks);
+  const now = device.online ? networkOf(device.ip, networks) : undefined;
+  if (to === undefined || now === undefined || to.name === now.name) return undefined;
+  return `It’s on ${networkAddress(now)} now: it gets this address once it joins ${networkAddress(to)}.`;
 }
 
 /** The device sheet's form: its name, and whether to reserve an address and which. */
 export interface DeviceFormData {
   devices: readonly Pick<Device, 'mac' | 'name' | 'reservation'>[];
-  routerIp: string;
-  prefix: number;
+  networks: readonly Network[];
+}
+
+/**
+ * Whether a device can be removed from the list: it isn't online. What
+ * keeps it there is the router's memory of it (a lease, a neighbour
+ * entry), and its name, reserved address and speed limit if it has them.
+ */
+export const removable = (d: Pick<Device, 'online'>): boolean => !d.online;
+
+/**
+ * The devices "Remove those that have left" takes: offline, with no name
+ * or reserved address given here (a host section) and no speed limit.
+ * Those are ones you set up, so they stay until removed one by one.
+ */
+export function leftDevices(
+  devices: readonly Pick<Device, 'mac' | 'online' | 'reservation'>[],
+  limited: (mac: string) => boolean,
+): string[] {
+  return devices.filter((d) => removable(d) && d.reservation === undefined && !limited(d.mac)).map((d) => d.mac);
+}
+
+/**
+ * The UCI changes that go with removing the device `mac`: its host section
+ * (name, reserved address; one LuCI gave several MACs only loses this one)
+ * and its speed limit's section, where it has them.
+ */
+export function forgetChanges(mac: string, host: Section | undefined, limitSection: string | undefined): Change[] {
+  const changes: Change[] = [];
+  if (host !== undefined) {
+    const others = list(host, 'mac').filter((m) => m.toLowerCase() !== mac.toLowerCase());
+    changes.push(
+      others.length === 0
+        ? { op: 'delete', config: 'dhcp', section: host['.name'] }
+        : { op: 'set', config: 'dhcp', section: host['.name'], values: { mac: others } },
+    );
+  }
+  if (limitSection !== undefined) changes.push({ op: 'delete', config: 'milkflint', section: limitSection });
+  return changes;
+}
+
+/** What a removal's confirm says goes with the device, from what it has: "its name and fixed address". Undefined: nothing but what the router remembers. */
+export function forgetWhat(d: Pick<Device, 'reservation'>, hasLimit: boolean): string | undefined {
+  const parts = [
+    ...(str(d.reservation, 'name') !== undefined ? ['name'] : []),
+    ...(reservedIp(d.reservation) !== undefined ? ['fixed address'] : []),
+    ...(hasLimit ? ['speed limit'] : []),
+  ];
+  return parts.length === 0 ? undefined : `its ${listText(parts)}`;
 }
 
 /** A speed limit as typed in the sheet: '' (none) or Mbit/s, to a tenth, from 0.5 to 10,000 (a subnet's are the same). */

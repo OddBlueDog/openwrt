@@ -46,6 +46,8 @@ export const sections: readonly Section[] = [
   },
   // Startup's tab (startup/page.tsx)
   { page: 'startup', id: 'local', title: 'Local startup', keywords: 'rc.local boot commands script' },
+  // Interfaces & devices' tab (interfaces/page.tsx)
+  { page: 'interfaces', id: 'devices', title: 'Devices', keywords: 'device port bridge vlan mac address clone mtu jumbo' },
   // Diagnostics' tabs (diagnostics/page.tsx)
   { page: 'diagnostics', id: 'traceroute', title: 'Traceroute', keywords: 'traceroute traceroute6 route hops path latency' },
   { page: 'diagnostics', id: 'nslookup', title: 'DNS lookup', keywords: 'nslookup dig dns resolve mx txt aaaa ptr cname record' },

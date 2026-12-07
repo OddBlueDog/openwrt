@@ -5,7 +5,7 @@
 // shows what the router now has without asking.
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useState } from 'react';
-import { applyChanges, applyUnchecked, type Change, stage } from '@/lib/api/uci';
+import { applyChanges, applyMove, type Change } from '@/lib/api/uci';
 import { errorMessage } from '@/lib/utils';
 
 export type ApplyState =
@@ -66,10 +66,7 @@ export function useApply(onApplied?: () => void): {
   });
   const { mutateAsync: move } = useMutation({
     scope: APPLY_SCOPE,
-    mutationFn: async (changes: readonly Change[]) => {
-      await stage(changes);
-      await applyUnchecked();
-    },
+    mutationFn: applyMove,
   });
 
   const apply = useCallback(

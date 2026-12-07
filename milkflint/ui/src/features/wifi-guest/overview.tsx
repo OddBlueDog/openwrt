@@ -1,9 +1,10 @@
 // Guest Wi-Fi's opening answer: each guest network, on or off (a switch that
 // applies at once), the name it broadcasts on which bands, the devices on it
 // now, its speed limit and the QR code to join, with Edit for every setting
-// (the same sheet Subnets & VLANs opens).
+// (the same sheet Subnets & VLANs opens). The other subnets with Wi-Fi of
+// their own get the same list, under Other networks.
 import { PencilIcon } from 'lucide-react';
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -12,7 +13,6 @@ import { Switch } from '@/components/ui/switch';
 import type { ExtraId } from '../networks';
 import { joinCodesOf, type VnetForm } from '../vlans/vnet';
 import type { Guest } from './api';
-import type { GuestId } from './guest';
 import { JoinButton } from './join-button';
 import type { Radio } from './model';
 import { limitSummary, wifiSummary } from './summary';
@@ -24,6 +24,9 @@ function devicesText(guests: readonly Guest[] | undefined, on: boolean): string 
 }
 
 export function GuestList({
+  title,
+  description,
+  status,
   nets,
   radios,
   guests,
@@ -31,11 +34,16 @@ export function GuestList({
   onToggle,
   onEdit,
 }: {
-  /** the guest networks as saved */
+  title: string;
+  /** what the list is for: behind a "?" when the theme keeps explanations on request */
+  description: string;
+  /** a line that always shows */
+  status?: ReactNode;
+  /** the networks as saved */
   nets: readonly VnetForm[];
   radios: readonly Radio[];
   /** the devices on each network now; undefined until the first look */
-  guests: Record<GuestId, readonly Guest[]> | undefined;
+  guests: Partial<Record<ExtraId, readonly Guest[]>> | undefined;
   /** a save is on its way: the switches wait */
   busy: boolean;
   onToggle: (id: ExtraId, on: boolean) => void;
@@ -43,10 +51,7 @@ export function GuestList({
 }): ReactElement {
   return (
     <Card className="gap-0 pb-0">
-      <CardHeading
-        title={nets.length === 1 ? 'Your guest network' : 'Your guest networks'}
-        description="On the air now, with its devices. Edit for every setting: its name and password, speed limit, ports and what it can reach."
-      />
+      <CardHeading title={title} description={description} status={status} />
       <ul className="mt-4 divide-y border-t">
         {nets.map((f) => {
           const label = f.label.trim() === '' ? f.id : f.label.trim();
@@ -64,7 +69,7 @@ export function GuestList({
                     {limit !== undefined && ` · ${limit}`}
                   </span>
                 </span>
-                <span className="text-sm tabular sm:text-right">{devicesText(guests?.[f.id as GuestId], f.wifi.enabled)}</span>
+                <span className="text-sm tabular sm:text-right">{devicesText(guests?.[f.id], f.wifi.enabled)}</span>
               </div>
               <div className="flex items-center gap-2">
                 <JoinButton label={label} codes={joinCodesOf(f, radios)} />

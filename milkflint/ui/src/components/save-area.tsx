@@ -40,7 +40,7 @@ export function SaveArea({
   if (!visible && !busy) return null;
   return (
     // the bar keeps its own place at the bottom; the warning rides above it
-    <div className="sticky bottom-4 z-20 mt-6 flex flex-col gap-2 *:mt-0">
+    <div data-slot="bottom-bar" className="sticky bottom-4 z-20 mt-6 flex flex-col gap-2 *:mt-0">
       {warnings.length > 0 && !busy && (
         <div
           role="status"

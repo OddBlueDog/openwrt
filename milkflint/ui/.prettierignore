@@ -1,5 +1,8 @@
 # built output and installed packages
 dist
+dist-demo
+demo/recording.json
+demo/recording.raw.json
 dist-ssr
 node_modules
 # written by pnpm

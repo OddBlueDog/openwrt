@@ -1,19 +1,24 @@
 // The All devices page's editor: a name is one thing, a reserved address another.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addIpv6, type Device } from '../src/features/clients/api.ts';
+import { addIpv6, type Device, networkOf, servedNetworks } from '../src/features/clients/api.ts';
 import {
   connectionText,
   deviceCounts,
   deviceLabel,
   deviceName,
   editChanges,
+  forgetChanges,
+  forgetWhat,
   fullIpv6,
+  leftDevices,
   matches,
   nameError,
   ofKind,
+  removable,
   reservedIp,
   reserveError,
+  reserveNote,
   searchMatch,
   UNNAMED_DEVICE,
 } from '../src/features/clients/model.ts';
@@ -191,15 +196,113 @@ test('a name and a reserved address are checked before saving', () => {
   assert.ok(nameError('living room') !== undefined);
   const data = {
     devices: [device({ mac: 'aa:bb:cc:dd:ee:02', name: 'nas', reservation: section('host', 'cfg01', { ip: '192.168.1.20' }) })],
-    routerIp: '192.168.1.1',
-    prefix: 24,
+    networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }],
   };
   assert.equal(reserveError('192.168.1.50', 'aa:bb:cc:dd:ee:01', data), undefined);
-  assert.match(reserveError('10.0.0.5', 'aa:bb:cc:dd:ee:01', data) ?? '', /in your network/);
+  assert.equal(reserveError('10.0.0.5', 'aa:bb:cc:dd:ee:01', data), 'Use an address in your network (192.168.1.1/24).');
   assert.match(reserveError('192.168.1.1', 'aa:bb:cc:dd:ee:01', data) ?? '', /router’s own/);
   assert.match(reserveError('192.168.1.20', 'aa:bb:cc:dd:ee:01', data) ?? '', /reserved for nas/);
   // its own reservation isn't taken by someone else
   assert.equal(reserveError('192.168.1.20', 'aa:bb:cc:dd:ee:02', data), undefined);
+});
+
+// ---- networks besides the main one: guest networks, subnets and VLANs ----
+
+const NETWORK = [
+  section('interface', 'lan', { device: 'br-lan', proto: 'static', ipaddr: '192.168.9.1/24' }),
+  section('interface', 'net1', { device: 'br-net1', proto: 'static', ipaddr: '192.168.99.1', netmask: '255.255.255.0' }),
+  section('interface', 'guest', { device: 'br-guest', proto: 'static', ipaddr: ['10.10.0.1/16'] }),
+  // DHCP off, and one that isn't the router's own network
+  section('interface', 'cams', { device: 'br-lan.40', proto: 'static', ipaddr: '192.168.40.1/24' }),
+  section('interface', 'wan', { device: 'eth1', proto: 'dhcp' }),
+];
+const POOLS = [
+  section('dnsmasq', 'cfg01', {}),
+  section('dhcp', 'lan', { interface: 'lan', start: '100', limit: '150' }),
+  section('dhcp', 'net1', { interface: 'net1', start: '100', limit: '150' }),
+  section('dhcp', 'guest', { interface: 'guest', start: '100', limit: '150' }),
+  section('dhcp', 'cams', { interface: 'cams', ignore: '1' }),
+  section('dhcp', 'wan', { interface: 'wan', ignore: '1' }),
+  section('host', 'tv', { mac: 'aa:bb:cc:dd:ee:03', ip: '192.168.9.50' }),
+];
+
+test('the router hands addresses out on the main network and every subnet with DHCP on', () => {
+  const nets = servedNetworks(NETWORK, POOLS);
+  assert.deepEqual(nets, [
+    { name: 'lan', ip: '192.168.9.1', prefix: 24 },
+    { name: 'net1', ip: '192.168.99.1', prefix: 24 },
+    { name: 'guest', ip: '10.10.0.1', prefix: 16 },
+  ]);
+  // with no LAN address set, the main network is the default one, as before
+  assert.deepEqual(servedNetworks([], []), [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }]);
+  assert.equal(networkOf('192.168.99.77', nets)?.name, 'net1');
+  assert.equal(networkOf('10.10.200.3', nets)?.name, 'guest');
+  assert.equal(networkOf('192.168.99.1', nets), undefined, 'the router’s own address');
+  assert.equal(networkOf('192.168.40.5', nets), undefined, 'no DHCP there');
+  assert.equal(networkOf(undefined, nets), undefined);
+});
+
+test('a reserved address can be on any network the router hands addresses out on', () => {
+  const data = { devices: [], networks: servedNetworks(NETWORK, POOLS) };
+  // the forum's case: main network 192.168.9.x, a subnet 192.168.99.x
+  assert.equal(reserveError('192.168.99.50', 'aa:bb:cc:dd:ee:01', data), undefined);
+  assert.equal(reserveError('192.168.9.50', 'aa:bb:cc:dd:ee:01', data), undefined);
+  assert.equal(reserveError('10.10.3.4', 'aa:bb:cc:dd:ee:01', data), undefined);
+  assert.equal(
+    reserveError('192.168.40.5', 'aa:bb:cc:dd:ee:01', data),
+    'Use an address in one of your networks (192.168.9.1/24, 192.168.99.1/24 or 10.10.0.1/16).',
+  );
+  assert.match(reserveError('192.168.99.1', 'aa:bb:cc:dd:ee:01', data) ?? '', /router’s own/);
+  assert.match(reserveError('192.168.99.255', 'aa:bb:cc:dd:ee:01', data) ?? '', /one of your networks/, 'broadcast');
+});
+
+test('an address on another network than the device is on now says when it applies', () => {
+  const nets = servedNetworks(NETWORK, POOLS);
+  const onMain = device({ ip: '192.168.9.120', online: true });
+  assert.equal(
+    reserveNote('192.168.99.50', onMain, nets),
+    'It’s on 192.168.9.0/24 now: it gets this address once it joins 192.168.99.0/24.',
+  );
+  assert.equal(reserveNote('192.168.9.50', onMain, nets), undefined, 'the same network');
+  assert.equal(reserveNote('192.168.99.50', { ...onMain, online: false }, nets), undefined, 'offline: no telling');
+  assert.equal(reserveNote('nonsense', onMain, nets), undefined);
+});
+
+// ---- removing devices that have left ----
+
+test('offline devices nobody set up are the ones "Remove offline devices" takes', () => {
+  const host = section('host', 'h1', { mac: 'aa:bb:cc:dd:ee:02', name: 'tv' });
+  const devices = [
+    device({ mac: 'aa:bb:cc:dd:ee:01', online: true }),
+    device({ mac: 'aa:bb:cc:dd:ee:02', reservation: host }),
+    device({ mac: 'aa:bb:cc:dd:ee:03' }),
+    device({ mac: 'aa:bb:cc:dd:ee:04' }),
+  ];
+  assert.deepEqual(
+    leftDevices(devices, (mac) => mac === 'aa:bb:cc:dd:ee:04'),
+    ['aa:bb:cc:dd:ee:03'],
+    'online, named and limited ones stay',
+  );
+  assert.equal(removable({ online: true }), false);
+  assert.equal(removable({ online: false }), true, 'a named one can go from its own sheet too');
+});
+
+test('removing one device deletes its name, reservation and limit; a shared host section only loses its MAC', () => {
+  const MAC2 = 'aa:bb:cc:dd:ee:02';
+  const own = section('host', 'h1', { mac: [MAC2], name: 'tv', ip: '192.168.1.20' });
+  assert.deepEqual(forgetChanges(MAC2, own, 'limit_aabbccddee02'), [
+    { op: 'delete', config: 'dhcp', section: 'h1' },
+    { op: 'delete', config: 'milkflint', section: 'limit_aabbccddee02' },
+  ]);
+  const shared = section('host', 'h2', { mac: ['AA:BB:CC:DD:EE:02', 'aa:bb:cc:dd:ee:09'], name: 'laptop' });
+  assert.deepEqual(forgetChanges(MAC2, shared, undefined), [
+    { op: 'set', config: 'dhcp', section: 'h2', values: { mac: ['aa:bb:cc:dd:ee:09'] } },
+  ]);
+  assert.deepEqual(forgetChanges(MAC2, undefined, undefined), []);
+  // what the confirm says goes with it
+  assert.equal(forgetWhat(device({ reservation: own }), true), 'its name, fixed address and speed limit');
+  assert.equal(forgetWhat(device({ reservation: section('host', 'h3', { ip: '192.168.1.9' }) }), false), 'its fixed address');
+  assert.equal(forgetWhat(device({}), false), undefined);
 });
 
 test('a device has one name on every page: yours, else the one it sent, else the router’s hint', () => {

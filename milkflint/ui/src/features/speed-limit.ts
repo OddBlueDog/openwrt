@@ -1,6 +1,7 @@
 // A speed limit as its boxes take it, the same for a subnet (Subnets & VLANs,
 // Guest Wi-Fi) and a device (All devices): '' for none that way, or Mbit/s to
-// a tenth. No imports, so either page can use it without the other's model.
+// a tenth; and a device's limit's queue, by its name. No imports, so any page
+// can use it without the others' models.
 
 /** '' (none) or Mbit/s, to a tenth, from 0.5 to 10,000. */
 export function speedOk(v: string): boolean {
@@ -9,3 +10,12 @@ export function speedOk(v: string): boolean {
 
 /** What a box that isn't one says. */
 export const SPEED_ERROR = 'Use 0.5 to 10,000 Mbit/s, or leave it empty for no limit.';
+
+/**
+ * A device's speed limit's own CAKE (/usr/libexec/milkflint/speed-limits):
+ * on an ifb named sld (what it downloads) or slu (what it uploads) and the
+ * device's MAC, 12 hex digits. Not the internet's Smart Queue.
+ */
+export function isDeviceShaper(device: string | undefined): boolean {
+  return device !== undefined && /^sl[du][0-9a-f]{12}$/.test(device);
+}

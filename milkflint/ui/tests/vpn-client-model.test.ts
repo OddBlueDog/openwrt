@@ -27,6 +27,9 @@ import {
   legacyLayout,
   lostText,
   lostTo,
+  openvpnRoomMib,
+  queueMemory,
+  queueMemoryNote,
   MAX_DIRECT,
   MAX_LABEL,
   pickerLabel,
@@ -1819,7 +1822,16 @@ test('VPN DNS: kept per tunnel in milkflint.<tunnel>, and checked', () => {
       'wg_out',
       'milkflint',
     ).values,
-    { label: 'Sweden', who: 'only', macs: [MAC], guests: ['guest'], use_vpn_dns: '1', dns: ['10.64.0.1'], server: undefined },
+    {
+      label: 'Sweden',
+      who: 'only',
+      macs: [MAC],
+      guests: ['guest'],
+      use_vpn_dns: '1',
+      dns: ['10.64.0.1'],
+      server: undefined,
+      mtu: undefined,
+    },
   );
   const noMacs = get(wanted([wg('wg_out', 1, { who: 'all', macs: [MAC] })], [], data()), 'wg_out', 'milkflint');
   assert.equal(noMacs.values['macs'], undefined);
@@ -2058,6 +2070,7 @@ const instanceOf = (over: Partial<OvpnInstance> = {}): OvpnInstance => ({
   client: null,
   rx: null,
   tx: null,
+  mtu: null,
   problem: null,
   ...over,
 });
@@ -2165,6 +2178,7 @@ test('an OpenVPN tunnel that’s up, has a problem, is connecting, isn’t runni
     client: { up: true, since: NOW - 3_700, ipv4: '10.8.0.6', ipv6: null, dns: ['10.8.0.1'], remote: 'nl1.example.com:1194' },
     rx: 1_000,
     tx: 500,
+    mtu: 1440,
   });
   const connected = tunnelLive(ovpn(), undefined, ovpnStatus({ ovpn_out: up }));
   assert.deepEqual(connected, {
@@ -2173,7 +2187,10 @@ test('an OpenVPN tunnel that’s up, has a problem, is connecting, isn’t runni
     text: 'Connected to nl1.example.com:1194 for 1h 1m.',
     traffic: { down: 1_000, up: 500 },
     note: undefined,
+    // the MTU the router gave it, for its sheet's MTU field
+    mtu: 1440,
   });
+  assert.equal(tunnelLive(ovpn(), undefined, ovpnStatus({ ovpn_out: { ...up, mtu: null } })).mtu, undefined);
   // no byte counts yet: no traffic; the watcher's DNS verdict is the note
   const noCounts = tunnelLive(
     ovpn(),
@@ -2315,4 +2332,131 @@ test('answerOf from real statuses: a mixed pair, one connected and one asking fo
   const trouble = answerOf([a, b], make(broken));
   assert.equal(trouble.headline, 'Work isn’t connected');
   assert.match(trouble.text, /username or password/);
+});
+
+// ---- OpenVPN's MTU and Smart Queue's room for it ----
+
+test('an OpenVPN tunnel’s MTU: kept in milkflint.<tunnel> (ovpn-event sets the device), empty for what fits on the line', () => {
+  const t = ovpn('ovpn_out2', 2, { mtu: '1400' });
+  assert.equal(get(wanted([t], [], data([t])), 'ovpn_out2', 'milkflint').values['mtu'], '1400');
+  assert.equal(get(wanted([ovpn('ovpn_out2', 2)], [], data()), 'ovpn_out2', 'milkflint').values['mtu'], undefined);
+  // WireGuard's stays on its interface
+  assert.equal(get(wanted([wg('wg_out', 1, { mtu: '1380' })], [], data()), 'wg_out', 'milkflint').values['mtu'], undefined);
+  const err = (mtu: string): string | undefined => tunnelErrors(ovpn('ovpn_out', 1, { mtu }), data(), [])['mtu'];
+  assert.equal(err(''), undefined);
+  assert.equal(err('1280'), undefined);
+  assert.equal(err('1500'), undefined);
+  assert.match(err('1279') ?? '', /what fits on the line/);
+  assert.notEqual(err('1501'), undefined);
+  assert.notEqual(err('14x0'), undefined);
+});
+
+/** The internet port's queue at 98 Mbit/s up, as Smart Queue saved it. */
+const wanQueue = (values: Record<string, string> = {}): Section =>
+  section('queue', 'eth1', {
+    enabled: '1',
+    interface: 'pppoe-wan',
+    download: '860000',
+    upload: '98000',
+    qdisc: 'cake',
+    eqdisc_opts: 'nat dual-srchost ack-filter',
+    ...values,
+  });
+const withQueue = (tunnels: TunnelForm[], q: Section | undefined): ClientData => {
+  const d = data(tunnels);
+  // a tunnel's own queue before it isn't the internet's
+  return {
+    ...d,
+    present: {
+      ...d.present,
+      sqm: [
+        section('queue', 'ovpn_out', { interface: 'ovpn_out', upload: '88000', qdisc: 'cake' }),
+        ...(q === undefined ? [] : [q]),
+      ],
+    },
+  };
+};
+
+test('Smart Queue’s upload room: given while an OpenVPN tunnel is on, taken back when none is, only where the router chose it', () => {
+  const on = [ovpn()];
+  const give = queueMemory(on, withQueue(on, wanQueue()));
+  assert.deepEqual(give, [
+    {
+      op: 'set',
+      config: 'sqm',
+      section: 'eth1',
+      values: {
+        eqdisc_opts: 'nat dual-srchost ack-filter memlimit 19600000',
+        qdisc_advanced: '1',
+        qdisc_really_really_advanced: '1',
+      },
+    },
+  ]);
+  assert.equal(openvpnRoomMib(on, withQueue(on, wanQueue())), 19);
+  // already there: nothing to write (Smart Queue isn't restarted)
+  const has = wanQueue({ eqdisc_opts: 'nat dual-srchost ack-filter memlimit 19600000' });
+  assert.deepEqual(queueMemory(on, withQueue(on, has)), []);
+  assert.equal(openvpnRoomMib(on, withQueue(on, has)), undefined);
+  // the tunnel off, or gone: back to CAKE's own
+  const off = [ovpn('ovpn_out', 1, { enabled: false })];
+  assert.deepEqual(queueMemory(off, withQueue(off, has)), [
+    {
+      op: 'set',
+      config: 'sqm',
+      section: 'eth1',
+      values: { eqdisc_opts: 'nat dual-srchost ack-filter', qdisc_advanced: '1', qdisc_really_really_advanced: '1' },
+    },
+  ]);
+  assert.deepEqual(queueMemory([], withQueue([], wanQueue({ eqdisc_opts: 'memlimit 19600000' }))), [
+    { op: 'unset', config: 'sqm', section: 'eth1', options: ['eqdisc_opts'] },
+  ]);
+  // WireGuard only: nothing
+  assert.deepEqual(queueMemory([wg()], withQueue([wg()], wanQueue())), []);
+  // Smart Queue off: none given (and one given goes)
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ enabled: '0' }))), []);
+  assert.equal(queueMemory(on, withQueue(on, wanQueue({ enabled: '0', eqdisc_opts: 'memlimit 19600000' })))[0]?.op, 'unset');
+  // Low, or a limit entered by hand: left as they are
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ eqdisc_opts: 'memlimit 1225000' }))), []);
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ eqdisc_opts: 'memlimit 8mb' }))), []);
+  // a slow line: CAKE's own is room enough
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ upload: '10000' }))), []);
+  // no Smart Queue at all
+  assert.deepEqual(queueMemory(on, withQueue(on, undefined)), []);
+  // memlimit is CAKE's: a queue of fq_codel's (set in LuCI, or no qdisc: sqm's default) is left alone
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ qdisc: 'fq_codel' }))), []);
+  assert.deepEqual(queueMemory(on, withQueue(on, { ...wanQueue(), qdisc: undefined } as unknown as Section)), []);
+  // a long rtt at a high speed: CAKE's own (45 MB at 300 Mbit/s and 300 ms) is more than the room
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ upload: '300000', eqdisc_opts: 'nat rtt 300ms' }))), []);
+  assert.equal(queueMemory(on, withQueue(on, wanQueue({ upload: '300000', eqdisc_opts: 'nat oceanic' }))).length, 0);
+  assert.equal(queueMemory(on, withQueue(on, wanQueue({ upload: '300000', eqdisc_opts: 'nat rtt 50ms' }))).length, 1);
+  // an rtt that can't be told: nothing given
+  assert.deepEqual(queueMemory(on, withQueue(on, wanQueue({ eqdisc_opts: 'rtt fast' }))), []);
+});
+
+test('the room goes with a save, says so, and isn’t a setting changed elsewhere', () => {
+  const on = [ovpn()];
+  const d = { ...withQueue(on, wanQueue()), tunnels: on };
+  const changes = toChanges(on, [], d);
+  assert.ok(changes.some((c) => c.op === 'set' && c.config === 'sqm' && c.section === 'eth1'));
+  assert.ok(!drift(d).some((c) => 'section' in c && c.section === 'eth1'));
+  assert.ok(summary([], on, [], [], d).includes('Smart Queue’s upload gets 19 MiB of memory while an OpenVPN tunnel is on.'));
+  const has = { ...withQueue(on, wanQueue({ eqdisc_opts: 'memlimit 19600000' })), tunnels: on };
+  const off = [ovpn('ovpn_out', 1, { enabled: false })];
+  assert.ok(summary(on, off, [], [], has).includes('Smart Queue’s upload is back to its usual memory.'));
+  // the sheet says it too
+  assert.equal(queueMemoryNote(on, d), 'Smart Queue’s upload gets 19 MiB of memory while an OpenVPN tunnel is on.');
+  assert.equal(queueMemoryNote(on, has), undefined);
+});
+
+test('an OpenVPN tunnel’s sheet warns when Smart Queue’s upload memory is Low', () => {
+  const t = ovpn();
+  const on = [t];
+  const low = withQueue(on, wanQueue({ eqdisc_opts: 'memlimit 1225000' }));
+  assert.ok(describeTunnel(t, on, [], low).some((l) => !l.ok && l.text.includes('set to Low')));
+  const auto = withQueue(on, wanQueue());
+  assert.ok(!describeTunnel(t, on, [], auto).some((l) => l.text.includes('set to Low')));
+  // Smart Queue off: nothing to warn of
+  const lowOff = withQueue(on, wanQueue({ enabled: '0', eqdisc_opts: 'memlimit 1225000' }));
+  assert.ok(!describeTunnel(t, on, [], lowOff).some((l) => l.text.includes('set to Low')));
+  assert.ok(!describeTunnel(wg(), [wg()], [], low).some((l) => l.text.includes('set to Low')));
 });

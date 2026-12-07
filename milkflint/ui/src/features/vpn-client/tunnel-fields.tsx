@@ -789,11 +789,14 @@ export function OpenVpnFields({
   set,
   errors,
   onImported,
+  mtuNow,
 }: {
   t: TunnelForm;
   set: SetField;
   errors: Errors;
   onImported: (i: Imported) => void;
+  /** its MTU while it's connected */
+  mtuNow?: number | undefined;
 }): ReactElement {
   const [replacing, setReplacing] = useState(false);
   return (
@@ -889,6 +892,36 @@ export function OpenVpnFields({
           </Field>
         )}
       </div>
+      <MoreSettings layout="stacked" summary={t.mtu === '' ? undefined : `MTU ${t.mtu}`} forceOpen={errors['mtu'] !== undefined}>
+        <Field
+          id="vpn-t-mtu"
+          label="MTU"
+          hint={`Empty: what fits on your internet line, worked out as it connects.${
+            mtuNow === undefined ? '' : ` It’s ${String(mtuNow)} now.`
+          }`}
+          why={
+            <>
+              The largest packet the tunnel takes. OpenVPN’s own size fix (mssfix) doesn’t run when the router’s kernel carries
+              the tunnel, so the router sizes it to fit in one packet to the server: 1440 on PPPoE to an IPv4 server, where the
+              provider’s usual 1500 would send every full-size packet in two pieces. Enter one only if the provider asks for
+              something smaller. It’s {opt('mtu')} in {opt(`milkflint.${t.name}`)}.
+            </>
+          }
+          error={errors['mtu']}
+        >
+          <Input
+            id="vpn-t-mtu"
+            inputMode="numeric"
+            value={t.mtu}
+            placeholder={mtuNow === undefined ? 'Automatic' : String(mtuNow)}
+            className="max-w-32 tabular"
+            aria-invalid={errors['mtu'] !== undefined}
+            onChange={(e) => {
+              set('mtu', e.target.value.trim());
+            }}
+          />
+        </Field>
+      </MoreSettings>
     </div>
   );
 }

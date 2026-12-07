@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { LogSettings } from './model';
 import { call } from '@/lib/ubus';
-import { bool, type Change, getConfig, str } from '@/lib/api/uci';
+import { bool, type Change, getConfig, type Section, str } from '@/lib/api/uci';
 
 export type LogKind = 'system' | 'kernel' | 'wifi' | 'radar' | 'debug' | 'dns' | 'banip' | 'crash';
 
@@ -65,11 +65,30 @@ export function getLogStatus(): Promise<LogStatus> {
 
 export type { LogSettings } from './model';
 
+/** nlbwmon's database folder when its config doesn't say (OpenWrt's, in RAM). */
+export const NLBWMON_RAM = '/var/lib/nlbwmon';
+/** Where the Logs page keeps it on the router's storage. */
+export const NLBWMON_KEPT = '/etc/nlbwmon';
+
+/** Whether a folder is on the router's storage: anywhere but /tmp and /var, which are in RAM. */
+export function onStorage(dir: string): boolean {
+  return dir !== '' && !/^\/(tmp|var)(\/|$)/.test(dir);
+}
+
 export async function getLogSettings(): Promise<LogSettings> {
-  const [milkflint, dhcp] = await Promise.all([getConfig('milkflint'), getConfig('dhcp')]);
+  const [milkflint, dhcp, nlbwmon] = await Promise.all([
+    getConfig('milkflint'),
+    getConfig('dhcp'),
+    getConfig('nlbwmon').catch((): Section[] => []),
+  ]);
   const s = milkflint.find((x) => x['.name'] === 'logs');
+  const n = nlbwmon.find((x) => x['.type'] === 'nlbwmon');
   return {
     persist: bool(s, 'persist', false),
+    // not there in a logs section from before them (a backup from then, restored): kept, as they always were
+    keepNetquality: bool(s, 'persist_netquality', s !== undefined),
+    keepUsage: onStorage(str(n, 'database_directory') ?? NLBWMON_RAM),
+    keepSeen: bool(s, 'persist_seen', s !== undefined),
     size: str(s, 'size') ?? '3',
     wifi: bool(s, 'wifi', true),
     interval: str(s, 'wifi_interval') ?? '10',
@@ -83,10 +102,14 @@ export async function getLogSettings(): Promise<LogSettings> {
     dns: bool(s, 'dns', false),
     kfence: bool(s, 'kfence', false),
     dnsmasq: dhcp.find((x) => x['.type'] === 'dnsmasq')?.['.name'],
+    nlbwmon: n?.['.name'],
   };
 }
 
-/** The settings as uci changes; dnsmasq's logqueries only when the DNS log is turned on or off (it restarts dnsmasq). */
+/**
+ * The settings as uci changes; dnsmasq's logqueries only when the DNS log is turned on or off (it restarts dnsmasq),
+ * nlbwmon's database folder only when Data usage's switch changes (nlbwmon restarts, and its counts move across).
+ */
 export function logSettingsChanges(f: LogSettings, before: LogSettings): Change[] {
   const dnsmasq: Change[] =
     f.dns === before.dns || f.dnsmasq === undefined
@@ -96,6 +119,17 @@ export function logSettingsChanges(f: LogSettings, before: LogSettings): Change[
             ? { op: 'set', config: 'dhcp', section: f.dnsmasq, values: { logqueries: '1' } }
             : { op: 'unset', config: 'dhcp', section: f.dnsmasq, options: ['logqueries'] },
         ];
+  const nlbwmon: Change[] =
+    f.keepUsage === before.keepUsage || f.nlbwmon === undefined
+      ? []
+      : [
+          {
+            op: 'set',
+            config: 'nlbwmon',
+            section: f.nlbwmon,
+            values: { database_directory: f.keepUsage ? NLBWMON_KEPT : NLBWMON_RAM },
+          },
+        ];
   return [
     {
       op: 'set',
@@ -103,6 +137,8 @@ export function logSettingsChanges(f: LogSettings, before: LogSettings): Change[
       section: 'logs',
       values: {
         persist: f.persist ? '1' : '0',
+        persist_netquality: f.keepNetquality ? '1' : '0',
+        persist_seen: f.keepSeen ? '1' : '0',
         size: f.size,
         wifi: f.wifi ? '1' : '0',
         wifi_interval: f.interval,
@@ -118,5 +154,6 @@ export function logSettingsChanges(f: LogSettings, before: LogSettings): Change[
       },
     },
     ...dnsmasq,
+    ...nlbwmon,
   ];
 }

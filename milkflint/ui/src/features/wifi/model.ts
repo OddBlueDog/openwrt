@@ -18,6 +18,7 @@ import { formErrors } from '@/lib/form/errors';
 import { blockOf } from './channels';
 import { type HoldBack, holdBackValues } from './hold-back';
 import { type MuruSetting, muruDriverOptions } from './muru';
+import type { NetStandard } from './net-standard';
 import { keyError } from './security';
 import { type SprSetting, sprDriverMode, sprOption, sprRadioOptions } from './spatial-reuse';
 import { type TwtSetting, twtDriverOptions, twtRadioOptions, twtRestarts } from './twt';
@@ -183,6 +184,12 @@ export interface RadioForm {
   width: string;
   /** The oldest standard a device needs to join (require_mode: n, ac or ax); '' lets every one join. */
   requireMode: string;
+  /**
+   * 2.4 GHz at 40 MHz: stays at 40 MHz beside other networks (OpenWrt's noscan, LuCI's "Force 40MHz mode").
+   * Without it hostapd scans at start and drops to 20 MHz on finding any nearby, as 802.11's 20/40 MHz
+   * coexistence rules say, and again whenever a device asks it to.
+   */
+  force40: boolean;
   txpower: string;
   /** 5 GHz: automatic channel selection may use DFS channels (OpenWrt's acs_exclude_dfs off). */
   allowDfs: boolean;
@@ -229,6 +236,7 @@ export const NETWORK_FIELDS = [
   'modePrefix',
   'width',
   'requireMode',
+  'force40',
   'txpower',
   'allowDfs',
   'ssid',
@@ -271,6 +279,8 @@ export interface RadioOptions {
   twtLimits: boolean;
   /** Multi-user (MU-MIMO / OFDMA) flags on the radio now */
   muru: MuruStatus | undefined;
+  /** Its networks that show an older standard than Wi-Fi 6 (a subnet's Wi-Fi standard), which its Wi-Fi mode may shut out */
+  olderNets?: { ssid: string; standard: NetStandard }[];
 }
 
 export interface WifiData {
@@ -454,6 +464,7 @@ export const RADIO_RESTART_FIELDS = [
   'modePrefix',
   'width',
   'requireMode',
+  'force40',
   'allowDfs',
   'beamforming',
   'muMimo',
@@ -606,6 +617,13 @@ export function networkChanges(f: RadioForm, before: RadioForm): Change[] {
       f.requireMode === ''
         ? { op: 'unset', config: 'wireless', section: f.radio, options: ['require_mode'] }
         : { op: 'set', config: 'wireless', section: f.radio, values: { require_mode: f.requireMode } },
+    );
+  }
+  if (f.force40 !== before.force40) {
+    changes.push(
+      f.force40
+        ? { op: 'set', config: 'wireless', section: f.radio, values: { noscan: '1' } }
+        : { op: 'unset', config: 'wireless', section: f.radio, options: ['noscan'] },
     );
   }
   if (f.allowDfs !== before.allowDfs) {

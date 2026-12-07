@@ -13,6 +13,18 @@ import { type RefCallback, useCallback, useEffect, useLayoutEffect, useRef } fro
 
 const BOX = 'data-fit-box';
 
+/**
+ * On every widget's outermost box (widget.tsx's card, a tile): marked, for
+ * the tests to find it, and clipping whatever still reaches past it, so a
+ * widget never draws over the one below or beside it. `overflow: clip`, not
+ * hidden: nothing in it can be scrolled, by a link that takes focus either.
+ * A chart's hover card is placed within the chart, or (a sparkline's) above
+ * the page, so it isn't cut; a focus ring around the whole widget goes on
+ * this box itself, whose own ring isn't clipped.
+ */
+export const WIDGET_ROOT = { 'data-widget-root': '' } as const;
+export const WIDGET_CLIP = 'overflow-clip';
+
 /** On a list whose rows may go: it goes too once they all have (its gap, its line above). */
 export const EMPTY_GOES = '[&:not(:has(>:not([hidden])))]:hidden';
 

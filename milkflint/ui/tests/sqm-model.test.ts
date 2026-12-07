@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { advancedData, cakeArgs } from '../src/features/sqm/advanced.ts';
 import {
+  cakeMemlimit,
   internetQueue,
   type SqmData,
   type SqmErrors,
@@ -11,6 +12,7 @@ import {
   sqmData,
   sqmFormSchema,
   toChanges,
+  vpnMemlimit,
 } from '../src/features/sqm/model.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
 
@@ -202,6 +204,37 @@ test('Low upload memory follows the upload speed; Automatic leaves memlimit alon
   const c = load(custom);
   assert.equal(c.form.uploadMemory, 'custom');
   assert.deepEqual(save(c, { uploadMbit: '240' }), [{ op: 'set', config: 'sqm', section: 'wan', values: { upload: '240000' } }]);
+});
+
+test('OpenVPN’s upload room: four times CAKE’s share of the rate, at most 32 MiB, only where it’s more than CAKE’s own', () => {
+  // 98 Mbit/s: CAKE's own is 4.9 MB, OpenVPN's 19.6 MB
+  assert.equal(cakeMemlimit(98_000), 4_900_000);
+  assert.equal(vpnMemlimit(98_000), 19_600_000);
+  // a slow line: CAKE's 4 MiB floor is already more
+  assert.equal(vpnMemlimit(10_000), undefined);
+  // fast: at most 32 MiB; at 1 Gbit/s CAKE's own (50 MB) is more
+  assert.equal(vpnMemlimit(300_000), 32 << 20);
+  assert.equal(vpnMemlimit(1_000_000), undefined);
+});
+
+test('OpenVPN’s upload room is told apart from Low and from one entered by hand, and follows the upload speed', () => {
+  const sqm = [queue({ upload: '98000', eqdisc_opts: 'nat dual-srchost memlimit 19600000' })];
+  const data = load(sqm);
+  assert.equal(data.form.uploadMemory, 'vpn');
+  assert.equal(after(data, sqm, save(data, { uploadMbit: '50' }))['eqdisc_opts'], 'nat dual-srchost memlimit 10000000');
+  // down to where CAKE's own is as much: back to CAKE's own
+  assert.equal(after(data, sqm, save(data, { uploadMbit: '10' }))['eqdisc_opts'], 'nat dual-srchost');
+  // the same number at another speed is one entered by hand
+  assert.equal(load([queue({ upload: '60000', eqdisc_opts: 'memlimit 19600000' })]).form.uploadMemory, 'custom');
+  // CAKE's rtt: a Low latency target keeps it (CAKE's own is smaller still)
+  assert.equal(after(data, sqm, save(data, { latency: 'low' }))['eqdisc_opts'], 'nat dual-srchost rtt 50ms memlimit 19600000');
+  // at 300 Mbit/s, a long rtt makes CAKE's own the bigger: the room goes rather than lowering it
+  assert.equal(vpnMemlimit(300_000, 300), undefined);
+  assert.equal(cakeMemlimit(300_000, 300), 45_000_000);
+  const fast = [queue({ upload: '300000', eqdisc_opts: 'rtt 300ms memlimit 33554432' })];
+  assert.equal(load(fast).form.uploadMemory, 'vpn');
+  const f = load(fast);
+  assert.equal(after(f, fast, save(f, { uploadMbit: '310' }))['eqdisc_opts'], 'rtt 300ms');
 });
 
 test('restored DSCP: its sqm options with it, and with the mode while it’s on', () => {

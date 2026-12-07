@@ -1,6 +1,8 @@
 // Every device the router knows of, from what it already keeps: DHCP leases
 // (IPv4 and DHCPv6), the neighbour table, the host hints, the Wi-Fi stations
-// and the DHCP host sections (names and reserved addresses).
+// and the DHCP host sections (names and reserved addresses). And the
+// networks it hands addresses out on (the main one, guest networks,
+// subnets), and devices that have left forgotten.
 import {
   getDhcpLeases,
   getHostHints,
@@ -8,13 +10,15 @@ import {
   globalIpv6,
   type HostHints,
   hintName,
+  ifaceAddress,
   inSubnet,
   ipToInt,
   isReachable,
   type Lease6,
   prefixLength,
 } from '@/lib/api/network';
-import { getConfig, list, type Section, str } from '@/lib/api/uci';
+import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { call } from '@/lib/ubus';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
 import { type DeviceLimit, hwOffloadOn, readLimits } from './limits';
 
@@ -42,10 +46,68 @@ export interface Device {
   reservation: Section | undefined;
 }
 
+/** A network the router hands addresses out on: its name (the interface), the router's address on it, and its size. */
+export interface Network {
+  name: string;
+  ip: string;
+  prefix: number;
+}
+
 export interface ClientsData {
   devices: Device[];
-  routerIp: string;
-  prefix: number;
+  /** the main network first, then the guest networks and subnets with DHCP on */
+  networks: Network[];
+}
+
+/**
+ * The networks the router hands addresses out on: the main one (LAN) always
+ * first, as the page has always taken it, then every other interface with
+ * an IPv4 address of its own and a DHCP pool that isn't switched off
+ * (guest networks, Subnets & VLANs' subnets, LuCI's). dnsmasq gives a
+ * reserved address on whichever of them the device joins.
+ */
+export function servedNetworks(network: readonly Section[], dhcp: readonly Section[]): Network[] {
+  const lan = network.find((s) => s['.name'] === 'lan');
+  const lanAddr = str(lan, 'ipaddr');
+  const main: Network = {
+    name: 'lan',
+    ip: lanAddr?.split('/')[0] ?? '192.168.1.1',
+    prefix: lanAddr?.includes('/') === true ? Number(lanAddr.split('/')[1]) : prefixLength(str(lan, 'netmask')),
+  };
+  const others = dhcp.flatMap((pool): Network[] => {
+    const name = str(pool, 'interface');
+    if (pool['.type'] !== 'dhcp' || name === undefined || name === 'lan' || bool(pool, 'ignore')) return [];
+    const iface = network.find((s) => s['.type'] === 'interface' && s['.name'] === name);
+    if (str(iface, 'proto') !== 'static') return [];
+    const a = ifaceAddress(list(iface, 'ipaddr')[0], str(iface, 'netmask'));
+    if (a === undefined || ipToInt(a.ip) === undefined || !(a.prefix >= 8 && a.prefix <= 30)) return [];
+    return [{ name, ip: a.ip, prefix: a.prefix }];
+  });
+  return [main, ...others];
+}
+
+/** The network `ip` is a device's address on, if any (the router's own addresses aren't). */
+export function networkOf(ip: string | undefined, networks: readonly Network[]): Network | undefined {
+  if (ip === undefined) return undefined;
+  return networks.find((n) => inSubnet(ip, n.ip, n.prefix) && ip !== n.ip);
+}
+
+/** What `forget` did: neighbour entries deleted, leases dnsmasq dropped, and the MACs it left (answering now) or whose lease dnsmasq kept. */
+export interface Forgot {
+  neighbors: number;
+  released: number;
+  online: string[];
+  kept: string[];
+}
+
+/**
+ * Forgets devices that have left (milkflint.devices forget): their entries
+ * in the neighbour table and their DHCP leases (released to dnsmasq), so
+ * the list stops showing them. One that answers now is left alone. Their
+ * names and reservations are UCI's (editChanges, forgetChanges).
+ */
+export function forgetDevices(macs: readonly string[]): Promise<Forgot> {
+  return call('milkflint.devices', 'forget', { macs: [...macs] });
 }
 
 /**
@@ -91,10 +153,7 @@ export async function loadClients(): Promise<ClientsData> {
     getConfig('dhcp'),
     getConfig('network'),
   ]);
-  const lan = network.find((s) => s['.name'] === 'lan');
-  const routerIp = str(lan, 'ipaddr')?.split('/')[0] ?? '192.168.1.1';
-  const prefix =
-    str(lan, 'ipaddr')?.includes('/') === true ? Number(str(lan, 'ipaddr')?.split('/')[1]) : prefixLength(str(lan, 'netmask'));
+  const networks = servedNetworks(network, dhcp);
 
   const devices = new Map<string, Device>();
   const get = (mac: string): Device => {
@@ -117,10 +176,11 @@ export async function loadClients(): Promise<ClientsData> {
     return d;
   };
 
-  // Devices that answered recently on the LAN. (The router's own addresses
-  // and anything outside the LAN, like the WAN gateway, aren't clients.)
+  // Devices that answered recently on the router's networks. (The router's
+  // own addresses and anything outside them, like the WAN gateway, aren't
+  // clients.)
   for (const n of neighbors) {
-    if (!inSubnet(n.ip, routerIp, prefix) || n.ip === routerIp) continue;
+    if (networkOf(n.ip, networks) === undefined) continue;
     const d = get(n.mac);
     d.ip = n.ip;
     if (isReachable(n)) d.online = true;
@@ -154,7 +214,8 @@ export async function loadClients(): Promise<ClientsData> {
       const d = get(mac);
       d.reservation = host;
       d.name = str(host, 'name') ?? d.name;
-      d.ip = str(host, 'ip') ?? d.ip;
+      // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
+      if (!d.online || d.ip === undefined) d.ip = str(host, 'ip') ?? d.ip;
     }
   }
   addIpv6(devices, leases.v6, hints);
@@ -163,7 +224,7 @@ export async function loadClients(): Promise<ClientsData> {
     if (a.online !== b.online) return a.online ? -1 : 1;
     return (ipToInt(a.ip ?? '') ?? 1e10) - (ipToInt(b.ip ?? '') ?? 1e10);
   });
-  return { devices: sorted, routerIp, prefix };
+  return { devices: sorted, networks };
 }
 
 /** The devices' speed limits, and what the sheet says beside them: the configs a subnet's limit and hardware offloading are in. */

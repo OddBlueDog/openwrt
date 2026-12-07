@@ -25,6 +25,7 @@ export function SaveBar({
     <div
       role="region"
       aria-label="Unsaved changes"
+      data-slot="bottom-bar"
       className="sticky bottom-4 z-20 mt-6 flex animate-[mf-pop-in_var(--mf-duration-base)_var(--mf-ease-enter)] flex-wrap items-center justify-between gap-3 rounded-xl border bg-popover px-4 py-3 shadow-lg"
     >
       <p aria-live="polite" className={cn('text-sm', invalid ? 'font-medium text-destructive' : 'text-muted-foreground')}>

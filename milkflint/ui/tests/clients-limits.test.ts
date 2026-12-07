@@ -130,7 +130,7 @@ test('hardware flow offloading: read, and turned off with software offloading le
 });
 
 test('the sheet checks a limit once it differs from the router’s', () => {
-  const data = { devices: [], routerIp: '192.168.1.1', prefix: 24 };
+  const data = { devices: [], networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }] };
   const form = { name: '', reserve: false, ip: '', downMbit: '12.34', upMbit: '' };
   // as the router has it (set by hand): left alone
   assert.deepEqual(formErrors(deviceFormSchema(MAC, data, { downMbit: '12.34', upMbit: '' }), form), {});

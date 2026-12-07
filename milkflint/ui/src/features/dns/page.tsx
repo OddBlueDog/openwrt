@@ -9,6 +9,7 @@
 import { Link } from '@tanstack/react-router';
 import {
   ArrowRightIcon,
+  ClipboardPasteIcon,
   LockIcon,
   LockOpenIcon,
   type LucideIcon,
@@ -22,7 +23,7 @@ import {
 } from 'lucide-react';
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { evaluate } from '@tanstack/react-form';
-import { type ReactElement, useMemo } from 'react';
+import { type ReactElement, useMemo, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { Field } from '@/components/field';
@@ -36,6 +37,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
 import { useApply } from '@/hooks/use-apply';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
@@ -47,17 +49,24 @@ import { MoreSettings } from '@/components/more-settings';
 import { dnsAnswer, moreSummary, outsideNote } from './answer';
 import { CacheCard } from './cache-card';
 import { loops } from './device-dns';
-import { INTERCEPT, interceptSection } from './intercept';
+import { BLOCK_DOT, INTERCEPT, interceptSection } from './intercept';
 import {
-  backupPick,
   backupUseOf,
+  blockDotOn,
   dnsErrors,
   type DnsForm,
   dnsFormKeys,
   dnsFormSchema,
+  isAddress,
+  isEncryptedUrl,
+  localServers,
   mainPick,
   type Mode,
+  type OtherServer,
+  otherPicks,
   plan,
+  serverPicks,
+  splitList,
   toChanges,
 } from './model';
 import { dnsQueries } from './queries';
@@ -68,6 +77,7 @@ import {
   dnssecWarning,
   filterWarning,
   matchingServer,
+  MAX_SERVERS,
   type Pair,
   protoNote,
   type ServerPick,
@@ -101,21 +111,21 @@ const modes: Record<Mode, { label: string; hint: string; icon: LucideIcon }> = {
   },
 };
 
-// One server or two, and how two work together: under the type, for plain
-// and encrypted DNS alike.
+// One server or several (up to MAX_SERVERS), and how several work together:
+// under the type, for plain and encrypted DNS alike.
 const pairs: Record<Pair, { label: string; hint: (mode: Mode) => string }> = {
   one: { label: 'One server', hint: () => 'Every lookup goes to one provider.' },
   parallel: {
-    label: 'Fastest of two',
+    label: 'Fastest',
     hint: () =>
-      'Each lookup goes to both servers and the first answer is used. Nothing waits when one is slow or down, but both providers see your lookups.',
+      `Each lookup goes to every server at once and the first answer is used. Nothing waits when one is slow or down, but every provider sees your lookups. Add up to ${String(MAX_SERVERS)} servers.`,
   },
   fallback: {
     label: 'Main + backup',
     hint: (mode) =>
       mode === 'encrypted'
-        ? `Lookups go to the main server, and to the backup only when the main one fails or is slow. Slow means no answer in ${String(TIMEOUT_S)} seconds. The backup sees few lookups, but during an outage each one waits those seconds first.`
-        : 'Lookups go to the main server, and to the backup only when the main one doesn’t answer. The backup sees few lookups, but during an outage each one waits first.',
+        ? `Lookups go to the main server, and to the backups only when the main one fails or is slow. Slow means no answer in ${String(TIMEOUT_S)} seconds. Several backups are asked at once. Backups see few lookups, but during an outage each one waits those seconds first.`
+        : 'Lookups go to the main server, and to the backups, in order, only when the main one doesn’t answer. Backups see few lookups, but during an outage each one waits first.',
   },
 };
 
@@ -129,21 +139,32 @@ const protoHints: Record<Proto, string> = {
   doq: 'Has a port of its own (853), so a network can spot it and block it. It goes over QUIC (UDP), so a lost packet holds up only its own lookup.',
 };
 
-/** What each server slot is called, and the line under it, for one server or two. */
-function slotTitles(pair: Pair): [string, string] {
-  return pair === 'one' ? ['Server', ''] : pair === 'parallel' ? ['Server 1', 'Server 2'] : ['Main server', 'Backup server'];
+/** What server `i` of `count` is called. */
+function slotTitle(pair: Pair, i: number, count: number): string {
+  if (pair === 'one') return 'Server';
+  if (pair === 'parallel') return `Server ${String(i + 1)}`;
+  if (i === 0) return 'Main server';
+  return count === 2 ? 'Backup server' : `Backup server ${String(i)}`;
 }
 
-function slotHints(pair: Pair, mode: Mode, main: string): [string, string] {
-  if (pair === 'one') return ['Every lookup goes here.', ''];
-  if (pair === 'parallel') return ['Asked at the same time as server 2.', `Asked at the same time as ${main}.`];
-  return [
-    'Every lookup goes here first.',
-    `Asked only if ${main} ${mode === 'encrypted' ? 'fails or is slow' : 'doesn’t answer'}.`,
-  ];
+/** The line under server `i` of `count`; `main`, the main server's name. */
+function slotHint(pair: Pair, i: number, count: number, mode: Mode, main: string): string {
+  if (pair === 'one') return 'Every lookup goes here.';
+  if (pair === 'parallel') {
+    if (count > 2) return 'Asked at the same time as the others.';
+    return i === 0 ? 'Asked at the same time as server 2.' : `Asked at the same time as ${main}.`;
+  }
+  if (i === 0) return 'Every lookup goes here first.';
+  // dnsproxy asks its fallbacks all at once; dnsmasq's strictorder one after another
+  if (mode === 'encrypted')
+    return count === 2
+      ? `Asked only if ${main} fails or is slow.`
+      : `Asked with the other backups, only if ${main} fails or is slow.`;
+  return i === 1 ? `Asked only if ${main} doesn’t answer.` : 'Asked only if the servers above don’t answer.';
 }
 
 let nextKey = 0;
+const newKey = (): string => `new-${String(nextKey++)}`;
 
 function protosOf(provider: ProviderId | 'custom'): readonly Proto[] {
   return provider === 'custom' ? [] : providers[provider].protos;
@@ -164,6 +185,8 @@ function ServerSlot({
   onProvider,
   onServer,
   onCustom,
+  onRemove,
+  alignRemove = false,
 }: {
   id: string;
   title: string;
@@ -176,59 +199,77 @@ function ServerSlot({
   onProvider: (v: ProviderId | 'custom') => void;
   onServer: (v: string) => void;
   onCustom: (v: string) => void;
+  /** Takes the server out (only while there'd still be two). */
+  onRemove?: (() => void) | undefined;
+  /** Another server has a remove button: keep its room, so the fields line up. */
+  alignRemove?: boolean;
 }): ReactElement {
   const server = serverOf(pick);
   const custom = pick.provider === 'custom';
   return (
     <Field id={`${id}-provider`} label={title} {...explain(hint, uci)} error={error}>
-      <div className="grid gap-2 sm:grid-cols-2">
-        <Select
-          value={pick.provider}
-          onValueChange={(v) => {
-            if (v === 'custom' || isProviderId(v)) onProvider(v);
-          }}
-        >
-          <SelectTrigger id={`${id}-provider`}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {providerIds.map((p) => (
-              <SelectItem key={p} value={p}>
-                {providers[p].label}
-              </SelectItem>
-            ))}
-            <SelectItem value="custom">Custom</SelectItem>
-          </SelectContent>
-        </Select>
-        {custom ? (
-          <Input
-            id={`${id}-custom`}
-            aria-label={`${title}: ${mode === 'static' ? 'addresses' : 'address'}`}
-            className="font-mono"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={mode === 'static' ? '192.0.2.53, 198.51.100.53' : 'https://dns.example/dns-query'}
-            value={pick.custom}
-            aria-invalid={error !== undefined}
-            aria-describedby={error === undefined ? undefined : `${id}-provider-error`}
-            onChange={(e) => {
-              onCustom(e.target.value);
+      <div className="flex items-start gap-2">
+        <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
+          <Select
+            value={pick.provider}
+            onValueChange={(v) => {
+              if (v === 'custom' || isProviderId(v)) onProvider(v);
             }}
-          />
-        ) : (
-          <Select value={server?.name ?? ''} onValueChange={onServer}>
-            <SelectTrigger id={`${id}-server`} aria-label={`${title}: filtering`}>
+          >
+            <SelectTrigger id={`${id}-provider`}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {serversOf(pick.provider).map((s) => (
-                <SelectItem key={s.name} value={s.name}>
-                  {s.name}
+              {providerIds.map((p) => (
+                <SelectItem key={p} value={p}>
+                  {providers[p].label}
                 </SelectItem>
               ))}
+              <SelectItem value="custom">Custom</SelectItem>
             </SelectContent>
           </Select>
+          {custom ? (
+            <Input
+              id={`${id}-custom`}
+              aria-label={`${title}: ${mode === 'static' ? 'addresses' : 'address'}`}
+              className="font-mono"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={mode === 'static' ? '192.0.2.53, 198.51.100.53' : 'https://dns.example/dns-query'}
+              value={pick.custom}
+              aria-invalid={error !== undefined}
+              aria-describedby={error === undefined ? undefined : `${id}-provider-error`}
+              onChange={(e) => {
+                onCustom(e.target.value);
+              }}
+            />
+          ) : (
+            <Select value={server?.name ?? ''} onValueChange={onServer}>
+              <SelectTrigger id={`${id}-server`} aria-label={`${title}: filtering`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {serversOf(pick.provider).map((s) => (
+                  <SelectItem key={s.name} value={s.name}>
+                    {s.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </div>
+        {onRemove !== undefined && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="text-muted-foreground hover:text-foreground"
+            aria-label={`Remove ${title.toLowerCase()}`}
+            onClick={onRemove}
+          >
+            <Trash2Icon />
+          </Button>
         )}
+        {onRemove === undefined && alignRemove && <span aria-hidden="true" className="size-9 shrink-0" />}
       </div>
       <p className="text-xs text-muted-foreground">
         {custom
@@ -245,19 +286,99 @@ function ServerSlot({
 
 const warn = <TriangleAlertIcon />;
 
-/** The UCI options a server slot writes, for its "Why?". */
-function slotUci(slot: 'main' | 'backup', mode: Mode, pair: Pair): string[] {
+/** The UCI options server `i` writes, for its "Why?". */
+function slotUci(i: number, mode: Mode, pair: Pair): string[] {
   const own =
-    slot === 'main'
+    i === 0
       ? ['milkflint.dns.provider', 'milkflint.dns.server', 'milkflint.dns.custom']
-      : ['milkflint.dns.backup', 'milkflint.dns.backup_server', 'milkflint.dns.backup_custom'];
+      : i === 1
+        ? ['milkflint.dns.backup', 'milkflint.dns.backup_server', 'milkflint.dns.backup_custom']
+        : ['milkflint.dns.more'];
   const out =
     mode === 'static'
       ? [`${DNSMASQ}.server`]
-      : slot === 'backup' && pair === 'fallback'
+      : i > 0 && pair === 'fallback'
         ? ['dnsproxy.servers.fallback']
         : ['dnsproxy.servers.upstream', 'dnsproxy.servers.bootstrap'];
   return [...own, ...out];
+}
+
+/** Comment lines (# …) in a pasted list, as AdGuard Home's upstream list has. */
+const listItems = (text: string): string[] =>
+  splitList(
+    text
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('#'))
+      .join('\n'),
+  );
+
+/**
+ * Servers pasted as a list, one a line (or with commas), each to become a
+ * custom server in that order: up to MAX_SERVERS, each an encrypted DNS
+ * address (or an IP address for plain DNS).
+ */
+function PasteList({
+  mode,
+  onUse,
+  onCancel,
+}: {
+  mode: Mode;
+  onUse: (items: string[]) => void;
+  onCancel: () => void;
+}): ReactElement {
+  const [text, setText] = useState('');
+  const items = [...new Set(listItems(text))];
+  const ok = mode === 'static' ? isAddress : isEncryptedUrl;
+  const bad = items.filter((x) => !ok(x));
+  const problem =
+    bad.length > 0
+      ? `${bad.length === 1 ? 'Not a server address' : 'Not server addresses'}: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}`
+      : items.length > MAX_SERVERS
+        ? `Up to ${String(MAX_SERVERS)} servers: this list has ${String(items.length)}.`
+        : undefined;
+  return (
+    <div className="flex flex-col gap-2 py-3.5">
+      <label htmlFor="dns-paste" className="text-sm font-medium">
+        Paste a list
+      </label>
+      <Textarea
+        id="dns-paste"
+        value={text}
+        rows={5}
+        spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
+        placeholder={mode === 'static' ? '192.0.2.53\n198.51.100.53' : 'https://dns.example/dns-query\ntls://dns.example.net'}
+        aria-invalid={problem !== undefined}
+        aria-describedby="dns-paste-note"
+        className="font-mono text-xs placeholder:font-sans"
+        onChange={(e) => {
+          setText(e.target.value);
+        }}
+      />
+      <p id="dns-paste-note" className="text-xs text-muted-foreground">
+        One a line, up to {MAX_SERVERS}. Each becomes a custom server, in this order, in place of the servers above.{' '}
+        {mode === 'static'
+          ? 'IPv4 or IPv6 addresses.'
+          : 'DoH (https://), DoH3 (h3://), DoT (tls://), DoQ (quic://) or DNS stamps (sdns://).'}
+      </p>
+      {problem !== undefined && <p className="text-xs font-medium text-destructive">{problem}</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          disabled={items.length === 0 || problem !== undefined}
+          onClick={() => {
+            onUse(items);
+          }}
+        >
+          Use {items.length > 1 ? `these ${String(items.length)}` : 'it'}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 export function DnsPage(): ReactElement {
@@ -271,7 +392,7 @@ export function DnsPage(): ReactElement {
   );
 }
 
-const noErrors: ReturnType<typeof dnsErrors> = { form: {}, records: {} };
+const noErrors: ReturnType<typeof dnsErrors> = { form: {}, others: {}, records: {} };
 
 function DnsSettings(): ReactElement {
   const { data } = useSuspenseQuery(dnsQueries.settings());
@@ -294,7 +415,9 @@ function DnsSettings(): ReactElement {
   };
   // errors once a change or a save has checked the form
   const errors = settings.dirty || settings.invalid ? dnsErrors(form, data) : noErrors;
-  const invalid = Object.keys(errors.form).length > 0 || Object.keys(errors.records).length > 0;
+  const invalid =
+    Object.keys(errors.form).length > 0 || Object.keys(errors.others).length > 0 || Object.keys(errors.records).length > 0;
+  const [pasting, setPasting] = useState(false);
   // on, but a guest network has no redirect of its own yet (made before the switch covered them)
   const uncovered =
     form.intercept &&
@@ -303,33 +426,70 @@ function DnsSettings(): ReactElement {
     data.interceptZones.some((z) => !data.intercepts.some((x) => x.section === interceptSection(z) && x.enabled));
   const dirty = settings.dirty || uncovered;
 
-  // the main server's provider: a backup from it swaps places with the old main one; with one
+  // the main server's provider: another server from it swaps places with the old main one; with one
   // server, the second slot's suggestion follows the new main one
   const setProvider = (v: ProviderId | 'custom'): void => {
     update((f) => {
       const protos = protosOf(v);
       const server = serversOf(v)[0]?.name ?? '';
       const next = { ...f, provider: v, server, proto: protos.includes(f.proto) ? f.proto : 'doh' };
+      // several kept from before: left as they are (going back to several replaces any from the new main one's provider)
+      if (f.pair === 'one' && f.others.length > 1) return next;
       if (f.pair === 'one') {
         const s = suggestBackup({ provider: v, server, custom: '' });
-        return { ...next, backup: s.provider, backupServer: s.server };
+        const kept = f.others[0];
+        return {
+          ...next,
+          others: [{ key: kept?.key ?? newKey(), provider: s.provider, server: s.server, custom: kept?.custom ?? '' }],
+        };
       }
-      if (v === 'custom' || f.backup !== v) return next;
-      return f.provider === 'custom'
-        ? { ...next, backup: 'custom', backupCustom: f.custom }
-        : {
-            ...next,
-            backup: f.provider,
-            backupServer: matchingServer(f.provider, serverOf({ provider: v, server, custom: '' })?.blocks),
-          };
+      const j = v === 'custom' ? -1 : f.others.findIndex((o) => o.provider === v);
+      if (j < 0) return next;
+      const swapped = (o: OtherServer): OtherServer =>
+        f.provider === 'custom'
+          ? { ...o, provider: 'custom', custom: f.custom }
+          : {
+              ...o,
+              provider: f.provider,
+              server: matchingServer(f.provider, serverOf({ provider: v, server, custom: '' })?.blocks),
+            };
+      return { ...next, others: f.others.map((o, i) => (i === j ? swapped(o) : o)) };
     });
   };
-  const setBackup = (v: ProviderId | 'custom'): void => {
-    update((f) => ({
-      ...f,
-      backup: v,
-      backupServer: v === 'custom' ? '' : matchingServer(v, f.provider === 'custom' ? undefined : serverOf(mainPick(f))?.blocks),
+  const setOther = (i: number, change: (o: OtherServer, f: DnsForm) => OtherServer): void => {
+    update((f) => ({ ...f, others: f.others.map((o, k) => (k === i ? change(o, f) : o)) }));
+  };
+  const setOtherProvider = (i: number, v: ProviderId | 'custom'): void => {
+    setOther(i, (o, f) => ({
+      ...o,
+      provider: v,
+      server: v === 'custom' ? '' : matchingServer(v, f.provider === 'custom' ? undefined : serverOf(mainPick(f))?.blocks),
     }));
+  };
+  // another server: a provider not in use yet that filters as the main one does
+  const addServer = (): void => {
+    update((f) => {
+      const s = suggestBackup(mainPick(f), [f.provider, ...f.others.map((o) => o.provider)]);
+      return { ...f, others: [...f.others, { key: newKey(), provider: s.provider, server: s.server, custom: '' }] };
+    });
+  };
+  // a pasted list: its first server is the main one, the rest after it; several on one server are asked at once
+  const useList = (items: readonly string[]): void => {
+    update((f) => {
+      const [first = '', ...rest] = items;
+      const main = { provider: 'custom' as const, server: '', custom: first };
+      const s = suggestBackup(main);
+      return {
+        ...f,
+        ...main,
+        pair: rest.length === 0 ? 'one' : f.pair === 'one' ? 'parallel' : f.pair,
+        others:
+          rest.length === 0
+            ? [{ key: newKey(), provider: s.provider, server: s.server, custom: '' }]
+            : rest.map((c) => ({ key: newKey(), provider: 'custom' as const, server: '', custom: c })),
+      };
+    });
+    setPasting(false);
   };
 
   return (
@@ -338,21 +498,22 @@ function DnsSettings(): ReactElement {
         <ApplyStatus state={state} />
         {(() => {
           const main = mainPick(form);
-          const backup = backupPick(form);
+          const others = otherPicks(form);
+          const picks = serverPicks(form);
+          const count = picks.length;
           const use = backupUseOf(form.pair);
           const planned = plan(form);
           const chosen = form.mode !== 'auto';
-          const filter = chosen && backup !== undefined ? filterWarning(main, backup, use) : undefined;
+          const filter = chosen ? filterWarning(picks, use) : undefined;
           // the router doesn't check DNSSEC itself: say when a chosen server doesn't either
           const dnssec = chosen ? dnssecWarning(main) : undefined;
-          const backupDnssec = chosen && backup !== undefined ? backupDnssecWarning(backup, use) : undefined;
-          // the second server can't use the chosen encryption type: it falls back to DNS over HTTPS
-          const protoFallback = form.mode === 'encrypted' ? protoNote(main, backup, form.proto) : undefined;
+          const backupDnssec = chosen ? backupDnssecWarning(others, use) : undefined;
+          // a server after the first can't use the chosen encryption type: it falls back to DNS over HTTPS
+          const protoFallback = form.mode === 'encrypted' ? protoNote(picks, form.proto) : undefined;
           const sends =
             form.mode === 'static' ? planned.dnsmasq : [...(planned.proxy?.upstream ?? []), ...(planned.proxy?.fallback ?? [])];
           const ids = Object.keys(providers) as ProviderId[];
-          const [mainTitle, backupTitle] = slotTitles(form.pair);
-          const [mainHint, backupHint] = slotHints(form.pair, form.mode, shortName(main));
+          const mainName = shortName(main);
           // a DNS program set up outside MilkFlint (ctrld, ...) that devices' lookups reach
           const outside = status?.outside;
           const now = dnsAnswer(data.form, data.routerIp, aghOn, outside);
@@ -404,7 +565,7 @@ function DnsSettings(): ReactElement {
               <Card>
                 <CardHeading
                   title="DNS servers"
-                  status={outsideWarning?.status ?? describe(form.mode, main, backup, form.pair, form.proto)}
+                  status={outsideWarning?.status ?? describe(form.mode, picks, form.pair, form.proto)}
                 />
                 <CardContent className="flex flex-col gap-5">
                   {outsideWarning !== undefined && (
@@ -457,6 +618,7 @@ function DnsSettings(): ReactElement {
                           {...explain(pairs[form.pair].hint(form.mode), [
                             'milkflint.dns.backup',
                             'milkflint.dns.backup_use',
+                            'milkflint.dns.more',
                             ...(form.mode === 'static'
                               ? [`${DNSMASQ}.allservers`, `${DNSMASQ}.strictorder`]
                               : ['dnsproxy.global.upstream_mode']),
@@ -468,26 +630,37 @@ function DnsSettings(): ReactElement {
                             options={(Object.keys(pairs) as Pair[]).map((p) => ({ value: p, label: pairs[p].label }))}
                             onChange={(p) => {
                               update((f) => {
-                                // a second server from the main one's provider (left from earlier): a fresh suggestion
-                                const fresh = p !== 'one' && f.backup !== 'custom' && f.backup === f.provider;
-                                const s = fresh ? suggestBackup(mainPick(f)) : undefined;
-                                return {
-                                  ...f,
-                                  pair: p,
-                                  ...(s === undefined ? {} : { backup: s.provider, backupServer: s.server }),
-                                };
+                                if (p === 'one') return { ...f, pair: p };
+                                // none yet, or one from a provider already in use (left from earlier): a fresh suggestion
+                                const taken: (ProviderId | 'custom')[] = [f.provider];
+                                const others = (f.others.length === 0 ? [undefined] : f.others).map((o): OtherServer => {
+                                  if (o !== undefined && (o.provider === 'custom' || !taken.includes(o.provider))) {
+                                    taken.push(o.provider);
+                                    return o;
+                                  }
+                                  const s = suggestBackup(mainPick(f), taken);
+                                  taken.push(s.provider);
+                                  return {
+                                    key: o?.key ?? newKey(),
+                                    provider: s.provider,
+                                    server: s.server,
+                                    custom: o?.custom ?? '',
+                                  };
+                                });
+                                return { ...f, pair: p, others };
                               });
                             }}
                           />
                         </Field>
                         <ServerSlot
                           id="dns"
-                          title={mainTitle}
-                          hint={mainHint}
-                          uci={slotUci('main', form.mode, form.pair)}
+                          title={slotTitle(form.pair, 0, count)}
+                          hint={slotHint(form.pair, 0, count, form.mode, mainName)}
+                          uci={slotUci(0, form.mode, form.pair)}
                           mode={form.mode}
                           pick={main}
                           providerIds={ids}
+                          alignRemove={form.pair !== 'one' && form.others.length > 1}
                           error={errors.form.custom}
                           onProvider={setProvider}
                           onServer={(v) => {
@@ -497,24 +670,74 @@ function DnsSettings(): ReactElement {
                             set('custom', v);
                           }}
                         />
-                        {backup !== undefined && (
-                          <ServerSlot
-                            id="dns-backup"
-                            title={backupTitle}
-                            hint={backupHint}
-                            uci={slotUci('backup', form.mode, form.pair)}
+                        {form.pair !== 'one' &&
+                          form.others.map((o, i) => (
+                            <ServerSlot
+                              key={o.key}
+                              id={i === 0 ? 'dns-backup' : `dns-server-${String(i + 2)}`}
+                              title={slotTitle(form.pair, i + 1, count)}
+                              hint={slotHint(form.pair, i + 1, count, form.mode, mainName)}
+                              uci={slotUci(i + 1, form.mode, form.pair)}
+                              mode={form.mode}
+                              pick={o}
+                              // each provider once: not the main one's, nor another server's
+                              providerIds={ids.filter(
+                                (p) =>
+                                  p === o.provider ||
+                                  (p !== form.provider && !form.others.some((x, k) => k !== i && x.provider === p)),
+                              )}
+                              error={errors.others[o.key]}
+                              onProvider={(v) => {
+                                setOtherProvider(i, v);
+                              }}
+                              onServer={(v) => {
+                                setOther(i, (x) => ({ ...x, server: v }));
+                              }}
+                              onCustom={(v) => {
+                                setOther(i, (x) => ({ ...x, custom: v }));
+                              }}
+                              onRemove={
+                                form.others.length > 1
+                                  ? () => {
+                                      update((f) => ({ ...f, others: f.others.filter((_, k) => k !== i) }));
+                                    }
+                                  : undefined
+                              }
+                            />
+                          ))}
+                        {pasting ? (
+                          <PasteList
                             mode={form.mode}
-                            pick={backup}
-                            providerIds={ids.filter((p) => p !== form.provider || p === form.backup)}
-                            error={errors.form.backup ?? errors.form.backupCustom}
-                            onProvider={setBackup}
-                            onServer={(v) => {
-                              set('backupServer', v);
-                            }}
-                            onCustom={(v) => {
-                              set('backupCustom', v);
+                            onUse={useList}
+                            onCancel={() => {
+                              setPasting(false);
                             }}
                           />
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2 py-3.5">
+                            {form.pair !== 'one' && count < MAX_SERVERS && (
+                              <Button variant="outline" size="sm" onClick={addServer}>
+                                <PlusIcon /> Add a server
+                              </Button>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                setPasting(true);
+                              }}
+                            >
+                              <ClipboardPasteIcon /> Paste a list
+                            </Button>
+                            {form.pair !== 'one' && (
+                              <span className="text-xs text-muted-foreground">
+                                {count} of {MAX_SERVERS} servers
+                              </span>
+                            )}
+                            {errors.form.others !== undefined && (
+                              <span className="text-xs font-medium text-destructive">{errors.form.others}</span>
+                            )}
+                          </div>
                         )}
                         {form.mode === 'encrypted' && form.provider !== 'custom' && (
                           <Field
@@ -523,7 +746,7 @@ function DnsSettings(): ReactElement {
                             {...explain(protoHints[form.proto], [
                               'milkflint.dns.proto',
                               'dnsproxy.servers.upstream',
-                              ...(backup !== undefined && form.pair === 'fallback' ? ['dnsproxy.servers.fallback'] : []),
+                              ...(others.length > 0 && form.pair === 'fallback' ? ['dnsproxy.servers.fallback'] : []),
                             ])}
                           >
                             <Select
@@ -543,9 +766,12 @@ function DnsSettings(): ReactElement {
                                 ))}
                               </SelectContent>
                             </Select>
-                            {/* with two servers: both use it, or the one that can't uses DoH */}
-                            {(protoFallback !== undefined || backup !== undefined) && (
-                              <p className="text-xs text-muted-foreground">{protoFallback ?? 'Used for both servers.'}</p>
+                            {/* with several servers: all use it, or those that can't use DoH */}
+                            {(protoFallback !== undefined || others.length > 0) && (
+                              <p className="text-xs text-muted-foreground">
+                                {protoFallback ??
+                                  (count === 2 ? 'Used for both servers.' : `Used for all ${String(count)} servers.`)}
+                              </p>
                             )}
                           </Field>
                         )}
@@ -561,11 +787,16 @@ function DnsSettings(): ReactElement {
                         </Note>
                       )}
                       {backupDnssec !== undefined && (
-                        <Note tone="warning" icon={warn} title="The second server doesn’t check DNSSEC">
+                        <Note
+                          tone="warning"
+                          icon={warn}
+                          title={count === 2 ? 'The second server doesn’t check DNSSEC' : 'Not every server checks DNSSEC'}
+                        >
                           {backupDnssec}
                         </Note>
                       )}
                       {sends.length > 0 &&
+                        Object.keys(errors.others).length === 0 &&
                         Object.keys(errors.form).every((k) => k === 'domain' || k === 'cacheSize' || k.startsWith('own')) && (
                           <p className="text-xs text-muted-foreground">
                             Sends to <span className="font-mono break-all text-foreground">{sends.join(', ')}</span>
@@ -705,6 +936,45 @@ function DnsSettings(): ReactElement {
                         <p className="text-xs text-muted-foreground">Not on every guest network yet: save to add it there.</p>
                       )}
                     </Field>
+                    <Field
+                      id="dns-block-dot"
+                      label="Block encrypted DNS that skips the router"
+                      {...explain(
+                        'Devices sending DNS over TLS or QUIC (port 853) to a server of their own are refused, so most go back to asking the router. DNS over HTTPS, which browsers use, looks like web traffic and gets past it: AdGuard Home’s blocklists and banIP’s list of encrypted DNS servers can block that. Devices sent through a VPN tunnel aren’t covered. It’s one firewall rule.',
+                        [`firewall.${BLOCK_DOT}`],
+                      )}
+                    >
+                      <Switch
+                        id="dns-block-dot"
+                        checked={blockDotOn(form)}
+                        disabled={form.devices.own || localServers(form).length > 0}
+                        onCheckedChange={(v) => {
+                          set('blockDot', v);
+                        }}
+                      />
+                      {form.devices.own ? (
+                        <p className="text-xs text-muted-foreground">
+                          Off while devices use another DNS server: it would block that server’s own encrypted lookups.
+                        </p>
+                      ) : (
+                        localServers(form).length > 0 && (
+                          <p className="text-xs text-muted-foreground">
+                            Off while the router asks a DNS server on your network ({localServers(form).join(', ')}): it would
+                            block that server’s own encrypted lookups, and so everyone’s.
+                          </p>
+                        )
+                      )}
+                    </Field>
+                    {blockDotOn(form) && (
+                      <div className="py-3.5">
+                        <Note tone="warning" icon={warn} title="Devices set to one encrypted DNS server lose DNS">
+                          A device told to use one encrypted DNS server, and nothing else, can’t look anything up on this network
+                          until that setting changes. For example: an Android phone with Private DNS set to a provider’s hostname,
+                          an iPhone, iPad or Mac with a DNS profile that uses TLS or QUIC, or a Linux computer set to require DNS
+                          over TLS. Android’s Automatic setting and browsers’ secure DNS keep working.
+                        </Note>
+                      </div>
+                    )}
                     <Field
                       id="dns-rebind"
                       label="Rebinding protection"

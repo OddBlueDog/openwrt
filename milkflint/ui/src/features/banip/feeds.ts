@@ -1,5 +1,5 @@
 // The banIP page's words for banIP's feed catalogue (/etc/banip/banip.feeds,
-// banIP 1.9.1): each list grouped by what it holds, said plainly, with its
+// banIP 1.9.2): each list grouped by what it holds, said plainly, with its
 // chance of blocking something legitimate where that's well known, and the
 // presets built from them. Feeds not named here (the page's own, or a
 // catalogue newer than this) still show, with banIP's own description.
@@ -73,6 +73,11 @@ export const FEED_INFO: Readonly<Record<string, FeedInfo>> = {
   etcompromised: { category: 'attackers', text: 'Hosts Emerging Threats knows to be compromised.', risk: 'low' },
   ipsum: { category: 'attackers', text: 'Addresses on at least three public blocklists at once (IPsum, level 3).', risk: 'low' },
   threatview: { category: 'attackers', text: 'Threatview’s high-confidence malicious addresses.', risk: 'low' },
+  abuseipdb: {
+    category: 'attackers',
+    text: 'The addresses AbuseIPDB’s users reported in the last week, at its highest confidence.',
+    risk: 'low',
+  },
   becyber: {
     category: 'attackers',
     text: 'Data-Shield’s large list of malicious addresses.',
@@ -151,6 +156,12 @@ export const FEED_INFO: Readonly<Record<string, FeedInfo>> = {
   urlhaus: {
     category: 'malware',
     text: 'Servers abuse.ch’s URLhaus saw spreading malware.',
+    risk: 'low',
+    keyFrom: { name: 'abuse.ch', url: 'https://auth.abuse.ch/' },
+  },
+  threatfox: {
+    category: 'malware',
+    text: 'Servers abuse.ch’s ThreatFox users reported recently as controlling malware.',
     risk: 'low',
     keyFrom: { name: 'abuse.ch', url: 'https://auth.abuse.ch/' },
   },

@@ -175,7 +175,7 @@ export function vlanFormSchema(d: VlanData): z.ZodType<VlanForm, VlanForm> {
     });
     nets.forEach((f, i) => {
       // a part unchanged from the router isn't checked: LuCI may allow what these pages don't offer
-      const e = vnetErrors(f, netOf(d, f), rangesBesides(d, nets, f.id), d.nets.find((n) => n.id === f.id)?.form);
+      const e = vnetErrors(f, netOf(d, f), rangesBesides(d, nets, f.id), d.nets.find((n) => n.id === f.id)?.form, d.ctx.radios);
       for (const [at, message] of Object.entries(e))
         ctx.addIssue({ code: 'custom', path: ['nets', i, ...at.split('.')], message });
     });

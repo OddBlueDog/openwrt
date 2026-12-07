@@ -3,7 +3,7 @@ import { Progress } from '@/components/ui/progress';
 import { formatBitrate, formatNumber, formatPercent } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
-import { delayMs } from '../sqm/cake';
+import { delayMs, othersText } from '../sqm/cake';
 import { SHAPING_BUSY, shapingShare } from './model';
 import type { CakeDirection, Dashboard } from './use-dashboard';
 import { Figure, OffNote, StateBadge, Widget, WidgetLink } from './widget';
@@ -48,11 +48,16 @@ function Direction({ c, short, all }: { c: CakeDirection; short: boolean; all: b
   );
 }
 
-/** CAKE's live figures for each direction while Smart Queue shapes; what it does and the way to it while it doesn't. */
+/**
+ * CAKE's live figures for the internet line's download and upload while
+ * Smart Queue shapes it, and in a line what else CAKE shapes (devices' and
+ * networks' speed limits); what it does and the way to it while it doesn't.
+ */
 export function SqmCard({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement {
   const { size } = useWidgetInfo();
   const short = size.h === 1;
   const all = size.w >= 2;
+  const others = othersText(d.shapers);
   if (ap) {
     return (
       <Widget>
@@ -108,6 +113,12 @@ export function SqmCard({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
           </p>
         )}
       </div>
+      {/* under them, and the first to go when there isn't room */}
+      {others !== undefined && (
+        <p data-fit="2" className="truncate px-5 text-xs text-muted-foreground" title={others}>
+          {others}
+        </p>
+      )}
     </Widget>
   );
 }

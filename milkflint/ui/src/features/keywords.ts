@@ -10,6 +10,10 @@ export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
   dns: 'resolver nameserver doh dot quad9 cloudflare pi-hole encrypted',
   ddns: 'dynamic dns duckdns desec dedyn dynu cloudflare hostname domain remote ip update',
   mode: 'access point ap bridge router mode',
+  interfaces: 'interface netifd device port bridge vlan mac address clone mtu jumbo restart stop start ifup ifdown',
+  'static-routes': 'route route6 routing gateway next hop metric table subnet network',
+  storage:
+    'usb drive disk stick hard drive storage mount exfat ntfs fat32 ext4 eject safely remove file sharing share samba smb nas network drive windows mac folder media server dlna upnp tv minidlna',
   diagnostics: 'ping ping6 icmp reachability troubleshoot network test',
   wifi: 'wireless ssid password network name channel band 2.4 5 ghz radio country transmit power dfs',
   'wifi-guest': 'guest visitors smart home iot qr isolation',

@@ -41,7 +41,9 @@ const RULES: readonly { name: string; pattern: RegExp }[] = [
 function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     const path = join(dir, e.name);
-    if (e.isDirectory()) return e.name === 'theme' || e.name === 'dev' ? [] : files(path);
+    // the themes themselves; development samples; and the demo (src/demo), whose Download
+    // button keeps its own blue and violet on every theme and never ships to a router
+    if (e.isDirectory()) return e.name === 'theme' || e.name === 'dev' || e.name === 'demo' ? [] : files(path);
     return /\.(tsx?|css)$/.test(e.name) && e.name !== 'styles.css' ? [path] : [];
   });
 }

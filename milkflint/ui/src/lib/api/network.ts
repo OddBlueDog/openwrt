@@ -22,6 +22,19 @@ const interfaceSchema = z.object({
 });
 export type NetworkInterface = z.output<typeof interfaceSchema>;
 
+/** Why a PPPoE connection is down, from the code OpenWrt's ppp script reports. */
+export const PPP_ERRORS: Readonly<Record<string, string>> = {
+  AUTH_TOPEER_FAILED: 'Your provider refused the username or password.',
+  CONNECT_FAILED: 'No PPPoE server answered. Check the WAN cable, and whether your provider needs a VLAN ID.',
+  PEER_AUTH_FAILED: 'Your provider’s server didn’t prove who it is.',
+  NEGOTIATION_FAILED: 'Your provider answered, but the connection settings couldn’t be agreed.',
+  PEER_DEAD: 'Your provider stopped answering.',
+  HANGUP: 'Your provider ended the connection.',
+};
+
+/** The code a stop leaves on an interface (pppd's): not something gone wrong. */
+export const USER_REQUEST = 'USER_REQUEST';
+
 export function getInterfaces(): Promise<NetworkInterface[]> {
   return call('network.interface', 'dump', {}, z.object({ interface: z.array(interfaceSchema) })).then((r) => r.interface);
 }
@@ -39,6 +52,7 @@ const deviceSchema = z.object({
   /** the speeds the device at the other end of the cable offered */
   'link-partner-advertising': z.array(z.string()).optional(),
   macaddr: z.string().optional(),
+  mtu: z.number().optional(),
   'bridge-members': z.array(z.string()).optional(),
   /** a VLAN-filtering bridge's VLANs now: each one's ports as netifd lists them ("lan1:*", "lan2:t", "lan3") */
   'bridge-vlans': z
@@ -274,6 +288,23 @@ export function ipToInt(ip: string): number | undefined {
 
 export function intToIp(n: number): string {
   return [24, 16, 8, 0].map((s) => String(Math.floor(n / 2 ** s) % 256)).join('.');
+}
+
+/** An IPv6 address as written (2001:db8::53, ::ffff:192.0.2.1), as dnsmasq and netifd take it. */
+export function isIpv6(v: string): boolean {
+  if (!v.includes(':') || !/^[0-9a-f:.]+$/i.test(v)) return false;
+  const halves = v.split('::');
+  if (halves.length > 2) return false;
+  const groups = (s: string): string[] => (s === '' ? [] : s.split(':'));
+  const all = [...groups(halves[0] ?? ''), ...groups(halves[1] ?? '')];
+  // an IPv4 address may end it, in place of the last two groups
+  const last = all[all.length - 1] ?? '';
+  const v4 = last.includes('.');
+  if (v4 && ipToInt(last) === undefined) return false;
+  const hex = v4 ? all.slice(0, -1) : all;
+  if (!hex.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return false;
+  const count = hex.length + (v4 ? 2 : 0);
+  return halves.length === 2 ? count <= 7 : count === 8;
 }
 
 /** An IPv4 network a page keeps others clear of: an address in it as a number, its prefix length, what it's called. */

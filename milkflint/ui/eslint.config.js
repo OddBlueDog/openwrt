@@ -71,7 +71,7 @@ const boundaries = [
 // Strict on purpose: type-checked rules, zero warnings (pnpm lint), and no
 // escape hatches without a reason.
 export default defineConfig([
-  globalIgnores(['dist', 'node_modules']),
+  globalIgnores(['dist', 'dist-demo', 'node_modules']),
   {
     linterOptions: {
       reportUnusedDisableDirectives: 'error',

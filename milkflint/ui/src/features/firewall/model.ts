@@ -9,7 +9,7 @@
 import { devctlPart } from '../device-control/names';
 import { isPortOrRange } from '@/lib/schemas';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
-import { INTERCEPT_SECTIONS } from '../dns/intercept';
+import { BLOCK_DOT, INTERCEPT_SECTIONS } from '../dns/intercept';
 import type { FeatureId } from '../ids';
 import { OVPN, SERVER, SERVER_FIREWALL } from '../remote-access/sections';
 import { isTunnelName, SHARED_FIREWALL, TUNNEL_META_TYPE, tunnelOfSection } from '../vpn-client/sections';
@@ -384,7 +384,8 @@ export function lanZone(cfg: FirewallConfig): Zone | undefined {
   return cfg.zones.find((z) => z.name === 'lan') ?? cfg.zones.find((z) => z.networks.includes('lan'));
 }
 
-const zoneTitles: Record<string, string> = {
+/** What the pages call the networks they all know by name (Interfaces & devices too). */
+export const zoneTitles: Readonly<Record<string, string>> = {
   wan: 'Internet',
   lan: 'Home network',
   [SERVER]: 'Remote access (WireGuard)',
@@ -438,8 +439,8 @@ const CLIENT_PAGE = { page: 'vpn-client', title: 'Send through a VPN' } as const
 export const managedBy: Record<string, { page: FeatureId; title: string }> = {
   // every guest and VLAN network's zone, forwardings and rules
   ...Object.fromEntries(EXTRA_IDS.flatMap((id) => extraFirewallSections(id).map((section) => [section, extraPage(id)] as const))),
-  // the DNS page's intercept, one per zone
-  ...Object.fromEntries(INTERCEPT_SECTIONS.map((section) => [section, { page: 'dns', title: 'DNS' }])),
+  // the DNS page's intercept, one per zone, and its block on devices' own DNS over TLS and QUIC
+  ...Object.fromEntries([...INTERCEPT_SECTIONS, BLOCK_DOT].map((section) => [section, { page: 'dns', title: 'DNS' }])),
   // the VPN pages' zones, open port, forwardings, marks and kill switch
   ...Object.fromEntries(SERVER_FIREWALL.map((section) => [section, { page: 'remote-access', title: 'Remote access' }])),
   ...Object.fromEntries(SHARED_FIREWALL.map((section) => [section, CLIENT_PAGE])),

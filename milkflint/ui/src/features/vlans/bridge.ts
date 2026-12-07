@@ -96,9 +96,15 @@ function portLabel(device: string): string {
   return lan === null ? device : `LAN ${lan[1] ?? ''}`;
 }
 
-/** The section of a device by its name. */
-function deviceNamed(network: readonly Section[], name: string | undefined): Section | undefined {
-  return name === undefined ? undefined : network.find((s) => s['.type'] === 'device' && str(s, 'name') === name);
+/**
+ * The section of a bridge by its name: a typeless section with the same name
+ * (a VLAN device's own MTU or MAC address, set in LuCI or on Interfaces &
+ * devices) isn't the bridge.
+ */
+function bridgeNamed(network: readonly Section[], name: string | undefined): Section | undefined {
+  return name === undefined
+    ? undefined
+    : network.find((s) => s['.type'] === 'device' && str(s, 'type') === 'bridge' && str(s, 'name') === name);
 }
 
 /**
@@ -115,13 +121,13 @@ export function readL2(
 ): L2Data {
   const lan = network.find((s) => s['.type'] === 'interface' && s['.name'] === 'lan');
   const lanDevice = str(lan, 'device');
-  let bridgeSection = deviceNamed(network, lanDevice);
+  let bridgeSection = bridgeNamed(network, lanDevice);
   let mainVid: string | undefined;
   if (bridgeSection === undefined && lanDevice !== undefined) {
     // br-lan.1: the LAN on its VLAN's device
     const dot = lanDevice.lastIndexOf('.');
     const base = dot < 0 ? undefined : lanDevice.slice(0, dot);
-    const s = deviceNamed(network, base);
+    const s = bridgeNamed(network, base);
     if (base !== undefined && s !== undefined && vlanDevice(lanDevice, base) !== undefined) {
       bridgeSection = s;
       mainVid = vlanDevice(lanDevice, base);
@@ -129,10 +135,10 @@ export function readL2(
   }
   const extraBridges: Partial<Record<ExtraId, ExtraBridge>> = {};
   for (const [id, name] of Object.entries(extraDevices) as [ExtraId, string | undefined][]) {
-    const s = deviceNamed(network, name);
+    const s = bridgeNamed(network, name);
     if (s !== undefined && name !== undefined) extraBridges[id] = { section: s['.name'], name, ports: list(s, 'ports') };
   }
-  if (bridgeSection === undefined || str(bridgeSection, 'type') !== 'bridge') {
+  if (bridgeSection === undefined) {
     return { bridge: undefined, ports: [], extraBridges, sections: [], vlans: [] };
   }
   const name = str(bridgeSection, 'name') ?? '';

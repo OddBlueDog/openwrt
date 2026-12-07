@@ -297,6 +297,18 @@ test('a cameras network on LAN 3: the bridge filters, the LAN moves to br-lan.1,
   settled(d2);
 });
 
+test('a device section of the LAN’s VLAN device (its MTU, set in LuCI or on Interfaces & devices) isn’t taken for the bridge', () => {
+  const src = flint();
+  const d = vlanDataOf(src);
+  const form = withNetwork(d, toForm(d), 'cameras', '30', ['lan3']);
+  const next = after(src, saveChanges(form, toForm(d), d));
+  const mtu = { ...next, network: [...next.network, section('device', 'cfg0mtu', { name: 'br-lan.1', mtu: '9000' })] };
+  const d2 = vlanDataOf(mtu);
+  assert.equal(d2.l2.bridge?.name, 'br-lan');
+  assert.deepEqual(l2(d2.l2.vlans), l2(form.vlans));
+  settled(d2);
+});
+
 test('back to one network: the bridge goes plain again, the LAN back on br-lan, the network off its VLAN', () => {
   const src = flint();
   const d = vlanDataOf(src);

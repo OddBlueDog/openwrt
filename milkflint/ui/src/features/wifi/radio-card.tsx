@@ -10,7 +10,7 @@ import { Field } from '@/components/field';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import type { RegRule } from '@/lib/api/wireless';
-import { blockOf, describeBlock } from './channels';
+import { blockOf, describeBlock, widthOf } from './channels';
 import { explain } from '@/components/explain';
 import {
   channelLimit,
@@ -25,6 +25,7 @@ import {
   widthAllowed,
 } from './model';
 import { Note } from '@/components/note';
+import { onBand, standardBlocked, standardLabel } from './net-standard';
 
 type Set = <K extends keyof RadioForm>(key: K, value: RadioForm[K]) => void;
 
@@ -32,12 +33,15 @@ export function RadioFields({
   form,
   options,
   rules,
+  liveHtmode,
   onChange: set,
 }: {
   form: RadioForm;
   options: RadioOptions | undefined;
   /** The country's rules, for each channel's power limit. */
   rules: readonly RegRule[] | undefined;
+  /** What the radio runs now (HE20), while it's on the air: 2.4 GHz may run narrower than it's set to. */
+  liveHtmode?: string | undefined;
   onChange: Set;
 }): ReactElement {
   const id = (field: string): string => `${form.radio}-${field}`;
@@ -103,6 +107,12 @@ export function RadioFields({
           .join(' ');
   const beamformingShown = ['VHT', 'HE', 'EHT'].includes(form.modePrefix);
   const htmode = form.modePrefix === 'NOHT' ? 'NOHT' : `${form.modePrefix}${form.width}`;
+  // its networks that leave out a standard this mode makes devices have: no device could join them
+  const shutOut = (options?.olderNets ?? []).filter(
+    (n) => standardBlocked(n.standard, form.band, form.requireMode) !== undefined,
+  );
+  const force40Shown = form.band === '2g' && form.modePrefix !== 'NOHT' && form.width === '40';
+  const liveWidth = liveHtmode === undefined ? undefined : widthOf(liveHtmode);
 
   return (
     // two cells of the band card's grid: the radio's fields under the network's, and the card's foot
@@ -144,6 +154,17 @@ export function RadioFields({
               )}
             </SelectContent>
           </Select>
+          {shutOut.length > 0 && (
+            <Note tone="warning" icon={<TriangleAlertIcon />}>
+              {shutOut.map((n) => `${n.ssid} shows only ${standardLabel(onBand(n.standard, form.band))}`).join('; ')}: with this
+              mode, no device can join {shutOut.length === 1 ? 'it' : 'them'}. Choose a mode that lets older devices join, or
+              change {shutOut.length === 1 ? 'its' : 'their'} Wi-Fi standard on{' '}
+              <Link {...pageLink('subnets')} className="font-medium link">
+                Subnets &amp; VLANs
+              </Link>
+              .
+            </Note>
+          )}
         </Field>
         {form.modePrefix !== 'NOHT' && (
           <Field
@@ -175,6 +196,29 @@ export function RadioFields({
                 {!modeWidths.includes(form.width) && <SelectItem value={form.width}>{form.width} MHz (not allowed)</SelectItem>}
               </SelectContent>
             </Select>
+          </Field>
+        )}
+        {force40Shown && (
+          <Field
+            id={id('force40')}
+            label="Stay at 40 MHz"
+            status={
+              liveWidth !== undefined && liveWidth < 40
+                ? `Running at ${String(liveWidth)} MHz now${form.force40 ? '' : ': it found other networks nearby when it started'}.`
+                : undefined
+            }
+            {...explain(
+              'By Wi-Fi’s rules a 2.4 GHz network drops to 20 MHz when it finds other networks nearby as it starts, or a device nearby asks it to, and most homes have neighbours. On, it stays at 40 MHz anyway: faster for devices near the router, but it fills most of the band, so it meets more interference and leaves less room for neighbours and Bluetooth.',
+              [`${radio}.noscan`],
+            )}
+          >
+            <Switch
+              id={id('force40')}
+              checked={form.force40}
+              onCheckedChange={(v) => {
+                set('force40', v);
+              }}
+            />
           </Field>
         )}
         <Field

@@ -74,7 +74,7 @@ const what: Readonly<Record<string, string>> = {
   'milkflint-data-statistics': 'Turns data statistics (nlbwmon) on and off',
   'milkflint-device-control': 'Device control’s times and cut-offs',
   'milkflint-dns': 'Turns encrypted DNS (dnsproxy) on and off',
-  'milkflint-logs': 'Keeps the logs on the router’s storage, and the Wi-Fi log',
+  'milkflint-logs': 'Writes the Wi-Fi, debug and DNS logs, and saves the logs when they’re kept after a restart',
   'milkflint-network-quality': 'Network Quality’s probe',
   'milkflint-tuning': 'Puts Performance tuning’s settings into effect',
   'milkflint-vpn': 'DNS through the VPN, when the VPN client asks for it',

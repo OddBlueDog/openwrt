@@ -1,0 +1,341 @@
+// The demo's router, in the browser: it answers the app's calls to /ubus
+// from a recording of the UI VM (ui/demo/recording.json, made by
+// scripts/demo-record.ts) and keeps every setting the app saves in memory,
+// so a save shows on every page until the page is reloaded. Nothing leaves
+// the browser: other router addresses answer that the demo doesn't have them.
+import { z } from 'zod';
+import type { Recording, Section } from './recording';
+import { answerAt } from './replay';
+import { netqualityStatus, WifiScans } from './synthetic';
+
+type Config = Section[];
+type Reply = [number, unknown?];
+
+const OK = 0;
+const INVALID_ARGUMENT = 2;
+const METHOD_NOT_FOUND = 3;
+const NOT_FOUND = 4;
+
+/** JSON with sorted keys, as the recorder keys argument sets. */
+function stable(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stable).join(',')}]`;
+  if (v !== null && typeof v === 'object')
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stable((v as Record<string, unknown>)[k])}`)
+      .join(',')}}`;
+  return JSON.stringify(v);
+}
+
+const clone = <T>(v: T): T => structuredClone(v);
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** A made-up id: hex digits. */
+function hex(n: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(Math.ceil(n / 2)));
+  return [...bytes]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, n);
+}
+
+/**
+ * UCI as rpcd keeps it: the saved configs, and the session's staged changes
+ * (each staged config whole, as its next apply leaves it), which its own
+ * reads see before they're applied.
+ */
+class Uci {
+  private saved = new Map<string, Config>();
+  private staged = new Map<string, Config>();
+  /** what an apply with rollback replaced, until it's confirmed */
+  private before: Map<string, Config> | null = null;
+
+  constructor(configs: Recording['uci']) {
+    for (const [name, values] of Object.entries(configs)) {
+      const sections = Object.values(values).sort((a, b) => (a['.index'] ?? 0) - (b['.index'] ?? 0));
+      this.saved.set(name, sections);
+    }
+  }
+
+  /** The router's name, as saved (Name & time). */
+  hostname(): string | undefined {
+    const v = this.saved.get('system')?.find((s) => s['.type'] === 'system')?.['hostname'];
+    return typeof v === 'string' ? v : undefined;
+  }
+
+  private view(config: string): Config | undefined {
+    return this.staged.get(config) ?? this.saved.get(config);
+  }
+
+  private stage(config: string): Config {
+    let c = this.staged.get(config);
+    if (c === undefined) {
+      c = clone(this.saved.get(config) ?? []);
+      this.staged.set(config, c);
+    }
+    return c;
+  }
+
+  call(method: string, args: Record<string, unknown>): Reply {
+    const config = text(args['config']);
+    switch (method) {
+      case 'configs':
+        return [OK, { configs: [...new Set([...this.saved.keys(), ...this.staged.keys()])].sort() }];
+      case 'get': {
+        const sections = this.view(config);
+        if (sections === undefined) return [NOT_FOUND];
+        const all: Section[] = sections.map((s, i) => ({ ...s, '.anonymous': s['.anonymous'] ?? false, '.index': i }));
+        const name = text(args['section']);
+        if (name !== '') {
+          const s = all.find((x) => x['.name'] === name);
+          if (s === undefined) return [NOT_FOUND];
+          const option = text(args['option']);
+          if (option === '') return [OK, { values: s }];
+          return s[option] === undefined ? [NOT_FOUND] : [OK, { value: s[option] }];
+        }
+        const type = text(args['type']);
+        return [
+          OK,
+          { values: Object.fromEntries(all.filter((s) => type === '' || s['.type'] === type).map((s) => [s['.name'], s])) },
+        ];
+      }
+      case 'changes': {
+        const changes: Record<string, unknown[]> = {};
+        for (const name of this.staged.keys()) changes[name] = [['set', 'demo', 'staged']];
+        return [OK, { changes }];
+      }
+      case 'revert':
+        this.staged.delete(config);
+        return [OK];
+      case 'add': {
+        const sections = this.stage(config);
+        const named = text(args['name']);
+        const name = named !== '' ? named : `cfg${hex(6)}`;
+        if (sections.some((s) => s['.name'] === name)) return [INVALID_ARGUMENT];
+        const s: Section = { '.type': text(args['type']), '.name': name, '.anonymous': named === '' };
+        setValues(s, args['values']);
+        sections.push(s);
+        return [OK, { section: name }];
+      }
+      case 'set': {
+        const s = this.stage(config).find((x) => x['.name'] === text(args['section']));
+        if (s === undefined) return [NOT_FOUND];
+        setValues(s, args['values']);
+        return [OK];
+      }
+      case 'delete': {
+        const sections = this.stage(config);
+        const name = text(args['section']);
+        const i = sections.findIndex((x) => x['.name'] === name);
+        if (i < 0) return [NOT_FOUND];
+        const options = Array.isArray(args['options']) ? args['options'].map(text) : [];
+        if (text(args['option']) !== '') options.push(text(args['option']));
+        const s = sections[i];
+        if (options.length === 0) sections.splice(i, 1);
+        else if (s !== undefined) for (const o of options) Reflect.deleteProperty(s, o);
+        return [OK];
+      }
+      case 'order': {
+        const order = Array.isArray(args['sections']) ? args['sections'].map(text) : [];
+        const sections = this.stage(config);
+        const rank = (s: Section): number => {
+          const i = order.indexOf(s['.name']);
+          return i < 0 ? order.length : i;
+        };
+        sections.sort((a, b) => rank(a) - rank(b));
+        return [OK];
+      }
+      case 'apply': {
+        this.before = args['rollback'] === true ? new Map(this.saved) : null;
+        for (const [name, sections] of this.staged) this.saved.set(name, sections);
+        this.staged.clear();
+        return [OK];
+      }
+      case 'confirm':
+        this.before = null;
+        return [OK];
+      case 'rollback':
+        if (this.before === null) return [NOT_FOUND];
+        this.saved = this.before;
+        this.before = null;
+        return [OK];
+      case 'commit':
+        return [OK];
+      default:
+        return [METHOD_NOT_FOUND];
+    }
+  }
+}
+
+/** uci set: an empty value deletes the option, as libuci does. */
+function setValues(s: Section, values: unknown): void {
+  if (!isRecord(values)) return;
+  for (const [option, v] of Object.entries(values)) {
+    const value = Array.isArray(v) ? v.map(String) : typeof v === 'number' || typeof v === 'boolean' ? String(v) : v;
+    if (value === '' || value === undefined || value === null || (Array.isArray(value) && value.length === 0))
+      Reflect.deleteProperty(s, option);
+    else if (typeof value === 'string' || Array.isArray(value)) s[option] = value;
+  }
+}
+
+/** Methods that change something: answered as done, when the recording has no answer for them. */
+const WRITES =
+  /^(set|save|apply|add|delete|del|remove|clear|reset|start|stop|restart|reload|run|test|write|update|install|uninstall|enable|disable|cancel|kick|block|unblock|wake|flush|import|create|rename|move|join|leave|scan|check|refresh|reboot|upgrade|toggle|confirm|forget|rotate|generate|sign|renew|release|list_set|list_add|list_del|pair|unpair|logout|login)(_|$)/;
+
+export class FakeRouter {
+  private readonly uci: Uci;
+  private readonly started = Date.now();
+  /** seconds to move the recording's times by, so they read as now */
+  private readonly shift: number;
+  /** answers kept from the app's own saves (Home's layout, the themes...) */
+  private readonly kept = new Map<string, unknown>();
+  /** while a pretend restart lasts: calls fail as if the router were away */
+  private awayUntil = 0;
+
+  private readonly recording: Recording;
+  /** Nearby networks' scans, made up (synthetic.ts) */
+  private readonly scans = new WifiScans(Date.now() / 1000);
+
+  constructor(recording: Recording) {
+    this.recording = recording;
+    this.uci = new Uci(recording.uci);
+    this.shift = Date.now() / 1000 - recording.recordedAt;
+  }
+
+  /** Whether /ubus answers now (not during a pretend restart). */
+  reachable(): boolean {
+    return Date.now() >= this.awayUntil;
+  }
+
+  answer(object: string, method: string, args: Record<string, unknown>): Reply {
+    const name = `${object}.${method}`;
+    switch (name) {
+      case 'session.login':
+        return [
+          OK,
+          {
+            ubus_rpc_session: hex(32),
+            timeout: 3600,
+            expires: 3600,
+            acls: {},
+            data: { username: text(args['username']) === '' ? 'root' : text(args['username']) },
+          },
+        ];
+      case 'session.access':
+        return [OK, { access: true }];
+      case 'session.destroy':
+        return [OK];
+      case 'system.reboot':
+      case 'milkflint.maintenance.reboot':
+        this.awayUntil = Date.now() + 20_000;
+        return [OK];
+    }
+    if (object === 'uci') return this.uci.call(method, args);
+
+    // a pair the app writes and reads back (Home's layout, the themes): the last save, on its read
+    const pair = /^(.*)\.(set|save)$/.exec(name);
+    if (pair !== null) this.kept.set(`${pair[1] ?? ''}.get`, clone(args));
+    const kept = this.kept.get(name);
+    if (kept !== undefined) return [OK, clone(kept)];
+
+    if (name === 'milkflint.wifiscan.start') return [OK, this.scans.start(args['phys'], Date.now() / 1000)];
+    if (name === 'milkflint.wifiscan.results') return [OK, this.scans.results(Date.now() / 1000)];
+    const entries = this.recording.calls[name];
+    if (name === 'milkflint.netquality.status') {
+      const template = entries?.find((e) => stable(e.params) === '{"since":0}')?.samples.at(-1)?.r;
+      if (Array.isArray(template) && template[0] === OK && isRecord(template[1]))
+        return [OK, netqualityStatus(template[1], typeof args['since'] === 'number' ? args['since'] : 0, Date.now() / 1000)];
+    }
+    if (entries !== undefined && entries.length > 0) {
+      const key = stable(args);
+      // the same arguments; else the same call asked otherwise (another
+      // device, another day), except for files and commands, which differ by name
+      const exact = entries.find((e) => stable(e.params) === key);
+      const entry = exact ?? (object === 'file' ? undefined : entries[0]);
+      if (entry !== undefined) {
+        const r = answerAt(entry, Date.now() - this.started, this.shift);
+        if (!Array.isArray(r)) return [6];
+        // what the router reports from its settings follows a save of them
+        const [code, data] = r;
+        if (name === 'system.board' && isRecord(data)) data['hostname'] = this.uci.hostname() ?? data['hostname'];
+        return [code, data];
+      }
+    }
+    if (object === 'file' && method === 'exec') return [OK, { code: 0, stdout: '', stderr: '' }];
+    if (object === 'file' && method === 'read') return [NOT_FOUND];
+    // done, in the words the app's replies use for it
+    if (WRITES.test(method)) return [OK, { ok: true, saved: true, started: true, stopping: true, deleted: true, removed: true }];
+    // for whoever looks after the demo: a call the recording lacks (re-record, or answer it here)
+    // eslint-disable-next-line no-console
+    console.debug(`[demo] nothing recorded for ${name}`, args);
+    return [METHOD_NOT_FOUND];
+  }
+}
+
+/** One call of the app's batch, as lib/ubus.ts sends it. */
+const rpcCall = z.object({
+  id: z.number(),
+  params: z.tuple([z.string(), z.string(), z.string(), z.record(z.string(), z.unknown()).optional()]),
+});
+const rpcBody = z.union([rpcCall, z.array(rpcCall)]);
+
+const NOT_IN_DEMO = (): Response =>
+  new Response('Not in the demo: there is no real router behind it.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
+
+/** Whether a request stays with the demo: its own files, and nothing of the router's it can't answer. */
+function allowed(url: URL): boolean {
+  return url.origin === location.origin && !url.pathname.startsWith('/cgi-bin/') && !url.pathname.startsWith('/ubus');
+}
+
+/**
+ * Routes the app's requests for the router to `router`. Nothing else leaves
+ * the page: a request for another site (the Test Bench's load test and
+ * probes) or for a part of the router the demo hasn't got fails as if the
+ * network were down, from fetch and XMLHttpRequest alike.
+ */
+export function installFakeRouter(router: FakeRouter): void {
+  const real = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    if (url.origin === location.origin && url.pathname === '/ubus') {
+      // a short wait, as a router on the network has
+      await new Promise((r) => setTimeout(r, 20 + Math.random() * 40));
+      if (!router.reachable()) throw new TypeError('Failed to fetch');
+      const raw = input instanceof Request ? await input.text() : typeof init?.body === 'string' ? init.body : '[]';
+      const body = rpcBody.parse(JSON.parse(raw));
+      const replies = (Array.isArray(body) ? body : [body]).map(({ id, params: [session, object, method, args] }) => {
+        if (object !== 'session' && session === '00000000000000000000000000000000')
+          return { jsonrpc: '2.0', id, error: { code: -32002, message: 'Access denied' } };
+        return { jsonrpc: '2.0', id, result: router.answer(object, method, args ?? {}) };
+      });
+      return Response.json(Array.isArray(body) ? replies : replies[0]);
+    }
+    if (url.origin === location.origin && !allowed(url)) return NOT_IN_DEMO();
+    if (!allowed(url)) throw new TypeError('Failed to fetch');
+    return real(input, init);
+  };
+
+  // XMLHttpRequest (the Test Bench's upload, the firmware upload): one the
+  // demo won't send ends in an error event, as a request to nowhere does
+  class DemoRequest extends XMLHttpRequest {
+    private refused = false;
+
+    override open(method: string, url: string | URL, async = true, username?: string | null, password?: string | null): void {
+      this.refused = !allowed(new URL(String(url), location.href));
+      super.open(method, url, async, username, password);
+    }
+
+    override send(body?: Document | XMLHttpRequestBodyInit | null): void {
+      if (!this.refused) {
+        super.send(body);
+        return;
+      }
+      setTimeout(() => {
+        this.dispatchEvent(new ProgressEvent('error'));
+        this.dispatchEvent(new ProgressEvent('loadend'));
+      }, 50);
+    }
+  }
+  window.XMLHttpRequest = DemoRequest;
+}

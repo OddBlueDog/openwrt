@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-demo/
+demo/recording.raw.json
 *.local
 # the browser tests' failure screenshots (pnpm test:browser)
 .vitest/

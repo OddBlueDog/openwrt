@@ -24,6 +24,7 @@ function sampleBand(more: Partial<RadioForm> = {}): RadioForm {
     modePrefix: 'HE',
     width: '160',
     requireMode: '',
+    force40: false,
     txpower: '',
     allowDfs: true,
     iface: 'default_radio1',

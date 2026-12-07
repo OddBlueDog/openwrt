@@ -2,17 +2,22 @@ import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { componentQueries } from '@/components/queries';
 import { useLive } from '@/lib/query/use-live';
 import { MenuIcon } from 'lucide-react';
-import { type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react';
+import { lazy, type ReactElement, type ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 import type { Route } from '@/lib/router';
 import { refreshRouterMode } from '@/lib/router-mode';
 import { useSession } from '@/lib/session';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+import { DEMO, DemoBar } from './demo-bar';
 import { PasswordBar } from './password-bar';
 import { Logo, Sidebar } from './sidebar';
 import { useStickyOffset } from './sticky-offset';
 import { TopBar } from './top-bar';
 import { syncThemes } from '@/lib/theme';
+
+// the demo's Download button, in its own file: left out of the router's build
+// (the mode written out, so the router's build folds it away and drops the file)
+const DemoDownload = import.meta.env.MODE === 'demo' ? lazy(() => import('@/demo/download')) : null;
 
 /**
  * The frame around every page. Where the menu sits is the theme's to say: a
@@ -88,9 +93,15 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
       </DialogPrimitive.Root>
 
       <main className="mx-auto w-full max-w-(--mf-content-max) px-4 pt-5 pb-24 sm:px-6 lg:px-(--mf-gutter) lg:pt-8">
+        {DEMO && <DemoBar />}
         {password !== 'set' && <PasswordBar password={password} />}
         {children}
       </main>
+      {DemoDownload !== null && (
+        <Suspense fallback={null}>
+          <DemoDownload version={board?.release?.version} />
+        </Suspense>
+      )}
     </div>
   );
 }

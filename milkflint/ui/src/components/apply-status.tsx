@@ -110,5 +110,9 @@ export function ApplyStatus({ state }: { state: ApplyState }): ReactElement | nu
       );
       break;
   }
-  return <div className="pointer-events-none fixed inset-x-4 bottom-4 z-40 flex justify-end sm:inset-x-6">{toast}</div>;
+  return (
+    <div data-slot="toasts" className="pointer-events-none fixed inset-x-4 bottom-4 z-40 flex justify-end sm:inset-x-6">
+      {toast}
+    </div>
+  );
 }

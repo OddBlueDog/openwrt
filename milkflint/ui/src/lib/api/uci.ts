@@ -148,6 +148,17 @@ export async function applyUnchecked(): Promise<boolean> {
   }
 }
 
+/**
+ * A save that moves the router (a new LAN address): staged and applied with
+ * no rollback, since nothing at the old address could confirm it. The
+ * router then reconnects the main network's devices so they get an address
+ * in the new range (features/lan's hotplug).
+ */
+export async function applyMove(changes: readonly Change[]): Promise<void> {
+  await stage(changes);
+  await applyUnchecked();
+}
+
 /** Keep the applied changes (cancel the pending rollback). */
 export function confirm(): Promise<void> {
   return exec('uci', 'confirm');

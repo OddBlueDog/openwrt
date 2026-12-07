@@ -2,7 +2,8 @@
 // and which CAKEs are the internet port's.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { delayMs, directionsOf, summarize } from '../src/features/sqm/cake.ts';
+import { delayMs, directionsOf, ifbOf, othersText, shapersOf, summarize } from '../src/features/sqm/cake.ts';
+import { isDeviceShaper } from '../src/features/speed-limit.ts';
 import { cakeTargetMs, GSO, optValue, takesWhole, wholeOf, wholeSetting, wholeValue, withOpts } from '../src/features/sqm/gso.ts';
 import {
   MULTI_QUEUE_ETH_KBIT,
@@ -148,6 +149,84 @@ test('cake_mq: its own sub-queues, on its own device only', () => {
   assert.equal(out.length, 1);
   assert.equal(out[0]?.queues.length, 2);
   assert.equal(out[0].download, true);
+});
+
+const dirs = (ds: readonly { dev: string; download: boolean }[]): [string, boolean][] => ds.map((d) => [d.dev, d.download]);
+
+test('Home’s report: every CAKE on a router with devices’ speed limits, the internet line two rows, the rest counted', () => {
+  // what milkflint.sqm_status gave: each speed limit's ifb was an "Upload" of its own
+  const { line, others } = shapersOf(
+    [
+      cake('eth1'),
+      cake('ifb4eth1'),
+      cake('sldaabbcc000001'),
+      cake('sluaabbcc000001'),
+      cake('sldaabbcc000002'),
+      cake('sluaabbcc000003'),
+      cake('br-guest'),
+      cake('ifb4br-guest'),
+      cake('br-net2'),
+      cake('wg_out'),
+      cake('ifb4wg_out'),
+    ],
+    ['eth1'],
+  );
+  assert.deepEqual(dirs(line), [
+    ['ifb4eth1', true],
+    ['eth1', false],
+  ]);
+  // a device once for both ways, a network or a tunnel once with its ifb
+  assert.deepEqual(others, { devices: 3, networks: 2, tunnels: 1, other: 0 });
+  assert.equal(othersText(others), 'Also: 3 device speed limits · 2 network speed limits · 1 VPN tunnel queue');
+  // and without being told the WAN's device, the same
+  assert.deepEqual(dirs(directionsOf([cake('sluaabbcc000003'), cake('eth1'), cake('sldaabbcc000002'), cake('ifb4eth1')])), [
+    ['ifb4eth1', true],
+    ['eth1', false],
+  ]);
+});
+
+test('the internet line: the WAN’s own queue first, else the first upload and its own ifb', () => {
+  // a PPPoE session's queue, beside one someone set up on another port
+  const pppoe = shapersOf([cake('eth0'), cake('ifb4eth0'), cake('pppoe-wan'), cake('ifb4pppoe-wan')], ['pppoe-wan', 'eth1']);
+  assert.deepEqual(dirs(pppoe.line), [
+    ['ifb4pppoe-wan', true],
+    ['pppoe-wan', false],
+  ]);
+  assert.deepEqual(pppoe.others, { devices: 0, networks: 0, tunnels: 0, other: 1 });
+  assert.equal(othersText(pppoe.others), 'Also: 1 other CAKE queue');
+  // the queue on the port under the session: the WAN's device too
+  assert.deepEqual(dirs(shapersOf([cake('eth1'), cake('ifb4eth1')], ['pppoe-wan', 'eth1']).line), [
+    ['ifb4eth1', true],
+    ['eth1', false],
+  ]);
+  // no WAN's device among them: the first upload with its own ifb, not another's
+  const first = shapersOf([cake('ifb4lan9'), cake('eth1'), cake('lan9'), cake('ifb4eth1')]);
+  assert.deepEqual(dirs(first.line), [
+    ['ifb4eth1', true],
+    ['eth1', false],
+  ]);
+  assert.equal(first.others.other, 1);
+  // one way shaped (the other's limit 0): that one alone
+  assert.deepEqual(dirs(directionsOf([cake('eth1')])), [['eth1', false]]);
+  assert.deepEqual(dirs(directionsOf([cake('ifb4eth1')])), [['ifb4eth1', true]]);
+  // a long device name's ifb is cut to 15 characters, as sqm names it
+  assert.equal(ifbOf('pppoe-wan-fibre'), 'ifb4pppoe-wan-f');
+  assert.deepEqual(dirs(directionsOf([cake('eth9'), cake('pppoe-wan-fibre'), cake('ifb4pppoe-wan-f')], ['pppoe-wan-fibre'])), [
+    ['ifb4pppoe-wan-f', true],
+    ['pppoe-wan-fibre', false],
+  ]);
+  // Smart Queue off, devices' limits on: no line, and Home says Off
+  const off = shapersOf([cake('sldaabbcc000001'), cake('sluaabbcc000001')], ['eth1']);
+  assert.deepEqual(off.line, []);
+  assert.equal(othersText(off.others), 'Also: 1 device speed limit');
+  assert.equal(othersText({ devices: 0, networks: 0, tunnels: 0, other: 0 }), undefined);
+});
+
+test('a device’s speed limit’s ifb, by its name', () => {
+  assert.equal(isDeviceShaper('sldaabbcc000001'), true);
+  assert.equal(isDeviceShaper('sluaabbcc000001'), true);
+  for (const dev of ['sld', 'sldaabbcc00000g', 'sldaabbcc0000011', 'slxaabbcc000001', 'eth1', 'ifb4eth1', undefined])
+    assert.equal(isDeviceShaper(dev), false, dev);
 });
 
 test('a CAKE under something else isn’t a direction of its own', () => {

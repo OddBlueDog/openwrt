@@ -20,6 +20,7 @@ import {
   networkChanges,
   networkImpacts,
   networkRadarSeconds,
+  networkRestart,
   RADIO_RESTART_FIELDS,
   type RadioForm,
   radarNote,
@@ -38,6 +39,7 @@ function band(radio: string, b: string, more: Partial<RadioForm> = {}): RadioFor
     modePrefix: 'HE',
     width: b === '2g' ? '20' : '80',
     requireMode: '',
+    force40: false,
     txpower: '',
     allowDfs: true,
     iface: `default_${radio}`,
@@ -366,4 +368,21 @@ test('a driver save restarts the radio for radio options and reloads the network
 test('only ETSI rules keep a check through a restart', () => {
   assert.equal(keepsRadarChecks('ETSI'), true);
   for (const region of ['FCC', 'JP', 'unset', '', undefined]) assert.equal(keepsRadarChecks(region), false);
+});
+
+test('2.4 GHz’s Stay at 40 MHz writes noscan, which restarts the radio; off removes it', () => {
+  const [before] = two();
+  assert.ok(before !== undefined);
+  const forty = { ...before, width: '40' };
+  const on = { ...forty, force40: true };
+  assert.deepEqual(
+    networkChanges(on, forty).filter((c) => touched([c]).includes('radio0.noscan')),
+    [{ op: 'set', config: 'wireless', section: 'radio0', values: { noscan: '1' } }],
+  );
+  assert.deepEqual(
+    networkChanges(forty, on).filter((c) => touched([c]).includes('radio0.noscan')),
+    [{ op: 'unset', config: 'wireless', section: 'radio0', options: ['noscan'] }],
+  );
+  assert.ok(!touched(networkChanges({ ...forty, ssid: 'other' }, forty)).includes('radio0.noscan'));
+  assert.equal(networkRestart(on, forty), 'radio');
 });

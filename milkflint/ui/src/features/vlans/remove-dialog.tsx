@@ -9,7 +9,8 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { ExtraId } from '../networks';
 import { toForm, type VlanData, withoutNetwork } from './model';
-import { pageHost, type RiskEnv, saveRisks } from './risks';
+import { pageHost } from '@/lib/router-url';
+import { type RiskEnv, saveRisks } from './risks';
 import { SaveNote } from './sheet-parts';
 
 export function RemoveDialog({

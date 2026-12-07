@@ -450,7 +450,13 @@ export function BandCard({
             <div className="@min-[28rem]:col-start-2 @min-[28rem]:row-span-2 @min-[28rem]:row-start-1">
               <JoinCode saved={saved} edited={credentialsEdited} />
             </div>
-            <RadioFields form={form} options={options} rules={rules} onChange={set} />
+            <RadioFields
+              form={form}
+              options={options}
+              rules={rules}
+              liveHtmode={live?.state === 'online' ? live.htmode : undefined}
+              onChange={set}
+            />
           </div>
         </div>
       </CardContent>

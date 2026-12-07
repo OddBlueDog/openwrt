@@ -3,7 +3,20 @@
 // network's own DNS server (a Pi-hole's lookups would come back to the router).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { type DnsData, dnsErrors, type DnsForm, plan, toChanges } from '../src/features/dns/model.ts';
+import {
+  blockDotOn,
+  decodeServer,
+  type DnsData,
+  dnsErrors,
+  type DnsForm,
+  encodeServer,
+  isEncryptedUrl,
+  localServers,
+  type OtherServer,
+  plan,
+  toChanges,
+} from '../src/features/dns/model.ts';
+import { isIpv6 } from '../src/lib/api/network.ts';
 
 import type { Change } from '../src/lib/api/uci.ts';
 import { section } from './uci-fixture.ts';
@@ -18,15 +31,14 @@ const form = (over: Partial<DnsForm> = {}): DnsForm => ({
   proto: 'doh',
   custom: '',
   pair: 'one',
-  backup: 'quad9',
-  backupServer: '',
-  backupCustom: '',
+  others: [{ key: 's2', provider: 'quad9', server: '', custom: '' }],
   cacheOn: true,
   cacheSize: '1000',
   cacheHttps: true,
   quick: false,
   keepHours: '24',
   intercept: false,
+  blockDot: false,
   rebind: true,
   domain: 'lan',
   records: [],
@@ -45,6 +57,8 @@ const data = (f: DnsForm = form(), over: Partial<DnsData> = {}): DnsData => ({
   hasStaleCache: false,
   intercepts: [],
   interceptZones: ['lan', 'guest', 'guest2', 'wg_in'],
+  blockDotRule: undefined,
+  wanZone: 'wan',
   proxyInstalled: true,
   proxyEnabled: false,
   lanDhcp: section('dhcp', 'lan', { interface: 'lan' }),
@@ -215,7 +229,7 @@ test('host records: added, changed and removed', () => {
 
 test('its checks', () => {
   const errors = (f: DnsForm): ReturnType<typeof validate> => validate(f, data(f));
-  assert.deepEqual(errors(form()), { form: {}, records: {} });
+  assert.deepEqual(errors(form()), { form: {}, others: {}, records: {} });
   assert.notEqual(errors(form({ domain: 'two words' })).form.domain, undefined);
   assert.notEqual(errors(form({ mode: 'static', provider: 'custom', custom: 'not an ip' })).form.custom, undefined);
   assert.equal(errors(form({ mode: 'static', provider: 'custom', custom: '1.1.1.1, fd00::1' })).form.custom, undefined);
@@ -228,7 +242,7 @@ test('its checks', () => {
     errors(form({ mode: 'encrypted', provider: 'custom', custom: 'h3://dns.example/dns-query' })).form.custom,
     undefined,
   );
-  assert.notEqual(errors(form({ mode: 'static', pair: 'parallel', provider: 'quad9', backup: 'quad9' })).form.backup, undefined);
+  assert.notEqual(errors(form({ mode: 'static', pair: 'parallel', provider: 'quad9' })).others['s2'], undefined);
   assert.notEqual(errors(form({ devices: { own: true, ipv4: '192.168.1.1', ipv6: '' } })).form.ownIpv4, undefined);
   assert.notEqual(
     errors(form({ records: [{ key: 'k', section: undefined, name: 'bad name', ip: '1.2.3.4' }] })).records['k'],
@@ -303,4 +317,247 @@ test("caching off stops the encrypted server's cache too, whatever its switch sa
   const off = set(toChanges(form({ ...encrypted, cacheOn: false }), data(form(), { proxyInstalled: true })), 'dnsproxy', 'cache');
   assert.equal(off['enabled'], '0');
   assert.equal(off['cache_optimistic'], '0');
+});
+
+// ---- three to five servers, and the block on devices' own DNS over TLS ----
+
+const other = (key: string, provider: OtherServer['provider'], server = '', custom = ''): OtherServer => ({
+  key,
+  provider,
+  server,
+  custom,
+});
+const three = [
+  other('s2', 'quad9', 'Unsecured'),
+  other('s3', 'google', 'Default'),
+  other('s4', 'custom', '', 'tls://dns.example'),
+];
+
+test('several servers: the second where it always was, the rest in milkflint.dns.more', () => {
+  const f = form({ mode: 'encrypted', proto: 'dot', pair: 'parallel', others: three });
+  const changes = toChanges(f, data());
+  const rf = set(changes, 'milkflint', 'dns');
+  assert.equal(rf['backup'], 'quad9');
+  assert.equal(rf['backup_server'], 'Unsecured');
+  assert.equal(rf['backup_custom'], '');
+  assert.deepEqual(rf['more'], ['google|Default', 'custom|tls://dns.example']);
+  assert.deepEqual(set(changes, 'dnsproxy', 'servers')['upstream'], [
+    'tls://one.one.one.one',
+    'tls://dns10.quad9.net',
+    'tls://dns.google',
+    'tls://dns.example',
+  ]);
+  assert.equal(set(changes, 'dnsproxy', 'global')['upstream_mode'], 'parallel');
+  // main + backups: the rest are dnsproxy's fallbacks
+  const fb = toChanges(form({ mode: 'encrypted', proto: 'dot', pair: 'fallback', others: three }), data());
+  assert.deepEqual(set(fb, 'dnsproxy', 'servers')['upstream'], ['tls://one.one.one.one']);
+  assert.deepEqual(set(fb, 'dnsproxy', 'servers')['fallback'], [
+    'tls://dns10.quad9.net',
+    'tls://dns.google',
+    'tls://dns.example',
+  ]);
+});
+
+test('one server or two: milkflint.dns.more goes, and one server keeps no second', () => {
+  const unsetMore = (changes: readonly Change[]): boolean =>
+    changes.some((c) => c.op === 'unset' && c.config === 'milkflint' && c.options.includes('more'));
+  const two = toChanges(form({ mode: 'encrypted', pair: 'parallel' }), data());
+  assert.ok(unsetMore(two));
+  assert.equal(set(two, 'milkflint', 'dns')['backup'], 'quad9');
+  const one = toChanges(form({ mode: 'encrypted', others: three }), data());
+  assert.ok(unsetMore(one));
+  assert.equal(set(one, 'milkflint', 'dns')['backup'], 'none');
+  assert.deepEqual(set(one, 'dnsproxy', 'servers')['upstream'], ['https://cloudflare-dns.com/dns-query']);
+});
+
+test('plain DNS with several servers: each one’s first addresses, all asked at once', () => {
+  const changes = toChanges(form({ mode: 'static', pair: 'parallel', others: three.slice(0, 2) }), data());
+  assert.deepEqual(set(changes, 'dhcp', 'cfg01')['server'], [
+    '1.1.1.1',
+    '2606:4700:4700::1111',
+    '9.9.9.10',
+    '2620:fe::10',
+    '8.8.8.8',
+    '2001:4860:4860::8888',
+  ]);
+  assert.equal(set(changes, 'dhcp', 'cfg01')['allservers'], '1');
+});
+
+test('milkflint.dns.more reads back as it was written', () => {
+  for (const o of three)
+    assert.deepEqual(decodeServer(encodeServer(o)), { provider: o.provider, server: o.server, custom: o.custom });
+  assert.equal(decodeServer('nosuch|Default'), undefined);
+  assert.equal(decodeServer('quad9'), undefined);
+  assert.deepEqual(decodeServer('custom|sdns://AQ|x'), { provider: 'custom', server: '', custom: 'sdns://AQ|x' });
+});
+
+test('several servers’ checks: each provider once, each custom address once, at most five', () => {
+  const errors = (f: DnsForm): ReturnType<typeof validate> => validate(f, data(f));
+  const enc = (others: OtherServer[]): DnsForm => form({ mode: 'encrypted', pair: 'parallel', others });
+  assert.deepEqual(errors(enc(three)), { form: {}, others: {}, records: {} });
+  // the main one's provider again, then another server's
+  assert.match(errors(enc([other('a', 'cloudflare', 'Family')])).others['a'] ?? '', /^Pick another provider/);
+  assert.deepEqual(Object.keys(errors(enc([other('a', 'quad9'), other('b', 'quad9')])).others), ['b']);
+  // custom: an address, and not one already there
+  assert.notEqual(errors(enc([other('a', 'custom', '', 'dns.example')])).others['a'], undefined);
+  assert.equal(
+    errors(enc([other('a', 'custom', '', 'tls://dns.example'), other('b', 'custom', '', ' tls://dns.example ')])).others['b'],
+    'This server is in the list already.',
+  );
+  // a custom main server counts too
+  assert.equal(
+    errors(
+      form({
+        mode: 'encrypted',
+        pair: 'fallback',
+        provider: 'custom',
+        custom: 'tls://x.example',
+        others: [other('a', 'custom', '', 'tls://x.example')],
+      }),
+    ).others['a'],
+    'This server is in the list already.',
+  );
+  const six = ['quad9', 'google', 'adguard', 'opendns', 'controld'].map((p, i) => other(String(i), p as OtherServer['provider']));
+  assert.match(errors(enc(six)).form.others ?? '', /^Up to 5 servers/);
+  assert.equal(errors(enc(six.slice(0, 4))).form.others, undefined);
+  // one server: the others aren't checked (they aren't used)
+  assert.deepEqual(errors(form({ mode: 'encrypted', others: [other('a', 'cloudflare')] })).others, {});
+});
+
+test('blocking devices’ own DNS over TLS: one rule, added, turned back on, or taken out', () => {
+  const rule = (changes: readonly Change[]): Change | undefined =>
+    changes.find(
+      (c) =>
+        c.config === 'firewall' &&
+        (c.op === 'add' ? c.name : 'section' in c ? c.section : undefined) === 'milkflint_dns_block_dot',
+    );
+  const added = rule(toChanges(form({ blockDot: true }), data()));
+  assert.deepEqual(added, {
+    op: 'add',
+    config: 'firewall',
+    type: 'rule',
+    name: 'milkflint_dns_block_dot',
+    values: {
+      name: 'Block outside encrypted DNS (MilkFlint)',
+      src: '*',
+      dest: 'wan',
+      dest_port: '853',
+      proto: 'tcp udp',
+      target: 'REJECT',
+      family: 'any',
+    },
+  });
+  // there already: left alone; turned off in LuCI: on again
+  assert.equal(
+    rule(toChanges(form({ blockDot: true }), data(form(), { blockDotRule: { enabled: true, dest: 'wan' } }))),
+    undefined,
+  );
+  assert.deepEqual(rule(toChanges(form({ blockDot: true }), data(form(), { blockDotRule: { enabled: false, dest: 'wan' } }))), {
+    op: 'set',
+    config: 'firewall',
+    section: 'milkflint_dns_block_dot',
+    values: { enabled: '1', dest: 'wan' },
+  });
+  // switched off, or devices use their own server (whose encrypted lookups it would block): it goes
+  const gone = { op: 'delete', config: 'firewall', section: 'milkflint_dns_block_dot' };
+  assert.deepEqual(rule(toChanges(form(), data(form(), { blockDotRule: { enabled: true, dest: 'wan' } }))), gone);
+  assert.deepEqual(
+    rule(
+      toChanges(
+        form({ blockDot: true, devices: { own: true, ipv4: '192.168.1.53', ipv6: '' } }),
+        data(form(), { blockDotRule: { enabled: true, dest: 'wan' } }),
+      ),
+    ),
+    gone,
+  );
+  assert.equal(rule(toChanges(form(), data())), undefined);
+});
+
+test('the 853 block goes into the internet zone by its name, and follows a rename', () => {
+  const rule = (changes: readonly Change[]): Change | undefined =>
+    changes.find(
+      (c) => c.config === 'firewall' && (c.op === 'add' ? c.name : 'section' in c ? c.section : '') === 'milkflint_dns_block_dot',
+    );
+  const added = rule(toChanges(form({ blockDot: true }), data(form(), { wanZone: 'internet' })));
+  assert.equal(added?.op === 'add' ? added.values['dest'] : undefined, 'internet');
+  assert.deepEqual(
+    rule(
+      toChanges(form({ blockDot: true }), data(form(), { wanZone: 'internet', blockDotRule: { enabled: true, dest: 'wan' } })),
+    ),
+    {
+      op: 'set',
+      config: 'firewall',
+      section: 'milkflint_dns_block_dot',
+      values: { enabled: '1', dest: 'internet' },
+    },
+  );
+});
+
+test('the 853 block steps aside while the router asks a DNS server on your network', () => {
+  const pihole = form({ blockDot: true, mode: 'static', provider: 'custom', custom: '192.168.1.53' });
+  assert.deepEqual(localServers(pihole), ['192.168.1.53']);
+  assert.equal(blockDotOn(pihole), false);
+  // one among several, IPv6 unique-local, a local encrypted server by address
+  assert.deepEqual(
+    localServers(
+      form({
+        mode: 'static',
+        pair: 'parallel',
+        provider: 'custom',
+        custom: '1.1.1.1, fd00::53',
+        others: [{ key: 'a', provider: 'quad9', server: '', custom: '' }],
+      }),
+    ),
+    ['fd00::53'],
+  );
+  assert.deepEqual(localServers(form({ mode: 'encrypted', provider: 'custom', custom: 'tls://10.0.0.53:853' })), ['10.0.0.53']);
+  assert.deepEqual(localServers(form({ mode: 'encrypted', provider: 'custom', custom: 'https://[fe80::1]/dns-query' })), [
+    'fe80::1',
+  ]);
+  // public servers, names, and automatic: nothing local
+  assert.deepEqual(localServers(form({ mode: 'static', provider: 'custom', custom: '172.32.0.1, 9.9.9.9' })), []);
+  assert.deepEqual(localServers(form({ mode: 'encrypted', provider: 'custom', custom: 'https://dns.example/dns-query' })), []);
+  assert.deepEqual(localServers(form({ mode: 'auto' })), []);
+  assert.equal(blockDotOn(form({ blockDot: true, mode: 'encrypted' })), true);
+  // the rule goes, as it does while devices use their own server
+  assert.ok(
+    toChanges(pihole, data(form(), { blockDotRule: { enabled: true, dest: 'wan' } })).some(
+      (c) => c.op === 'delete' && c.config === 'firewall' && c.section === 'milkflint_dns_block_dot',
+    ),
+  );
+});
+
+test('addresses that would stop dnsmasq or dnsproxy are refused', () => {
+  for (const ok of ['::1', '2001:db8::53', 'fd00::53', '2606:4700:4700::1111', '::ffff:192.0.2.1', '1:2:3:4:5:6:7:8', 'fe80::'])
+    assert.equal(isIpv6(ok), true, ok);
+  for (const bad of [
+    ':',
+    '1:2',
+    'dead::beef::1',
+    '1:2:3:4:5:6:7:8:9',
+    '12345::1',
+    ':1:2:3:4:5:6:7',
+    '1::2:3:4:5:6:7:8',
+    '::ffff:999.0.0.1',
+    'g::1',
+  ])
+    assert.equal(isIpv6(bad), false, bad);
+  for (const ok of [
+    'https://dns.example/dns-query',
+    'tls://[2001:db8::53]:853',
+    'quic://dns.example',
+    'h3://dns.example/q',
+    'sdns://AQcAAAAAAAAA',
+  ])
+    assert.equal(isEncryptedUrl(ok), true, ok);
+  for (const bad of ['https://', 'tls://', 'sdns://', 'https:///dns-query', 'http://dns.example', 'tls://a b'])
+    assert.equal(isEncryptedUrl(bad), false, bad);
+  const errors = (f: DnsForm): ReturnType<typeof validate> => validate(f, data(f));
+  assert.notEqual(errors(form({ mode: 'static', provider: 'custom', custom: '1:2' })).form.custom, undefined);
+  assert.notEqual(
+    errors(
+      form({ mode: 'encrypted', pair: 'parallel', others: [{ key: 'a', provider: 'custom', server: '', custom: 'https://' }] }),
+    ).others['a'],
+    undefined,
+  );
 });

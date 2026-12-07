@@ -1,8 +1,10 @@
 // A device's side sheet, opened from its row: how it's connected now and its
 // addresses (IPv4, IPv6, MAC and DHCPv6 DUID, each with a copy button), its
-// name and reserved address (a DHCP host section), its speed limit (router
-// mode: ./limits.ts), its Device control state (paused, off until…) with the
-// way there, and its data usage.
+// name and reserved address (a DHCP host section, on any network the router
+// hands addresses out on), its speed limit (router mode: ./limits.ts), its
+// Device control state (paused, off until…) with the way there, and its
+// data usage. An offline one can be removed from the list.
+import { Trash2Icon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo, useState } from 'react';
 import { CopyButton } from '@/components/copy-button';
@@ -22,7 +24,7 @@ import { SwitchRow } from '../firewall/parts';
 import { GoLink } from '@/components/page-kit';
 import type { ClientsData, Device, LimitsData } from './api';
 import { hwOffloadOffChanges, limitChanges, limitSection, mbitText, subnetLimitOf } from './limits';
-import { connectionText, deviceFormSchema, deviceLabel, editChanges, reservedIp } from './model';
+import { connectionText, deviceFormSchema, deviceLabel, editChanges, removable, reservedIp, reserveNote } from './model';
 import { clientsQueries } from './queries';
 import { DeviceSpeedLimit } from './speed-limit';
 
@@ -66,6 +68,7 @@ export function DeviceSheet({
   wed,
   onClose,
   onSave,
+  onRemove,
 }: {
   device: Device;
   data: ClientsData;
@@ -77,12 +80,14 @@ export function DeviceSheet({
   wed: { on: boolean; known: boolean; offChanges: () => Change[] };
   onClose: () => void;
   onSave: (changes: Change[]) => void;
+  /** remove it from the list (asks first); offered while it's offline */
+  onRemove: () => void;
 }): ReactElement {
   // what the sheet opened with: the list refreshing under it doesn't change what's being typed
   const [opened] = useState(() => ({
     name: device.name ?? '',
     reserve: reservedIp(device.reservation) !== undefined,
-    ip: device.ip ?? '',
+    ip: reservedIp(device.reservation) ?? device.ip ?? '',
   }));
   // its speed limit as the router has it (read once, and again after a save: what's typed stays)
   const limit = limits?.limits.get(device.mac);
@@ -129,6 +134,13 @@ export function DeviceSheet({
       title={deviceLabel(device.name)}
       description="How it’s connected, its addresses, its name on your network and its speed limit."
       onClose={onClose}
+      status={
+        removable(device) && (
+          <Button variant="ghost" className="-ml-2 text-destructive hover:text-destructive" onClick={onRemove}>
+            <Trash2Icon /> Remove
+          </Button>
+        )
+      }
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -211,6 +223,7 @@ export function DeviceSheet({
                 className="font-mono"
                 inputMode="decimal"
                 autoComplete="off"
+                hint={errors['ip'] === undefined ? reserveNote(values.ip, device, data.networks) : undefined}
                 trim
               />
             )}

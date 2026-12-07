@@ -2,7 +2,7 @@
 // for what it shows: Networks & radios their channels, powers and countries,
 // the Wi-Fi driver page spatial reuse and TWT now (queries to the Wi-Fi
 // firmware); both what a radar check would take, for the warning beside Save.
-import { bool, getConfig, type Section, str } from '@/lib/api/uci';
+import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import {
   type Country,
   getCountries,
@@ -21,6 +21,7 @@ import { airtimeBandsOf, airtimeOf, airtimeOption } from './airtime';
 import { HOLD_BACK_OPTIONS, holdBackOf } from './hold-back';
 import { inBand, type RadioForm, type RadioOptions, radiosCountry, type WifiData } from './model';
 import { muruOf, muruOption } from './muru';
+import { standardOf } from './net-standard';
 import { sprOf, sprOption } from './spatial-reuse';
 import { twtOf, twtOption } from './twt';
 
@@ -74,6 +75,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
       modePrefix: m?.[1] ?? 'HE',
       width: m?.[2] ?? '',
       requireMode: str(r, 'require_mode') ?? '',
+      force40: bool(r, 'noscan'),
       txpower: str(r, 'txpower') ?? '',
       allowDfs: !bool(r, 'acs_exclude_dfs'),
       iface: iface?.['.name'],
@@ -97,6 +99,13 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
   });
 
   const networks = part === 'networks';
+  // the radio's networks that leave out Wi-Fi 6 (or 5), whichever page set them: its Wi-Fi mode can shut them out
+  const olderNets = (radio: string): NonNullable<RadioOptions['olderNets']> =>
+    sections
+      .filter((s) => s['.type'] === 'wifi-iface' && str(s, 'device') === radio && (str(s, 'mode') ?? 'ap') === 'ap')
+      .filter((s) => !bool(s, 'disabled'))
+      .map((s) => ({ ssid: str(s, 'ssid') ?? s['.name'], standard: standardOf(list(s, 'hostapd_bss_options')) }))
+      .filter((n) => n.standard !== 'ax');
   const options: Record<string, RadioOptions> = {};
   await Promise.all(
     forms.map(async (f) => {
@@ -114,6 +123,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
           spr: undefined,
           twtLimits: false,
           muru: undefined,
+          olderNets: olderNets(f.radio),
         };
         return;
       }
@@ -137,6 +147,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
         spr,
         twtLimits: twt?.supported === true,
         muru,
+        olderNets: olderNets(f.radio),
       };
     }),
   );

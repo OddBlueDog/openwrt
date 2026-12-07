@@ -3,9 +3,9 @@
 // and protection do. Plain functions, so ui/tests can run them.
 import { keepLabel } from './cache-stages';
 import { splitAddresses } from './device-dns';
-import { backupPick, DEFAULT_CACHE_SIZE, type DnsForm, type Mode, mainPick } from './model';
+import { blockDotOn, DEFAULT_CACHE_SIZE, type DnsForm, type Mode, serverPicks } from './model';
 import { type OutsideDns, outsideName } from './programs';
-import { describe, shortName } from './upstreams';
+import { describe, joinNames, shortName } from './upstreams';
 
 export interface DnsAnswer {
   devices: { who: 'router' | 'own' | 'adguard' | 'outside'; value: string; text: string };
@@ -14,7 +14,8 @@ export interface DnsAnswer {
   protection: { value: string; text: string };
 }
 
-const capital = (s: string): string => `${s.charAt(0).toUpperCase()}${s.slice(1)}`;
+// "Your custom server"; a host name (dns.example) or address stays as written
+const capital = (s: string): string => (s.startsWith('your ') ? `Y${s.slice(1)}` : s);
 
 /**
  * `adguard`: AdGuard Home on the router filters the devices' lookups first.
@@ -43,8 +44,8 @@ export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outsid
             text: `At ${routerIp}. It also answers names on your network, such as name.${f.domain}.`,
           };
 
-  const main = mainPick(f);
-  const backup = backupPick(f);
+  const picks = serverPicks(f);
+  const names = picks.map(shortName);
   const upstream: DnsAnswer['upstream'] =
     outside?.how === 'forward'
       ? {
@@ -63,9 +64,10 @@ export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outsid
             text: 'Your internet provider’s DNS servers. Your provider sees every lookup.',
           }
         : {
-            value: capital(backup === undefined ? shortName(main) : `${shortName(main)} and ${shortName(backup)}`),
+            // two named; more: the first and how many others ("Cloudflare and 3 more")
+            value: capital(names.length <= 2 ? joinNames(names) : `${names[0] ?? ''} and ${String(names.length - 1)} more`),
             encrypted: f.mode === 'encrypted',
-            text: describe(f.mode, main, backup, f.pair, f.proto),
+            text: describe(f.mode, picks, f.pair, f.proto),
           };
 
   const size = f.cacheSize === '' ? DEFAULT_CACHE_SIZE : f.cacheSize;
@@ -77,13 +79,14 @@ export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outsid
     : f.intercept
       ? 'Catches devices with their own DNS.'
       : 'Devices set to their own DNS aren’t caught.';
+  const blocked = blockDotOn(f) ? 'Blocks their own DNS over TLS and QUIC.' : undefined;
   const rebind = f.rebind ? 'Rebinding protection on.' : 'Rebinding protection off.';
   return {
     devices,
     upstream,
     protection: {
       value: f.cacheOn ? 'Cache on' : 'Cache off',
-      text: [cache, caught, rebind].filter((x) => x !== undefined).join(' '),
+      text: [cache, caught, blocked, rebind].filter((x) => x !== undefined).join(' '),
     },
   };
 }
@@ -123,6 +126,7 @@ export function moreSummary(f: DnsForm, flags: { uncovered: boolean; invalid: bo
     flags.invalid ? 'needs a fix' : undefined,
     flags.uncovered ? 'not on every guest network yet' : undefined,
     f.intercept && !f.devices.own ? 'catches devices’ own DNS' : undefined,
+    blockDotOn(f) ? 'blocks their DNS over TLS' : undefined,
     f.rebind ? undefined : 'rebinding protection off',
     f.domain === 'lan' ? undefined : `domain ${f.domain}`,
     names === 0 ? undefined : `${String(names)} custom ${names === 1 ? 'name' : 'names'}`,

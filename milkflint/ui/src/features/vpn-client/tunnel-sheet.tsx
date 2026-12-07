@@ -31,6 +31,7 @@ import {
   lostText,
   MAX_LABEL,
   presentTunnels,
+  queueMemoryNote,
   readConf,
   tunnelErrors,
   tunnelFormKeys,
@@ -128,7 +129,8 @@ export function TunnelSheet({
     note: string[],
     using: Profile | undefined,
   ): Promise<string | undefined> => {
-    const said = tunnelSummary(tunnel, values, data);
+    const memory = queueMemoryNote(withTunnel(data.tunnels, values), data);
+    const said = [...tunnelSummary(tunnel, values, data), ...(memory === undefined ? [] : [memory])];
     const changes = [...saveWithProfile(values, data, using), ...extra];
     const kept = tunnel !== undefined && using !== undefined && updateChanges(using, formOf(values)).length > 0;
     return onSubmit(changes, [...said, ...(kept ? [`${using.name} is updated too.`] : []), ...note].join(' '));
@@ -377,7 +379,7 @@ export function TunnelSheet({
             }
           >
             {t.kind === 'openvpn' ? (
-              <OpenVpnFields t={t} set={set} errors={errors} onImported={takeImported} />
+              <OpenVpnFields t={t} set={set} errors={errors} onImported={takeImported} mtuNow={live?.mtu} />
             ) : (
               <WireGuardServer t={t} set={set} errors={errors} adding={adding} onUse={readConfig} />
             )}

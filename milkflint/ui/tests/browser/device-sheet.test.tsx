@@ -30,7 +30,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 const MAC = 'aa:00:00:00:01:20';
-const data: ClientsData = { devices: [], routerIp: '192.168.1.1', prefix: 24 };
+const data: ClientsData = { devices: [], networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }] };
 const wired: Device = {
   mac: MAC,
   name: 'nas',
@@ -95,6 +95,7 @@ async function open(
         wed={{ on: opts.wed === true, known: opts.wedKnown !== false, offChanges: () => WED_OFF }}
         onClose={() => undefined}
         onSave={opts.onSave ?? (() => undefined)}
+        onRemove={() => undefined}
       />
     </TooltipProvider>,
   );

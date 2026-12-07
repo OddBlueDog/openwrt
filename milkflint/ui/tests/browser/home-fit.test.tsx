@@ -4,7 +4,10 @@
 // narrowest Home is with four columns (56rem), with two (42rem) and on a
 // phone (20rem). A widget is the size it's given (layout.ts), so nothing it
 // draws may reach past its cell, below it or beside it: what doesn't fit
-// has to go (fit.ts) or be cut short with an ellipsis.
+// has to go (fit.ts) or be cut short with an ellipsis. Each also has the box
+// that cuts off whatever still wouldn't (widget.tsx's WIDGET_ROOT), which
+// these checks look past: they find what it would be cutting off
+// (home-contain.test.tsx shows it holding).
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterAll, describe, expect, test, vi } from 'vitest';
@@ -48,9 +51,13 @@ const WIDTHS = [
   { name: 'a phone', width: '20rem' },
 ] as const;
 
-/** The element whose box clips `node`'s overflow, inside the cell, if any (an ellipsis'd line, a chart). */
+/**
+ * The element whose box clips `node`'s overflow, inside the cell, if any (an
+ * ellipsis'd line, a chart); not the widget's own last-resort box.
+ */
 function clipped(node: Node, cell: Element): boolean {
   for (let el = node.parentElement; el !== null && el !== cell; el = el.parentElement) {
+    if (el.hasAttribute('data-widget-root')) continue;
     const s = getComputedStyle(el);
     if (s.overflowX !== 'visible' || s.overflowY !== 'visible') return true;
   }
@@ -93,6 +100,15 @@ function spill(cell: Element): string | undefined {
     note(range.getBoundingClientRect(), t.textContent ?? '');
   }
   return worst === undefined ? undefined : `${String(Math.round(worst.by))}px ${worst.where}: “${worst.what}”`;
+}
+
+/** A widget without the box that keeps it inside its cell (widget.tsx), or with one that doesn't clip. */
+function unguarded(cell: Element): string | undefined {
+  const [root, ...more] = cell.querySelectorAll('[data-widget-root]');
+  if (root === undefined || more.length > 0)
+    return `${String(more.length + (root === undefined ? 0 : 1))} widget boxes (WIDGET_ROOT), not one`;
+  const s = getComputedStyle(root);
+  return s.overflowX === 'clip' && s.overflowY === 'clip' ? undefined : `its box doesn’t clip (overflow ${s.overflow})`;
 }
 
 /** Hidden from sight but kept for screen readers (Tailwind's sr-only, under whatever variant put it there). */
@@ -173,7 +189,7 @@ describe.each(pickableThemes().map((t) => ({ name: t.name, id: t.id })))('$name'
       const cells = await drawn(scenario, width);
       const spills = cells.flatMap((cell, i) => {
         const w = shown[i];
-        const s = spill(cell) ?? amiss(cell);
+        const s = spill(cell) ?? amiss(cell) ?? unguarded(cell);
         return w === undefined || s === undefined ? [] : [`${w.id} ${sizeLabel(w.size)}: ${s}`];
       });
       expect(spills).toEqual([]);

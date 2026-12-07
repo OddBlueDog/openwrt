@@ -9,6 +9,8 @@ export interface Radio {
   band: string;
   /** Turned on in Radios & SSIDs: a guest network on it only runs while it is. */
   on: boolean;
+  /** The oldest standard a device needs to join any network on it (require_mode: n, ac or ax); unset lets every one join. */
+  requireMode?: string | undefined;
 }
 
 /** A band's network name, security and password. */

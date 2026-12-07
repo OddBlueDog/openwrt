@@ -1,4 +1,5 @@
 // What All devices reads (see ARCHITECTURE.md).
+import type { QueryClient } from '@tanstack/react-query';
 import { sharedQueries } from '@/lib/query/shared';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
 import { deviceStatus } from '../device-control/api';
@@ -18,3 +19,8 @@ export const clientsQueries = {
   control: (mac: string): RouterQuery<DeviceControlStatus> =>
     settingsQuery(['clients', 'device-control', mac], async () => (await deviceStatus(mac)) ?? null),
 };
+
+/** The list read again now: after devices are forgotten (no UCI save, so nothing else refreshes it). */
+export function refreshDevices(client: QueryClient): Promise<void> {
+  return client.invalidateQueries({ queryKey: clientsQueries.devices().queryKey });
+}

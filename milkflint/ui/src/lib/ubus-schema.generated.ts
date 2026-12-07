@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 15, total: 129 } as const;
+export const milkflintSchemaCoverage = { typed: 16, total: 136 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {
@@ -26,6 +26,21 @@ export const milkflintSchemas = {
         since: z.unknown(),
         /** `{ <mac>: [ first, last ] }`. */
         devices: z.unknown(),
+      }),
+    },
+    forget: {
+      args: z.object({
+        macs: z.array(z.unknown()).nullable().optional(),
+      }),
+      reply: z.object({
+        /** Neighbour entries deleted. */
+        neighbors: z.number(),
+        /** Leases dnsmasq dropped. */
+        released: z.number(),
+        /** The MACs left alone: they answer now. */
+        online: z.array(z.string()),
+        /** The MACs whose lease dnsmasq still has (it lapses when it expires). */
+        kept: z.array(z.string()),
       }),
     },
   },

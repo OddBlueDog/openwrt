@@ -3,9 +3,11 @@
 // device's side sheet: rename it, reserve its address, limit its speed, and
 // the way to block it or see its data usage. A limited device's row says so. The list shows all of them, or those on Wi-Fi or
 // on a cable now, and searches by name, IPv4 or IPv6 address, MAC or DUID.
+// Devices that have left can be removed: one from its sheet, or the
+// offline ones nobody set up all at once.
 // Polled every 5 s.
 import { SearchIcon, XIcon } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactElement, useCallback, useMemo, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { PageHeader } from '@/components/layout/page-header';
@@ -14,17 +16,31 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
-import { useApply } from '@/hooks/use-apply';
+import { type ApplyState, useApply } from '@/hooks/use-apply';
+import type { Change } from '@/lib/api/uci';
+import { errorMessage } from '@/lib/utils';
 import { useLive } from '@/lib/query/use-live';
 import { pageLink } from '@/lib/router';
 import { useRouterMode } from '@/lib/router-mode';
 import { Answer, AnswerCell, Figure, GoLink } from '@/components/page-kit';
+import { ConfirmDialog } from '../firewall/parts';
 import { useWed } from '../tuning/use-wed';
 import { DeviceSheet } from './device-sheet';
-import type { Device } from './api';
+import { type Device, forgetDevices } from './api';
 import { DevicesList } from './devices-list';
-import { type DeviceCounts, deviceCounts, type DeviceKind, type HiddenMatch, ofKind, searchMatch } from './model';
-import { clientsQueries } from './queries';
+import {
+  type DeviceCounts,
+  deviceCounts,
+  type DeviceKind,
+  deviceLabel,
+  forgetChanges,
+  forgetWhat,
+  type HiddenMatch,
+  leftDevices,
+  ofKind,
+  searchMatch,
+} from './model';
+import { clientsQueries, refreshDevices } from './queries';
 
 const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
 
@@ -41,7 +57,24 @@ const NONE_OF_KIND: Readonly<Record<DeviceKind, string>> = {
   wired: 'No device is online on a cable right now.',
 };
 
-function DevicesAnswer({ counts }: { counts: DeviceCounts }): ReactElement {
+/** What's being removed, waiting on the confirm: one device from its sheet, or those that have left. */
+type Removing = { kind: 'one'; device: Device } | { kind: 'left'; devices: Device[]; staying: number };
+
+/** How many of those being removed the confirm names; the rest are counted. */
+const NAMED_IN_CONFIRM = 8;
+
+function DevicesAnswer({
+  counts,
+  left,
+  busy,
+  onRemoveLeft,
+}: {
+  counts: DeviceCounts;
+  /** how many offline devices nobody set up there are: "Remove offline devices" takes them */
+  left: number;
+  busy: boolean;
+  onRemoveLeft: () => void;
+}): ReactElement {
   const offline = counts.known - counts.online;
   return (
     <Answer columns={3}>
@@ -52,6 +85,13 @@ function DevicesAnswer({ counts }: { counts: DeviceCounts }): ReactElement {
             <Figure>{counts.online}</Figure>
             <span className="text-sm text-muted-foreground tabular">of {counts.known} known</span>
           </>
+        }
+        action={
+          left > 0 && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onRemoveLeft}>
+              Remove offline devices
+            </Button>
+          )
         }
       >
         {offline === 0
@@ -72,10 +112,40 @@ function DevicesAnswer({ counts }: { counts: DeviceCounts }): ReactElement {
   );
 }
 
+/** What a removal's toast says: who went, and what stayed and why (answering now, or a lease dnsmasq kept: those stay listed). */
+function removedState(asked: number, r: { online: string[]; kept: string[] }, name?: string): ApplyState {
+  const gone = asked - r.online.length - r.kept.length;
+  const notes = [
+    ...(r.online.length > 0
+      ? [`${plural(r.online.length, 'is', 'are')} online again, so ${r.online.length === 1 ? 'it stays' : 'they stay'}.`]
+      : []),
+    ...(r.kept.length > 0
+      ? [
+          `The router couldn’t release ${r.kept.length === 1 ? 'one address lease' : `${String(r.kept.length)} address leases`}: ${r.kept.length === 1 ? 'that device leaves' : 'those devices leave'} the list when ${r.kept.length === 1 ? 'it expires' : 'they expire'}.`,
+        ]
+      : []),
+  ];
+  return {
+    phase: 'done',
+    nothingChanged: gone === 0,
+    title:
+      gone === 0
+        ? 'Nothing removed'
+        : name !== undefined && asked === 1
+          ? `Removed ${name}`
+          : `Removed ${plural(gone, 'device', 'devices')}`,
+    note: notes.length === 0 ? undefined : notes.join(' '),
+  };
+}
+
 export function ClientsPage(): ReactElement {
   const { data, error, loading, refresh } = useLive(clientsQueries.devices());
   // a save refreshes the list (useApply invalidates every read)
   const { state, apply } = useApply();
+  const client = useQueryClient();
+  // a removal's own progress, shown instead of the last save's until the next save
+  const [removal, setRemoval] = useState<ApplyState>();
+  const [removing, setRemoving] = useState<Removing>();
   const mode = useRouterMode();
   // the speed limits: read once, and again after a save (useApply invalidates every read)
   const limitsQuery = useQuery(clientsQueries.limits());
@@ -104,6 +174,34 @@ export function ClientsPage(): ReactElement {
   const close = useCallback(() => {
     setEditing(undefined);
   }, []);
+  const limited = useCallback((mac: string) => mode !== 'ap' && limits?.limits.has(mac) === true, [mode, limits]);
+  const left = useMemo(() => {
+    const macs = new Set(data === undefined ? [] : leftDevices(data.devices, limited));
+    return (data?.devices ?? []).filter((d) => macs.has(d.mac));
+  }, [data, limited]);
+  const offline = counts === undefined ? 0 : counts.known - counts.online;
+  const busy = state.phase === 'applying' || removal?.phase === 'applying';
+
+  // forget them (their leases and neighbour entries), then save what goes with them (a name, a limit):
+  // one that answers again is left as it is, settings and all
+  const remove = async (macs: readonly string[], changes: Change[], name?: string): Promise<void> => {
+    setRemoval({ phase: 'applying' });
+    try {
+      const r = await forgetDevices(macs);
+      if (changes.length > 0 && r.online.length === 0) {
+        const end = await apply(changes);
+        if (end.phase === 'failed') {
+          setRemoval({ ...end, title: 'Couldn’t remove it' });
+          return;
+        }
+      } else {
+        await refreshDevices(client);
+      }
+      setRemoval(removedState(macs.length, r, name));
+    } catch (err) {
+      setRemoval({ phase: 'failed', title: 'Couldn’t remove', message: errorMessage(err) });
+    }
+  };
 
   return (
     <>
@@ -112,7 +210,7 @@ export function ClientsPage(): ReactElement {
         description="Every device on your network: rename one, give it a fixed address, limit its speed, or block it."
       />
       <div className="flex flex-col gap-4">
-        <ApplyStatus state={state} />
+        <ApplyStatus state={removal ?? state} />
         {error !== undefined && data === undefined ? (
           <LoadError error={error} retry={refresh} />
         ) : loading && data === undefined ? (
@@ -121,7 +219,14 @@ export function ClientsPage(): ReactElement {
           data !== undefined &&
           counts !== undefined && (
             <>
-              <DevicesAnswer counts={counts} />
+              <DevicesAnswer
+                counts={counts}
+                left={left.length}
+                busy={busy}
+                onRemoveLeft={() => {
+                  setRemoving({ kind: 'left', devices: left, staying: offline - left.length });
+                }}
+              />
               <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
                 <h2 className="text-base font-semibold">
                   Devices{' '}
@@ -154,7 +259,7 @@ export function ClientsPage(): ReactElement {
               {shown.length > 0 ? (
                 <DevicesList
                   devices={shown}
-                  busy={state.phase === 'applying'}
+                  busy={busy}
                   found={found}
                   limits={mode === 'ap' ? undefined : limits?.limits}
                   limitsOff={wed.on}
@@ -211,10 +316,94 @@ export function ClientsPage(): ReactElement {
           onClose={close}
           onSave={(changes) => {
             close();
+            setRemoval(undefined);
             void apply(changes);
+          }}
+          onRemove={() => {
+            setRemoving({ kind: 'one', device: editingDevice });
+          }}
+        />
+      )}
+      {removing !== undefined && (
+        <RemoveDialog
+          removing={removing}
+          hasLimit={(mac) => limits?.limits.has(mac) === true}
+          onClose={() => {
+            setRemoving(undefined);
+          }}
+          onConfirm={() => {
+            setRemoving(undefined);
+            if (removing.kind === 'left') {
+              void remove(
+                removing.devices.map((d) => d.mac),
+                [],
+              );
+              return;
+            }
+            const d = removing.device;
+            close();
+            void remove([d.mac], forgetChanges(d.mac, d.reservation, limits?.limits.get(d.mac)?.section), deviceLabel(d.name));
           }}
         />
       )}
     </>
+  );
+}
+
+/** Are you sure? What goes, and that a device that comes back shows up again. */
+function RemoveDialog({
+  removing,
+  hasLimit,
+  onClose,
+  onConfirm,
+}: {
+  removing: Removing;
+  hasLimit: (mac: string) => boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}): ReactElement {
+  if (removing.kind === 'left') {
+    const n = removing.devices.length;
+    const named = removing.devices.slice(0, NAMED_IN_CONFIRM);
+    return (
+      <ConfirmDialog
+        title={`Remove ${plural(n, 'offline device', 'offline devices')}?`}
+        action="Remove"
+        onClose={onClose}
+        onConfirm={onConfirm}
+      >
+        <ul aria-label="Devices to remove" className="grid gap-1">
+          {named.map((d) => (
+            <li key={d.mac} className="flex flex-wrap gap-x-2">
+              <span className="font-medium text-foreground">{deviceLabel(d.name)}</span>
+              <span className="font-mono text-xs leading-5">{d.ip ?? d.mac}</span>
+            </li>
+          ))}
+          {n > named.length && <li>and {plural(n - named.length, 'other', 'others')}</li>}
+        </ul>
+        <p>
+          The router forgets {n === 1 ? 'its address lease' : 'their address leases'}.{' '}
+          {n === 1 ? 'If it’s only asleep or quiet, it shows' : 'Any that are only asleep or quiet show'} up again when{' '}
+          {n === 1 ? 'it next talks' : 'they next talk'} to the router.
+        </p>
+        {removing.staying > 0 && (
+          <p>
+            {plural(removing.staying, 'other stays', 'others stay')}: you gave {removing.staying === 1 ? 'it' : 'them'} a name, a
+            fixed address or a speed limit. Remove {removing.staying === 1 ? 'it' : 'those'} from{' '}
+            {removing.staying === 1 ? 'its' : 'their'} own {removing.staying === 1 ? 'sheet' : 'sheets'}.
+          </p>
+        )}
+      </ConfirmDialog>
+    );
+  }
+  const d = removing.device;
+  const what = forgetWhat(d, hasLimit(d.mac));
+  return (
+    <ConfirmDialog title={`Remove ${deviceLabel(d.name)}?`} action="Remove" onClose={onClose} onConfirm={onConfirm}>
+      <p>
+        The router forgets its address lease{what === undefined ? '' : ` and ${what}`}. If it comes back, it shows up again
+        {what === undefined ? '' : ' as a new device'}.
+      </p>
+    </ConfirmDialog>
   );
 }

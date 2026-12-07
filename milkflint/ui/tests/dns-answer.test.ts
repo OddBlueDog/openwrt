@@ -13,15 +13,14 @@ const form = (over: Partial<DnsForm> = {}): DnsForm => ({
   proto: 'doh',
   custom: '',
   pair: 'one',
-  backup: 'quad9',
-  backupServer: '',
-  backupCustom: '',
+  others: [{ key: 's2', provider: 'quad9', server: '', custom: '' }],
   cacheOn: true,
   cacheSize: '1000',
   cacheHttps: true,
   quick: false,
   keepHours: '24',
   intercept: false,
+  blockDot: false,
   rebind: true,
   domain: 'lan',
   records: [],
@@ -47,7 +46,11 @@ test('dns answer: where lookups go, and whether encrypted', () => {
   const plain = dnsAnswer(form({ mode: 'static' }), '192.168.1.1', false).upstream;
   assert.deepEqual([plain.value, plain.encrypted], ['Cloudflare', false]);
   assert.match(plain.text, /unencrypted/);
-  const two = dnsAnswer(form({ mode: 'encrypted', pair: 'parallel', backupServer: 'Unfiltered' }), '192.168.1.1', false).upstream;
+  const two = dnsAnswer(
+    form({ mode: 'encrypted', pair: 'parallel', others: [{ key: 's2', provider: 'quad9', server: 'Unsecured', custom: '' }] }),
+    '192.168.1.1',
+    false,
+  ).upstream;
   assert.equal(two.encrypted, true);
   assert.match(two.value, /^Cloudflare and Quad9/);
   assert.equal(
@@ -56,8 +59,47 @@ test('dns answer: where lookups go, and whether encrypted', () => {
   );
   assert.equal(
     dnsAnswer(form({ mode: 'static', provider: 'custom', custom: '192.0.2.53' }), '192.168.1.1', false).upstream.value,
+    '192.0.2.53',
+  );
+  assert.equal(
+    dnsAnswer(form({ mode: 'static', provider: 'custom', custom: '' }), '192.168.1.1', false).upstream.value,
     'Your custom server',
   );
+  // three or more: the first and how many more, every one in the sentence
+  const four = dnsAnswer(
+    form({
+      mode: 'encrypted',
+      pair: 'parallel',
+      others: [
+        { key: 's2', provider: 'quad9', server: 'Unsecured', custom: '' },
+        { key: 's3', provider: 'google', server: 'Default', custom: '' },
+        { key: 's4', provider: 'custom', server: '', custom: 'https://dns.example/dns-query' },
+      ],
+    }),
+    '192.168.1.1',
+    false,
+  ).upstream;
+  assert.equal(four.value, 'Cloudflare and 3 more');
+  assert.equal(
+    four.text,
+    'Each lookup goes encrypted over HTTPS to Cloudflare, Quad9 Unsecured, Google and dns.example at once; the first answer is used.',
+  );
+});
+
+test('dns answer: blocking devices’ own DNS over TLS is said, and in More settings’ summary', () => {
+  assert.match(
+    dnsAnswer(form({ blockDot: true }), '192.168.1.1', false).protection.text,
+    /Blocks their own DNS over TLS and QUIC\./,
+  );
+  assert.doesNotMatch(dnsAnswer(form(), '192.168.1.1', false).protection.text, /Blocks/);
+  assert.equal(moreSummary(form({ blockDot: true }), { uncovered: false, invalid: false }), 'blocks their DNS over TLS');
+  // off while devices use their own server
+  const own = form({ blockDot: true, devices: { own: true, ipv4: '192.168.1.53', ipv6: '' } });
+  assert.doesNotMatch(dnsAnswer(own, '192.168.1.1', false).protection.text, /Blocks/);
+  assert.equal(moreSummary(own, { uncovered: false, invalid: false }), undefined);
+  // nor while the router asks a server on your network
+  const local = form({ blockDot: true, mode: 'static', provider: 'custom', custom: '192.168.1.53' });
+  assert.doesNotMatch(dnsAnswer(local, '192.168.1.1', false).protection.text, /Blocks/);
 });
 
 test('dns answer: the cache and protection in a line', () => {

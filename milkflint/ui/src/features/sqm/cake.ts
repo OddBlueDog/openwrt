@@ -1,6 +1,9 @@
 // CAKE's statistics (milkflint.sqm_status) grouped by shaping direction,
-// for the dashboard's Smart Queue card.
+// for Home's Smart Queue widget and the Smart Queue page's live view: the
+// internet line's two directions, and what else the router shapes with
+// CAKE, counted (a device's speed limit, a network's, a VPN tunnel's own).
 import type { CakeQdisc, CakeTin } from '@/lib/api/stats';
+import { isDeviceShaper } from '../speed-limit';
 import { isVpnShaper } from '../vpn-client/sections';
 import { isSubnetShaper } from '../wifi-guest/guest';
 
@@ -13,11 +16,10 @@ export interface Direction {
   queues: CakeQdisc[];
 }
 
-/** The internet port's directions, download first. Guest Wi-Fi's speed limits and the VPN's queue inside its tunnel are CAKE too, and are left out. */
-export function directionsOf(qdiscs: readonly CakeQdisc[]): Direction[] {
+/** Each CAKE at the root of a device: a plain cake, or a cake_mq root with its sub-queues. A download is on an ifb. */
+function rootsOf(qdiscs: readonly CakeQdisc[]): Direction[] {
   const out: Direction[] = [];
   for (const root of qdiscs) {
-    if (isSubnetShaper(root.dev) || isVpnShaper(root.dev)) continue;
     if (root.kind === 'cake_mq') {
       const major = root.handle ?? '';
       const queues = qdiscs.filter((q) => q.kind === 'cake' && q.dev === root.dev && q.parent?.startsWith(major) === true);
@@ -26,7 +28,87 @@ export function directionsOf(qdiscs: readonly CakeQdisc[]): Direction[] {
       out.push({ dev: root.dev, download: root.dev.startsWith('ifb'), root, queues: [root] });
     }
   }
-  return out.sort((a, b) => Number(b.download) - Number(a.download));
+  return out;
+}
+
+/** sqm's ifb for a device's download: ifb4 and the device's name, cut to the 15 characters a name may have. */
+export const ifbOf = (dev: string): string => `ifb4${dev}`.slice(0, 15);
+
+/** What else the router shapes with CAKE, each counted once for both its directions. */
+export interface OtherShapers {
+  /** devices' speed limits (All devices) */
+  devices: number;
+  /** networks' speed limits (Subnets & VLANs, Guest Wi-Fi) */
+  networks: number;
+  /** VPN tunnels' own Smart Queue */
+  tunnels: number;
+  /** anything else: another queue sqm runs, or one set up by hand */
+  other: number;
+}
+
+export const NO_OTHER_SHAPERS: OtherShapers = { devices: 0, networks: 0, tunnels: 0, other: 0 };
+
+/**
+ * The internet line's directions, download first, at most one each way;
+ * and how many other things CAKE shapes. A device's, a network's and a
+ * tunnel's queues are told by their devices' names; of the rest, the line is
+ * the queue on the WAN's device (`wan`: the interface's device and its
+ * layer-3 one, a PPPoE session's) and its ifb, or else the first upload and
+ * its ifb (or the first download, with no upload shaped). A device's
+ * speed limit is on an ifb whose name doesn't start with "ifb": counted as a
+ * direction, it would be one more "Upload".
+ */
+export function shapersOf(
+  qdiscs: readonly CakeQdisc[],
+  wan: readonly string[] = [],
+): { line: Direction[]; others: OtherShapers } {
+  const devices = new Set<string>();
+  const networks = new Set<string>();
+  const tunnels = new Set<string>();
+  const rest: Direction[] = [];
+  // a download's ifb4<device> is the same network's or tunnel's as the device
+  const base = (dev: string): string => (dev.startsWith('ifb4') ? dev.slice(4) : dev);
+  for (const d of rootsOf(qdiscs)) {
+    if (isDeviceShaper(d.dev)) devices.add(d.dev.slice(3));
+    else if (isSubnetShaper(d.dev)) networks.add(base(d.dev));
+    else if (isVpnShaper(d.dev)) tunnels.add(base(d.dev));
+    else rest.push(d);
+  }
+  const onWan = rest.filter((d) => wan.some((w) => d.dev === w || d.dev === ifbOf(w)));
+  const from = onWan.length > 0 ? onWan : rest;
+  const ups = from.filter((d) => !d.download);
+  const up = ups[0];
+  // its own ifb; with one upload (or none) the only download there is, whatever its ifb is called
+  const down =
+    from.find((d) => d.download && up !== undefined && d.dev === ifbOf(up.dev)) ??
+    (ups.length <= 1 ? from.find((d) => d.download) : undefined);
+  const line = [down, up].filter((d): d is Direction => d !== undefined);
+  // the rest, a queue and its ifb as one
+  const upOf = new Map(rest.filter((d) => !d.download).map((d) => [ifbOf(d.dev), d.dev]));
+  const other = new Set(
+    rest.filter((d) => !line.includes(d)).map((d) => (d.download ? (upOf.get(d.dev) ?? base(d.dev)) : d.dev)),
+  );
+  return {
+    line,
+    others: { devices: devices.size, networks: networks.size, tunnels: tunnels.size, other: other.size },
+  };
+}
+
+/** The internet line's directions, download first (shapersOf). */
+export function directionsOf(qdiscs: readonly CakeQdisc[], wan: readonly string[] = []): Direction[] {
+  return shapersOf(qdiscs, wan).line;
+}
+
+/** The others in a few words ("Also: 3 device speed limits · 1 network speed limit"); undefined when there are none. */
+export function othersText(o: OtherShapers): string | undefined {
+  const count = (n: number, one: string, many: string): string[] => (n === 0 ? [] : [`${String(n)} ${n === 1 ? one : many}`]);
+  const parts = [
+    ...count(o.devices, 'device speed limit', 'device speed limits'),
+    ...count(o.networks, 'network speed limit', 'network speed limits'),
+    ...count(o.tunnels, 'VPN tunnel queue', 'VPN tunnel queues'),
+    ...count(o.other, 'other CAKE queue', 'other CAKE queues'),
+  ];
+  return parts.length === 0 ? undefined : `Also: ${parts.join(' · ')}`;
 }
 
 export function delayMs(us: number | undefined): string {

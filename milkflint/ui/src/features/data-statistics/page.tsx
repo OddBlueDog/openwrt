@@ -401,7 +401,10 @@ function DataUsage(): ReactElement {
                   {...explain(
                     `Counts what each device downloads and uploads. While it’s off nothing is counted; the counts from before are kept.${saved.history ? ' The 24-hour history is deleted.' : ''}`,
                     ['milkflint.datastats.enabled'],
-                    <p>The counting is nlbwmon reading the router’s connection tracking.</p>,
+                    <p>
+                      The counting is nlbwmon reading the router’s connection tracking. Whether the counts outlast a restart is on
+                      Logs, under Kept after a restart.
+                    </p>,
                   )}
                 >
                   <form.Field name="enabled">

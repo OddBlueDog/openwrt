@@ -3,11 +3,12 @@
 // setting left as it was keeps what the router has, set in LuCI or not.
 import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
+import { isDeviceShaper } from '../speed-limit';
 import { isVpnShaper } from '../vpn-client/sections';
 import { isSubnetShaper } from '../wifi-guest/guest';
 import { ACK_FILTER, type AckFilter, ackFilterOf } from './ack-filter';
 import { type SqmDscpOption, sqmDscpOptions } from './dscp';
-import { GSO, optValue, takesWhole, type Whole, wholeOf, withOpts, words } from './gso';
+import { cakeRttMs, GSO, optValue, takesWhole, type Whole, wholeOf, withOpts, words } from './gso';
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
 
 // Link-layer presets: how much each packet grows on the wire, so CAKE's
@@ -97,12 +98,39 @@ function rttOf(opts: string | undefined): string | undefined {
 // device starting an upload can fill that before CAKE drops anything.
 // Low allows one 100 ms round trip of the rate, at least 1 MiB, so the
 // burst is cut sooner; the drops land on the flow that overshot.
-export type UploadMemory = 'auto' | 'low';
+// 'vpn' is the room Send through a VPN gives the upload while an OpenVPN
+// tunnel is on (vpnMemlimit); like Low, it goes with the upload speed.
+export type UploadMemory = 'auto' | 'low' | 'vpn';
 const LOW_MEMLIMIT_FLOOR = 1 << 20;
+const CAKE_MEMLIMIT_FLOOR = 4 << 20;
+const VPN_MEMLIMIT_CAP = 32 << 20;
 
 /** Low's memlimit in bytes for an upload speed in kbit/s */
 export function lowMemlimit(uploadKbit: number): number {
   return Math.max(Math.round((uploadKbit * 1000) / 8 / 10), LOW_MEMLIMIT_FLOOR);
+}
+
+/** CAKE's own memory limit in bytes for an upload speed in kbit/s and its rtt in ms: four round trips, at least 4 MiB */
+export function cakeMemlimit(uploadKbit: number, rttMs = 100): number {
+  return Math.max(Math.round(((uploadKbit * 1000) / 8) * (rttMs / 1000) * 4), CAKE_MEMLIMIT_FLOOR);
+}
+
+/**
+ * The room OpenVPN's bursts need at an upload speed in kbit/s, in bytes:
+ * 1.6 s of the rate (four times CAKE's own at its usual 100 ms), at most
+ * 32 MiB. OpenVPN's kernel offload hands CAKE a TCP burst whole, each
+ * packet holding about twice a WireGuard one's memory, so slow start could
+ * fill CAKE's own limit; CAKE then took the tunnel for a flood and dropped
+ * from it at random for a long while after, with its queue empty.
+ */
+export function vpnRoom(uploadKbit: number): number {
+  return Math.min(Math.round(((uploadKbit * 1000) / 8) * 1.6), VPN_MEMLIMIT_CAP);
+}
+
+/** The upload's memory limit while an OpenVPN tunnel is on: its room, or undefined where CAKE's own (at this rtt) is as much */
+export function vpnMemlimit(uploadKbit: number, rttMs = 100): number | undefined {
+  const room = vpnRoom(uploadKbit);
+  return room > cakeMemlimit(uploadKbit, rttMs) ? room : undefined;
 }
 
 // CAKE keywords this page manages in SQM's extra options for each direction
@@ -204,10 +232,12 @@ function latencyOf(iqdiscOpts: string | undefined, eqdiscOpts: string | undefine
   return found === undefined ? 'custom' : (found[0] as LatencyTarget);
 }
 
-function uploadMemoryOf(eqdiscOpts: string | undefined, uploadKbit: number): UploadMemory | 'custom' {
+/** The upload's memory limit as a choice: CAKE's own, Low, OpenVPN's room, or one entered by hand */
+export function uploadMemoryOf(eqdiscOpts: string | undefined, uploadKbit: number): UploadMemory | 'custom' {
   const limit = optValue(eqdiscOpts, 'memlimit');
   if (limit === undefined) return 'auto';
-  return limit === String(lowMemlimit(uploadKbit)) ? 'low' : 'custom';
+  if (limit === String(lowMemlimit(uploadKbit))) return 'low';
+  return limit === String(vpnRoom(uploadKbit)) ? 'vpn' : 'custom';
 }
 
 export interface SqmSources {
@@ -267,7 +297,7 @@ export function sqmData({ sqm, firewall, milkflint, wanDevice, wanProto, devices
   };
   return {
     form,
-    // not the VPN's tunnel nor a guest network's: a queue there is theirs
+    // not the VPN's tunnel nor a guest network's: a queue there is theirs; nor a device's speed limit's ifb
     devices: devices.filter(
       (d) =>
         d !== 'lo' &&
@@ -275,7 +305,8 @@ export function sqmData({ sqm, firewall, milkflint, wanDevice, wanProto, devices
         !d.startsWith('br-') &&
         !d.startsWith('phy') &&
         !isVpnShaper(d) &&
-        !isSubnetShaper(d),
+        !isSubnetShaper(d) &&
+        !isDeviceShaper(d),
     ),
     wanDevice: wan,
     pppoe,
@@ -429,10 +460,24 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
     iq.managed.push(...GSO);
     if (whole) iq.wanted.push('no-split-gso');
   }
-  // Low's limit goes with the upload speed
-  if (f.uploadMemory !== 'custom' && (changed('uploadMemory') || (f.uploadMemory === 'low' && upload !== wasUpload))) {
+  // Low's limit goes with the upload speed; OpenVPN's room with the speed and CAKE's rtt (gone where CAKE's own is as much)
+  const newRtt = changed('latency') && f.latency !== 'custom';
+  const target = f.latency === 'custom' ? undefined : latencyTargets[f.latency].rtt;
+  const rtt = newRtt ? cakeRttMs(`rtt ${target ?? '100ms'}`) : cakeRttMs(data.eqdiscOpts);
+  if (
+    f.uploadMemory !== 'custom' &&
+    (changed('uploadMemory') || (f.uploadMemory !== 'auto' && upload !== wasUpload) || (f.uploadMemory === 'vpn' && newRtt))
+  ) {
     eq.managed.push('memlimit');
-    if (f.uploadMemory === 'low') eq.wanted.push('memlimit', String(lowMemlimit(upload)));
+    const limit =
+      f.uploadMemory === 'low'
+        ? lowMemlimit(upload)
+        : f.uploadMemory === 'vpn'
+          ? rtt === null
+            ? vpnRoom(upload)
+            : vpnMemlimit(upload, rtt)
+          : undefined;
+    if (limit !== undefined) eq.wanted.push('memlimit', String(limit));
   }
   if (changed('ackFilter') && f.ackFilter !== 'custom') {
     eq.managed.push(...ACK_FILTER);

@@ -31,12 +31,6 @@ export interface RiskEnv {
   links?: Readonly<Record<string, PortLink>> | undefined;
 }
 
-/** The address this page was opened at, when it's an IPv4 address (not a name like router.lan). */
-export function pageHost(): string | undefined {
-  if (typeof location === 'undefined') return undefined;
-  return ipToInt(location.hostname) === undefined ? undefined : location.hostname;
-}
-
 /** A VLAN the router has no network on: frames only pass between its ports, nothing hands out addresses there. */
 function routerless(v: VlanEntry): boolean {
   return v.owner.kind === 'none' || !v.local;
@@ -91,7 +85,8 @@ export function wifiChange(f: VnetForm, before: VnetForm | undefined, radios: re
     now.size !== was.size ||
     [...now.keys()].some((r) => !was.has(r)) ||
     kept.some(([r, c]) => c.encryption !== was.get(r)?.encryption) ||
-    f.wifi.isolate !== before.wifi.isolate;
+    f.wifi.isolate !== before.wifi.isolate ||
+    f.wifi.standard !== before.wifi.standard;
   return restarted ? `${label}’s Wi-Fi restarts where it changes: its devices reconnect within a few seconds.` : undefined;
 }
 

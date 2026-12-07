@@ -32,7 +32,12 @@ export function radiosOf(wireless: readonly Section[]): Radio[] {
         s['.type'] === 'wifi-device' &&
         (!bool(s, 'disabled') || wireless.some((i) => isAp(i) && str(i, 'device') === s['.name'])),
     )
-    .map((s): Radio => ({ name: s['.name'], band: str(s, 'band') ?? '', on: !bool(s, 'disabled') }))
+    .map((s): Radio => ({
+      name: s['.name'],
+      band: str(s, 'band') ?? '',
+      on: !bool(s, 'disabled'),
+      requireMode: str(s, 'require_mode'),
+    }))
     .sort((a, b) => ['2g', '5g', '6g'].indexOf(a.band) - ['2g', '5g', '6g'].indexOf(b.band));
 }
 

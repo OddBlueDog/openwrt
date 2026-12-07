@@ -120,14 +120,41 @@ function benchDevEndpoint(): Plugin {
   };
 }
 
+/**
+ * The demo (`pnpm build:demo`, mode "demo"): the same app with a pretend
+ * router in the browser (src/demo), served from /demo/ on the packages site.
+ * Its page starts at src/demo/entry.ts, and forgets what an earlier visit
+ * kept (the theme, the scheme) before it paints, so every load starts over.
+ */
+function demoEntry(): Plugin {
+  return {
+    name: 'milkflint-demo-entry',
+    // before Vite reads the page's entry script
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html) {
+        const forget = `<script>
+      try {
+        Object.keys(localStorage).forEach(function (k) { if (k.indexOf('milkflint.') === 0) localStorage.removeItem(k); });
+      } catch (e) {}
+    </script>`;
+        return html
+          .replace('src="/src/main.tsx"', 'src="/src/demo/entry.ts"')
+          .replace('href="/milkflint/favicon.svg"', 'href="/demo/favicon.svg"')
+          .replace('<title>Router</title>', `<title>MilkFlint demo</title>\n    ${forget}`);
+      },
+    },
+  };
+}
+
 // The router serves the app from /www/milkflint/ (index page /milkflint.html).
 // In development, `pnpm dev` runs it locally and forwards the router API
 // (/ubus) and LuCI to a test router or VM: MILKFLINT_VM.
 const vm = process.env['MILKFLINT_VM'] ?? 'http://127.0.0.1:8088';
 
-export default defineConfig({
-  base: '/milkflint/',
-  plugins: [themeStyles(), react(), tailwindcss(), stableEntry(), benchDevEndpoint()],
+export default defineConfig(({ mode }) => ({
+  base: mode === 'demo' ? '/demo/' : '/milkflint/',
+  plugins: [themeStyles(), react(), tailwindcss(), ...(mode === 'demo' ? [demoEntry()] : [stableEntry(), benchDevEndpoint()])],
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
@@ -145,10 +172,10 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    outDir: mode === 'demo' ? 'dist-demo' : 'dist',
     assetsDir: 'assets',
     target: 'es2022',
     sourcemap: false,
     chunkSizeWarningLimit: 700,
   },
-});
+}));

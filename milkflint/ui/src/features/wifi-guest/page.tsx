@@ -4,10 +4,14 @@
 // its Wi-Fi name, the devices on it now and the QR code to join, and a new
 // one made for visitors in a click. Up to three, guest to guest3: Home's
 // Guest Wi-Fi card and Device control's switch know them by those names.
+// Below them, Other networks: every other subnet with Wi-Fi of its own (set up
+// on Subnets & VLANs, for cameras, smart-home devices and the like), with the
+// same switch, QR code and Edit, so every Wi-Fi name besides the main one is
+// in one place.
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { PlusIcon } from 'lucide-react';
-import { type ReactElement, useCallback, useState } from 'react';
+import { type ReactElement, type ReactNode, useCallback, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { PageHeader } from '@/components/layout/page-header';
@@ -23,7 +27,8 @@ import type { ExtraId } from '../networks';
 import { useWed } from '../tuning/use-wed';
 import { WedNotice } from '../tuning/wed-notice';
 import { saveChanges, toForm, vlanFormSchema, withoutNetwork } from '../vlans/model';
-import { pageHost, saveRisks } from '../vlans/risks';
+import { pageHost } from '@/lib/router-url';
+import { saveRisks } from '../vlans/risks';
 import { vlanQueries } from '../vlans/queries';
 import { RemoveDialog } from '../vlans/remove-dialog';
 import { SubnetSheet } from '../vlans/subnet-sheet';
@@ -54,9 +59,11 @@ function GuestWifi(): ReactElement {
   const [open, setOpen] = useState<{ id: ExtraId; added: Kind | undefined }>();
   const [removing, setRemoving] = useState<ExtraId>();
   const nets = data.nets.filter((n) => isGuestNetwork(n.id));
-  const forms = nets.map((n) => n.form);
-  // the devices on every guest network, in one look at the access points
-  const guests = useLive({ ...guestQueries.clients(), enabled: nets.length > 0 }).data;
+  // the other subnets whose Wi-Fi is set up, on or off: turned off, its access points are kept (disabled), so it stays here
+  const others = data.nets.filter((n) => !isGuestNetwork(n.id) && Object.keys(n.aps).length > 0);
+  const listed = [...nets, ...others];
+  // the devices on every network listed, in one look at the access points
+  const guests = useLive({ ...guestQueries.clients(), enabled: listed.length > 0 }).data;
   const form = toForm(data);
   const freeGuest = data.freeGuestIds[0];
 
@@ -84,7 +91,22 @@ function GuestWifi(): ReactElement {
     }
     void apply(saveChanges(next, form, data));
   };
-  const only = nets.length === 1 ? nets[0] : undefined;
+  const only = listed.length === 1 ? listed[0] : undefined;
+  const list = (title: string, description: string, shown: typeof nets, status?: ReactNode): ReactElement => (
+    <GuestList
+      title={title}
+      description={description}
+      status={status}
+      nets={shown.map((n) => n.form)}
+      radios={data.ctx.radios}
+      guests={guests}
+      busy={state.phase === 'applying'}
+      onToggle={toggle}
+      onEdit={(id) => {
+        setOpen({ id, added: undefined });
+      }}
+    />
+  );
 
   return (
     <>
@@ -102,11 +124,11 @@ function GuestWifi(): ReactElement {
         }
       />
       <div className="flex flex-col gap-4">
-        {wed.on && nets.length > 0 && (
+        {wed.on && listed.length > 0 && (
           <WedNotice title="Speed limits are off: hardware offloading (WED) is on">
-            The router’s chip forwards established connections by itself, past a guest network’s speed limit, so the limits were
-            turned off for it. They come back as they were when WED is turned off; setting one here turns WED off instead. Guests
-            are still kept apart from your devices.
+            The router’s chip forwards established connections by itself, past a network’s speed limit, so the limits were turned
+            off for it. They come back as they were when WED is turned off; setting one here turns WED off instead. Each network
+            still reaches only what its settings let it.
           </WedNotice>
         )}
         <ApplyStatus state={state} />
@@ -131,20 +153,26 @@ function GuestWifi(): ReactElement {
             </CardContent>
           </Card>
         ) : (
-          <>
-            <GuestList
-              nets={forms}
-              radios={data.ctx.radios}
-              guests={guests}
-              busy={state.phase === 'applying'}
-              onToggle={toggle}
-              onEdit={(id) => {
-                setOpen({ id, added: undefined });
-              }}
-            />
-            {only !== undefined && <ConnectedNow guests={guests?.[only.id as keyof typeof guests]} on={only.form.wifi.enabled} />}
-          </>
+          list(
+            nets.length === 1 ? 'Your guest network' : 'Your guest networks',
+            'On the air now, with its devices. Edit for every setting: its name and password, speed limit, ports and what it can reach.',
+            nets,
+          )
         )}
+        {others.length > 0 &&
+          list(
+            'Other networks',
+            'Made for your own things rather than visitors, so each reaches what its settings let it, not just the internet. Edit changes any of it here; new ones are added on Subnets & VLANs.',
+            others,
+            <>
+              Subnets with Wi-Fi of their own, from{' '}
+              <Link {...pageLink('subnets')} className="font-medium link">
+                Subnets &amp; VLANs
+              </Link>
+              .
+            </>,
+          )}
+        {only !== undefined && <ConnectedNow guests={guests?.[only.id]} on={only.form.wifi.enabled} />}
       </div>
 
       {open !== undefined && (

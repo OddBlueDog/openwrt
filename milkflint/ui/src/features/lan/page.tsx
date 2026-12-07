@@ -241,14 +241,20 @@ function LanSettings(): ReactElement {
         visible={settings.dirty}
         busy={state.phase === 'applying'}
         invalid={settings.invalid}
-        warnings={moving ? [`Afterwards it answers at ${routerUrl(values.ipaddr)}, and devices need to reconnect.`] : []}
+        warnings={
+          moving
+            ? [
+                `Afterwards it answers at ${routerUrl(values.ipaddr)}. Devices plugged into it or on its Wi-Fi reconnect by themselves; one behind another switch or access point may need reconnecting by hand.`,
+              ]
+            : []
+        }
         warningTitle="This moves the router"
         confirm={
           moving
             ? {
                 title: `Move the router to ${values.ipaddr}?`,
                 description:
-                  'Every device loses its connection for a moment and gets a new address. This page continues at the new address. If something goes wrong, you can reach the router again by resetting it.',
+                  'Every device loses its connection for a moment and gets a new address. This page continues at the new address. If your device can’t reach it there, unplug and replug its cable or rejoin the Wi-Fi, or restart the router: there’s no need to reset it.',
                 action: 'Move the router',
               }
             : undefined

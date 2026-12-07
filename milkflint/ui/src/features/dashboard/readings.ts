@@ -22,7 +22,7 @@ import { getBoard, getInfo, memoryInUse, type Board, type SystemInfo } from '@/l
 import { getConfig, list, str } from '@/lib/api/uci';
 import { bandOf, describeRate, generationOf, getAccessPoints, getWirelessStatus, stationSnr } from '@/lib/api/wireless';
 import { deviceName } from '../clients/model';
-import { directionsOf, type DirectionSummary, summarize } from '../sqm/cake';
+import { type DirectionSummary, type OtherShapers, shapersOf, summarize } from '../sqm/cake';
 import type { HomeHistory } from './api';
 import { wiredDevices } from './model';
 import { type Port, portList, portsOf } from './ports';
@@ -185,8 +185,10 @@ export interface Dashboard {
   wired: number | undefined;
   /** The router's Ethernet ports: the WAN port first. */
   ports: Port[];
-  /** Empty while Smart Queue isn't shaping. */
+  /** The internet line's Smart Queue, download first; empty while it isn't shaping. */
   cake: CakeDirection[];
+  /** What else CAKE shapes: devices' and networks' speed limits, VPN tunnels' queues. */
+  shapers: OtherShapers;
   history: Sample[];
 }
 
@@ -391,7 +393,12 @@ export function nextDashboard(
   const overall = stats.cpu.find((c) => c.name === 'cpu');
   const cpu = overall === undefined ? undefined : cpuUse(cpuPrev.get('cpu'), overall);
   const cores = stats.cpu.filter((c) => c.name !== 'cpu').map((c) => cpuUse(cpuPrev.get(c.name), c) ?? 0);
-  const cake = directionsOf(sqm?.qdiscs ?? []).map((d): CakeDirection => {
+  // the internet line's: the queue on the WAN's device, a PPPoE session's or its port
+  const shaping = shapersOf(
+    sqm?.qdiscs ?? [],
+    [wan?.l3_device, wan?.device].filter((dev): dev is string => dev !== undefined),
+  );
+  const cake = shaping.line.map((d): CakeDirection => {
     const summary = summarize(d);
     return { ...summary, dev: d.dev, download: d.download, rate: rate(prev?.cake.get(d.dev), summary.bytes, seconds) };
   });
@@ -427,7 +434,23 @@ export function nextDashboard(
   const history = appendSample(carry.history, sample);
 
   return {
-    dashboard: { board, info, stats, cpu: effectiveCpu, cores, wan, wan6, lan, radios, clients, wired, ports, cake, history },
+    dashboard: {
+      board,
+      info,
+      stats,
+      cpu: effectiveCpu,
+      cores,
+      wan,
+      wan6,
+      lan,
+      radios,
+      clients,
+      wired,
+      ports,
+      cake,
+      shapers: shaping.others,
+      history,
+    },
     carry: { counters, history, generations: seen },
   };
 }

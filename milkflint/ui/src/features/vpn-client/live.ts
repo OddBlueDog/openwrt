@@ -21,6 +21,8 @@ export interface TunnelLive {
   traffic?: { down: number; up: number } | undefined;
   /** the watcher's word, when it adds to the line (the VPN's DNS not answering) */
   note?: string | undefined;
+  /** an OpenVPN tunnel's MTU while it's connected, as the router set it */
+  mtu?: number | undefined;
 }
 
 export const clockText = (epoch: number): string =>
@@ -95,6 +97,7 @@ function openvpnLive(t: TunnelForm, wg: WgStatus | undefined, ovpn: OvpnStatus |
       text: `Connected to ${client.remote ?? serverText(t)}${since === undefined ? '' : ` for ${formatDuration(Math.max(0, now - since))}`}.`,
       traffic,
       note: noDns ?? tunnelLine(watch, t.killSwitch, clockText),
+      mtu: inst?.mtu ?? undefined,
     };
   }
   const dropped = t.killSwitch

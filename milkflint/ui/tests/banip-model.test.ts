@@ -423,14 +423,14 @@ test('a list limited to some ports says so in words', () => {
   assert.equal(limitText(web), 'TCP ports 80, 443 (web)');
 });
 
-test('a list that needs a personal key (urlhaus since banIP 1.9.1-r3): found by its address, the key checked as banIP takes it', () => {
+test('a list that needs a personal key (urlhaus since banIP 1.9.1-r3, threatfox since 1.9.2-r2): found by its address, the key checked as banIP takes it', () => {
   const feeds = JSON.parse(
     readFileSync(new URL('../../../package/milkflint/banip/files/banip.feeds', import.meta.url), 'utf8'),
   ) as Record<string, { url_4?: string; url_6?: string }>;
   const keyed = Object.entries(feeds)
     .filter(([, f]) => needsKey(f))
     .map(([name]) => name);
-  assert.deepEqual(keyed, ['urlhaus']);
+  assert.deepEqual(keyed, ['threatfox', 'urlhaus']);
   assert.equal(needsKey({ url_4: 'https://example.org/list.txt', url_6: null }), false);
   assert.equal(needsKey({ url_6: 'https://example.org/{authkey}/v6.txt' }), true);
   // banIP skips the list unless the key is letters, digits, - and _ (banip-service.sh)

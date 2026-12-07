@@ -15,6 +15,7 @@ import { UbusError, UbusStatus, UnreachableError } from '@/lib/ubus';
 import { errorMessage } from '@/lib/utils';
 import { loginFormSchema } from './model';
 import { useLogin } from './queries';
+import { DEMO } from '@/components/layout/demo-bar';
 
 /** Why signing in failed, in words. */
 function loginError(err: unknown): string {
@@ -86,7 +87,7 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
               )}
             </form.Field>
             <p id="password-hint" className="text-xs text-muted-foreground">
-              The router’s root password, the same one LuCI asks for.
+              {DEMO ? 'This is the demo: any password works.' : 'The router’s root password, the same one LuCI asks for.'}
             </p>
             {error !== undefined && (
               <p id="login-error" role="alert" className="text-sm font-medium text-destructive">

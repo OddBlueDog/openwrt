@@ -8,7 +8,8 @@ import type { Change } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
 import { useSheetForm } from '@/lib/form/use-sheet-form';
 import { saveChanges, toForm, type VlanData, type VlanForm, vlanFormSchema } from './model';
-import { pageHost, type RiskEnv, saveRisks } from './risks';
+import { pageHost } from '@/lib/router-url';
+import { type RiskEnv, saveRisks } from './risks';
 
 export interface VlanSheet {
   values: VlanForm;

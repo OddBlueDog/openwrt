@@ -6,10 +6,10 @@ import { type AdGuardStatus, getAdGuardStatus } from '../adguardhome/api';
 import { OVPN, SERVER } from '../remote-access/sections';
 import { type ExtraId, isExtraNetwork } from '../networks';
 import { homeDhcp, readDeviceDns } from './device-dns';
-import { INTERCEPT_SECTIONS, interceptOn } from './intercept';
-import { cacheRrTypes, DEFAULT_CACHE_SIZE, type DnsData, isHttpsRr } from './model';
+import { BLOCK_DOT, INTERCEPT_SECTIONS, interceptOn } from './intercept';
+import { cacheRrTypes, decodeServer, DEFAULT_CACHE_SIZE, type DnsData, isHttpsRr, type OtherServer } from './model';
 import { isProviderId } from './providers';
-import { keepHoursOf, staleHoursOf, suggestBackup } from './upstreams';
+import { keepHoursOf, MAX_SERVERS, staleHoursOf, suggestBackup } from './upstreams';
 import type { OutsideDns } from './programs';
 
 type WireDnsStatus = MilkflintReply<'milkflint.dns', 'status'>;
@@ -52,6 +52,23 @@ export async function loadDns(): Promise<DnsData> {
   const hasBackup = backup === 'custom' || (backup !== undefined && isProviderId(backup));
   // with one server, the second slot starts on a good partner for the first
   const suggestion = suggestBackup({ provider, server: str(rf, 'server') ?? '', custom: '' });
+  const second: OtherServer = {
+    key: 's2',
+    provider: hasBackup ? backup : suggestion.provider,
+    server: hasBackup ? (str(rf, 'backup_server') ?? '') : suggestion.server,
+    custom: str(rf, 'backup_custom') ?? '',
+  };
+  // the third server on (milkflint.dns.more), only beside a second one
+  const more = hasBackup
+    ? list(rf, 'more')
+        .flatMap((v) => {
+          const p = decodeServer(v);
+          return p === undefined ? [] : [p];
+        })
+        .slice(0, MAX_SERVERS - 2)
+        .map((p, i): OtherServer => ({ key: `s${String(i + 3)}`, ...p }))
+    : [];
+  const blockDot = firewall.find((s) => s['.name'] === BLOCK_DOT && s['.type'] === 'rule');
   const cache = proxy.find((s) => s['.name'] === 'cache');
   const cacheRr = cacheRrTypes(list(dnsmasq, 'cache_rr'));
   const stale = str(dnsmasq, 'use_stale_cache');
@@ -63,9 +80,7 @@ export async function loadDns(): Promise<DnsData> {
       proto: proto === 'doh3' || proto === 'dot' || proto === 'doq' ? proto : 'doh',
       custom: str(rf, 'custom') ?? '',
       pair: hasBackup ? (str(rf, 'backup_use') === 'fallback' ? 'fallback' : 'parallel') : 'one',
-      backup: hasBackup ? backup : suggestion.provider,
-      backupServer: hasBackup ? (str(rf, 'backup_server') ?? '') : suggestion.server,
-      backupCustom: str(rf, 'backup_custom') ?? '',
+      others: [second, ...more],
       cacheOn: str(dnsmasq, 'cachesize') !== '0',
       // off is a size of 0: turning it back on starts from the default
       cacheSize:
@@ -75,6 +90,7 @@ export async function loadDns(): Promise<DnsData> {
       quick: mode === 'encrypted' ? bool(cache, 'enabled') && bool(cache, 'cache_optimistic') : stale !== undefined,
       keepHours: mode === 'encrypted' ? keepHoursOf(str(cache, 'optimistic_max_age')) : staleHoursOf(stale),
       intercept: interceptOn(firewall),
+      blockDot: blockDot !== undefined && bool(blockDot, 'enabled', true),
       rebind: bool(dnsmasq, 'rebind_protection', true),
       domain: str(dnsmasq, 'domain') ?? 'lan',
       records: dhcp
@@ -104,6 +120,14 @@ export async function loadDns(): Promise<DnsData> {
         return s['.type'] === 'zone' && (name === SERVER || name === OVPN) && bool(s, 'enabled', true) ? [name] : [];
       }),
     ],
+    blockDotRule: blockDot === undefined ? undefined : { enabled: bool(blockDot, 'enabled', true), dest: str(blockDot, 'dest') },
+    // the zone named wan, else one holding wan or wan6 (as the Firewall page finds it)
+    wanZone:
+      str(
+        firewall.find((s) => s['.type'] === 'zone' && str(s, 'name') === 'wan') ??
+          firewall.find((s) => s['.type'] === 'zone' && list(s, 'network').some((n) => n === 'wan' || n === 'wan6')),
+        'name',
+      ) ?? 'wan',
     proxyInstalled: proxy.some((s) => s['.name'] === 'global'),
     proxyEnabled: bool(
       proxy.find((s) => s['.name'] === 'global'),

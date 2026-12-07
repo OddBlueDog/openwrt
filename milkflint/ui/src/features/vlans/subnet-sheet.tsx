@@ -26,6 +26,7 @@ import { isGuestNetwork } from '../wifi-guest/guest';
 import { JoinButton } from '../wifi-guest/join-button';
 import { bandLabel } from '../wifi-guest/model';
 import { BandsField, CredsFields } from '../wifi-guest/creds-fields';
+import { type NetStandard, NET_STANDARDS, standardLabel } from '../wifi/net-standard';
 import type { PortLink } from './api';
 import { netKey, vlanOf } from './bridge';
 import { freeVid, pluggedPorts, rangesBesides, taggedPorts, type VlanData, type VlanForm, vlanName } from './model';
@@ -378,6 +379,16 @@ export function SubnetSheet({
                     }}
                   />
                 </Field>
+                <StandardField
+                  id={`${id}-standard`}
+                  value={f.wifi.standard}
+                  bands={data.ctx.radios.filter((r) => f.wifi.bands[r.name] === true).map((r) => r.band)}
+                  error={err('wifi.standard')}
+                  aps={aps}
+                  onChange={(standard) => {
+                    set({ wifi: { ...f.wifi, standard } });
+                  }}
+                />
               </>
             )}
           </div>
@@ -776,5 +787,58 @@ export function SubnetSheet({
         <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
       </div>
     </EditorSheet>
+  );
+}
+
+/** The newest Wi-Fi standard the subnet's Wi-Fi shows, for older devices that won't join beside Wi-Fi 6. */
+function StandardField({
+  id,
+  value,
+  bands,
+  error,
+  aps,
+  onChange,
+}: {
+  id: string;
+  value: NetStandard;
+  /** the bands it's on */
+  bands: readonly string[];
+  error: string | undefined;
+  aps: readonly string[];
+  onChange: (s: NetStandard) => void;
+}): ReactElement {
+  const has2g = bands.includes('2g');
+  // Wi-Fi 5 is 5 GHz's: on 2.4 GHz alone it's Wi-Fi 4
+  const offered = NET_STANDARDS.filter((s) => s !== 'ac' || bands.some((b) => b !== '2g') || value === 'ac');
+  const label = (s: NetStandard): string =>
+    s === 'ax' ? 'Same as the band (up to Wi-Fi 6)' : s === 'ac' && has2g ? 'Wi-Fi 5 (Wi-Fi 4 on 2.4 GHz)' : standardLabel(s);
+  return (
+    <Field
+      id={id}
+      label="Wi-Fi standard"
+      error={error}
+      {...explain(
+        'The newest Wi-Fi it shows. Some older devices (cameras, printers, smart plugs) won’t join a network that shows Wi-Fi 6: Wi-Fi 4 suits them. Devices that can do more still join it, at that standard’s speeds. The band’s other networks keep its own Wi-Fi mode.',
+        aps.map((a) => `wireless.${a}.hostapd_bss_options`),
+      )}
+    >
+      <Select
+        value={value}
+        onValueChange={(v) => {
+          onChange(v as NetStandard);
+        }}
+      >
+        <SelectTrigger id={id} aria-invalid={error !== undefined}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {offered.map((s) => (
+            <SelectItem key={s} value={s}>
+              {label(s)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
   );
 }

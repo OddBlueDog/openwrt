@@ -250,7 +250,7 @@ const radar = z.object({
 export type Radar = z.output<typeof radar>;
 export type RadarEvent = Radar['events'][number];
 
-/** The radar log (every radio's, kept on the router's storage) and a radio's radar channels now. */
+/** The radar log (every radio's, kept with the logs: in memory unless they're kept after a restart) and a radio's radar channels now. */
 export function getRadar(device: string): Promise<Radar> {
   return call('milkflint.wifi', 'radar', { device }, radar);
 }

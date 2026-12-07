@@ -604,3 +604,84 @@ test('what a save does to the devices on a guest network’s Wi-Fi: off the air,
   assert.match(wifiChange({ ...g, wifi: { ...g.wifi, isolate: false } }, g, r) ?? '', /Wi-Fi restarts where it changes/);
   assert.equal(wifiChange({ ...g, label: 'Visitors' }, g, r), undefined);
 });
+
+test('the Wi-Fi standard: Wi-Fi 4 leaves Wi-Fi 6 and 5 out of each of its access points, beside raw lines of LuCI’s; back to Wi-Fi 6 takes only its own', () => {
+  const src = flint({ guest: true });
+  const g0 = src.wireless.find((s) => s['.name'] === 'guest_radio0');
+  if (g0 !== undefined) g0['hostapd_bss_options'] = ['ap_max_inactivity=600'];
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  assert.equal(guestOf(form).wifi.standard, 'ax');
+  const g = guestOf(form);
+  const next = after(src, saveChanges(withNet(form, { ...g, wifi: { ...g.wifi, standard: 'n' } }), form, d));
+  assert.deepEqual(sectionOf(next.wireless, 'guest_radio0')?.['hostapd_bss_options'], [
+    'ap_max_inactivity=600',
+    'disable_11ax=1',
+    'disable_11ac=1',
+  ]);
+  assert.deepEqual(sectionOf(next.wireless, 'guest_radio1')?.['hostapd_bss_options'], ['disable_11ax=1', 'disable_11ac=1']);
+  // the main network's are untouched
+  assert.equal(sectionOf(next.wireless, 'default_radio0')?.['hostapd_bss_options'], undefined);
+  const d2 = vlanDataOf(next);
+  assert.equal(guestOf(toForm(d2)).wifi.standard, 'n');
+  settled(d2);
+
+  const form2 = toForm(d2);
+  const back = after(
+    next,
+    saveChanges(withNet(form2, { ...guestOf(form2), wifi: { ...guestOf(form2).wifi, standard: 'ax' } }), form2, d2),
+  );
+  assert.deepEqual(sectionOf(back.wireless, 'guest_radio0')?.['hostapd_bss_options'], ['ap_max_inactivity=600']);
+  assert.equal(sectionOf(back.wireless, 'guest_radio1')?.['hostapd_bss_options'], undefined);
+  settled(vlanDataOf(back));
+});
+
+test('the Wi-Fi standard is written only when changed, and a band added later gets it', () => {
+  const src = flint({ guest: true });
+  // LuCI left Wi-Fi 6 out on 5 GHz only: the first band reads Wi-Fi 6, and a save of something else keeps 5 GHz's
+  const g1 = src.wireless.find((s) => s['.name'] === 'guest_radio1');
+  if (g1 !== undefined) g1['hostapd_bss_options'] = ['disable_11ax=1'];
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const next = after(src, saveChanges(withNet(form, { ...guestOf(form), label: 'Visitors' }), form, d));
+  assert.deepEqual(sectionOf(next.wireless, 'guest_radio1')?.['hostapd_bss_options'], ['disable_11ax=1']);
+
+  // a Wi-Fi 4 network on 2.4 GHz only, then given 5 GHz too: the new access point is Wi-Fi 4 as well
+  const d2 = vlanDataOf(flint({ guest: true }));
+  const f2 = toForm(d2);
+  const g = guestOf(f2);
+  const only2g = { ...g, wifi: { ...g.wifi, standard: 'n' as const, bands: { radio0: true, radio1: false } } };
+  const s1 = after(flint({ guest: true }), saveChanges(withNet(f2, only2g), f2, d2));
+  assert.equal(sectionOf(s1.wireless, 'guest_radio1'), undefined);
+  const d3 = vlanDataOf(s1);
+  const f3 = toForm(d3);
+  const g3 = guestOf(f3);
+  const both = after(
+    s1,
+    saveChanges(withNet(f3, { ...g3, wifi: { ...g3.wifi, bands: { radio0: true, radio1: true } } }), f3, d3),
+  );
+  assert.deepEqual(sectionOf(both.wireless, 'guest_radio1')?.['hostapd_bss_options'], ['disable_11ax=1', 'disable_11ac=1']);
+});
+
+test('a band that lets only newer devices join (require_mode) can’t carry an older network: no device could join it', () => {
+  const src = flint({ guest: true });
+  const r1 = src.wireless.find((s) => s['.name'] === 'radio1');
+  if (r1 !== undefined) r1['require_mode'] = 'ac';
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const g = guestOf(form);
+  const errs = (f: VnetForm): Partial<Record<string, string>> => formErrors(vlanFormSchema(d), withNet(form, f));
+  // Wi-Fi 5 is fine on a band that needs Wi-Fi 5
+  assert.deepEqual(errs({ ...g, wifi: { ...g.wifi, standard: 'ac' } }), {});
+  // Wi-Fi 4 isn't on 5 GHz; on 2.4 GHz alone it is
+  const e = errs({ ...g, wifi: { ...g.wifi, standard: 'n' } });
+  const at = Object.keys(e).find((k) => k.endsWith('wifi.standard'));
+  assert.ok(at !== undefined);
+  assert.match(e[at] ?? '', /Only Wi-Fi 5 and newer devices may join 5 GHz/);
+  assert.deepEqual(errs({ ...g, wifi: { ...g.wifi, standard: 'n', bands: { radio0: true, radio1: false } } }), {});
+  // a restart for the devices on it
+  assert.match(
+    wifiChange({ ...g, wifi: { ...g.wifi, standard: 'n' } }, g, d.ctx.radios) ?? '',
+    /Wi-Fi restarts where it changes/,
+  );
+});

@@ -55,3 +55,33 @@ export function addIntercept(zone: InterceptZone): Change {
     },
   };
 }
+
+/**
+ * The DNS page's "Block encrypted DNS that skips the router": devices' DNS
+ * over TLS and QUIC (port 853, TCP and UDP) to the internet is refused, so
+ * they go back to the router's. One rule from any zone into the internet's, so
+ * a port forward from the internet to a server at home isn't caught, nor is
+ * the router's own encrypted DNS (it isn't forwarded), nor devices sent
+ * through a VPN tunnel (their way out is the tunnel's zone). Refused, not
+ * dropped, so a device that can fall back does so at once.
+ */
+export const BLOCK_DOT = 'milkflint_dns_block_dot';
+
+/** `wan`, the internet zone's name ('wan' on OpenWrt, unless renamed). */
+export function addBlockDot(wan: string): Change {
+  return {
+    op: 'add',
+    config: 'firewall',
+    type: 'rule',
+    name: BLOCK_DOT,
+    values: {
+      name: 'Block outside encrypted DNS (MilkFlint)',
+      src: '*',
+      dest: wan,
+      dest_port: '853',
+      proto: 'tcp udp',
+      target: 'REJECT',
+      family: 'any',
+    },
+  };
+}

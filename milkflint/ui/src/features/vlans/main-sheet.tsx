@@ -380,7 +380,8 @@ export function MainSheet({
             <DialogTitle>Move the router to {lan.ipaddr}?</DialogTitle>
             <DialogDescription>
               Every device loses its connection for a moment and gets a new address. This page continues at the new address. If
-              something goes wrong, you can reach the router again by resetting it.
+              your device can’t reach it there, unplug and replug its cable or rejoin the Wi-Fi, or restart the router: there’s no
+              need to reset it.
             </DialogDescription>
           </DialogHeader>
           {lockouts.length > 0 && (

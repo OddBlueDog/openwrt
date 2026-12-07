@@ -71,6 +71,7 @@ function source(kind: LogKind, status: LogStatus | undefined): string {
   if (kind === 'dns' && status.dns !== true) return 'off';
   if (kind === 'radar') {
     if (status.radar === false) return 'off';
+    if (!status.persist) return 'since the last restart';
     const bytes = status.radar_bytes ?? null;
     return `kept across restarts${bytes === null ? '' : `, ${formatBytes(bytes)} saved`}`;
   }

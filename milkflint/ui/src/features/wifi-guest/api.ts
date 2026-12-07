@@ -1,8 +1,10 @@
-// The devices connected to each guest network now, as the access points
-// report them, named from the DHCP leases. The guest networks' settings are
-// read with every other subnet's (../vlans/api.ts).
+// The devices connected to each guest network (and each other subnet with
+// Wi-Fi of its own) now, as the access points report them, named from the
+// DHCP leases. Their settings are read with every other subnet's
+// (../vlans/api.ts).
 import { getLeases } from '@/lib/api/network';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
+import { EXTRA_IDS, type ExtraId } from '../networks';
 import type { GuestId } from './guest';
 
 export interface Guest {
@@ -21,11 +23,11 @@ export async function loadGuests(id: GuestId): Promise<Guest[]> {
   return (await loadAllGuests())[id];
 }
 
-/** The devices connected to each guest network now, strongest first: one look at the access points for all of them. */
-export async function loadAllGuests(): Promise<Record<GuestId, Guest[]>> {
+/** The devices connected to each guest network and subnet now, strongest first: one look at the access points for all of them. */
+export async function loadAllGuests(): Promise<Record<ExtraId, Guest[]>> {
   const [aps, leases] = await Promise.all([getAccessPoints(), getLeases().catch(() => [])]);
   const byMac = new Map(leases.map((l) => [l.macaddr.toLowerCase(), l]));
-  const of = (id: GuestId): Guest[] =>
+  const of = (id: ExtraId): Guest[] =>
     aps
       .filter((ap) => ap.networks.includes(id))
       .flatMap((ap) =>
@@ -43,5 +45,5 @@ export async function loadAllGuests(): Promise<Record<GuestId, Guest[]>> {
         }),
       )
       .sort((a, b) => (b.signal ?? -200) - (a.signal ?? -200));
-  return { guest: of('guest'), guest2: of('guest2'), guest3: of('guest3') };
+  return Object.fromEntries(EXTRA_IDS.map((id) => [id, of(id)])) as Record<ExtraId, Guest[]>;
 }

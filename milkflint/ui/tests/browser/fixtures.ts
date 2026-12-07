@@ -2,7 +2,8 @@
 // (a Dashboard) and Network Quality's pings, for three routers. Made up, but
 // shaped like real routers' answers, at their awkward ends:
 //   busy:  every feature on, both bands up with three networks each, eight
-//          devices with long names, five sensors, Smart Queue shaping;
+//          devices with long names, five sensors, Smart Queue shaping, and
+//          CAKE for three devices' speed limits, a network's and a tunnel's;
 //   quiet: the internet down, 2.4 GHz off, nothing connected, no sensors,
 //          Smart Queue and Network Quality off;
 //   ap:    an access point behind a main router.
@@ -12,6 +13,7 @@ import type { Live as Polled } from '@/lib/query/use-live';
 import type { Client, Dashboard, Radio, Sample } from '@/features/dashboard/use-dashboard';
 import type { Port } from '@/features/dashboard/ports';
 import { HISTORY, POLL_MS } from '@/features/dashboard/use-dashboard';
+import { NO_OTHER_SHAPERS } from '@/features/sqm/cake';
 
 export type Scenario = 'busy' | 'quiet' | 'ap';
 export const SCENARIOS: readonly Scenario[] = ['busy', 'quiet', 'ap'];
@@ -275,6 +277,7 @@ export function dashboard(s: Scenario): Dashboard {
           },
         ]
       : [],
+    shapers: busy ? { devices: 3, networks: 1, tunnels: 1, other: 0 } : NO_OTHER_SHAPERS,
     history: history(busy),
   };
 }

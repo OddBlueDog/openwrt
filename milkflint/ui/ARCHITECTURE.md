@@ -113,3 +113,13 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
 ## Tests
 
 Model and schema tests run on `node --test` (`pnpm test`). Browser tests (`pnpm test:browser`) draw through `renderWithProviders` (`tests/browser/render.tsx`): a fresh query cache and router for each test.
+
+## The demo
+
+`pnpm build:demo` builds the app in mode `demo` into `dist-demo/`, for `/demo/` on the packages site: the same pages, with a pretend router in the browser (`src/demo/`) in place of `/ubus`. Nothing it does leaves the browser, and a reload starts it over.
+
+- `fake-router.ts` answers each call from `demo/recording.json`, a recording of the UI VM, and keeps UCI in memory as rpcd does (staged per session, applied, rolled back), so a save shows on every page. A pair the app writes and reads back (`set`, then `get`) keeps the last save. A write the recording lacks is answered as done.
+- `replay.ts` loops a live call's samples over time: counters are drawn between samples and keep growing, and epoch times move to now.
+- `synthetic.ts` makes up Network Quality's history (the VM's pings say more about the Mac it runs on).
+- Making the recording: a copy of the UI VM with traffic from its pretend devices, then `pnpm demo:record` (`DEMO_VM=http://127.0.0.1:<port>`), `node scripts/demo-dress.ts` (the VM dressed as the router: board, firmware, ports, uptime), and `node scripts/demo-check.ts` (anything that looks private) before publishing. Never record a real router.
+- In the app, `DEMO` (`components/layout/demo-bar.tsx`) shows the demo bar and the sign-in hint; nothing else differs.

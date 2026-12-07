@@ -18,7 +18,7 @@ import { Input } from '@/components/ui/input';
 import { useApply } from '@/hooks/use-apply';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
-import { ipv4, wanInterfaces, wanIpv6 } from '@/lib/api/network';
+import { ipv4, PPP_ERRORS, USER_REQUEST, wanInterfaces, wanIpv6 } from '@/lib/api/network';
 import { formatDuration } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
@@ -27,16 +27,6 @@ import { type ClientIdMode, hexToText, textToHex } from './client-id';
 import { Answer, AnswerCell, Figure, GoLink } from '@/components/page-kit';
 import { internetFormSchema, sqmQueueTo, toChanges } from './model';
 import { internetQueries } from './queries';
-
-/** Why a PPPoE connection is down, from the code OpenWrt's ppp script reports. */
-const PPP_ERRORS: Record<string, string> = {
-  AUTH_TOPEER_FAILED: 'Your provider refused the username or password.',
-  CONNECT_FAILED: 'No PPPoE server answered. Check the WAN cable, and whether your provider needs a VLAN ID.',
-  PEER_AUTH_FAILED: 'Your provider’s server didn’t prove who it is.',
-  NEGOTIATION_FAILED: 'Your provider answered, but the connection settings couldn’t be agreed.',
-  PEER_DEAD: 'Your provider stopped answering.',
-  HANGUP: 'Your provider ended the connection.',
-};
 
 const protoLabels: Record<string, string> = {
   dhcp: 'Automatic (DHCP)',
@@ -57,7 +47,7 @@ function InternetAnswer({ proto }: { proto: string | undefined }): ReactElement 
   // (USER_REQUEST) leaves its code behind: neither says what's wrong
   const code = wan?.up === true || proto !== 'pppoe' ? undefined : wan?.errors?.[0]?.code;
   const reason =
-    code !== undefined && code !== 'USER_REQUEST' ? (PPP_ERRORS[code] ?? `The connection failed (${code}).`) : undefined;
+    code !== undefined && code !== USER_REQUEST ? (PPP_ERRORS[code] ?? `The connection failed (${code}).`) : undefined;
   const trying = proto === 'pppoe' && wan?.up !== true && wan?.pending === true && reason === undefined;
   const gateway = wan?.route?.find((r) => r.target === '0.0.0.0')?.nexthop;
   // many providers give the router no IPv6 address of its own, only a range for the devices

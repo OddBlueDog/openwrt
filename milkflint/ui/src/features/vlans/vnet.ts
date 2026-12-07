@@ -18,6 +18,7 @@ import { defaultExtraLabel, EXTRA_IDS, type ExtraId, extraBridge, extraFirewallS
 import { SPEED_ERROR, speedOk } from '../speed-limit';
 import { isGuestNetwork } from '../wifi-guest/guest';
 import { bandLabel, type Creds, credsOf, generateKey, type JoinCode, type Radio } from '../wifi-guest/model';
+import { NET_STANDARDS, standardBlocked, standardOf, withStandard } from '../wifi/net-standard';
 import { keyError } from '../wifi/security';
 import { VNET_META_TYPE } from './ids';
 
@@ -52,6 +53,8 @@ const wifiFields = z.object({
   own: z.record(z.string(), credsFields),
   /** Wi-Fi devices on it can't reach each other (wired ones still can, through a switch). */
   isolate: z.boolean(),
+  /** The newest Wi-Fi standard it shows (net-standard.ts): older devices that balk at Wi-Fi 6 join a Wi-Fi 4 one. */
+  standard: z.enum(NET_STANDARDS),
 });
 
 export const vnetFields = z.object({
@@ -444,6 +447,7 @@ export function readVnet(
         creds,
         own,
         isolate: first === undefined ? fresh.isolate : bool(first, 'isolate'),
+        standard: first === undefined ? fresh.standard : standardOf(list(first, 'hostapd_bss_options')),
       },
       downMbit: mbit('upload'),
       upMbit: mbit('download'),
@@ -469,6 +473,7 @@ function newWifi(k: (typeof kinds)[Kind], ctx: Pick<VnetContext, 'radios' | 'mai
     creds,
     own: Object.fromEntries(ctx.radios.map((r) => [r.name, { ...creds }])),
     isolate: k.wifi.isolate,
+    standard: 'ax',
   };
 }
 
@@ -545,6 +550,8 @@ export function vnetErrors(
   used: readonly (Range & { name: string })[],
   /** as on the router: a part unchanged from it isn't checked (LuCI may allow what these pages don't offer) */
   saved?: VnetForm,
+  /** the radios, for what each band lets join */
+  radios: readonly Radio[] = [],
 ): Record<string, string> {
   const e: Record<string, string> = {};
   const changed = (...keys: (keyof VnetForm)[]): boolean =>
@@ -600,6 +607,16 @@ export function vnetErrors(
       for (const [radio, on] of Object.entries(f.wifi.bands))
         if (on && wifiChanged(radio)) check(f.wifi.own[radio] ?? f.wifi.creds, `wifi.own.${radio}`);
     if (!Object.values(f.wifi.bands).some(Boolean)) e['wifi.bands'] = 'Pick at least one band.';
+    // a band that newly gets it counts as a change too: no device could join it there
+    for (const r of radios) {
+      if (f.wifi.bands[r.name] !== true) continue;
+      if (saved?.wifi.standard === f.wifi.standard && saved.wifi.bands[r.name] === true) continue;
+      const blocked = standardBlocked(f.wifi.standard, r.band, r.requireMode);
+      if (blocked !== undefined) {
+        e['wifi.standard'] = blocked;
+        break;
+      }
+    }
   }
   if (changed('downMbit') && !speedOk(f.downMbit)) e['downMbit'] = SPEED_ERROR;
   if (changed('upMbit') && !speedOk(f.upMbit)) e['upMbit'] = SPEED_ERROR;
@@ -787,6 +804,12 @@ export function vnetWanted(
       continue;
     }
     const c = f.wifi.same ? f.wifi.creds : (f.wifi.own[r.name] ?? f.wifi.creds);
+    // the standard only when changed here, or on a new access point: one LuCI set differently keeps its own
+    const raw = list(ap, 'hostapd_bss_options');
+    const standard =
+      (ap === undefined || f.wifi.standard !== net.form.wifi.standard) && standardOf(raw) !== f.wifi.standard
+        ? { hostapd_bss_options: withStandard(raw, f.wifi.standard) }
+        : {};
     w('wireless', 'wifi-iface', ap?.['.name'] ?? `${id}_${r.name}`, {
       device: r.name,
       mode: 'ap',
@@ -796,6 +819,7 @@ export function vnetWanted(
       key: c.encryption === 'none' ? undefined : c.key,
       isolate: f.wifi.isolate ? '1' : '0',
       bridge_isolate: f.wifi.isolate ? '1' : '0',
+      ...standard,
       ...(ap === undefined && ctx.dtim !== undefined ? { dtim_period: ctx.dtim } : {}),
       disabled: '0',
     });

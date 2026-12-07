@@ -16,9 +16,9 @@ import { pageLink, type PageLink, type Route } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import type { Live } from '../network-quality/live';
 import { deviceLabel } from '../clients/model';
-import { delayMs } from '../sqm/cake';
+import { delayMs, othersText } from '../sqm/cake';
 import { CoreRings } from './core-rings';
-import { useFit } from './fit';
+import { useFit, WIDGET_CLIP, WIDGET_ROOT } from './fit';
 import { headroom, ms, pingScale, responsiveness, SHAPING_BUSY, shapingShare, temperatureLevel, type Tone } from './model';
 import { useBusyDevices } from './busy';
 import { sensorLabel, slotted, STEP_S, useSensorHistory } from './sensors';
@@ -28,8 +28,9 @@ import { useWidgetInfo } from './widget-info';
 import { useDecorativeIcons } from '@/lib/presentation';
 import { devicesGlance, internetGlance, mainRouter, responsivenessGlance, wifiGlance } from './glance';
 
+// its link's focus ring around the whole tile, on the tile: it clips what's in it (WIDGET_CLIP)
 const TILE =
-  'group @container flex h-full min-w-0 flex-col rounded-xl border bg-card text-card-foreground shadow-xs transition-colors duration-fast hover:border-rule hover:bg-accent/40';
+  'group @container flex h-full min-w-0 flex-col rounded-xl border bg-card text-card-foreground shadow-xs transition-colors duration-fast hover:border-rule hover:bg-accent/40 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring';
 
 interface Spark {
   values: readonly (number | undefined)[];
@@ -83,8 +84,9 @@ export function Tile({
   return (
     <div
       {...box}
+      {...WIDGET_ROOT}
       // the graph takes whatever height the cell has beyond the words, so there's no blank band at the foot
-      className={cn(TILE, 'relative')}
+      className={cn(TILE, WIDGET_CLIP, 'relative')}
     >
       <div
         className={cn(
@@ -106,7 +108,7 @@ export function Tile({
             <h2 className="flex items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
               <Link
                 {...(to ?? pageLink(route))}
-                className="flex min-w-0 items-center gap-2 after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none after:focus-visible:ring-2 after:focus-visible:ring-ring"
+                className="flex min-w-0 items-center gap-2 after:absolute after:inset-0 after:rounded-xl focus-visible:outline-none"
               >
                 {icons && <Icon className="size-4 shrink-0" aria-hidden="true" />}
                 {title}
@@ -136,8 +138,8 @@ export function Tile({
       {graphic !== undefined && <div className={cn('px-5', last === 'graphic' ? 'pb-4' : 'pb-2')}>{graphic}</div>}
       {footer !== undefined && <div className={cn('px-5', last === 'footer' ? 'pb-4' : 'pb-2')}>{footer}</div>}
       {spark !== undefined && (
-        // grows into the cell's spare height and follows the tile's rounded foot (the tile itself doesn't clip, so
-        // the hover card can rise above it); short of room, it goes before the figures and addresses do
+        // grows into the cell's spare height and follows the tile's rounded foot (its hover card rises above the
+        // page, not cut by the tile's clip); short of room, it goes before the figures and addresses do
         <div data-fit="2" className="mt-auto flex min-h-6 flex-1 flex-col">
           <Sparkline
             values={spark.values}
@@ -449,6 +451,7 @@ export function SqmTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
   const down = d.cake.find((c) => c.download);
   const up = d.cake.find((c) => !c.download);
   const on = !ap && d.cake.length > 0;
+  const others = othersText(d.shapers);
   return (
     <Tile
       route={ap ? 'mode' : 'sqm'}
@@ -462,6 +465,8 @@ export function SqmTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
                 `Delay ${delayMs(down?.avgDelayUs)} · ${delayMs(up?.avgDelayUs)}`,
                 // goes first when a theme's larger text leaves less room
                 `Peak ${delayMs(down?.peakDelayUs)} · ${delayMs(up?.peakDelayUs)}`,
+                // before that: devices' and networks' speed limits, also CAKE
+                ...(others === undefined ? [] : [others]),
               ]
             : ['Keeps latency low on a busy line']
       }
@@ -487,7 +492,7 @@ export function BusiestTile({ d }: { d: Dashboard }): ReactElement {
   const list = useFit<HTMLUListElement>();
   const shown = useBusyDevices(d).rows.slice(0, BUSIEST);
   return (
-    <Link {...pageLink('clients')} className={TILE}>
+    <Link {...pageLink('clients')} {...WIDGET_ROOT} className={cn(TILE, WIDGET_CLIP)}>
       <h2 className="flex items-center justify-between gap-2 px-5 pt-4 text-sm font-medium text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           {icons && <Icon className="size-4 shrink-0" aria-hidden="true" />}

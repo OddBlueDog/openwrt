@@ -1,7 +1,8 @@
 // Guest Wi-Fi against a pretend Flint 2: a guest network an earlier version
 // made shows in the list, on, and its switch turns it off at once (its access
 // points off, the rest kept); with none, Add a guest network opens the same
-// sheet Subnets & VLANs has, on the Guests kind, and one save makes it.
+// sheet Subnets & VLANs has, on the Guests kind, and one save makes it; a
+// subnet with Wi-Fi of its own shows under Other networks, with its switch.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -211,4 +212,40 @@ test('none yet: Add a guest network opens the subnet sheet on Guests, and one sa
   expect(cfg('firewall', 'guest')?.['input']).toBe('REJECT');
   expect(cfg('milkflint', 'guest')?.['.type']).toBe('guest_network');
   await expect.element(screen.getByText('Your guest network')).toBeVisible();
+});
+
+test('a subnet with Wi-Fi of its own: under Other networks, with its own switch', async () => {
+  const add = (config: string, name: string, type: string, values: Record<string, unknown>): void => {
+    const secs = router.configs.get(config);
+    secs?.set(name, { '.type': type, '.name': name, '.anonymous': false, '.index': secs.size, ...values });
+  };
+  add('network', 'net1_dev', 'device', { name: 'br-net1', type: 'bridge', bridge_empty: '1' });
+  add('network', 'net1', 'interface', { device: 'br-net1', proto: 'static', ipaddr: ['192.168.30.1/24'] });
+  add('wireless', 'net1_radio0', 'wifi-iface', {
+    device: 'radio0',
+    mode: 'ap',
+    network: ['net1'],
+    ssid: 'Home-Cameras',
+    encryption: 'sae-mixed',
+    key: 'abcd-efgh-jkmn',
+    disabled: '0',
+  });
+  add('dhcp', 'net1', 'dhcp', { interface: 'net1', start: '100', limit: '150', leasetime: '12h' });
+  add('firewall', 'net1', 'zone', { name: 'net1', network: ['net1'], input: 'REJECT', output: 'ACCEPT', forward: 'REJECT' });
+  add('firewall', 'net1_wan', 'forwarding', { src: 'net1', dest: 'wan' });
+  add('milkflint', 'net1', 'vlan_network', { label: 'Cameras', kind: 'cameras', vid: '30' });
+  router.staged = clone(router.configs);
+  const screen = await openPage();
+  // no guest network: still the way to add one, with the camera Wi-Fi below
+  await expect.element(screen.getByText('No guest network yet')).toBeVisible();
+  await expect.element(screen.getByText('Other networks')).toBeVisible();
+  await expect.element(screen.getByText(/^Subnets with Wi-Fi of their own, from/)).toBeVisible();
+  await expect.element(screen.getByText('Home-Cameras on 2.4 GHz')).toBeVisible();
+  await screen.getByRole('switch', { name: 'Cameras on' }).click();
+  await vi.waitFor(() => {
+    expect(cfg('wireless', 'net1_radio0')?.['disabled']).toBe('1');
+  });
+  // off, it stays listed, to turn back on
+  await expect.element(screen.getByRole('switch', { name: 'Cameras on' })).not.toBeChecked();
+  expect(cfg('milkflint', 'net1')?.['kind']).toBe('cameras');
 });

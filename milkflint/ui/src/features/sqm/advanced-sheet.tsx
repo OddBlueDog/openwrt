@@ -653,7 +653,7 @@ function DirectionTab({
           hint={
             down
               ? 'How much the queue may hold before CAKE drops from its biggest flow. Empty: CAKE’s own, four round trips at the speed and at least 4 MiB.'
-              : 'How much the queue may hold before CAKE drops from its biggest flow. Empty: CAKE’s own, four round trips at the speed and at least 4 MiB. Low allows one 100 ms round trip (at least 1 MiB), so a device starting a fast upload fills less of it, and the page keeps it in step with the upload speed.'
+              : 'How much the queue may hold before CAKE drops from its biggest flow. Empty: CAKE’s own, four round trips at the speed and at least 4 MiB. While an OpenVPN tunnel is on, Send through a VPN gives it more where that’s less than OpenVPN’s bursts need (1.6 s at the speed, at most 32 MiB). Low allows one 100 ms round trip (at least 1 MiB), so a device starting a fast upload fills less of it. The page keeps either in step with the upload speed.'
           }
         >
           <div className="flex gap-2">

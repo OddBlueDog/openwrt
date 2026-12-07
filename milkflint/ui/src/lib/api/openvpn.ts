@@ -50,6 +50,8 @@ const instanceSchema = z.object({
     .default(null),
   rx: z.number().nullable().default(null),
   tx: z.number().nullable().default(null),
+  /** its device's MTU; null while it has no device */
+  mtu: z.number().nullable().default(null),
   /** the latest thing that went wrong since it last connected */
   problem: z
     .object({ code: z.enum(PROBLEMS).catch('other'), line: z.string(), at: z.number() })

@@ -24,11 +24,13 @@ import { type HostHint, hintName, inSubnet, intToIp, ipToInt, type Lease, overla
 import { formErrors } from '@/lib/form/errors';
 import { listText } from '@/lib/format';
 import { type Owned, reconcile, type Wanted } from '@/lib/api/owned';
-import type { Section } from '@/lib/api/uci';
+import { bool, type Change, type Section, str } from '@/lib/api/uci';
 import type { Imported } from '@/lib/api/openvpn';
 import { isKey, joinEndpoint, parseConf, type Tunnel, type WgConf } from '@/lib/api/wireguard';
 import { validHost } from '@/lib/hostnames';
 import { isMac } from '../firewall/model';
+import { cakeRttMs, optValue, withOpts } from '../sqm/gso';
+import { internetQueue, uploadMemoryOf, vpnMemlimit } from '../sqm/model';
 import { EXTRA_IDS, type ExtraId } from '../networks';
 import type { Profile } from './profiles';
 import {
@@ -460,13 +462,21 @@ function wireguardChecks(t: TunnelForm, d: ClientData, e: Errors): void {
     );
     if (clash !== undefined) e['addresses'] = `${intToIp(clash.ip)} is inside one of this router’s own networks.`;
   }
-  if (t.mtu !== '' && (!/^\d+$/.test(t.mtu) || Number(t.mtu) < 1280 || Number(t.mtu) > 1500))
-    e['mtu'] = 'From 1280 to 1500, or empty for 1420.';
+  const mtu = mtuError(t.mtu, 'or empty for 1420');
+  if (mtu !== undefined) e['mtu'] = mtu;
   if (t.keepalive !== '' && !portOk(t.keepalive, 0)) e['keepalive'] = 'Seconds, or empty.';
+}
+
+/** A tunnel's MTU as entered: from 1280 (IPv6's least) to 1500, or empty. */
+function mtuError(mtu: string, empty: string): string | undefined {
+  if (mtu === '' || (/^\d+$/.test(mtu) && Number(mtu) >= 1280 && Number(mtu) <= 1500)) return undefined;
+  return `From 1280 to 1500, ${empty}.`;
 }
 
 function openvpnChecks(t: TunnelForm, e: Errors): void {
   if (t.ovpnConfig === '') e['config'] = 'Choose the provider’s OpenVPN file (.ovpn).';
+  const mtu = mtuError(t.mtu, 'or empty for what fits on the line');
+  if (mtu !== undefined) e['mtu'] = mtu;
   if (t.ovpnAuth) {
     if (t.username.trim() === '') e['username'] = 'The username the provider gave you.';
     if (t.password === '') e['password'] = 'The password that goes with it.';
@@ -862,6 +872,8 @@ function tunnelWanted(t: TunnelForm, share: ReadonlyMap<SourceZone, DeviceSet>, 
       use_vpn_dns: t.useVpnDns ? '1' : '0',
       dns: dnsOf(t),
       server: ovpn && t.ovpnServer !== '' ? t.ovpnServer : undefined,
+      // OpenVPN's own MTU: ovpn-event sets the device to it each time it connects
+      mtu: ovpn && t.mtu !== '' ? t.mtu : undefined,
     },
   });
   return w;
@@ -893,12 +905,60 @@ export function wanted(tunnels: readonly TunnelForm[], direct: readonly string[]
   return w;
 }
 
-/** The changes that make the router hold these tunnels, in this order, and these sites that go direct. */
-export function toChanges(
-  tunnels: readonly TunnelForm[],
-  direct: readonly string[],
-  d: ClientData,
-): ReturnType<typeof reconcile> {
+/** The internet port's queue when it's CAKE's (memlimit is CAKE's option), and its upload in kbit/s. */
+function cakeQueue(d: Pick<ClientData, 'present'>): { q: Section; upload: number } | undefined {
+  const q = internetQueue(d.present.sqm);
+  if (q === undefined || str(q, 'qdisc') !== 'cake') return undefined;
+  return { q, upload: Number(str(q, 'upload') ?? '0') };
+}
+
+/**
+ * The internet port's upload queue memory these tunnels want: while an
+ * OpenVPN tunnel is on and Smart Queue runs CAKE, the room OpenVPN's bursts
+ * need (../sqm/model.ts vpnMemlimit), else CAKE's own again. Only a limit
+ * left to the router changes: Low, or one entered by hand, stays; so does
+ * one where CAKE's rtt can't be told. Setting it restarts Smart Queue's
+ * internet queue, so only a change is written.
+ */
+export function queueMemory(tunnels: readonly TunnelForm[], d: Pick<ClientData, 'present'>): Change[] {
+  const cake = cakeQueue(d);
+  if (cake === undefined) return [];
+  const { q, upload } = cake;
+  const opts = str(q, 'eqdisc_opts');
+  const mode = uploadMemoryOf(opts, upload);
+  if (mode !== 'auto' && mode !== 'vpn') return [];
+  const wants = tunnels.some((t) => t.kind === 'openvpn' && t.enabled) && bool(q, 'enabled');
+  const rtt = cakeRttMs(opts);
+  if (wants && rtt === null) return [];
+  const room = wants && rtt !== null ? vpnMemlimit(upload, rtt) : undefined;
+  if (optValue(opts, 'memlimit') === (room === undefined ? undefined : String(room))) return [];
+  const next = withOpts(opts, ['memlimit'], room === undefined ? [] : ['memlimit', String(room)]);
+  const section = q['.name'];
+  if (next === '') return [{ op: 'unset', config: 'sqm', section, options: ['eqdisc_opts'] }];
+  const values: Record<string, string> = { eqdisc_opts: next };
+  // LuCI keeps the extra options only in its advanced modes: without them, its next save drops them
+  for (const m of ['qdisc_advanced', 'qdisc_really_really_advanced']) if (str(q, m) !== '1') values[m] = '1';
+  return [{ op: 'set', config: 'sqm', section, values }];
+}
+
+/** The internet queue's upload memory in MiB when these tunnels give it OpenVPN's room, else undefined. */
+export function openvpnRoomMib(tunnels: readonly TunnelForm[], d: Pick<ClientData, 'present'>): number | undefined {
+  const set = queueMemory(tunnels, d).find((c) => c.op === 'set');
+  const limit = set === undefined ? undefined : optValue(String(set.values['eqdisc_opts']), 'memlimit');
+  return limit === undefined ? undefined : Math.round(Number(limit) / (1 << 20));
+}
+
+/** What a save with these tunnels does to Smart Queue's upload memory, in a sentence; undefined: nothing. */
+export function queueMemoryNote(tunnels: readonly TunnelForm[], d: Pick<ClientData, 'present'>): string | undefined {
+  if (queueMemory(tunnels, d).length === 0) return undefined;
+  const room = openvpnRoomMib(tunnels, d);
+  return room === undefined
+    ? 'Smart Queue’s upload is back to its usual memory.'
+    : `Smart Queue’s upload gets ${String(room)} MiB of memory while an OpenVPN tunnel is on.`;
+}
+
+/** The changes for the tunnels' own sections, and the profiles' pointer. */
+function tunnelChanges(tunnels: readonly TunnelForm[], direct: readonly string[], d: ClientData): Change[] {
   const changes = reconcile(wanted(tunnels, direct, d), owned(d, tunnels), d.present);
   // a tunnel that goes takes its active profile's pointer with it
   const pointer = d.present.milkflint.find((s) => s['.name'] === PROFILES_POINTER);
@@ -908,6 +968,11 @@ export function toChanges(
     .filter((o) => pointer?.[o] !== undefined);
   if (gone.length > 0) changes.push({ op: 'unset', config: 'milkflint', section: PROFILES_POINTER, options: gone });
   return changes;
+}
+
+/** The changes that make the router hold these tunnels, in this order, and these sites that go direct. */
+export function toChanges(tunnels: readonly TunnelForm[], direct: readonly string[], d: ClientData): Change[] {
+  return [...tunnelChanges(tunnels, direct, d), ...queueMemory(tunnels, d)];
 }
 
 /** The saved tunnels with one replaced (or added, at the end). */
@@ -930,9 +995,13 @@ export function legacyLayout(d: Pick<ClientData, 'present' | 'tunnels'>): boolea
   );
 }
 
-/** What saving now would change although the settings didn't: someone edited its sections elsewhere. */
-export function drift(d: ClientData): ReturnType<typeof reconcile> {
-  return d.tunnels.length > 0 ? toChanges(d.tunnels, d.direct, d) : [];
+/**
+ * What saving now would change although the settings didn't: someone
+ * edited its sections elsewhere. Smart Queue's room for OpenVPN isn't one
+ * of its sections (the page offers it on its own: queueMemory).
+ */
+export function drift(d: ClientData): Change[] {
+  return d.tunnels.length > 0 ? tunnelChanges(d.tunnels, d.direct, d) : [];
 }
 
 // ---- in words ----
@@ -1115,6 +1184,17 @@ export function describeTunnel(t: TunnelForm, tunnels: readonly TunnelForm[], di
           },
     dnsLine(t, d, aghTunnel(tunnels) === t.name),
   );
+  const cake = cakeQueue(d);
+  if (
+    t.kind === 'openvpn' &&
+    cake !== undefined &&
+    bool(cake.q, 'enabled') &&
+    uploadMemoryOf(str(cake.q, 'eqdisc_opts'), cake.upload) === 'low'
+  )
+    lines.push({
+      ok: false,
+      text: 'Smart Queue’s upload memory is set to Low: OpenVPN’s bursts can fill it and slow the tunnel’s uploads to a crawl. Its automatic setting gives OpenVPN room.',
+    });
   if (d.sqm) {
     lines.push(
       t.shaper
@@ -1248,6 +1328,8 @@ export function summary(
   const sites = directIn(directAfter, after, d);
   if (d.nftset === true && JSON.stringify(directIn(directBefore, before, d)) !== JSON.stringify(sites))
     out.push(sites.length === 0 ? 'No sites go direct any more.' : `Sites that go direct: ${directText(sites)}.`);
+  const memory = queueMemoryNote(after, d);
+  if (memory !== undefined) out.push(memory);
   if (out.length === 0) out.push('Saved.');
   return out;
 }

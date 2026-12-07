@@ -6,7 +6,7 @@
 // or down and switches on or off at once, and opens its sheet to edit; Add a
 // tunnel opens the same sheet for a provider's file. Then the sites that go
 // direct, for every tunnel, with their own save bar, and what it all sets up.
-import { InfoIcon, PlusIcon, RefreshCwIcon, TriangleAlertIcon, Undo2Icon } from 'lucide-react';
+import { GaugeIcon, InfoIcon, PlusIcon, RefreshCwIcon, TriangleAlertIcon, Undo2Icon } from 'lucide-react';
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { type ReactElement, useMemo, useState } from 'react';
@@ -30,7 +30,19 @@ import { CheckItem, NoWireGuard } from '../remote-access/parts';
 import { othersText, vpnsOn } from '../vpn-running';
 import { DirectSites } from './direct-sites';
 import { answerOf, tunnelLive, type TunnelLive } from './live';
-import { describe, directSchema, drift, labelOf, legacyLayout, summary, toChanges, type TunnelForm, withTunnel } from './model';
+import {
+  describe,
+  directSchema,
+  drift,
+  labelOf,
+  legacyLayout,
+  openvpnRoomMib,
+  queueMemory,
+  summary,
+  toChanges,
+  type TunnelForm,
+  withTunnel,
+} from './model';
 import { deleteChanges, type Profile, runsIn } from './profiles';
 import { vpnClientQueries } from './queries';
 import { MAX_TUNNELS } from './sections';
@@ -91,6 +103,9 @@ function VpnClient(): ReactElement {
   const fix = drift(data);
   // edits elsewhere wait while the sites are being edited; the old layout's Update doesn't
   const showFix = legacy || (fix.length > 0 && !direct.dirty);
+  // Smart Queue's room for OpenVPN, for an OpenVPN tunnel saved before the page gave it (or Smart Queue turned on since)
+  const room = queueMemory(tunnels, data);
+  const roomMib = openvpnRoomMib(tunnels, data);
   const editing = open !== undefined && !open.adding ? tunnels.find((t) => t.name === open.name) : undefined;
 
   /** Apply as the list does: at once, saying what changed. */
@@ -212,6 +227,33 @@ function VpnClient(): ReactElement {
                   >
                     {legacy ? <RefreshCwIcon /> : <Undo2Icon />}
                     {legacy ? 'Update' : 'Put back'}
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {roomMib !== undefined && !direct.dirty && (
+              <Alert>
+                <GaugeIcon />
+                <AlertTitle>OpenVPN needs more room in Smart Queue</AlertTitle>
+                <AlertDescription>
+                  OpenVPN hands Smart Queue a tunnel’s uploads in whole bursts. A burst can fill the upload queue’s usual memory,
+                  and Smart Queue then drops from the tunnel for a while: uploads through it slow to a crawl. While an OpenVPN
+                  tunnel is on, the internet port’s upload queue gets {roomMib} MiB; any save here gives it, or this does now (the
+                  queue restarts once). A memory limit of your own, in Smart Queue’s advanced settings, is kept.
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="mt-2"
+                    disabled={working}
+                    onClick={() => {
+                      void apply(room, {
+                        note: `Smart Queue’s upload gets ${String(roomMib)} MiB of memory while an OpenVPN tunnel is on.`,
+                      });
+                    }}
+                  >
+                    <GaugeIcon />
+                    Give it room now
                   </Button>
                 </AlertDescription>
               </Alert>

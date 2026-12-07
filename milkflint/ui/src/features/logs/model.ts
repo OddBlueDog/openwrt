@@ -3,7 +3,14 @@
 import { z } from 'zod';
 
 export const logSettingsSchema = z.object({
+  /** the logs (the radar log too) on the router's storage, kept after a restart (persist) */
   persist: z.boolean(),
+  /** Network Quality's minute and quarter-hour history on the router's storage (persist_netquality) */
+  keepNetquality: z.boolean(),
+  /** data usage (nlbwmon's database, the 24-hour history) on the router's storage: nlbwmon's database_directory */
+  keepUsage: z.boolean(),
+  /** when each device was first and last seen, on the router's storage (persist_seen) */
+  keepSeen: z.boolean(),
   /** MB per log */
   size: z.string(),
   wifi: z.boolean(),
@@ -17,7 +24,7 @@ export const logSettingsSchema = z.object({
   rrm: z.boolean(),
   /** Wi-Fi log: the Network Quality rounds (wifi_net) */
   net: z.boolean(),
-  /** the radar log: hostapd's radar events, kept on the router's storage (radar) */
+  /** the radar log: hostapd's radar events, kept with the other logs (radar) */
   radar: z.boolean(),
   /** debug log: the load and packets at each hop every interval (debug_counters) */
   counters: z.boolean(),
@@ -29,6 +36,8 @@ export const logSettingsSchema = z.object({
   kfence: z.boolean(),
   /** dnsmasq's section, whose logqueries goes with `dns`; not edited */
   dnsmasq: z.union([z.string(), z.undefined()]),
+  /** nlbwmon's section, whose database_directory goes with `keepUsage` (none: nlbwmon isn't installed); not edited */
+  nlbwmon: z.union([z.string(), z.undefined()]),
 });
 
 /** milkflint.logs, as the settings card edits it. */

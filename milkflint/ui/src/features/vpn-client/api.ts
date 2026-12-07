@@ -212,7 +212,9 @@ export async function loadClient(): Promise<ClientData> {
       enabled: on,
       privateKey: str(iface, 'private_key') ?? '',
       addresses: kind === 'wireguard' ? list(iface, 'addresses') : [],
-      mtu: kind === 'wireguard' ? (str(iface, 'mtu') ?? '') : '',
+      // OpenVPN's: the page's own, which ovpn-event sets the device to (else what fits on the line)
+      mtu:
+        kind === 'wireguard' ? (str(iface, 'mtu') ?? '') : meta?.['.type'] === TUNNEL_META_TYPE ? (str(meta, 'mtu') ?? '') : '',
       publicKey: str(peer, 'public_key') ?? '',
       presharedKey: str(peer, 'preshared_key') ?? '',
       endpointHost: str(peer, 'endpoint_host') ?? '',
