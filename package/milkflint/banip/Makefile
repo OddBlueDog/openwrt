@@ -2,8 +2,8 @@
 # Copyright (c) 2018-2026 Dirk Brenken (dev@brenken.org)
 # This is free software, licensed under the GNU General Public License v3.
 #
-# MilkFlint: the packages feed's banIP 1.9.2-1, from its openwrt-25.12
-# branch (commit ccb56eff0a2e), unchanged, built as 1.9.2-r1001. The 25.12.6
+# MilkFlint: the packages feed's banIP 1.9.2-5, from its openwrt-25.12
+# branch (commit cc66d967323d), unchanged, built as 1.9.2-r1005. The 25.12.6
 # release pins 1.9.1-2, whose urlhaus list is at an address abuse.ch has
 # taken down; 1.9.1-3 moved it to abuse.ch's export, which needs a free
 # personal Auth-Key (ban_authkey, set on the banIP page), and skips it until
@@ -20,7 +20,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=banip
 PKG_VERSION:=1.9.2
-PKG_RELEASE:=1001
+PKG_RELEASE:=1005
 PKG_LICENSE:=GPL-3.0-or-later
 PKG_MAINTAINER:=Dirk Brenken <dev@brenken.org>
 
@@ -32,7 +32,7 @@ define Package/banip
 	TITLE:=banIP blocks IPs via named nftables Sets
 	DEPENDS:=+jshn +jsonfilter +firewall4 +gawk +ca-bundle +rpcd +rpcd-mod-rpcsys
 	PKGARCH:=all
-	URL:=https://github.com/openwrt/packages/tree/ccb56eff0a2e/net/banip
+	URL:=https://github.com/openwrt/packages/tree/cc66d967323d/net/banip
 endef
 
 define Package/banip/description
