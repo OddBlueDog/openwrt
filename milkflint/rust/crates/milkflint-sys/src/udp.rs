@@ -34,6 +34,43 @@ pub fn marked(to: &SocketAddr, mark: u32, device: &str) -> io::Result<UdpSocket>
     Ok(UdpSocket::from(fd))
 }
 
+/// A blocking UDP (IPv4) socket whose packets leave only through `device`.
+///
+/// Unmarked: dnsmasq's `dhcp_release` makes its socket this way, so a
+/// packet it sends to the router's own address on that device is delivered
+/// as having arrived on it.
+///
+/// # Errors
+/// The socket couldn't be made or bound (no such device; binding needs
+/// `CAP_NET_RAW`).
+#[cfg(target_os = "linux")]
+pub fn bound_v4(device: &str) -> io::Result<UdpSocket> {
+    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, sockopt};
+    use std::ffi::OsString;
+
+    let fd = socket::socket(
+        AddressFamily::Inet,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    socket::setsockopt(&fd, sockopt::BindToDevice, &OsString::from(device))?;
+    Ok(UdpSocket::from(fd))
+}
+
+/// Linux only: elsewhere an error.
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "linux"))]
+pub fn bound_v4(device: &str) -> io::Result<UdpSocket> {
+    let _: &str = device;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SO_BINDTODEVICE is Linux's",
+    ))
+}
+
 /// Linux only: elsewhere an error.
 ///
 /// # Errors

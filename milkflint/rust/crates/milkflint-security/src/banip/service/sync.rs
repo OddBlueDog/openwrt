@@ -22,7 +22,7 @@ use crate::banip::model::{schedule, uc};
 const CRONTAB: &str = "/etc/crontabs/root";
 const CRON_INIT: &str = "/etc/init.d/cron";
 
-async fn sync_service<R: Runner + 'static>(banip: &Banip<R>, wanted: bool) {
+pub(super) async fn sync_service<R: Runner + 'static>(banip: &Banip<R>, wanted: bool) {
     let on_boot = banip.succeeds(Cmd::new(INIT).arg("enabled")).await;
     if wanted && !on_boot {
         let _: bool = banip.succeeds(Cmd::new(INIT).arg("enable")).await;

@@ -39,6 +39,9 @@
 //!   and are that old, so a save that's rolled back finds its own files
 //!   again; stored provider files (`/etc/openvpn/milkflint/`) after a day,
 //!   as an import can wait in an open sheet a long while before its save.
+//! - **MTU**: a client tunnel's MTU set or cleared on the page goes to its
+//!   device while it's up (`ovpn-event` gives it one as it connects:
+//!   [`event::keep_mtu`]); OpenVPN isn't restarted for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -46,7 +49,7 @@ use std::time::Duration;
 
 use milkflint_core::fs::FileLock;
 use milkflint_sys::uci::{Package, Section};
-use milkflint_sys::{Cmd, Runner};
+use milkflint_sys::{Cmd, Runner, vpn};
 use milkflint_ubus::Bus;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -54,7 +57,7 @@ use zeroize::Zeroizing;
 use super::names::{self, ETC, RUN_DIR, STORE};
 use super::pki::ensure_dir;
 use super::service::{self, Env};
-use super::status;
+use super::{event, status};
 
 /// What `ovpn-sync` keeps between runs.
 pub const STATE: &str = "/var/run/milkflint/ovpn-sync.json";
@@ -80,6 +83,8 @@ pub struct Report {
     pub restarts: Vec<String>,
     /// Files removed, unused.
     pub removed: Vec<String>,
+    /// Client tunnels given another MTU.
+    pub mtu: Vec<String>,
 }
 
 /// A device's section is on (`enabled` other than off; on when unset).
@@ -430,9 +435,21 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus) -> Report {
         }
     }
 
+    report.mtu = keep_mtus(env);
     state = json!({ "creds": creds, "unused": unused_now, "kicked": kicked_at });
     drop(env.root.write_json(STATE, &state, 0o600));
     report
+}
+
+/// An MTU changed on the page, for the OpenVPN client tunnels that are
+/// up: those given another.
+fn keep_mtus<R: Runner>(env: &Env<R>) -> Vec<String> {
+    let cfg = vpn::Configs::load(&env.root);
+    cfg.tunnels()
+        .into_iter()
+        .filter(|t| t.kind == vpn::Kind::OpenVpn && event::keep_mtu(env, &cfg, t))
+        .map(|t| t.name)
+        .collect()
 }
 
 /// `ovpn-sync restart <tunnel> <pid>`: waits until OpenWrt's init has

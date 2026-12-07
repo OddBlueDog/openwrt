@@ -6,9 +6,12 @@
 //! server devices use, and keeps the last hour of samples in
 //! `/tmp/milkflint/netquality.json`; once a minute it pings a server each in
 //! the UK, Europe and the US. Each minute's rounds are summed up in a line
-//! of a day file under `/root/milkflint-netquality`, each quarter hour's in
-//! a `-15m` file beside it: appended, never rewritten, whole days deleted
-//! when they're too old. It only reads and measures.
+//! of a day file, each quarter hour's in a `-15m` file beside it:
+//! appended, never rewritten, whole days deleted when they're too old. The
+//! day files are in RAM (`/tmp/milkflint-netquality`) unless the Logs page
+//! keeps them after a restart (`milkflint.logs.persist_netquality`), on the
+//! router's storage (`/root/milkflint-netquality`); a switch moves them
+//! across. It only reads and measures.
 //!
 //! As the ucode probe measured: pings by `/bin/ping -c 1 -W <s>` (busybox's
 //! own round-trip time, read from its output), DNS lookups as ucode's
@@ -17,7 +20,8 @@
 //! here natively over a UDP socket instead of in ucode.
 //!
 //! For tests: `NETQUALITY_PING` (a program standing in for ping),
-//! `NETQUALITY_STATE`, `NETQUALITY_HISTORY` (where it writes).
+//! `NETQUALITY_STATE`, `NETQUALITY_HISTORY`, `NETQUALITY_HISTORY_RAM`
+//! (where it writes).
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -29,7 +33,7 @@ use std::time::{Duration, Instant};
 use milkflint_core::{uc, ucjson};
 use milkflint_sys::tz;
 use milkflint_sys::uci::{Package, Uci};
-use milkflint_sys::{Clock, Cmd, Root, Runner};
+use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
 use serde_json::{Map, Value, json};
 use tokio::net::UdpSocket;
 use tracing::warn;
@@ -45,11 +49,16 @@ use super::model::{
 pub const DIR: &str = "/tmp/milkflint";
 /// The last hour of samples, for `milkflint.netquality status`.
 pub const STATE: &str = "/tmp/milkflint/netquality.json";
-/// The minute and quarter-hour summaries, one file a UTC day.
+/// The minute and quarter-hour summaries, one file a UTC day, kept after a
+/// restart (on the router's storage).
 pub const HISTORY: &str = "/root/milkflint-netquality";
-/// The last hour's samples as a sysupgrade that keeps settings carries them,
-/// in the history folder (`/lib/upgrade/milkflint-netquality.sh` copies them
-/// there, as `/tmp` doesn't survive a flash).
+/// The same, in RAM (the default).
+pub const HISTORY_RAM: &str = "/tmp/milkflint-netquality";
+/// The last hour's samples as a sysupgrade that keeps settings carries them.
+///
+/// In the storage's history folder whether the day files are kept or not
+/// (`/lib/upgrade/milkflint-netquality.sh` copies them there, as `/tmp`
+/// doesn't survive a flash).
 pub const CARRIED: &str = "last-hour.json";
 /// How old the newest carried sample may be to be taken back: the hour, and
 /// the minutes a flash and the first boot take.
@@ -65,8 +74,10 @@ const DNS_TRIES: u32 = 2;
 pub struct Paths {
     /// The samples' file.
     pub state: String,
-    /// The day files' folder.
+    /// The day files' folder on the router's storage.
     pub history: String,
+    /// The day files' folder in RAM.
+    pub history_ram: String,
     /// The ping program.
     pub ping: String,
 }
@@ -78,6 +89,7 @@ impl Paths {
         Self {
             state: var("NETQUALITY_STATE", STATE),
             history: var("NETQUALITY_HISTORY", HISTORY),
+            history_ram: var("NETQUALITY_HISTORY_RAM", HISTORY_RAM),
             ping: var("NETQUALITY_PING", PING),
         }
     }
@@ -154,6 +166,22 @@ fn carried(root: &Root, paths: &Paths, now: i64) -> Value {
     }
 }
 
+/// The day files moved from `from` to `to` ([`kept::move_files`]), but
+/// for the sysupgrade's last hour, which stays where [`carried`] reads it.
+fn move_days(root: &Root, from: &str, to: &str) -> std::io::Result<usize> {
+    let carried = format!("{from}/{CARRIED}");
+    let held = root.read(&carried).ok().flatten();
+    if held.is_some() {
+        std::fs::remove_file(root.path(&carried))?;
+    }
+    let moved = kept::move_files(root, from, to);
+    if let Some(text) = held {
+        std::fs::create_dir_all(root.path(from))?;
+        std::fs::write(root.path(&carried), text)?;
+    }
+    moved
+}
+
 /// The probe and what it carries from round to round.
 #[derive(Debug)]
 pub struct Probe<R, C> {
@@ -179,6 +207,11 @@ pub struct Probe<R, C> {
     route_at: i64,
     quarter: Option<i64>,
     quarter_minutes: Vec<Value>,
+    /// The day files' folder now (`None` before the first minute).
+    history_dir: Option<String>,
+    /// The folder the other one's day files were last moved into: until a
+    /// move there works, it's tried again each minute.
+    moved_to: Option<String>,
     history_dir_ready: bool,
     last_pruned: Option<(String, i64)>,
     native_icmp: bool,
@@ -242,6 +275,8 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             route_at: 0,
             quarter: None,
             quarter_minutes: Vec::new(),
+            history_dir: None,
+            moved_to: None,
             history_dir_ready: false,
             last_pruned: None,
             native_icmp: false,
@@ -277,7 +312,9 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         }
         let uci = Uci::new(self.root.clone());
         let milkflint = uci.load("milkflint").ok().flatten();
-        let s = Settings::from_section(milkflint.as_ref().and_then(|p| p.section("netquality")));
+        let mut s =
+            Settings::from_section(milkflint.as_ref().and_then(|p| p.section("netquality")));
+        s.persist = kept::chosen_in(milkflint.as_ref(), "persist_netquality");
         self.settings_cache = Some((stamp, s.clone()));
         s
     }
@@ -519,9 +556,38 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         Some((gw_ms, internet, servers, routes_val))
     }
 
+    /// Where the day files go, as `s` has it: the files already in the
+    /// other folder moved here first (at the first minute, and when the
+    /// switch changes; a move that failed is tried again each minute), so
+    /// the history carries on.
+    fn history_dir(&mut self, s: &Settings) -> String {
+        let (want, other) = if s.persist {
+            (self.paths.history.clone(), self.paths.history_ram.clone())
+        } else {
+            (self.paths.history_ram.clone(), self.paths.history.clone())
+        };
+        if self.moved_to.as_ref() != Some(&want) {
+            // the sysupgrade's last hour stays for [`carried`]: it's read at the start
+            match move_days(&self.root, &other, &want) {
+                Ok(_) => self.moved_to = Some(want.clone()),
+                Err(e) => warn!("{other} to {want}: {e}"),
+            }
+        }
+        if self.history_dir.as_ref() != Some(&want) {
+            self.history_dir = Some(want.clone());
+            self.history_dir_ready = false;
+            self.last_pruned = None;
+        }
+        want
+    }
+
     /// Appends a line to a history file.
     fn append(&self, name: &str, line: &Value) {
-        let path = self.root.path(format!("{}/{name}", self.paths.history));
+        let dir = self
+            .history_dir
+            .as_deref()
+            .unwrap_or(&self.paths.history_ram);
+        let path = self.root.path(format!("{dir}/{name}"));
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -560,7 +626,8 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     /// than `history_days` deleted (pruned once per UTC day or setting change).
     fn record_minute(&mut self, t: i64, s: &Settings) {
         let line = model::minute_line(t, &self.minute_rounds, &s.routes, self.gw_answers);
-        let dir = self.root.path(&self.paths.history);
+        let folder = self.history_dir(s);
+        let dir = self.root.path(&folder);
         if !self.history_dir_ready {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 warn!("{}: {e}", dir.display());
@@ -576,7 +643,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             .as_ref()
             .is_none_or(|(d, days)| *d != day || *days != s.history_days);
         if needs_prune {
-            let names = self.root.list(&self.paths.history);
+            let names = self.root.list(&folder);
             for f in model::expired_days(&names, t, s.history_days) {
                 drop(std::fs::remove_file(dir.join(f)));
             }
@@ -1004,6 +1071,7 @@ mod tests {
         Paths {
             state: STATE.to_owned(),
             history: HISTORY.to_owned(),
+            history_ram: HISTORY_RAM.to_owned(),
             ping: "/bin/ping".to_owned(),
         }
     }
@@ -1092,8 +1160,10 @@ mod tests {
             let _ = p.round().await;
             clock.advance(Duration::from_secs(5));
         }
+        // in RAM, as a router comes
+        assert!(!root.exists(HISTORY));
         let day = root
-            .read(format!("{HISTORY}/2026-11-29.jsonl"))
+            .read(format!("{HISTORY_RAM}/2026-11-29.jsonl"))
             .unwrap()
             .unwrap();
         let first = day.lines().next().unwrap();
@@ -1103,12 +1173,12 @@ mod tests {
         );
         assert_eq!(day.lines().count(), 16);
         let next = root
-            .read(format!("{HISTORY}/2026-11-30.jsonl"))
+            .read(format!("{HISTORY_RAM}/2026-11-30.jsonl"))
             .unwrap()
             .unwrap();
         assert_eq!(next.lines().count(), 3);
         let quarters = root
-            .read(format!("{HISTORY}/2026-11-29-15m.jsonl"))
+            .read(format!("{HISTORY_RAM}/2026-11-29-15m.jsonl"))
             .unwrap()
             .unwrap();
         // the quarter it started in (one minute of it), then a whole one
@@ -1128,14 +1198,14 @@ mod tests {
         let (_dir, root) = fixture(
             "config netquality 'netquality'\n\toption routes '0'\n\toption history_days '1'\n\toption dns_domain 'x y'\n",
         );
-        std::fs::create_dir_all(root.path(HISTORY)).unwrap();
+        std::fs::create_dir_all(root.path(HISTORY_RAM)).unwrap();
         for f in [
             "2026-11-27.jsonl",
             "2026-11-27-15m.jsonl",
             "2026-11-28.jsonl",
             "notes.txt",
         ] {
-            std::fs::write(root.path(format!("{HISTORY}/{f}")), "").unwrap();
+            std::fs::write(root.path(format!("{HISTORY_RAM}/{f}")), "").unwrap();
         }
         let mut runner = FakeRunner::new();
         for _ in 0..30 {
@@ -1147,9 +1217,92 @@ mod tests {
             let _ = p.round().await;
             clock.advance(Duration::from_secs(5));
         }
-        let mut left = root.list(HISTORY);
+        let mut left = root.list(HISTORY_RAM);
         left.sort();
         assert_eq!(left, ["2026-11-28.jsonl", "2026-11-29.jsonl", "notes.txt"]);
+    }
+
+    /// `n` minutes of rounds, 5 s apart.
+    async fn minutes(p: &mut Probe<FakeRunner, FakeClock>, clock: &FakeClock, n: u64) {
+        for _ in 0..n * 12 {
+            let _ = p.round().await;
+            clock.advance(Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_that_failed_is_tried_again() {
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption routes '0'\n\toption dns_domain 'x y'\n",
+        );
+        std::fs::create_dir_all(root.path(HISTORY)).unwrap();
+        std::fs::write(
+            root.path(format!("{HISTORY}/2026-11-28.jsonl")),
+            "{\"t\":1}\n",
+        )
+        .unwrap();
+        // RAM's folder can't be made: a file is in its place
+        std::fs::write(root.path(HISTORY_RAM), "").unwrap();
+        let mut runner = FakeRunner::new();
+        for _ in 0..60 {
+            runner = runner.answer("/bin/ping", Output::ok(""));
+        }
+        let clock = FakeClock::new(1_795_976_465);
+        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        minutes(&mut p, &clock, 1).await;
+        assert!(root.exists(format!("{HISTORY}/2026-11-28.jsonl")));
+        // in the way no more: the next minute moves them
+        std::fs::remove_file(root.path(HISTORY_RAM)).unwrap();
+        minutes(&mut p, &clock, 1).await;
+        assert!(root.exists(format!("{HISTORY_RAM}/2026-11-28.jsonl")));
+        assert!(!root.exists(HISTORY));
+    }
+
+    #[tokio::test]
+    async fn the_switch_moves_the_day_files() {
+        let off =
+            "config netquality 'netquality'\n\toption routes '0'\n\toption dns_domain 'x y'\n";
+        let (_dir, root) = fixture(off);
+        // left on the storage from when they were kept there, and the sysupgrade's last hour
+        std::fs::create_dir_all(root.path(HISTORY)).unwrap();
+        std::fs::write(
+            root.path(format!("{HISTORY}/2026-11-29.jsonl")),
+            "{\"t\":1}\n",
+        )
+        .unwrap();
+        let mut runner = FakeRunner::new();
+        for _ in 0..60 {
+            runner = runner.answer("/bin/ping", Output::ok(""));
+        }
+        // 2026-11-29 14:21:05 UTC
+        let clock = FakeClock::new(1_795_976_465);
+        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        std::fs::write(root.path(format!("{HISTORY}/{CARRIED}")), "{}").unwrap();
+        minutes(&mut p, &clock, 2).await;
+        // off: in RAM, the older line first; the carried hour stays for its reader
+        let ram = root
+            .read(format!("{HISTORY_RAM}/2026-11-29.jsonl"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            ram.starts_with("{\"t\":1}\n") && ram.lines().count() > 1,
+            "{ram}"
+        );
+        assert_eq!(root.list(HISTORY), [CARRIED]);
+        // on: back on the storage, nothing left in RAM
+        std::fs::write(
+            root.path("/etc/config/milkflint"),
+            format!("{off}config logs 'logs'\n\toption persist_netquality '1'\n"),
+        )
+        .unwrap();
+        minutes(&mut p, &clock, 1).await;
+        let kept = root
+            .read(format!("{HISTORY}/2026-11-29.jsonl"))
+            .unwrap()
+            .unwrap();
+        assert!(kept.starts_with(&ram), "{kept}");
+        assert!(kept.lines().count() > ram.lines().count());
+        assert!(!root.exists(HISTORY_RAM));
     }
 
     #[tokio::test]

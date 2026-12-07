@@ -3,8 +3,10 @@
 //!
 //! While `milkflint.datastats.history` is `'1'` (and Data usage is on) it
 //! reads nlbwmon's per-device totals every 5 minutes and appends what each
-//! device moved since the last reading to the hour's file under
-//! `/root/milkflint-usage`. The first reading is only a baseline, kept in
+//! device moved since the last reading to the hour's file, beside
+//! nlbwmon's database ([`model::history_dir`]: in RAM, or on the router's
+//! storage, the files moved across when that changes). The first reading
+//! is only a baseline, kept in
 //! RAM (`/tmp/milkflint/usage-history.json`) so a respawn or `--once`
 //! carries on; a gap of more than 15 minutes, or a clock that went
 //! backwards, starts a new baseline. Nothing is written while the clock is
@@ -26,11 +28,11 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use milkflint_core::ucjson;
-use milkflint_sys::{Clock, Cmd, Root, Runner};
+use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
-use super::model::{self, CLOCK_SET, DIR, EVERY, MAX_GAP};
+use super::model::{self, CLOCK_SET, DIR, DIR_RAM, EVERY, MAX_GAP};
 use super::service::{NLBW, switches};
 use crate::ucode::{self, Throw};
 
@@ -88,16 +90,30 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
         enabled && history
     }
 
-    /// The figures are gone while it's off (quiet when they already are).
+    /// The figures are gone while it's off, from the storage and RAM alike
+    /// (quiet when they already are).
     fn remove_dir(&self) {
-        let dir = self.root.path(DIR);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.filter_map(Result::ok) {
-                drop(std::fs::remove_file(e.path()));
+        for d in [DIR, DIR_RAM] {
+            let dir = self.root.path(d);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.filter_map(Result::ok) {
+                    drop(std::fs::remove_file(e.path()));
+                }
+                drop(std::fs::remove_dir(&dir));
             }
-            drop(std::fs::remove_dir(&dir));
         }
         drop(std::fs::remove_file(self.root.path(self.state())));
+    }
+
+    /// Where the hour files go now, those in the other place moved here
+    /// first (the Data usage switch changed).
+    fn dir(&self) -> &'static str {
+        let dir = model::history_dir(self.root);
+        let other = if dir == DIR { DIR_RAM } else { DIR };
+        if let Err(e) = kept::move_files(self.root, other, dir) {
+            warn!("{other} to {dir}: {e}");
+        }
+        dir
     }
 
     /// Whether ntpd has said the clock is right.
@@ -180,7 +196,8 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
         // old files go every tick, with or without nlbwmon answering; ones
         // from the future only once the clock is known to be right
         let synced = self.clock_synced();
-        if let Ok(entries) = std::fs::read_dir(self.root.path(DIR)) {
+        let dir = self.dir();
+        if let Ok(entries) = std::fs::read_dir(self.root.path(dir)) {
             for e in entries.filter_map(Result::ok) {
                 if model::expired(&e.file_name().to_string_lossy(), now, synced) {
                     drop(std::fs::remove_file(e.path()));
@@ -218,10 +235,10 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
             );
             // the switch may have been turned off while nlbw was read
             if !moved.is_empty() && self.on() {
-                drop(std::fs::create_dir_all(self.root.path(DIR)));
+                drop(std::fs::create_dir_all(self.root.path(dir)));
                 let mut line = ucjson::to_string(&json!({ "t": now, "d": moved }));
                 line.push('\n');
-                let path = self.root.path(model::hour_file(now));
+                let path = self.root.path(model::hour_file(dir, now));
                 let written = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -328,8 +345,8 @@ mod tests {
 
     fn lines(f: &Fixture) -> Vec<String> {
         let mut out = Vec::new();
-        for name in f.root.list(DIR) {
-            let text = f.root.read(format!("{DIR}/{name}")).unwrap().unwrap();
+        for name in f.root.list(DIR_RAM) {
+            let text = f.root.read(format!("{DIR_RAM}/{name}")).unwrap().unwrap();
             out.extend(text.lines().map(str::to_owned));
         }
         out
@@ -400,27 +417,29 @@ mod tests {
         let f = fixture("0");
         std::fs::create_dir_all(f.root.path(DIR)).unwrap();
         std::fs::write(f.root.path(format!("{DIR}/2027011508.jsonl")), "x\n").unwrap();
+        std::fs::create_dir_all(f.root.path(DIR_RAM)).unwrap();
+        std::fs::write(f.root.path(format!("{DIR_RAM}/2027011508.jsonl")), "x\n").unwrap();
         std::fs::create_dir_all(f.root.path("/tmp/milkflint")).unwrap();
         std::fs::write(f.root.path(STATE), "{}").unwrap();
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
-        assert!(!f.root.exists(DIR) && !f.root.exists(STATE));
+        assert!(!f.root.exists(DIR) && !f.root.exists(DIR_RAM) && !f.root.exists(STATE));
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
     }
 
     #[tokio::test]
     async fn old_and_future_files() {
         let f = fixture("1");
-        std::fs::create_dir_all(f.root.path(DIR)).unwrap();
+        std::fs::create_dir_all(f.root.path(DIR_RAM)).unwrap();
         for n in ["1970010100.jsonl", "2096100100.jsonl", "notes.txt"] {
-            std::fs::write(f.root.path(format!("{DIR}/{n}")), "x\n").unwrap();
+            std::fs::write(f.root.path(format!("{DIR_RAM}/{n}")), "x\n").unwrap();
         }
         // nlbw not answering: the old ones go anyway
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
-        assert_eq!(f.root.list(DIR), ["2096100100.jsonl", "notes.txt"]);
+        assert_eq!(f.root.list(DIR_RAM), ["2096100100.jsonl", "notes.txt"]);
         std::fs::create_dir_all(f.root.path("/var/run/milkflint")).unwrap();
         std::fs::write(f.root.path(CLOCK), r#"{"synced":true,"stratum":2,"at":1}"#).unwrap();
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
-        assert_eq!(f.root.list(DIR), ["notes.txt"]);
+        assert_eq!(f.root.list(DIR_RAM), ["notes.txt"]);
     }
 
     #[tokio::test]
@@ -440,5 +459,26 @@ mod tests {
             .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"));
         assert_eq!(tick(&f, T0 + 600, &r).await, 0);
         assert!(f.root.read(STATE).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_files_follow_nlbwmons_database() {
+        let f = fixture("1");
+        let hour = model::hour_file("", T0).trim_start_matches('/').to_owned();
+        std::fs::create_dir_all(f.root.path(DIR)).unwrap();
+        std::fs::write(f.root.path(format!("{DIR}/{hour}")), "x\n").unwrap();
+        // nlbwmon in RAM (OpenWrt's default): the files move there
+        assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
+        assert_eq!(f.root.list(DIR_RAM), std::slice::from_ref(&hour));
+        assert!(!f.root.exists(DIR));
+        // nlbwmon on the storage: back they go
+        std::fs::write(
+            f.root.path("/etc/config/nlbwmon"),
+            "config nlbwmon\n\toption database_directory '/etc/nlbwmon'\n",
+        )
+        .unwrap();
+        assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
+        assert_eq!(f.root.list(DIR), [hour]);
+        assert!(!f.root.exists(DIR_RAM));
     }
 }

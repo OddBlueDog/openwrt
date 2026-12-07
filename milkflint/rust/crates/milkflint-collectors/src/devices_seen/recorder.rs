@@ -34,7 +34,7 @@ use milkflint_sys::netlink::{self, AF_INET, AF_INET6, Neighbor};
 use milkflint_sys::nl80211::{self, Nl80211};
 use milkflint_sys::tz::Tz;
 use milkflint_sys::uci::Uci;
-use milkflint_sys::{Clock, Cmd, Root, Runner};
+use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -42,8 +42,11 @@ use tokio::sync::OnceCell;
 use super::model::{self, CLOCK_FLOOR, Clocks, PRESENT_STATES};
 use crate::ucode::Throw;
 
-/// The record (a conffile: upgrades and backups keep it).
+/// The record, kept after a restart (on the router's storage; a conffile:
+/// upgrades and backups keep it).
 pub const FILE: &str = "/etc/milkflint/devices-seen.json";
+/// The record in RAM (the default): a restart starts it again.
+pub const FILE_RAM: &str = "/tmp/milkflint/devices-seen.json";
 const LEASES: &str = "/tmp/dhcp.leases";
 const STAMP: &str = "/var/run/milkflint/seen.stamp";
 const RUN: &str = "/var/run/milkflint";
@@ -154,9 +157,61 @@ pub struct Recorder<'a, R, C, K> {
     pub env: &'a Env,
 }
 
+/// Where the record is: on the router's storage while the Logs page keeps
+/// it after a restart (`milkflint.logs.persist_seen`), else in RAM.
+pub fn file_for(root: &Root) -> &'static str {
+    if kept::chosen_since(root, "persist_seen") {
+        FILE
+    } else {
+        FILE_RAM
+    }
+}
+
+/// The record as [`file_for`] has it, or the other place's while a
+/// switch hasn't moved it yet (no recorder run since).
+pub fn read_record(root: &Root) -> Option<Value> {
+    let want = file_for(root);
+    let other = if want == FILE { FILE_RAM } else { FILE };
+    root.read_json(want).or_else(|| root.read_json(other))
+}
+
 impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
     fn file(&self) -> &str {
-        self.env.file.as_deref().unwrap_or(FILE)
+        self.env
+            .file
+            .as_deref()
+            .unwrap_or_else(|| file_for(self.root))
+    }
+
+    /// The record moved to where it's kept now, if the switch changed:
+    /// merged with one already there, then gone from the other place
+    /// (one that can't be read stays where it is).
+    async fn relocate(&self) {
+        if self.env.file.is_some() {
+            return;
+        }
+        let want = file_for(self.root);
+        let other = if want == FILE { FILE_RAM } else { FILE };
+        if !self.root.exists(other) {
+            return;
+        }
+        let Some(_lock) = self.lock().await else {
+            return;
+        };
+        let Some(theirs) = model::record(self.root.read(other).ok().flatten().as_deref()) else {
+            return;
+        };
+        let merged = match self.read() {
+            Some(mine) => model::merge(mine, &theirs),
+            None => theirs,
+        };
+        if let Some(dir) = std::path::Path::new(want).parent() {
+            drop(std::fs::create_dir_all(self.root.path(dir)));
+        }
+        let text = ucjson::to_string(&merged);
+        if self.root.write_atomic(want, text.as_bytes(), 0o644).is_ok() {
+            drop(std::fs::remove_file(self.root.path(other)));
+        }
     }
 
     fn read(&self) -> Option<Value> {
@@ -325,6 +380,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
             wall,
             zone: self.zone(),
         };
+        self.relocate().await;
         match self.record(&clocks, action, mac, source).await {
             Ok(code) => code,
             Err(Throw) => THREW,
@@ -397,7 +453,9 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
         }
         changed |= model::update(&mut st, &here, c)?;
         if changed {
-            drop(std::fs::create_dir_all(self.root.path("/etc/milkflint")));
+            if let Some(dir) = std::path::Path::new(file).parent() {
+                drop(std::fs::create_dir_all(self.root.path(dir)));
+            }
             let text = ucjson::to_string(&st);
             drop(self.root.write_atomic(file, text.as_bytes(), 0o644));
         }
@@ -504,6 +562,12 @@ mod tests {
         .unwrap();
         std::fs::write(root.path("/etc/TZ"), "GMT0BST,M3.5.0/1,M10.5.0\n").unwrap();
         std::fs::write(root.path("/tmp/dhcp.leases"), "").unwrap();
+        // kept on the storage, where these tests read it
+        std::fs::write(
+            root.path("/etc/config/milkflint"),
+            "config logs 'logs'\n\toption persist_seen '1'\n",
+        )
+        .unwrap();
         Fixture {
             _dir: dir,
             root,
@@ -698,6 +762,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 254);
+    }
+
+    #[tokio::test]
+    async fn in_ram_unless_kept_and_moved_by_the_switch() {
+        let f = fixture();
+        let k = FakeKernel::default();
+        let switch = |on: bool| {
+            std::fs::write(
+                f.root.path("/etc/config/milkflint"),
+                format!(
+                    "config logs 'logs'\n\toption persist_seen '{}'\n",
+                    u8::from(on)
+                ),
+            )
+            .unwrap();
+        };
+        // as a router comes: in RAM only
+        switch(false);
+        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 0);
+        assert!(f.root.read(FILE_RAM).unwrap().unwrap().contains(A));
+        assert!(!f.root.exists(FILE));
+        // kept: the next run moves it to the storage, merged with an older record left there
+        let b = "02:bb:00:00:00:02";
+        std::fs::create_dir_all(f.root.path("/etc/milkflint")).unwrap();
+        std::fs::write(
+            f.root.path(FILE),
+            format!(
+                "{{ \"since\": {}, \"devices\": {{ \"{b}\": [ {}, {} ] }} }}",
+                NOW - 1000,
+                NOW - 1000,
+                NOW - 900
+            ),
+        )
+        .unwrap();
+        switch(true);
+        assert_eq!(read_record(&f.root).unwrap()["since"], json!(NOW - 1000));
+        assert_eq!(run(&f, &k, None, NOW + 86_400, &["update", A]).await, 0);
+        assert!(!f.root.exists(FILE_RAM));
+        assert_eq!(entry(&f, A), Some(json!([NOW, NOW + 86_400])));
+        assert_eq!(entry(&f, b), Some(json!([NOW - 1000, NOW - 900])));
+        let kept: Value = serde_json::from_str(&f.root.read(FILE).unwrap().unwrap()).unwrap();
+        assert_eq!(kept["since"], json!(NOW - 1000));
+        // off again: read from the storage until a run moves it to RAM
+        switch(false);
+        assert!(read_record(&f.root).unwrap()["devices"].get(A).is_some());
+        assert_eq!(run(&f, &k, None, NOW + 86_400, &["update", A]).await, 0);
+        assert!(!f.root.exists(FILE));
+        assert!(f.root.read(FILE_RAM).unwrap().unwrap().contains(b));
     }
 
     #[tokio::test]

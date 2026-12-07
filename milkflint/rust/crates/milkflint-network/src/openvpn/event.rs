@@ -25,10 +25,23 @@
 //! `unreachable default metric 1` while it's up ([`no_ipv6`]), so devices'
 //! IPv6 is turned away at once, as for a WireGuard tunnel without IPv6.
 //! `vpn-watch tidy` takes one left in a slot no OpenVPN tunnel has now.
+//!
+//! The tunnel's MTU ([`keep_mtu`]): the one set on the page, else
+//! automatic. With offload (DCO) OpenVPN's own `mssfix` never runs, the
+//! data packets never reaching it, so the device's MTU is what fw4's MSS
+//! clamp (`mtu_fix`) goes by; at a provider's `tun-mtu 1500` every
+//! full-size packet went out in two pieces. So an offloaded tunnel's
+//! automatic MTU is what fits in one packet on the way to its server
+//! ([`fitting_mtu`]); a tunnel OpenVPN carries itself keeps OpenVPN's.
+//! It's worked out when the device opens (`up`, and `route-up` after it)
+//! and kept in the state file as `mtu_auto`: a soft restart with
+//! `persist-tun` keeps the device and runs neither hook. `ovpn-sync`
+//! applies a change on the page to a tunnel that's up.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use milkflint_sys::{Cmd, Runner, vpn};
+use milkflint_sys::uci::UciValue;
+use milkflint_sys::{Cmd, Output, Runner, vpn};
 use serde_json::{Value, json};
 
 use super::names;
@@ -55,6 +68,11 @@ pub struct Event {
     pub domains: Vec<String>,
     /// The server's address.
     pub remote: Option<String>,
+    /// It reaches its server over TCP (`proto_1`: the config's `proto`; a
+    /// `remote` line's own isn't in the environment).
+    pub tcp: bool,
+    /// The MTU OpenVPN was given (`tun_mtu`: the provider's `tun-mtu`).
+    pub tun_mtu: Option<u32>,
 }
 
 /// The environment's DNS servers: `foreign_option_<n>` by `n`, then
@@ -156,6 +174,8 @@ pub fn from_vars(vars: &[(String, String)]) -> Option<Event> {
         dns: dns_servers(vars),
         domains: domains(vars),
         remote,
+        tcp: get("proto_1").is_some_and(|p| p.starts_with("tcp")),
+        tun_mtu: get("tun_mtu").and_then(|m| m.parse::<u32>().ok()),
     })
 }
 
@@ -177,13 +197,22 @@ pub fn dns_of(state: Option<&Value>) -> Vec<String> {
     list_of(state, "dns")
 }
 
-/// The state after `ev` (`prev`: the state before, if any).
-pub fn next_state(prev: Option<&Value>, ev: &Event, now: i64) -> Value {
+/// The state after `ev` (`prev`: the state before, if any), with the
+/// tunnel's automatic MTU (`mtu_auto`: the one before when `None`).
+pub fn next_state(prev: Option<&Value>, ev: &Event, now: i64, mtu_auto: Option<u32>) -> Value {
     let was_up = prev
         .and_then(|p| p.get("up"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let prev_since = prev.and_then(|p| p.get("since")).and_then(Value::as_i64);
+    let mtu_auto = mtu_auto.map_or_else(
+        || {
+            prev.and_then(|p| p.get("mtu_auto"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        },
+        Value::from,
+    );
     if ev.action == "down" {
         let remote = prev
             .and_then(|p| p.get("remote"))
@@ -192,6 +221,7 @@ pub fn next_state(prev: Option<&Value>, ev: &Event, now: i64) -> Value {
         return json!({
             "up": false, "since": now, "ipv4": null, "ipv6": null,
             "dns": dns_of(prev), "domains": list_of(prev, "domains"), "remote": remote,
+            "mtu_auto": mtu_auto,
         });
     }
     let since = match (ev.action.as_str(), was_up, prev_since) {
@@ -201,6 +231,7 @@ pub fn next_state(prev: Option<&Value>, ev: &Event, now: i64) -> Value {
     json!({
         "up": true, "since": since, "ipv4": ev.ipv4, "ipv6": ev.ipv6,
         "dns": ev.dns, "domains": ev.domains, "remote": ev.remote,
+        "mtu_auto": mtu_auto,
     })
 }
 
@@ -220,16 +251,23 @@ fn forwarder_setup<R: Runner>(
         .flatten()
 }
 
-/// One event: the state written; the VPN's service reloaded (in the
-/// background) when what the tunnel's DNS forwarder is started with
-/// changed, but not on `down`. Whether it was one of ours.
-pub fn handle<R: Runner>(env: &Env<R>, vars: &[(String, String)]) -> bool {
+/// One event: the state written, and whether it was one of ours.
+///
+/// The VPN's service is reloaded (in the background) when what the
+/// tunnel's DNS forwarder is started with changed, but not on `down`; the
+/// device gets its MTU while it's up.
+pub async fn handle<R: Runner>(env: &Env<R>, vars: &[(String, String)]) -> bool {
     let Some(ev) = from_vars(vars) else {
         return false;
     };
     let path = names::client_state(&ev.tunnel);
     let prev = env.root.read_json(&path);
-    let next = next_state(prev.as_ref(), &ev, env.now());
+    let mtu_auto = if ev.action == "down" {
+        None
+    } else {
+        auto_mtu(env, &ev).await
+    };
+    let next = next_state(prev.as_ref(), &ev, env.now(), mtu_auto);
     let before = (ev.action != "down")
         .then(|| forwarder_setup(env, &vpn::Configs::load(&env.root), &ev.tunnel));
     drop(env.root.write_json(&path, &next, 0o644));
@@ -241,8 +279,152 @@ pub fn handle<R: Runner>(env: &Env<R>, vars: &[(String, String)]) -> bool {
     }
     if let Some(t) = cfg.tunnel(&ev.tunnel) {
         drop(env.runner.start(no_ipv6(&ev, t.table())));
+        if ev.action != "down" {
+            let _set = keep_mtu(env, &cfg, &t);
+        }
     }
     true
+}
+
+// ---- the tunnel's MTU ----
+
+/// OpenVPN's data channel in each packet: opcode and peer ID (4), packet
+/// ID (4) and the AEAD tag (16). Offload runs only AEAD ciphers.
+const DATA_CHANNEL: u32 = 24;
+/// UDP's header.
+const UDP_HEADER: u32 = 8;
+/// TCP's header with timestamps, and OpenVPN's length before each packet.
+const TCP_HEADER: u32 = 20 + 12 + 2;
+/// IPv6's smallest MTU: below it the tunnel would lose IPv6.
+pub const MIN_MTU: u32 = 1280;
+/// The most a tunnel is given: what the home network's devices send.
+pub const MAX_MTU: u32 = 1500;
+
+/// What fits in one packet on a line of `line` bytes to the server: less
+/// its IP header (IPv4 or IPv6), UDP's or TCP's and OpenVPN's own, no more
+/// than OpenVPN was given, from [`MIN_MTU`] to [`MAX_MTU`].
+pub fn fitting_mtu(line: u32, server_v6: bool, tcp: bool, given: Option<u32>) -> u32 {
+    let ip: u32 = if server_v6 { 40 } else { 20 };
+    let transport = if tcp { TCP_HEADER } else { UDP_HEADER };
+    let fits = line.saturating_sub(ip.saturating_add(transport).saturating_add(DATA_CHANNEL));
+    given.map_or(fits, |g| fits.min(g)).clamp(MIN_MTU, MAX_MTU)
+}
+
+/// The device and the MTU `ip route get` gives for the way to the server
+/// (`mtu N` or `mtu lock N`, a route's own or a learnt path MTU).
+pub fn route_of(text: &str) -> (Option<&str>, Option<u32>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut dev = None;
+    let mut mtu = None;
+    for (i, w) in words.iter().enumerate() {
+        let next = |n: usize| words.get(i.saturating_add(n)).copied();
+        match *w {
+            "dev" if dev.is_none() => {
+                dev = next(1).filter(|d| milkflint_core::names::is_device_name(d));
+            }
+            "mtu" if mtu.is_none() => {
+                let n = if next(1) == Some("lock") {
+                    next(2)
+                } else {
+                    next(1)
+                };
+                mtu = n.and_then(|n| n.parse::<u32>().ok());
+            }
+            _ => {}
+        }
+    }
+    (dev, mtu)
+}
+
+/// The line's MTU on the way to `server`: the smaller of its device's and
+/// its route's.
+async fn line_mtu<R: Runner>(env: &Env<R>, server: IpAddr) -> Option<u32> {
+    let out = env
+        .runner
+        .run(Cmd::new(IP).args(["route".to_owned(), "get".to_owned(), server.to_string()]))
+        .await
+        .ok()
+        .filter(Output::success)?;
+    let text = out.stdout_text();
+    let (dev, route) = route_of(&text);
+    let device = dev
+        .and_then(|d| env.root.read_line(format!("/sys/class/net/{d}/mtu")))
+        .and_then(|m| m.trim().parse::<u32>().ok());
+    match (device, route) {
+        (Some(d), Some(r)) => Some(d.min(r)),
+        (d, r) => d.or(r),
+    }
+}
+
+/// The device is the kernel's (offload: `DEVTYPE=ovpn`).
+fn offloaded<R: Runner>(env: &Env<R>, dev: &str) -> bool {
+    env.root
+        .read(format!("/sys/class/net/{dev}/uevent"))
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.lines().any(|l| l == "DEVTYPE=ovpn"))
+}
+
+/// A device's MTU now; `None` without the device.
+fn device_mtu<R: Runner>(env: &Env<R>, dev: &str) -> Option<u32> {
+    env.root
+        .read_line(format!("/sys/class/net/{dev}/mtu"))
+        .and_then(|m| m.trim().parse::<u32>().ok())
+}
+
+/// The tunnel's automatic MTU as its device opens: offloaded, what fits on
+/// the way to its server; carried by OpenVPN, OpenVPN's own (`tun_mtu`),
+/// as its `mssfix` works. `None` while that's unknown.
+pub async fn auto_mtu<R: Runner>(env: &Env<R>, ev: &Event) -> Option<u32> {
+    if !offloaded(env, &ev.tunnel) {
+        return ev.tun_mtu;
+    }
+    let server = ev.remote.as_deref()?.parse::<IpAddr>().ok()?;
+    let line = line_mtu(env, server).await?;
+    Some(fitting_mtu(line, server.is_ipv6(), ev.tcp, ev.tun_mtu))
+}
+
+/// An MTU set on the page: from [`MIN_MTU`] to [`MAX_MTU`].
+pub fn set_mtu(set: Option<&str>) -> Option<u32> {
+    set.and_then(|m| m.trim().parse::<u32>().ok())
+        .filter(|m| (MIN_MTU..=MAX_MTU).contains(m))
+}
+
+/// The MTU a client tunnel's device should have: the one set on the page
+/// (`milkflint.<tunnel>.mtu`), else its state file's `mtu_auto`.
+pub fn wanted_mtu<R: Runner>(env: &Env<R>, cfg: &vpn::Configs, t: &vpn::Tunnel) -> Option<u32> {
+    set_mtu(
+        cfg.meta(t)
+            .and_then(|m| m.get("mtu"))
+            .and_then(UciValue::as_str),
+    )
+    .or_else(|| {
+        env.root
+            .read_json(names::client_state(&t.name))
+            .and_then(|s| s.get("mtu_auto").and_then(Value::as_u64))
+            .and_then(|m| u32::try_from(m).ok())
+    })
+}
+
+/// A client tunnel's device given the MTU it should have, when it's there
+/// with another. Whether it was set.
+pub fn keep_mtu<R: Runner>(env: &Env<R>, cfg: &vpn::Configs, t: &vpn::Tunnel) -> bool {
+    let (Some(mtu), Some(now)) = (wanted_mtu(env, cfg, t), device_mtu(env, &t.name)) else {
+        return false;
+    };
+    if now == mtu {
+        return false;
+    }
+    env.runner
+        .start(Cmd::new(IP).args([
+            "link".to_owned(),
+            "set".to_owned(),
+            "dev".to_owned(),
+            t.name.clone(),
+            "mtu".to_owned(),
+            mtu.to_string(),
+        ]))
+        .is_ok()
 }
 
 /// The tunnel's "no IPv6" route put in, or taken away.
@@ -346,24 +528,25 @@ mod tests {
     #[test]
     fn up_route_up_down() {
         let ev = from_vars(&vars(UP)).unwrap();
-        let up = next_state(None, &ev, 100);
+        let up = next_state(None, &ev, 100, Some(1440));
+        assert_eq!(up["mtu_auto"], 1440);
         assert_eq!(up["since"], 100);
         assert_eq!(up["up"], true);
         let mut ru = ev.clone();
         ru.action = "route-up".into();
-        assert_eq!(next_state(Some(&up), &ru, 105)["since"], 100);
-        assert_eq!(next_state(None, &ru, 105)["since"], 105);
+        assert_eq!(next_state(Some(&up), &ru, 105, None)["since"], 100);
+        assert_eq!(next_state(None, &ru, 105, None)["since"], 105);
         let mut down = ev.clone();
         down.action = "down".into();
-        let d = next_state(Some(&up), &down, 200);
+        let d = next_state(Some(&up), &down, 200, None);
         assert_eq!(
             d,
             json!({ "up": false, "since": 200, "ipv4": null, "ipv6": null,
                     "dns": ["10.8.0.1", "fd00::1", "10.8.0.2"], "domains": ["example.com"],
-                    "remote": "203.0.113.9" })
+                    "remote": "203.0.113.9", "mtu_auto": 1440 })
         );
         // a fresh `up` starts the time again
-        assert_eq!(next_state(Some(&up), &ev, 300)["since"], 300);
+        assert_eq!(next_state(Some(&up), &ev, 300, None)["since"], 300);
     }
 
     fn env(dir: &tempfile::TempDir, runner: FakeRunner) -> Env<FakeRunner> {
@@ -374,8 +557,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_state_and_the_forwarder() {
+    #[tokio::test]
+    async fn the_state_and_the_forwarder() {
         let dir = tempfile::tempdir().unwrap();
         let runner = FakeRunner::new();
         let e = env(&dir, runner.clone());
@@ -408,7 +591,7 @@ mod tests {
                 .filter(|c| c.display() == "/etc/init.d/milkflint-vpn reload")
                 .count()
         };
-        assert!(handle(&e, &vars(UP)));
+        assert!(handle(&e, &vars(UP)).await);
         let st = e
             .root
             .read_json("/var/run/milkflint/ovpn-ovpn_out2.json")
@@ -418,7 +601,7 @@ mod tests {
         // the same servers again: nothing to do
         let mut ru = vars(UP);
         ru[0].1 = "route-up".into();
-        assert!(handle(&e, &ru));
+        assert!(handle(&e, &ru).await);
         assert_eq!(reloads(), 1);
         // another domain of the VPN's own: its forwarder lets that one's private addresses through too
         let mut more = vars(UP);
@@ -426,13 +609,13 @@ mod tests {
             "foreign_option_11".into(),
             "dhcp-option DOMAIN-SEARCH lab.example.com".into(),
         ));
-        assert!(handle(&e, &more));
+        assert!(handle(&e, &more).await);
         assert_eq!(reloads(), 2, "a new domain: reloaded");
-        assert!(handle(&e, &more));
+        assert!(handle(&e, &more).await);
         assert_eq!(reloads(), 2);
         // down keeps them
         ru[0].1 = "down".into();
-        assert!(handle(&e, &ru));
+        assert!(handle(&e, &ru).await);
         assert_eq!(reloads(), 2);
         // servers of its own: the pushed ones don't matter
         conf(
@@ -444,25 +627,22 @@ mod tests {
             ("INSTANCE", "ovpn_out2"),
             ("foreign_option_1", "dhcp-option DNS 10.9.9.9"),
         ]);
-        assert!(handle(&e, &other));
+        assert!(handle(&e, &other).await);
         assert_eq!(reloads(), 3, "but this server names no domains: reloaded");
         // an IPv6 server of its own is asked once the tunnel has IPv6
         conf(
             "milkflint",
             "config vpn_tunnel 'ovpn_out2'\n\toption use_vpn_dns '1'\n\tlist dns '2001:db8::53'\n",
         );
-        assert!(handle(&e, &other));
+        assert!(handle(&e, &other).await);
         assert_eq!(reloads(), 3, "no IPv6 yet: no forwarder either way");
-        assert!(handle(&e, &vars(UP)));
+        assert!(handle(&e, &vars(UP)).await);
         assert_eq!(reloads(), 4, "IPv6 now: the forwarder asks it");
-        assert!(!handle(
-            &e,
-            &vars(&[("ACTION", "up"), ("INSTANCE", "ovpn_in")])
-        ));
+        assert!(!handle(&e, &vars(&[("ACTION", "up"), ("INSTANCE", "ovpn_in")])).await);
     }
 
-    #[test]
-    fn the_first_connection_ends_the_kill_switchs_wait_for_dns() {
+    #[tokio::test]
+    async fn the_first_connection_ends_the_kill_switchs_wait_for_dns() {
         let dir = tempfile::tempdir().unwrap();
         let runner = FakeRunner::new();
         let e = env(&dir, runner.clone());
@@ -498,29 +678,35 @@ mod tests {
         };
         // a server that sends no DNS: the forwarder that refused while it connected goes
         // (the router's DNS answers from here, as the page says)
-        assert!(handle(
-            &e,
-            &vars(&[
-                ("ACTION", "up"),
-                ("INSTANCE", "ovpn_out"),
-                ("ifconfig_local", "10.8.0.6")
-            ])
-        ));
+        assert!(
+            handle(
+                &e,
+                &vars(&[
+                    ("ACTION", "up"),
+                    ("INSTANCE", "ovpn_out"),
+                    ("ifconfig_local", "10.8.0.6")
+                ])
+            )
+            .await
+        );
         assert_eq!(reloads(), 1);
         // nothing more to change on its route-up
-        assert!(handle(
-            &e,
-            &vars(&[
-                ("ACTION", "route-up"),
-                ("INSTANCE", "ovpn_out"),
-                ("ifconfig_local", "10.8.0.6")
-            ])
-        ));
+        assert!(
+            handle(
+                &e,
+                &vars(&[
+                    ("ACTION", "route-up"),
+                    ("INSTANCE", "ovpn_out"),
+                    ("ifconfig_local", "10.8.0.6")
+                ])
+            )
+            .await
+        );
         assert_eq!(reloads(), 1);
     }
 
-    #[test]
-    fn a_server_without_ipv6_has_it_turned_away() {
+    #[tokio::test]
+    async fn a_server_without_ipv6_has_it_turned_away() {
         let dir = tempfile::tempdir().unwrap();
         let runner = FakeRunner::new();
         let e = env(&dir, runner.clone());
@@ -543,7 +729,7 @@ mod tests {
             ("INSTANCE", "ovpn_out2"),
             ("ifconfig_local", "10.8.0.6"),
         ]);
-        assert!(handle(&e, &up4));
+        assert!(handle(&e, &up4).await);
         assert_eq!(
             seen(0).as_deref(),
             Some("/sbin/ip -6 route replace unreachable default table 2101 metric 1")
@@ -551,7 +737,7 @@ mod tests {
         // with an IPv6 address it goes through the tunnel
         let mut up6 = up4.clone();
         up6.push(("ifconfig_ipv6_local".into(), "fd00::6".into()));
-        assert!(handle(&e, &up6));
+        assert!(handle(&e, &up6).await);
         assert_eq!(
             seen(1).as_deref(),
             Some("/sbin/ip -6 route del unreachable default table 2101 metric 1")
@@ -559,10 +745,249 @@ mod tests {
         // and down takes it away
         let mut down = up4;
         down[0].1 = "down".into();
-        assert!(handle(&e, &down));
+        assert!(handle(&e, &down).await);
         assert_eq!(
             seen(2).as_deref(),
             Some("/sbin/ip -6 route del unreachable default table 2101 metric 1")
         );
+    }
+
+    #[test]
+    fn what_fits_on_the_line() {
+        // PPPoE (1492) to an IPv4 server over UDP, at the provider's tun-mtu 1500
+        assert_eq!(fitting_mtu(1492, false, false, Some(1500)), 1440);
+        // to an IPv6 one
+        assert_eq!(fitting_mtu(1492, true, false, Some(1500)), 1420);
+        // plain Ethernet
+        assert_eq!(fitting_mtu(1500, false, false, None), 1448);
+        // over TCP
+        assert_eq!(fitting_mtu(1492, false, true, Some(1500)), 1414);
+        // the provider asked for less: theirs
+        assert_eq!(fitting_mtu(1500, false, false, Some(1400)), 1400);
+        // never below what IPv6 needs, never above what devices send
+        assert_eq!(fitting_mtu(1300, true, true, None), MIN_MTU);
+        assert_eq!(fitting_mtu(9000, false, false, None), MAX_MTU);
+        assert_eq!(fitting_mtu(0, false, false, Some(0)), MIN_MTU);
+    }
+
+    #[test]
+    fn the_way_to_the_server() {
+        assert_eq!(
+            route_of(
+                "203.0.113.9 via 192.0.2.1 dev pppoe-wan src 198.51.100.7 uid 0 \n    cache \n"
+            ),
+            (Some("pppoe-wan"), None)
+        );
+        assert_eq!(
+            route_of(
+                "203.0.113.9 dev eth1 src 198.51.100.7 uid 0 \n    cache expires 590sec mtu 1400 \n"
+            ),
+            (Some("eth1"), Some(1400))
+        );
+        assert_eq!(
+            route_of(
+                "2001:db8::1 from :: via fe80::1 dev wan proto static src 2001:db8::2 metric 512 mtu lock 1480 pref medium\n"
+            ),
+            (Some("wan"), Some(1480))
+        );
+        // nothing usable
+        assert_eq!(
+            route_of("RTNETLINK answers: Network is unreachable"),
+            (None, None)
+        );
+        assert_eq!(route_of("1.2.3.4 dev ../x mtu big"), (None, None));
+    }
+
+    /// An OpenVPN tunnel in slot 2, on, its line (pppoe-wan, 1492), and its
+    /// device at `device`: the kernel's (offload) or OpenVPN's own tun.
+    fn mtu_router(
+        dir: &tempfile::TempDir,
+        set: Option<&str>,
+        device: &str,
+        offload: bool,
+    ) -> Env<FakeRunner> {
+        let route = Output::ok(
+            "203.0.113.9 via 192.0.2.1 dev pppoe-wan src 198.51.100.7 uid 0 \n    cache \n",
+        );
+        let e = env(
+            dir,
+            FakeRunner::new().answer("/sbin/ip route get 203.0.113.9", route),
+        );
+        write_mtu_config(&e, set);
+        for (path, text) in [
+            ("/sys/class/net/pppoe-wan/mtu", "1492\n".to_owned()),
+            ("/sys/class/net/ovpn_out2/mtu", format!("{device}\n")),
+            (
+                "/sys/class/net/ovpn_out2/uevent",
+                if offload {
+                    "DEVTYPE=ovpn\nINTERFACE=ovpn_out2\n"
+                } else {
+                    "INTERFACE=ovpn_out2\n"
+                }
+                .to_owned(),
+            ),
+        ] {
+            let p = e.root.path(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        e
+    }
+
+    /// The tunnel's configs, with an MTU set on the page or none.
+    fn write_mtu_config(e: &Env<FakeRunner>, set: Option<&str>) {
+        for (path, text) in [
+            (
+                "/etc/config/network",
+                "config interface 'ovpn_out2'\n\toption proto 'none'\n\
+              config rule 'ovpn_out2_via'\n\toption mark '0x20000000/0xf0000000'\n"
+                    .to_owned(),
+            ),
+            (
+                "/etc/config/openvpn",
+                "config openvpn 'ovpn_out2'\n\toption enabled '1'\n".to_owned(),
+            ),
+            (
+                "/etc/config/milkflint",
+                format!(
+                    "config vpn_tunnel 'ovpn_out2'\n\toption use_vpn_dns '0'\n{}",
+                    set.map_or_else(String::new, |m| format!("\toption mtu '{m}'\n"))
+                ),
+            ),
+        ] {
+            let p = e.root.path(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+    }
+
+    fn mtu_set(e: &Env<FakeRunner>) -> Vec<String> {
+        e.runner
+            .seen()
+            .iter()
+            .map(Cmd::display)
+            .filter(|c| c.starts_with("/sbin/ip link set"))
+            .collect()
+    }
+
+    fn mtu_auto(e: &Env<FakeRunner>) -> Value {
+        e.root
+            .read_json("/var/run/milkflint/ovpn-ovpn_out2.json")
+            .unwrap()["mtu_auto"]
+            .clone()
+    }
+
+    const UP_V4: &[(&str, &str)] = &[
+        ("ACTION", "up"),
+        ("INSTANCE", "ovpn_out2"),
+        ("ifconfig_local", "10.8.0.6"),
+        ("trusted_ip", "203.0.113.9"),
+        ("proto_1", "udp"),
+        ("tun_mtu", "1500"),
+    ];
+
+    #[tokio::test]
+    async fn an_offloaded_device_gets_what_fits_on_the_line() {
+        // OpenVPN made it at the provider's 1500: what fits on PPPoE to an IPv4 server
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, None, "1500", true);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), ["/sbin/ip link set dev ovpn_out2 mtu 1440"]);
+        assert_eq!(mtu_auto(&e), 1440);
+
+        // one set on the page wins; the automatic one is kept for when it's cleared
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, Some("1400"), "1500", true);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), ["/sbin/ip link set dev ovpn_out2 mtu 1400"]);
+        assert_eq!(mtu_auto(&e), 1440);
+
+        // already right (a route-up after the up): nothing to do
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, None, "1440", true);
+        let mut ru = vars(UP_V4);
+        ru[0].1 = "route-up".into();
+        assert!(handle(&e, &ru).await);
+        assert_eq!(mtu_set(&e), Vec::<String>::new());
+
+        // down: left as it is, the automatic one kept
+        let mut down = vars(UP_V4);
+        down[0].1 = "down".into();
+        assert!(handle(&e, &down).await);
+        assert_eq!(mtu_set(&e), Vec::<String>::new());
+        assert_eq!(mtu_auto(&e), 1440);
+
+        // one out of range on the page counts as unset
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, Some("9000"), "1500", true);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), ["/sbin/ip link set dev ovpn_out2 mtu 1440"]);
+
+        // no server address, or no answer from ip: left as OpenVPN made it
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, None, "1500", true);
+        let no_server: Vec<(&str, &str)> = UP_V4
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "trusted_ip")
+            .collect();
+        assert!(handle(&e, &vars(&no_server)).await);
+        assert_eq!(mtu_set(&e), Vec::<String>::new());
+        assert_eq!(mtu_auto(&e), Value::Null);
+        let e = env(&dir, FakeRunner::new());
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_openvpn_carries_keeps_its_own() {
+        // its mssfix works: OpenVPN's tun-mtu is its automatic one, the route isn't asked
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, None, "1500", false);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), Vec::<String>::new());
+        assert_eq!(mtu_auto(&e), 1500);
+        assert!(
+            !e.runner
+                .seen()
+                .iter()
+                .any(|c| c.display().starts_with("/sbin/ip route get"))
+        );
+        // one set on the page still goes to it
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, Some("1400"), "1500", false);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        assert_eq!(mtu_set(&e), ["/sbin/ip link set dev ovpn_out2 mtu 1400"]);
+    }
+
+    #[tokio::test]
+    async fn a_change_on_the_page_reaches_a_tunnel_thats_up() {
+        // connected (automatic 1440), then 1400 set on the page: ovpn-sync's keep_mtu
+        let dir = tempfile::tempdir().unwrap();
+        let e = mtu_router(&dir, None, "1500", true);
+        assert!(handle(&e, &vars(UP_V4)).await);
+        std::fs::write(e.root.path("/sys/class/net/ovpn_out2/mtu"), "1440\n").unwrap();
+        write_mtu_config(&e, Some("1400"));
+        let cfg = vpn::Configs::load(&e.root);
+        let t = cfg.tunnel("ovpn_out2").unwrap();
+        assert!(keep_mtu(&e, &cfg, &t));
+        assert_eq!(
+            mtu_set(&e).last().map(String::as_str),
+            Some("/sbin/ip link set dev ovpn_out2 mtu 1400")
+        );
+        // cleared again: back to the automatic one
+        std::fs::write(e.root.path("/sys/class/net/ovpn_out2/mtu"), "1400\n").unwrap();
+        write_mtu_config(&e, None);
+        let cfg = vpn::Configs::load(&e.root);
+        assert!(keep_mtu(&e, &cfg, &t));
+        assert_eq!(
+            mtu_set(&e).last().map(String::as_str),
+            Some("/sbin/ip link set dev ovpn_out2 mtu 1440")
+        );
+        // as it should be, or no device: nothing
+        std::fs::write(e.root.path("/sys/class/net/ovpn_out2/mtu"), "1440\n").unwrap();
+        assert!(!keep_mtu(&e, &cfg, &t));
+        std::fs::remove_file(e.root.path("/sys/class/net/ovpn_out2/mtu")).unwrap();
+        assert!(!keep_mtu(&e, &cfg, &t));
     }
 }

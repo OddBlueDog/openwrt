@@ -458,6 +458,10 @@ fn net(root: &Root, dev: &str, tun: bool, ovpn: bool, flags: &str) {
     write(root, &format!("{b}/flags"), &format!("{flags}\n"), 0o644);
     write(root, &format!("{b}/statistics/rx_bytes"), "100\n", 0o644);
     write(root, &format!("{b}/statistics/tx_bytes"), "200\n", 0o644);
+    // the offload's device as ovpn-event leaves it; a tun one without (none read)
+    if ovpn {
+        write(root, &format!("{b}/mtu"), "1440\n", 0o644);
+    }
     write(
         root,
         &format!("{b}/uevent"),
@@ -519,8 +523,8 @@ async fn status_of_each_instance() {
     assert_eq!(
         st["instances"]["ovpn_in"],
         json!({
-            "running": true, "dco": true, "device_up": true, "rx": 100, "tx": 200, "client": null,
-            "problem": null,
+            "running": true, "dco": true, "device_up": true, "rx": 100, "tx": 200, "mtu": 1440,
+            "client": null, "problem": null,
             "server": { "updated": 1_796_322_309, "clients": [{
                 "name": "ovpn_in_ab12cd34", "real": "203.0.113.7:41489", "virtual4": "10.9.0.10",
                 "virtual6": null, "rx": 3946, "tx": 3303, "since": 1_796_322_306 }] },
@@ -529,8 +533,8 @@ async fn status_of_each_instance() {
     assert_eq!(
         st["instances"]["ovpn_out"],
         json!({
-            "running": true, "dco": false, "device_up": false, "rx": 100, "tx": 200, "server": null,
-            "problem": null,
+            "running": true, "dco": false, "device_up": false, "rx": 100, "tx": 200, "mtu": null,
+            "server": null, "problem": null,
             "client": { "up": true, "since": 5, "ipv4": "10.8.0.6", "ipv6": null, "dns": ["10.8.0.1"],
                         "remote": "203.0.113.9" },
         })
@@ -538,8 +542,8 @@ async fn status_of_each_instance() {
     assert_eq!(
         st["instances"]["ovpn_out2"],
         json!({
-            "running": false, "dco": null, "device_up": false, "rx": null, "tx": null, "server": null,
-            "client": null,
+            "running": false, "dco": null, "device_up": false, "rx": null, "tx": null, "mtu": null,
+            "server": null, "client": null,
             "problem": { "code": "auth", "line": "AUTH: Received control message: AUTH_FAILED",
                          "at": 1_799_999_990 },
         })

@@ -2,6 +2,9 @@
 //! (`RTM_GETNEIGH` dump) and the interfaces' addresses (`RTM_GETADDR`), read
 //! straight from the kernel, no program run.
 //!
+//! And one change: a neighbour entry deleted (`RTM_DELNEIGH`, as `ip neigh
+//! del` does).
+//!
 //! The parser is plain code over bytes (and tested on any machine); the
 //! socket is Linux's. Messages are host-endian (`nlmsghdr`, `ndmsg`,
 //! `rtattr`: `linux/netlink.h`, `linux/neighbour.h`).
@@ -22,8 +25,10 @@ const NLMSG_DONE: u16 = 3;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
 const RTM_GETNEIGH: u16 = 30;
 const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_ACK: u16 = 0x4;
 const NLM_F_DUMP: u16 = 0x300;
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
@@ -80,6 +85,8 @@ impl BridgeEntry {
 
 /// `NUD_NOARP`: a neighbour that needs no resolving (multicast, broadcast).
 pub const NUD_NOARP: u16 = 0x40;
+/// `NUD_PERMANENT`: a neighbour set by hand (`ip neigh add … permanent`).
+pub const NUD_PERMANENT: u16 = 0x80;
 
 impl Neighbor {
     /// Whether `ip neigh show` lists it: its default filter is every state
@@ -145,6 +152,9 @@ pub struct Batch {
     pub done: bool,
     /// The kernel's error (`NLMSG_ERROR` with a nonzero code).
     pub error: Option<i32>,
+    /// The kernel acknowledged a request (`NLMSG_ERROR` with code 0); that
+    /// ends it, as `done` ends a dump.
+    pub acked: bool,
 }
 
 /// Reads one `recv`'s worth of netlink messages. Malformed messages end
@@ -174,6 +184,11 @@ pub fn parse(buf: &[u8]) -> Batch {
                 let code = u32_at(msg, NLMSG_HDRLEN).map(|c| i32::from_ne_bytes(c.to_ne_bytes()));
                 if let Some(c) = code.filter(|c| *c != 0) {
                     out.error = Some(c);
+                    out.done = true;
+                    break;
+                }
+                if code == Some(0) {
+                    out.acked = true;
                     out.done = true;
                     break;
                 }
@@ -343,12 +358,51 @@ pub fn address_request(family: u8, seq: u32) -> Vec<u8> {
     dump_request(RTM_GETADDR, IFADDRMSG_LEN, family, seq)
 }
 
+/// The `RTM_DELNEIGH` request for the entry of `dst` on device `ifindex`,
+/// acknowledged (an `ndmsg` and its `NDA_DST`).
+pub fn delete_request(ifindex: i32, dst: IpAddr, seq: u32) -> Vec<u8> {
+    let (family, addr) = match dst {
+        IpAddr::V4(a) => (AF_INET, a.octets().to_vec()),
+        IpAddr::V6(a) => (AF_INET6, a.octets().to_vec()),
+    };
+    // the attribute: length (header + address), type, the address (4 or 16 bytes: aligned)
+    let rta_len = 4_usize.saturating_add(addr.len());
+    let total = NLMSG_HDRLEN
+        .saturating_add(NDMSG_LEN)
+        .saturating_add(rta_len);
+    let mut m = Vec::with_capacity(total);
+    m.extend_from_slice(&u32::try_from(total).unwrap_or(u32::MAX).to_ne_bytes());
+    m.extend_from_slice(&RTM_DELNEIGH.to_ne_bytes());
+    m.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+    m.extend_from_slice(&seq.to_ne_bytes());
+    m.extend_from_slice(&0_u32.to_ne_bytes());
+    // ndmsg: family, 3 pad bytes, ifindex, state, flags, type
+    m.push(family);
+    m.extend_from_slice(&[0, 0, 0]);
+    m.extend_from_slice(&ifindex.to_ne_bytes());
+    m.extend_from_slice(&[0, 0, 0, 0]);
+    m.extend_from_slice(&u16::try_from(rta_len).unwrap_or(u16::MAX).to_ne_bytes());
+    m.extend_from_slice(&NDA_DST.to_ne_bytes());
+    m.extend_from_slice(&addr);
+    m
+}
+
 /// The kernel's neighbour table for `family`, in its order.
 ///
 /// # Errors
 /// No netlink socket (not Linux), or the kernel's error.
 pub fn neighbors(family: u8) -> io::Result<Vec<Neighbor>> {
     imp::dump(&request(family, 1)).map(|b| b.neighbors)
+}
+
+/// Deletes the neighbour entry of `dst` on device `ifindex` (`ip neigh del
+/// <dst> dev <dev>`). Needs `CAP_NET_ADMIN`.
+///
+/// # Errors
+/// No netlink socket (not Linux), or the kernel's error (`ENOENT`: no such
+/// entry).
+pub fn delete_neighbor(ifindex: i32, dst: IpAddr) -> io::Result<()> {
+    imp::dump(&delete_request(ifindex, dst, 1)).map(drop)
 }
 
 /// The bridges' forwarding databases, in the kernel's order.
@@ -407,6 +461,7 @@ mod imp {
             if let Some(e) = batch.error {
                 return Err(io::Error::from_raw_os_error(e.saturating_neg()));
             }
+            all.acked |= batch.acked;
             if batch.done || n == 0 {
                 all.done = true;
                 return Ok(all);
@@ -581,6 +636,28 @@ mod tests {
     fn a_kernel_error_ends_it() {
         let b = parse(&msg(NLMSG_ERROR, &(-22_i32).to_ne_bytes()));
         assert_eq!(b.error, Some(-22));
+    }
+
+    #[test]
+    fn an_ack_ends_a_request() {
+        let b = parse(&msg(NLMSG_ERROR, &[0; 20]));
+        assert_eq!((b.acked, b.done, b.error), (true, true, None));
+    }
+
+    #[test]
+    fn the_delete_request_names_the_entry() {
+        let r = delete_request(5, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 143)), 3);
+        assert_eq!(r.len(), 36);
+        assert_eq!(u32_at(&r, 0), Some(36));
+        assert_eq!(u16_at(&r, 4), Some(RTM_DELNEIGH));
+        assert_eq!(u16_at(&r, 6), Some(NLM_F_REQUEST | NLM_F_ACK));
+        assert_eq!(r.get(16), Some(&AF_INET));
+        assert_eq!(u32_at(&r, 20), Some(5));
+        // NDA_DST, 8 bytes, the address
+        assert_eq!((u16_at(&r, 28), u16_at(&r, 30)), (Some(8), Some(NDA_DST)));
+        assert_eq!(r.get(32..36), Some(&[192, 168, 1, 143][..]));
+        let v6 = delete_request(2, IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+        assert_eq!((v6.len(), v6.get(16)), (48, Some(&AF_INET6)));
     }
 
     #[test]

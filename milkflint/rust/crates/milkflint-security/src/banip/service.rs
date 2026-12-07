@@ -514,6 +514,17 @@ impl<R: Runner + 'static> Banip<R> {
         }
     }
 
+    /// `drop_allowlist_backup(c)`: the copy of the whole allowlist that
+    /// banIP before 1.9.2-3 keeps (`banIP.allowlist.gz`), which its start and
+    /// restart load instead of reading the file. Later banIPs read the file
+    /// every time and keep only the downloaded part's copy
+    /// (`banIP.allowlist.remote.gz`), which a change to the file leaves be.
+    pub fn drop_allowlist_backup(&self, conf: &Conf) {
+        if let Value::String(dir) = Self::backup_dir(conf) {
+            self.unlink(&format!("{dir}/banIP.allowlist.gz"));
+        }
+    }
+
     /// The nameservers to ask.
     fn nameservers(&self) -> Vec<SocketAddr> {
         self.dns
@@ -573,11 +584,11 @@ impl<R: Runner + 'static> Banip<R> {
     /// `apply_list(list, before, after)`: the change of a list's entries in
     /// banIP's loaded sets (the file is written by the caller).
     pub async fn apply_list(&self, list: &str, before: &[Entry], after: &[Entry]) -> Value {
-        // banIP's start and restart load the allowlist from their own copy
-        // of it, and read the file only when there's none
+        // an older banIP's start and restart would load its own copy of the
+        // allowlist instead of the file
         if list == "allowlist" {
             let conf = Conf::load(&self.root, &["banip"]);
-            self.drop_backups(&conf, &["allowlist".to_owned()]);
+            self.drop_allowlist_backup(&conf);
         }
         if !self.table_loaded().await {
             return json!({ "applied": false });

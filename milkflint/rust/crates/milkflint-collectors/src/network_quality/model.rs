@@ -56,6 +56,9 @@ pub struct Settings {
     pub dns_server: Option<Value>,
     /// The route servers (none when `routes` isn't `'1'`).
     pub routes: Vec<Route>,
+    /// The day files on the router's storage, not in RAM
+    /// (`milkflint.logs.persist_netquality`, set by the probe).
+    pub persist: bool,
 }
 
 /// A section's option as ucode's `get_all` shows it.
@@ -88,6 +91,7 @@ impl Settings {
             } else {
                 Vec::new()
             },
+            persist: false,
         }
     }
 

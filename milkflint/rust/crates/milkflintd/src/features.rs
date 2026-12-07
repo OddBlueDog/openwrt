@@ -108,6 +108,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_wireless::radar::objects,
     },
     Feature {
+        name: "storage",
+        objects: milkflint_system::storage::objects,
+    },
+    Feature {
         name: "test-bench",
         objects: milkflint_bench::objects,
     },

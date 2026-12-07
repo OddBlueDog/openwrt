@@ -406,7 +406,7 @@ pub async fn after<R: Runner + 'static>(
             ));
         }
         let conf = Conf::load(&banip.root, &["banip"]);
-        banip.drop_backups(&conf, &["allowlist".to_owned()]);
+        banip.drop_allowlist_backup(&conf);
         let _ = banip
             .succeeds(
                 Cmd::new(INIT)
@@ -420,6 +420,13 @@ pub async fn after<R: Runner + 'static>(
             out.push("banIP isn't running after its restart".to_owned());
             return false;
         }
+    } else if !enabled(banip) {
+        // apk's post-install starts banIP too, and since 1.9.2-4 banIP's
+        // init no longer refuses that while its start at boot is off: on an
+        // access point ban_enabled stays 1, so banIP would run there. Once
+        // that run has ended it's stopped again, as banip-sync stops it.
+        let _ = run_ended(&banip.root, timing.first_run, timing.poll).await;
+        super::sync::sync_service(banip, false).await;
     }
     if !rollback && dir_for(Some(ver)).is_some() {
         mkdir_mode(&banip.root, "/etc/milkflint", 0o755);
@@ -595,6 +602,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_stops_what_apk_started_on_an_access_point() {
+        let fake = FakeUbusd::start().unwrap();
+        let client = Bus::start_at(fake.path(), Vec::new());
+        client.connected(Duration::from_secs(5)).await.unwrap();
+        // banIP on, the router an access point: its start at boot off, but
+        // apk's post-install `/etc/init.d/banip start` left it running
+        let (_d, banip) = setup(
+            FakeRunner::new()
+                .answer(&format!("{INIT} running"), Output::ok(""))
+                .answer(&format!("{INIT} stop"), Output::ok(""))
+                .answer("/usr/sbin/nft delete table inet banIP", Output::ok("")),
+        );
+        std::fs::write(
+            banip.root.path("/etc/config/banip"),
+            "config banip 'global'\n\toption ban_enabled '1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            banip.root.path("/etc/config/milkflint"),
+            "config mode 'mode'\n\toption mode 'ap'\n",
+        )
+        .unwrap();
+        assert!(before(&banip, "0.1-r1008", Some("0.1-r1007"), false));
+        let mut out = Vec::new();
+        assert!(
+            after(
+                &banip,
+                &client,
+                fast(),
+                "0.1-r1008",
+                Some("0.1-r1007"),
+                false,
+                false,
+                &mut out
+            )
+            .await
+        );
+        let ran: Vec<String> = banip.runner.seen().iter().map(Cmd::display).collect();
+        assert!(ran.contains(&format!("{INIT} stop")), "{ran:?}");
+        assert!(
+            ran.iter()
+                .any(|c| c == "/usr/sbin/nft delete table inet banIP"),
+            "{ran:?}"
+        );
+        assert!(
+            !ran.iter().any(|c| c == &format!("{INIT} restart")),
+            "{ran:?}"
+        );
+        assert!(
+            !ran.iter().any(|c| c == &format!("{INIT} enable")),
+            "{ran:?}"
+        );
+
+        // off (ban_enabled 0) and not running: nothing is stopped
+        let (_d2, off) = setup(FakeRunner::new());
+        std::fs::write(
+            off.root.path("/etc/config/banip"),
+            "config banip 'global'\n\toption ban_enabled '0'\n",
+        )
+        .unwrap();
+        assert!(before(&off, "0.1-r1008", Some("0.1-r1007"), false));
+        assert!(
+            after(
+                &off,
+                &client,
+                fast(),
+                "0.1-r1008",
+                Some("0.1-r1007"),
+                false,
+                false,
+                &mut out
+            )
+            .await
+        );
+        let ran: Vec<String> = off.runner.seen().iter().map(Cmd::display).collect();
+        assert!(
+            !ran.iter()
+                .any(|c| c.ends_with(" stop") || c.ends_with(" restart")),
+            "{ran:?}"
+        );
+        client.stop();
+    }
+
+    #[tokio::test]
     async fn after_restarts_and_checks_procd_running() {
         let fake = FakeUbusd::start().unwrap();
         let svc = Object::new("service").method("list", SERVICE_LIST, |_c, _a: Value| async {
@@ -624,6 +715,13 @@ mod tests {
             b"keep",
         )
         .unwrap();
+        std::fs::write(
+            banip
+                .root
+                .path("/tmp/banIP-backup/banIP.allowlist.remote.gz"),
+            b"keep",
+        )
+        .unwrap();
 
         assert!(before(&banip, "0.1-r1008", Some("0.1-r1007"), false));
         let mut out = Vec::new();
@@ -642,6 +740,11 @@ mod tests {
         );
         assert!(!banip.root.exists("/tmp/banIP-backup/banIP.allowlist.gz"));
         assert!(banip.root.exists("/tmp/banIP-backup/banIP.blocklist.gz"));
+        assert!(
+            banip
+                .root
+                .exists("/tmp/banIP-backup/banIP.allowlist.remote.gz")
+        );
         assert_eq!(
             banip
                 .root

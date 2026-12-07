@@ -8,7 +8,7 @@ use milkflint_sys::{Clock, Cmd, Root, Runner};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object, Status};
 use serde_json::{Value, json};
 
-use super::model::{self, DIR};
+use super::model;
 use super::wire::{self, History, HistoryArgs, Periods, UsageArgs};
 
 /// nlbwmon's client.
@@ -76,7 +76,8 @@ fn history<R: Runner, C: Clock>(state: &State<R, C>, args: HistoryArgs) -> Histo
     let mac = args.mac.unwrap_or_default().to_ascii_lowercase();
     let mut lines = Vec::new();
     // in the folder's own order, as ucode's lsdir() gives it
-    let names: Vec<String> = std::fs::read_dir(state.root.path(DIR)).map_or_else(
+    let dir = model::history_dir(&state.root);
+    let names: Vec<String> = std::fs::read_dir(state.root.path(dir)).map_or_else(
         |_| Vec::new(),
         |d| {
             d.filter_map(Result::ok)
@@ -88,7 +89,7 @@ fn history<R: Runner, C: Clock>(state: &State<R, C>, args: HistoryArgs) -> Histo
         if model::hour_start(&f).is_none() || model::expired(&f, now, false) {
             continue;
         }
-        let text = state.root.read_or_empty(format!("{DIR}/{f}"));
+        let text = state.root.read_or_empty(format!("{dir}/{f}"));
         lines.extend(
             text.split('\n')
                 .filter(|l| !l.is_empty())
@@ -275,15 +276,15 @@ mod tests {
             "config datastats 'datastats'\n\toption history '1'\n",
         )
         .await;
-        std::fs::create_dir_all(root.path(DIR)).unwrap();
+        std::fs::create_dir_all(root.path(model::DIR_RAM)).unwrap();
         let now = i64::try_from(NOW).unwrap();
         std::fs::write(
-            root.path(model::hour_file(now)),
+            root.path(model::hour_file(model::DIR_RAM, now)),
             format!("{{\"t\":{},\"d\":{{\"aa:00:00:00:00:09\":[100,5]}}}}\n{{\"t\":{},\"d\":{{\"aa:00:00:00:00:09\":[1,1],\"bb:00:00:00:00:01\":[2,2]}}}}\n{{\"t\":5,\"d\n", now - 60, now - 30),
         )
         .unwrap();
         std::fs::write(
-            root.path(format!("{DIR}/1970010100.jsonl")),
+            root.path(format!("{}/1970010100.jsonl", model::DIR_RAM)),
             "{\"t\":1,\"d\":{\"x\":[1,1]}}\n",
         )
         .unwrap();

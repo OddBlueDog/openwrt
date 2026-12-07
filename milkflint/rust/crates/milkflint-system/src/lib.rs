@@ -9,6 +9,7 @@ pub mod dashboard;
 pub mod maintenance;
 pub mod pkg_update;
 pub mod rtprio;
+pub mod storage;
 pub mod themes;
 
 #[cfg(test)]

@@ -151,6 +151,22 @@ const TOOLS: &[(&str, Tool)] = &[
             args, &mut out, &mut err,
         ))
     }),
+    // USB drives mounted as they're plugged in (the storage feature's
+    // hotplug script and init)
+    ("storage-mount", |args| {
+        Some(milkflint_system::storage::mount_main(
+            args,
+            &mut io::stderr().lock(),
+        ))
+    }),
+    // the sharing accounts no settings use any more, removed (the storage
+    // feature's init, on a settings change)
+    ("storage-accounts", |args| {
+        Some(milkflint_system::storage::accounts_main(
+            args,
+            &mut io::stderr().lock(),
+        ))
+    }),
     ("vpn-watch", |args| {
         let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
         args.first()

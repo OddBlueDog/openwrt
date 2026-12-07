@@ -269,6 +269,45 @@ pub fn add(set: &mut Vec<String>, mac: String) {
     }
 }
 
+/// Two records as one, for a record moved between the router's storage and
+/// RAM onto one already there: the earlier `since`, every device, and for
+/// one in both the earlier first sighting and the later last.
+pub fn merge(mine: Value, theirs: &Value) -> Value {
+    let mut out = mine;
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+    if let (Some(a), Some(b)) = (num(out.get("since")), num(theirs.get("since")))
+        && b < a
+        && let Some(since) = theirs.get("since")
+        && let Some(slot) = out.get_mut("since")
+    {
+        *slot = since.clone();
+    }
+    let (Some(devices), Some(others)) = (
+        out.get_mut("devices").and_then(Value::as_object_mut),
+        theirs.get("devices").and_then(Value::as_object),
+    ) else {
+        return out;
+    };
+    for (m, e) in others {
+        let Some(have) = devices.get_mut(m) else {
+            drop(devices.insert(m.clone(), e.clone()));
+            continue;
+        };
+        let (Some(h), Some(t)) = (have.as_array_mut(), e.as_array()) else {
+            continue;
+        };
+        for (i, earlier) in [(0, true), (1, false)] {
+            if let (Some(x), Some(y)) = (num(h.get(i)), num(t.get(i)))
+                && (if earlier { y < x } else { y > x })
+                && let (Some(slot), Some(v)) = (h.get_mut(i), t.get(i))
+            {
+                *slot = v.clone();
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,
@@ -282,6 +321,26 @@ mod tests {
     use proptest::prelude::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn two_records_merge() {
+        let mine = json!({ "since": 200, "devices": {
+            "aa:aa:aa:aa:aa:01": [300, 900],
+            "aa:aa:aa:aa:aa:02": [250, 260],
+        } });
+        let theirs = json!({ "since": 100, "devices": {
+            "aa:aa:aa:aa:aa:01": [150, 400],
+            "aa:aa:aa:aa:aa:03": [120, 130],
+        } });
+        assert_eq!(
+            merge(mine, &theirs),
+            json!({ "since": 100, "devices": {
+                "aa:aa:aa:aa:aa:01": [150, 900],
+                "aa:aa:aa:aa:aa:02": [250, 260],
+                "aa:aa:aa:aa:aa:03": [120, 130],
+            } })
+        );
+    }
 
     fn clocks(now: i64) -> Clocks {
         Clocks {

@@ -1,6 +1,6 @@
 [package]
 name = "milkflint-system"
-description = "MilkFlint's system features and helpers: rtprio, bcrypt, dashboard, themes, admin password, backup/reset, upgrade and package updates"
+description = "MilkFlint's system features and helpers: rtprio, bcrypt, dashboard, themes, admin password, backup/reset, upgrade, package updates and USB storage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ getrandom.workspace = true
 milkflint-core.workspace = true
 milkflint-sys.workspace = true
 milkflint-ubus.workspace = true
+# statvfs (a drive's free space)
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -21,7 +23,7 @@ zeroize.workspace = true
 schemars = { workspace = true, optional = true }
 
 [features]
-schema = ["dep:schemars", "milkflint-ubus/schema"]
+schema = ["dep:schemars", "milkflint-ubus/schema", "milkflint-core/schema"]
 
 [dev-dependencies]
 milkflint-ubus = { workspace = true, features = ["testing"] }

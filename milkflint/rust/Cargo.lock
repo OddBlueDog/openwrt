@@ -377,6 +377,7 @@ dependencies = [
  "milkflint-core",
  "milkflint-sys",
  "milkflint-ubus",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

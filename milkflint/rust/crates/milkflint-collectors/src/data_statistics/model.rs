@@ -2,18 +2,37 @@
 //! port of `bin/usage-history.uc`): nlbwmon's totals, what moved between two
 //! readings, the hour files and what the page reads from them.
 //!
-//! Hourly files `/root/milkflint-usage/<YYYYMMDDHH>.jsonl` (the UTC hour of
-//! the sample) hold one line per sample, `{ "t": <epoch>, "d": { "<mac>":
-//! [ down, up ] } }`, with the devices that moved only.
+//! Hourly files `<YYYYMMDDHH>.jsonl` (the UTC hour of the sample) hold one
+//! line per sample, `{ "t": <epoch>, "d": { "<mac>": [ down, up ] } }`, with
+//! the devices that moved only. They're where nlbwmon keeps its database:
+//! in RAM (`/tmp/milkflint-usage`) unless the Logs page keeps data usage
+//! after a restart, on the router's storage (`/root/milkflint-usage`).
 
 use milkflint_core::uc_sort;
-use milkflint_sys::tz;
+use milkflint_sys::uci::Uci;
+use milkflint_sys::{Root, kept, tz};
 use serde_json::{Map, Value, json};
 
 use crate::ucode::{self, Throw};
 
-/// Where the hour files are.
+/// Where the hour files are kept after a restart (on the router's storage).
 pub const DIR: &str = "/root/milkflint-usage";
+/// Where they are in RAM (the default).
+pub const DIR_RAM: &str = "/tmp/milkflint-usage";
+/// nlbwmon's database folder when its config doesn't say (OpenWrt's, in RAM).
+pub const NLBWMON_DEFAULT: &str = "/var/lib/nlbwmon";
+
+/// Where the hour files are: beside nlbwmon's database, on the router's
+/// storage ([`DIR`]) when that is (the Logs page's Data usage switch sets
+/// nlbwmon's `database_directory`), else in RAM ([`DIR_RAM`]).
+pub fn history_dir(root: &Root) -> &'static str {
+    let db = Uci::new(root.clone()).get_str("nlbwmon", "@nlbwmon[0]", "database_directory");
+    if kept::on_storage(db.as_deref().unwrap_or(NLBWMON_DEFAULT)) {
+        DIR
+    } else {
+        DIR_RAM
+    }
+}
 /// Seconds a sample is read, and an hour's file kept after the hour ends.
 pub const KEEP: i64 = 86_400;
 /// Seconds a line may be ahead of the clock.
@@ -154,11 +173,11 @@ pub fn moved(d: Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
-/// The file for the hour `t` falls in.
-pub fn hour_file(t: i64) -> String {
+/// The file in `dir` for the hour `t` falls in.
+pub fn hour_file(dir: &str, t: i64) -> String {
     let d = tz::gmtime(t);
     format!(
-        "{DIR}/{}{:02}{:02}{:02}.jsonl",
+        "{dir}/{}{:02}{:02}{:02}.jsonl",
         d.year, d.mon, d.mday, d.hour
     )
 }
@@ -336,7 +355,23 @@ mod tests {
     /// ui-test-files/usage-history.sh's checks of the ucode module, here.
     #[test]
     fn as_usage_history_sh_checked_them() {
-        assert_eq!(hour_file(NOW), format!("{DIR}/2027011508.jsonl"));
+        assert_eq!(hour_file(DIR, NOW), format!("{DIR}/2027011508.jsonl"));
+        // beside nlbwmon's database: in RAM unless that's on the storage
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        assert_eq!(history_dir(&root), DIR_RAM);
+        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
+        let nlbwmon = |db: &str| {
+            std::fs::write(
+                root.path("/etc/config/nlbwmon"),
+                format!("config nlbwmon\n\toption database_directory '{db}'\n"),
+            )
+            .unwrap();
+        };
+        nlbwmon("/var/lib/nlbwmon");
+        assert_eq!(history_dir(&root), DIR_RAM);
+        nlbwmon("/etc/nlbwmon");
+        assert_eq!(history_dir(&root), DIR);
         let nlbw = json!({"columns": ["mac", "conns", "rx_bytes", "rx_pkts", "tx_bytes", "tx_pkts"],
             "data": [["AA:00:00:00:00:01", 1, 100, 0, 7, 0], ["bad", 1, 5, 0, 5, 0]]});
         assert_eq!(
@@ -364,7 +399,7 @@ mod tests {
             Value::Object(delta(Some(&Map::new()), &a(30, 600), false).unwrap()),
             json!({"a": [30, 600]})
         );
-        let h = |t: i64| hour_file(t).rsplit('/').next().unwrap().to_owned();
+        let h = |t: i64| hour_file(DIR_RAM, t).rsplit('/').next().unwrap().to_owned();
         assert!(expired(&h(NOW - 26 * 3600), NOW, false));
         assert!(!expired(&h(NOW - 23 * 3600), NOW, false));
         assert!(expired("1970010100.jsonl", NOW, false));

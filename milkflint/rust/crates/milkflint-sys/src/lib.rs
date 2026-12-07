@@ -11,6 +11,7 @@
 //! - [`tz`]: local time as musl gives it (OpenWrt's `/etc/TZ`)
 //! - [`resolv`]: names looked up through the router's own DNS
 //! - [`udp`]: a UDP socket that can only leave one way (a mark, a device)
+//! - [`kept`]: what's kept after a restart, on the router's storage or in RAM
 //!
 //! The crate's `unsafe` is in [`sched`] alone, one system call per block,
 //! each with its reason.
@@ -20,6 +21,7 @@
 mod clock;
 pub mod conntrack;
 pub mod dns_path;
+pub mod kept;
 pub mod netlink;
 pub mod nl80211;
 pub mod pkgdb;

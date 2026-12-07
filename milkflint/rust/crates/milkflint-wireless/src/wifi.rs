@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_core::uc;
+use milkflint_sys::kept::{self, RADAR_LOG, RADAR_LOG_RAM};
 use milkflint_sys::uci::Uci;
 use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
 use milkflint_ubus::{ArgType, Bus, HandlerError, NO_ARGS, Object, Policy};
@@ -27,8 +28,6 @@ use serde_json::{Value, json};
 
 /// The kernel's regulatory database (wireless-regdb).
 pub const REGDB: &str = "/lib/firmware/regulatory.db";
-/// What radar-log keeps.
-pub const RADAR_LOG: &str = "/root/milkflint-wifi/radar.log";
 
 /// `{ device: 'device' }`.
 pub const DEVICE: &Policy = &[("device", ArgType::String)];
@@ -160,7 +159,8 @@ impl<R: Runner> Wifi<R> {
     }
 
     async fn radar(&self, phy: Option<String>) -> Value {
-        let mut events: Vec<Value> = [format!("{RADAR_LOG}.old"), RADAR_LOG.to_owned()]
+        let log = kept::radar_log(&self.root);
+        let mut events: Vec<Value> = [format!("{log}.old"), log.to_owned()]
             .iter()
             .flat_map(|p| {
                 self.read(p)
@@ -513,22 +513,43 @@ pub fn radar_line(line: &[u8]) -> Option<(i64, Vec<u8>)> {
     Some((secs.saturating_mul(1000).saturating_add(millis), out))
 }
 
-/// `radar-log`: keeps hostapd's radar events (and the radar scan's) in
-/// [`RADAR_LOG`], up to 64 KB, then `.old`. Runs until logread stops (logd
-/// restarted): procd starts it again.
+/// The radar log's folder, the other place's log moved into it first (the
+/// Logs page's Keep after a restart changed: procd starts radar-log again
+/// then, as its init script passes the switch).
+fn radar_log_here(root: &Root) -> &'static str {
+    let log = kept::radar_log(root);
+    let other = if log == RADAR_LOG {
+        RADAR_LOG_RAM
+    } else {
+        RADAR_LOG
+    };
+    let folder = |p: &'static str| p.rsplit_once('/').map_or(p, |(d, _)| d);
+    if let Err(e) = kept::move_files(root, folder(other), folder(log)) {
+        tracing::warn!("{} to {}: {e}", folder(other), folder(log));
+    }
+    log
+}
+
+/// `radar-log`: keeps hostapd's radar events (and the radar scan's).
+///
+/// In the radar log ([`kept::radar_log`]: in RAM unless the logs are kept
+/// after a restart), up to 64 KB, then `.old`. Runs until logread stops
+/// (logd restarted): procd starts it again.
 pub async fn radar_log(_bus: &Bus) -> u8 {
     const MAX: u64 = 65_536;
     let root = Root::system();
-    let dir = root.path("/root/milkflint-wifi");
-    std::fs::create_dir(&dir).unwrap_or(());
-    let since = last_ms(&root.read(RADAR_LOG).ok().flatten().unwrap_or_default()).max(last_ms(
+    let log = radar_log_here(&root);
+    if let Some((dir, _)) = log.rsplit_once('/') {
+        std::fs::create_dir_all(root.path(dir)).unwrap_or(());
+    }
+    let since = last_ms(&root.read(log).ok().flatten().unwrap_or_default()).max(last_ms(
         &root
-            .read(format!("{RADAR_LOG}.old"))
+            .read(format!("{log}.old"))
             .ok()
             .flatten()
             .unwrap_or_default(),
     ));
-    let path = root.path(RADAR_LOG);
+    let path = root.path(log);
     let open = || {
         std::fs::OpenOptions::new()
             .create(true)
@@ -536,7 +557,7 @@ pub async fn radar_log(_bus: &Bus) -> u8 {
             .open(&path)
     };
     let Ok(mut out) = open() else {
-        tracing::error!("can't open {RADAR_LOG}");
+        tracing::error!("can't open {log}");
         return 1;
     };
     let cmd = Cmd::new("/sbin/logread").args(["-f", "-t", "-l", "1000000", "-e", "DFS-"]);
@@ -550,10 +571,10 @@ pub async fn radar_log(_bus: &Bus) -> u8 {
         };
         let _ = ms;
         if out.write_all(&kept).is_err() {
-            tracing::error!("can't write {RADAR_LOG}");
+            tracing::error!("can't write {log}");
         }
         if std::fs::metadata(&path).map_or(0, |m| m.len()) >= MAX {
-            std::fs::rename(&path, root.path(format!("{RADAR_LOG}.old"))).unwrap_or(());
+            std::fs::rename(&path, root.path(format!("{log}.old"))).unwrap_or(());
             match open() {
                 Ok(f) => out = f,
                 Err(_) => return 1,
@@ -573,6 +594,35 @@ pub async fn radar_log(_bus: &Bus) -> u8 {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_radar_log_follows_the_logs_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        // left on the storage by an older image: moved to RAM, as a router comes
+        std::fs::create_dir_all(root.path("/root/milkflint-wifi")).unwrap();
+        std::fs::write(root.path(RADAR_LOG), "a\n").unwrap();
+        std::fs::write(root.path(format!("{RADAR_LOG}.old")), "old\n").unwrap();
+        assert_eq!(radar_log_here(&root), RADAR_LOG_RAM);
+        assert_eq!(root.read(RADAR_LOG_RAM).unwrap().as_deref(), Some("a\n"));
+        assert_eq!(
+            root.read(format!("{RADAR_LOG_RAM}.old"))
+                .unwrap()
+                .as_deref(),
+            Some("old\n")
+        );
+        assert!(!root.exists("/root/milkflint-wifi"));
+        // the logs kept after a restart: back on the storage
+        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
+        std::fs::write(
+            root.path("/etc/config/milkflint"),
+            "config logs 'logs'\n\toption persist '1'\n",
+        )
+        .unwrap();
+        assert_eq!(radar_log_here(&root), RADAR_LOG);
+        assert_eq!(root.read(RADAR_LOG).unwrap().as_deref(), Some("a\n"));
+        assert!(!root.exists("/tmp/milkflint-wifi"));
+    }
 
     #[test]
     fn radar_lines_kept() {

@@ -201,13 +201,13 @@ fn device_of(name: &str, inst: &Value) -> String {
         .to_owned()
 }
 
-/// A device's state: (offload, up, rx, tx). Offload: the ovpn module's
-/// device (`DEVTYPE=ovpn`), or any device that isn't a userspace tun one
-/// (only those have `tun_flags`); `None` with no device.
-fn device_state<R: Runner>(env: &Env<R>, dev: &str) -> (Value, bool, Value, Value) {
+/// A device's state: (offload, up, rx, tx, MTU). Offload: the ovpn
+/// module's device (`DEVTYPE=ovpn`), or any device that isn't a userspace
+/// tun one (only those have `tun_flags`); `None` with no device.
+fn device_state<R: Runner>(env: &Env<R>, dev: &str) -> (Value, bool, Value, Value, Value) {
     let base = format!("/sys/class/net/{dev}");
     if !env.root.exists(&base) {
-        return (Value::Null, false, Value::Null, Value::Null);
+        return (Value::Null, false, Value::Null, Value::Null, Value::Null);
     }
     let ovpn = env
         .read(&format!("{base}/uevent"))
@@ -224,7 +224,18 @@ fn device_state<R: Runner>(env: &Env<R>, dev: &str) -> (Value, bool, Value, Valu
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(Value::Null, Value::from)
     };
-    (Value::Bool(dco), up, stat("rx_bytes"), stat("tx_bytes"))
+    let mtu = env
+        .root
+        .read_line(format!("{base}/mtu"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Value::Null, Value::from);
+    (
+        Value::Bool(dco),
+        up,
+        stat("rx_bytes"),
+        stat("tx_bytes"),
+        mtu,
+    )
 }
 
 /// A client tunnel's state from `ovpn-event`'s file, which OpenVPN's log
@@ -271,7 +282,7 @@ pub async fn status<R: Runner>(env: &Env<R>, bus: &Bus) -> Value {
             continue;
         }
         let dev = device_of(name, inst);
-        let (dco, device_up, rx, tx) = device_state(env, &dev);
+        let (dco, device_up, rx, tx, mtu) = device_state(env, &dev);
         let server = names::is_server(name).then(|| {
             let (clients, updated) = env
                 .read(&status_file(&cfg, name))
@@ -286,7 +297,7 @@ pub async fn status<R: Runner>(env: &Env<R>, bus: &Bus) -> Value {
         };
         let entry = json!({
             "running": running(Some(inst)), "dco": dco, "device_up": device_up,
-            "server": server, "client": client, "rx": rx, "tx": tx,
+            "server": server, "client": client, "rx": rx, "tx": tx, "mtu": mtu,
             "problem": status::problem(&log, name, names::is_server(name)),
         });
         drop(out.insert(name.clone(), entry));

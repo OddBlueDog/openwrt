@@ -4,8 +4,10 @@
 //! `/etc/hotplug.d/{dhcp,neigh}`) keeps `/etc/milkflint/devices-seen.json`,
 //! `{ since, devices: { <mac>: [ first, last ] } }`, for the first-seen date
 //! on the Devices page; `milkflint.devices seen` answers it. Replaces
-//! `features/devices-seen/rpcd.uc` and `bin/devices-seen`.
+//! `features/devices-seen/rpcd.uc` and `bin/devices-seen`. And
+//! `milkflint.devices forget` (forget.rs): All devices' "Remove".
 
+pub mod forget;
 pub mod model;
 pub mod recorder;
 pub mod service;

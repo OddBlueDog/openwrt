@@ -1,16 +1,17 @@
-//! The feature's handler: the record, read.
+//! The feature's handlers: the record, read; devices forgotten.
 
 use std::sync::Arc;
 
 use milkflint_sys::Root;
-use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
+use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object, Status};
 use serde_json::{Value, json};
 
-use super::recorder::FILE;
-use super::wire::Seen;
+use super::forget::{self, Kernel};
+use super::recorder::read_record;
+use super::wire::{FORGET_POLICY, ForgetArgs, Forgot, Seen};
 
 fn seen(root: &Root) -> Seen {
-    let d = root.read_json(FILE);
+    let d = read_record(root);
     match d {
         Some(d) if d.get("devices").is_some_and(Value::is_object) => Seen {
             since: d.get("since").cloned().unwrap_or(Value::Null),
@@ -25,11 +26,31 @@ fn seen(root: &Root) -> Seen {
 
 /// The objects, reading under `root`.
 pub fn objects(root: Root) -> Vec<Object> {
+    let kernel = forget::System { root: root.clone() };
+    objects_with(root, kernel)
+}
+
+/// The objects, reading under `root`, forgetting through `kernel`.
+pub fn objects_with<K: Kernel>(root: Root, kernel: K) -> Vec<Object> {
     let root = Arc::new(root);
+    let kernel = Arc::new(kernel);
     vec![
-        Object::new("milkflint.devices").method("seen", NO_ARGS, move |_: Call, (): ()| {
-            std::future::ready(Ok::<_, HandlerError>(seen(&root)))
-        }),
+        Object::new("milkflint.devices")
+            .method("seen", NO_ARGS, move |_: Call, (): ()| {
+                std::future::ready(Ok::<_, HandlerError>(seen(&root)))
+            })
+            .method("forget", FORGET_POLICY, move |_: Call, args: ForgetArgs| {
+                let k = Arc::clone(&kernel);
+                async move {
+                    let Some(macs) = forget::parse_macs(args.macs.as_deref()) else {
+                        return Err(HandlerError::new(
+                            Status::InvalidArgument,
+                            "macs: one to 256 MACs, aa:bb:cc:dd:ee:ff",
+                        ));
+                    };
+                    Ok::<Forgot, HandlerError>(forget::forget(k.as_ref(), &macs).await)
+                }
+            }),
     ]
 }
 
@@ -44,6 +65,7 @@ pub fn objects(root: Root) -> Vec<Object> {
 mod tests {
     use std::time::Duration;
 
+    use super::super::recorder::FILE;
     use super::*;
     use milkflint_ubus::Bus;
     use milkflint_ubus::testing::FakeUbusd;
@@ -92,6 +114,65 @@ mod tests {
         let bad: Result<Value, _> = client
             .call("milkflint.devices", "seen", &json!({"x": 1}))
             .await;
-        assert_eq!(bad, Err(milkflint_ubus::Status::InvalidArgument));
+        assert_eq!(bad, Err(Status::InvalidArgument));
+    }
+
+    /// Nothing to forget, and nothing touched: a kernel that has no table.
+    struct Empty;
+
+    impl Kernel for Empty {
+        fn neighbors(&self) -> std::io::Result<Vec<milkflint_sys::netlink::Neighbor>> {
+            Ok(Vec::new())
+        }
+        fn delete_neighbor(&self, _: i32, _: std::net::IpAddr) -> std::io::Result<()> {
+            Err(std::io::Error::other("not here"))
+        }
+        fn addresses(&self) -> std::io::Result<Vec<milkflint_sys::netlink::Address>> {
+            Ok(Vec::new())
+        }
+        fn ifname(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn send_release(&self, _: &str, _: std::net::Ipv4Addr, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("not here"))
+        }
+        fn lease_file(&self) -> String {
+            String::new()
+        }
+        fn xid(&self) -> u32 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_checks_its_macs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeUbusd::start().unwrap();
+        let server = Bus::start_at(fake.path(), objects_with(Root::at(dir.path()), Empty));
+        server.connected(Duration::from_secs(5)).await.unwrap();
+        let client = Bus::start_at(fake.path(), Vec::new());
+        client.connected(Duration::from_secs(5)).await.unwrap();
+        let got: Value = client
+            .call(
+                "milkflint.devices",
+                "forget",
+                &json!({"macs": ["02:AA:00:00:00:01"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            json!({"neighbors": 0, "released": 0, "online": [], "kept": []})
+        );
+        for bad in [
+            json!({}),
+            json!({"macs": []}),
+            json!({"macs": ["02:aa:00:00:00"]}),
+            json!({"macs": [7]}),
+            json!({"macs": "02:aa:00:00:00:01"}),
+        ] {
+            let r: Result<Value, _> = client.call("milkflint.devices", "forget", &bad).await;
+            assert_eq!(r, Err(Status::InvalidArgument), "{bad}");
+        }
     }
 }

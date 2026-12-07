@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_sys::uci::{Uci, UciValue};
-use milkflint_sys::{Cmd, Root, Runner, Tz};
+use milkflint_sys::{Cmd, Root, Runner, Tz, kept};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 
@@ -23,8 +23,6 @@ use super::wire::{self, Lines, ReadArgs, Status};
 pub const DISK: &str = "/root/milkflint-logs";
 /// The logs in RAM.
 pub const RAM: &str = "/tmp/milkflint-logs";
-/// The radar log (the "wifi" feature's radar-log writes it).
-pub const RADAR: &str = "/root/milkflint-wifi/radar.log";
 /// What the kernel saved before its last crashes (ramoops).
 pub const PSTORE: &str = "/sys/fs/pstore";
 /// KFENCE's counters, once it has run.
@@ -325,7 +323,7 @@ async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, 
         "radar" => {
             let root = root.clone();
             tokio::task::spawn_blocking(move || {
-                tail_two(&root, RADAR, n)
+                tail_two(&root, kept::radar_log(&root), n)
                     .into_iter()
                     .map(|l| without_epoch(&l).into_owned())
                     .collect()
@@ -435,7 +433,7 @@ async fn status<R: Runner>(state: Arc<State<R>>, call: Call) -> Result<Status, H
             .persist
             .then(|| bytes(root, &format!("{DISK}/system.log"))),
         wifi_bytes: s.wifi.then(|| bytes(root, &format!("{dir}/wifi.log"))),
-        radar_bytes: s.radar.then(|| bytes(root, RADAR)),
+        radar_bytes: s.radar.then(|| bytes(root, kept::radar_log(root))),
         debug_bytes: (s.counters || s.snapshot).then(|| bytes(root, &format!("{dir}/debug.log"))),
         dns_bytes: s.dns.then(|| bytes(root, &format!("{dir}/dns.log"))),
         crash_reports,
@@ -580,7 +578,7 @@ mod tests {
         let (_d, root, _f, _s, client) = setup(FakeRunner::new()).await;
         write(
             &root,
-            RADAR,
+            kept::RADAR_LOG_RAM,
             "Sun Nov 29 18:52:01 2026 [1795978321.057] phy1-ap0: DFS-CAC-START\n",
         );
         let got = call(&client, json!({"kind": "radar"})).await;

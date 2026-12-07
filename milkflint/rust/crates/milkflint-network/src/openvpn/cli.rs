@@ -85,7 +85,7 @@ pub fn ovpn_event_main() -> u8 {
     };
     let env = Env::system();
     rt.block_on(async move {
-        let _ = event::handle(&env, &vars);
+        let _ = event::handle(&env, &vars).await;
     });
     0
 }
