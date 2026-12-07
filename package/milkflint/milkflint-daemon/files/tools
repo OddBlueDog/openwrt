@@ -27,3 +27,5 @@ vpn-direct
 ovpn-sync
 ovpn-event
 speed-limits
+storage-mount
+storage-accounts

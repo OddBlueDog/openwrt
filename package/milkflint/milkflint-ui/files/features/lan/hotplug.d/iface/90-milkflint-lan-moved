@@ -1,0 +1,87 @@
+# MilkFlint (ui feature "lan"): when the router's address on the main
+# network moves to another range (LAN & DHCP, or Subnets & VLANs' main
+# network), its devices still have an address and gateway in the old one,
+# where nothing answers any more. A device asks again when it rejoins, or
+# when its lease runs low (a renewal goes to the old address and is lost, so
+# not until its last eighth: about 10 hours into a 12 hour lease), so until
+# then the router looks dead to it. This has them rejoin at once: the main
+# network's wired ports go down for a few seconds (as a cable pulled out),
+# and its Wi-Fi devices are disconnected; each asks for an address again,
+# and the DHCP server gives one in the new range. Devices behind another
+# switch or access point see neither, and still have to reconnect by hand.
+#
+# Only for a fixed address moved to another one in router mode: the first
+# address seen (at boot) is only noted, an access point's address from the
+# main router isn't the main network's to move, and a switch between router
+# and access point mode (one going, or one just finished: netifd brings the
+# LAN up after the switch has written that it's done) is the Operating Mode
+# page's. hotplug-call sources this, so it returns rather than exits.
+
+case "$ACTION" in ifup | ifupdate) ;; *) return 0 ;; esac
+[ "$INTERFACE" = lan ] || return 0
+
+lan_moved_state=/var/run/milkflint/lan-address
+lan_moved_status=$(ubus call network.interface.lan status 2> /dev/null) || return 0
+lan_moved_addr=$(echo "$lan_moved_status" | jsonfilter -e '@["ipv4-address"][0].address' 2> /dev/null)
+lan_moved_mask=$(echo "$lan_moved_status" | jsonfilter -e '@["ipv4-address"][0].mask' 2> /dev/null)
+[ -n "$lan_moved_addr" ] && [ -n "$lan_moved_mask" ] || return 0
+lan_moved_proto=$(echo "$lan_moved_status" | jsonfilter -e '@.proto' 2> /dev/null)
+lan_moved_dev=$(echo "$lan_moved_status" | jsonfilter -e '@.l3_device' 2> /dev/null)
+lan_moved_now="$lan_moved_proto $lan_moved_addr/$lan_moved_mask"
+lan_moved_was=$(cat "$lan_moved_state" 2> /dev/null)
+mkdir -p "${lan_moved_state%/*}"
+echo "$lan_moved_now" > "$lan_moved_state"
+
+[ -n "$lan_moved_was" ] && [ "$lan_moved_was" != "$lan_moved_now" ] || return 0
+[ "$lan_moved_proto" = static ] && [ "${lan_moved_was%% *}" = static ] || return 0
+[ "$(uci -q get milkflint.mode.mode)" != ap ] || return 0
+[ "$(jsonfilter -i /tmp/milkflint/mode.json -e @.state 2> /dev/null)" != switching ] || return 0
+lan_moved_switched=$(jsonfilter -i /tmp/milkflint/mode.json -e @.finished 2> /dev/null)
+[ -z "$lan_moved_switched" ] || [ $(($(date +%s) - lan_moved_switched)) -gt 120 ] || return 0
+
+# lan_moved_ports <bridge> <VLAN ID>: the main network's VLAN's untagged
+# ports (Subnets & VLANs: the main network is br-lan.1 on a VLAN-aware
+# bridge), as its bridge-vlan section lists them ("lan1", "lan1:u*"); a
+# tagged one ("lan5:t") carries other networks too, and stays up
+lan_moved_ports() {
+	local s p
+	for s in $(uci -q show network | sed -n 's/^network\.\([^.=]*\)=bridge-vlan$/\1/p'); do
+		[ "$(uci -q get "network.$s.device")" = "$1" ] && [ "$(uci -q get "network.$s.vlan")" = "$2" ] || continue
+		for p in $(uci -q get "network.$s.ports"); do
+			case "$p" in *:*t*) ;; *) echo "${p%%:*}" ;; esac
+		done
+	done
+}
+
+# lan_moved_reconnect <from> <to> <the main network's device>
+lan_moved_reconnect() {
+	local dev=$3 ports="" down="" kicked=0 p ap mac
+	# the DHCP server has the new range by then (dnsmasq restarts on the same change)
+	sleep 3
+	if [ -d "/sys/class/net/$dev/bridge" ]; then
+		ports=$(ls "/sys/class/net/$dev/brif" 2> /dev/null)
+	elif [ -d "/sys/class/net/${dev%.*}/bridge" ]; then
+		ports=$(lan_moved_ports "${dev%.*}" "${dev##*.}")
+	fi
+	for p in $ports; do
+		# Wi-Fi access points are bridge ports too: their devices are disconnected below
+		[ -e "/sys/class/net/$p/phy80211" ] && continue
+		[ -e "/sys/class/net/$p" ] || continue
+		ip link set dev "$p" down && down="$down $p"
+	done
+	for ap in $(ubus call network.wireless status 2> /dev/null |
+		jsonfilter -e '@[*].interfaces[@.config.network[*]="lan"].ifname' 2> /dev/null); do
+		for mac in $(iw dev "$ap" station dump 2> /dev/null | awk '$1 == "Station" { print $2 }'); do
+			ubus call "hostapd.$ap" del_client "{\"addr\":\"$mac\",\"reason\":2,\"deauth\":true}" > /dev/null 2>&1 &&
+				kicked=$((kicked + 1))
+		done
+	done
+	logger -t milkflint-lan "the router moved from $1 to $2: its devices reconnect" \
+		"(wired ports down for 3 s:${down:- none}; Wi-Fi devices disconnected: $kicked)"
+	sleep 3
+	for p in $down; do
+		ip link set dev "$p" up
+	done
+}
+
+lan_moved_reconnect "${lan_moved_was#static }" "$lan_moved_addr/$lan_moved_mask" "$lan_moved_dev" < /dev/null > /dev/null 2>&1 &

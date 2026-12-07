@@ -1,0 +1,17 @@
+{
+	"milkflint-storage": {
+		"description": "MilkFlint web interface: USB storage, file sharing and the media server",
+		"read": {
+			"ubus": {
+				"milkflint.storage": [ "status", "folders" ]
+			},
+			"uci": [ "samba4", "minidlna" ]
+		},
+		"write": {
+			"ubus": {
+				"milkflint.storage": [ "password", "eject", "rescan" ]
+			},
+			"uci": [ "samba4", "minidlna" ]
+		}
+	}
+}

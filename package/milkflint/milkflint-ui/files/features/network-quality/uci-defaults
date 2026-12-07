@@ -3,7 +3,8 @@
 # resolving openwrt.org through the upstream resolver, and once a minute a
 # server each in the UK, Europe and the US (route_uk/eu/us override them;
 # the probe has the same defaults, so older configs get them too), with
-# 7 days of minute summaries kept in /root/milkflint-netquality.
+# 7 days of minute summaries, in RAM unless the Logs page keeps them after a
+# restart (milkflint.logs.persist_netquality: /root/milkflint-netquality).
 [ -f /etc/config/milkflint ] || touch /etc/config/milkflint
 if ! uci -q get milkflint.netquality > /dev/null; then
 	uci -q batch <<-UCI

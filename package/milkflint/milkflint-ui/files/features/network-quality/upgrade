@@ -1,11 +1,13 @@
 # Sourced by sysupgrade, as /lib/upgrade/milkflint-network-quality.sh: a flash
 # that keeps settings keeps Network Quality's history too. Its day files of
-# minute and quarter-hour summaries are under /root, which a flash doesn't
-# keep, and the last hour of samples (Home's Responsiveness, the page's live
-# graphs) is in /tmp: copied beside them as last-hour.json, which the probe
-# takes back when it first starts on the new image (if it's recent). Only
-# for a flash: a backup to download (-b) and the list of what's kept (-l)
-# stay settings only.
+# minute and quarter-hour summaries are under /root while the Logs page keeps
+# them after a restart (milkflint.logs.persist_netquality; in RAM otherwise,
+# and gone with the flash as with a restart), which a flash doesn't keep, and
+# the last hour of samples (Home's Responsiveness, the page's live graphs) is
+# in /tmp: copied into /root/milkflint-netquality as last-hour.json either
+# way, which the probe takes back when it first starts on the new image (if
+# it's recent). Only for a flash: a backup to download (-b) and the list of
+# what's kept (-l) stay settings only.
 milkflint_netquality_keep() {
 	[ -z "$CONF_BACKUP" ] && [ "$CONF_BACKUP_LIST" != 1 ] || return 0
 	local dir=/root/milkflint-netquality

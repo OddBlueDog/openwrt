@@ -1,0 +1,1 @@
+function e(e){return e===``||/^\d+(\.\d)?$/.test(e)&&Number(e)>=.5&&Number(e)<=1e4}var t=`Use 0.5 to 10,000 Mbit/s, or leave it empty for no limit.`;function n(e){return e!==void 0&&/^sl[du][0-9a-f]{12}$/.test(e)}export{n,e as r,t};

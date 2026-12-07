@@ -1,0 +1,13 @@
+# MilkFlint (ui feature "banip"): the inside networks banIP always lets
+# through (the allowlist's "inside network" lines: banip-sync networks)
+# follow each interface's addresses once netifd has put them on. banIP's own
+# reload on a network change runs as the config changes, before netifd has
+# applied it, so a main network moved to another range kept the old one
+# until banIP next started. In the foreground: one event's sync at a time.
+# hotplug-call sources this, so it returns rather than exits.
+
+case "$ACTION" in ifup | ifupdate) ;; *) return 0 ;; esac
+[ "$INTERFACE" = loopback ] && return 0
+[ -x /usr/libexec/milkflint/banip-sync ] || return 0
+[ "$(uci -q get banip.global.ban_enabled)" = 1 ] || return 0
+/usr/libexec/milkflint/banip-sync networks < /dev/null > /dev/null 2>&1

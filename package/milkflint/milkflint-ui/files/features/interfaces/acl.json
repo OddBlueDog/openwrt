@@ -1,0 +1,10 @@
+{
+	"milkflint-interfaces": {
+		"description": "MilkFlint web interface: Interfaces & devices (start and stop an interface)",
+		"write": {
+			"ubus": {
+				"network.interface": [ "up", "down" ]
+			}
+		}
+	}
+}

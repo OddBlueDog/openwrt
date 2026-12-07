@@ -1,0 +1,240 @@
+#!/bin/sh
+# LuCI's pages, saved as they loaded, change nothing. A LuCI form writes
+# back what it shows: an option it shows with a default of its own is
+# written on the first Save even if nobody touched it, one equal to the
+# form's default is taken out, a value it edits as a list becomes one, and
+# a list in another order than its choices is put in theirs. A new
+# install's settings, OpenWrt's own and MilkFlint's first-boot defaults,
+# had some of each, so a page someone only looked at had changes to save
+# (and Save & Apply to apply), once: SQM QoS, Interfaces, Wireless, DNS,
+# Firewall, System, SSH Access. Here each is put as LuCI saves it, only
+# where that's what the service does already (an option LuCI fills in is
+# what its service takes when it's unset, one LuCI takes out is its
+# default), so nothing runs differently. Where LuCI's default isn't the
+# service's, the service's own value is written instead (sqm's rate table,
+# odhcp6c's release on a restart, the console's log level), so LuCI shows
+# what runs and saves it back as it is. A test saves each of those pages
+# untouched in LuCI and checks that nothing is staged.
+#
+# Safe to run again (an upgrade does): it only ever rewrites a value into
+# the same setting, so settings saved since in another shape get LuCI's.
+# After the other first-boot defaults (91-milkflint-*, wifi's `wifi config`
+# too, which may write the radios' config).
+
+sections() { uci -q show "$1" | sed -n "s/^$1\.\([^.=]*\)=$2\$/\1/p"; }
+# fill <config.section.option> <value>: the value, where it's unset
+fill() { [ -n "$(uci -q get "$1")" ] || uci set "$1=$2"; }
+# drop <config.section.option> <value>: taken out, where it's that value
+drop() { [ "$(uci -q get "$1")" != "$2" ] || uci -q delete "$1"; }
+
+# Network → SQM QoS: sqm-scripts' own values (/usr/lib/sqm/defaults.sh) for
+# what the page shows with a default, where it shows it: DSCP and ECN with
+# qdisc_advanced on, a link layer's overhead with ethernet or atm, the rest
+# with linklayer_advanced too. The rate table's size is sqm's 512, not
+# LuCI's 128 (only tc_stab uses it; CAKE counts the overhead itself). ECN
+# is sqm's on both ways: LuCI's default for the upload is NOECN.
+for q in $(sections sqm queue); do
+	fill "sqm.$q.debug_logging" 0
+	fill "sqm.$q.verbosity" 5
+	if [ "$(uci -q get "sqm.$q.qdisc_advanced")" = 1 ]; then
+		fill "sqm.$q.squash_dscp" 1
+		fill "sqm.$q.squash_ingress" 1
+		fill "sqm.$q.ingress_ecn" ECN
+		fill "sqm.$q.egress_ecn" ECN
+	fi
+	case "$(uci -q get "sqm.$q.linklayer")" in
+		ethernet | atm)
+			fill "sqm.$q.overhead" 0
+			if [ "$(uci -q get "sqm.$q.linklayer_advanced")" = 1 ]; then
+				fill "sqm.$q.tcMTU" 2047
+				fill "sqm.$q.tcTSIZE" 512
+				fill "sqm.$q.tcMPU" 0
+				fill "sqm.$q.linklayer_adaptation_mechanism" default
+			fi
+			;;
+	esac
+done
+uci -q commit sqm
+
+# Network → Interfaces. Packet steering on is LuCI's "Enabled" (1), which
+# packet-steering.sh and OpenWrt's packet-steering.uc take as unset. In an
+# interface's dialog: Multi-Path TCP, shown when the kernel has it, off
+# (this release's netifd has no such option: it changes nothing); a DHCP or
+# DHCPv6 client's client ID "auto", what dhcp.sh and dhcpv6.sh do unset;
+# DHCPv6's address and prefix requests "try" and "auto", odhcp6c's own; and
+# DHCPv6 sending a release when it stops, as dhcpv6.sh does unless
+# norelease is 1, which is what LuCI's default would make it.
+for g in $(sections network globals); do
+	fill "network.$g.packet_steering" 1
+done
+mptcp=
+[ ! -e /proc/sys/net/mptcp/enabled ] || mptcp=1
+for i in $(sections network interface); do
+	[ "$i" != loopback ] || continue
+	[ -z "$mptcp" ] || fill "network.$i.multipath" off
+	case "$(uci -q get "network.$i.proto")" in
+		dhcp)
+			fill "network.$i.sendclientid" auto
+			;;
+		dhcpv6)
+			fill "network.$i.reqaddress" try
+			fill "network.$i.reqprefix" auto
+			fill "network.$i.norelease" 0
+			fill "network.$i.sendclientid" auto
+			;;
+	esac
+done
+uci -q commit network
+
+# The DHCP server, in an interface's dialog: SLAAC on is odhcpd's default,
+# which LuCI takes out; a router advertisement's preference "medium",
+# odhcpd's own. Network → DHCP: odhcpd not the main DHCP server, its
+# default. Network → DNS: dnsmasq's switches at their defaults (the init
+# script's), which LuCI leaves out.
+for d in $(sections dhcp dhcp); do
+	drop "dhcp.$d.ra_slaac" 1
+	case "$(uci -q get "dhcp.$d.ra")" in
+		server | hybrid) fill "dhcp.$d.ra_preference" medium ;;
+	esac
+done
+for o in $(sections dhcp odhcpd); do
+	drop "dhcp.$o.maindhcp" 0
+done
+for m in $(sections dhcp dnsmasq); do
+	drop "dhcp.$m.boguspriv" 1
+	drop "dhcp.$m.nonwildcard" 1
+	for o in filterwin2k nonegcache filter_aaaa filter_a; do
+		drop "dhcp.$m.$o" 0
+	done
+done
+uci -q commit dhcp
+
+# Network → Wireless, a network's dialog: each radio's coverage cell density
+# off, the Wi-Fi scripts' default; and Operating Channel Validation off,
+# hostapd's (and wpa_supplicant's) default, on a network whose dialog shows
+# it: where they have it, with management frame protection on, which LuCI
+# takes WPA3 and OWE to have (optional with WPA2/WPA3 mixed) unless it's set.
+wifi config > /dev/null 2>&1
+for r in $(sections wireless wifi-device); do
+	fill "wireless.$r.cell_density" 0
+done
+ocv=
+{ /usr/sbin/hostapd -vocv || /usr/sbin/wpa_supplicant -vocv; } > /dev/null 2>&1 && ocv=1
+for i in $(sections wireless wifi-iface); do
+	[ -n "$ocv" ] || break
+	mode=$(uci -q get "wireless.$i.mode")
+	case "${mode:-ap}" in ap | ap-wds | sta | sta-wds) ;; *) continue ;; esac
+	encryption=$(uci -q get "wireless.$i.encryption")
+	encryption=${encryption%%+*}
+	case "$encryption" in owe | psk2 | psk-mixed | sae | sae-mixed | wpa2 | wpa3 | wpa3-mixed) ;; *) continue ;; esac
+	mfp=$(uci -q get "wireless.$i.ieee80211w")
+	[ -n "$mfp" ] || case "$encryption" in
+		sae | owe | wpa3 | wpa3-mixed) mfp=2 ;;
+		sae-mixed) mfp=1 ;;
+	esac
+	case "$mfp" in 1 | 2) fill "wireless.$i.ocv" 0 ;; esac
+done
+uci -q commit wireless
+
+# Network → Firewall. SYN flood protection as synflood_protect, which fw4
+# reads before OpenWrt's older syn_flood and LuCI writes (as 1, or not at
+# all when off). Traffic rules on are enabled 1 (LuCI's list writes it),
+# port forwards and NAT rules on without it (LuCI's lists take it out); on
+# is fw4's default. A rule's addresses and ICMP types as lists, which fw4
+# takes the same as one value, and the types in the order of LuCI's
+# choices; a rule with a type LuCI doesn't list (Allow-MLD's numbered
+# ones) keeps its types as they are: LuCI's dialog drops what it doesn't
+# list.
+for d in $(sections firewall defaults); do
+	old=$(uci -q get "firewall.$d.syn_flood")
+	new=$(uci -q get "firewall.$d.synflood_protect")
+	[ -n "$old" ] || { [ -n "$new" ] && [ "$new" != 1 ]; } || continue
+	uci -q delete "firewall.$d.syn_flood"
+	uci -q delete "firewall.$d.synflood_protect"
+	case "${new:-$old}" in
+		1 | on | true | yes | enabled) uci set "firewall.$d.synflood_protect=1" ;;
+	esac
+done
+LUCI_ICMP='address-mask-reply address-mask-request address-unreachable bad-header
+certification-path-solicitation-message certification-path-advertisement-message
+communication-prohibited destination-unreachable duplicate-address-request
+duplicate-address-confirmation echo-reply echo-request extended-echo-request
+extended-echo-reply fmipv6-message fragmentation-needed
+home-agent-address-discovery-reply-message home-agent-address-discovery-request-message
+host-precedence-violation host-prohibited host-redirect host-unknown host-unreachable
+ilnpv6-locator-update-message inverse-neighbour-discovery-advertisement-message
+inverse-neighbour-discovery-solicitation-message ip-header-bad mobile-prefix-advertisement
+mobile-prefix-solicitation mpl-control-message multicast-listener-query
+multicast-listener-report multicast-listener-done multicast-router-advertisement
+multicast-router-solicitation multicast-router-termination neighbour-advertisement
+neighbour-solicitation network-prohibited network-redirect network-unknown
+network-unreachable no-route node-info-query node-info-response packet-too-big
+parameter-problem port-unreachable precedence-cutoff protocol-unreachable redirect
+required-option-missing router-advertisement router-renumbering router-solicitation
+rpl-control-message source-quench source-route-failed time-exceeded timestamp-reply
+timestamp-request TOS-host-redirect TOS-host-unreachable TOS-network-redirect
+TOS-network-unreachable ttl-zero-during-reassembly ttl-zero-during-transit
+v2-multicast-listener-report unknown-header-type unknown-option'
+# as_list <config.section.option> <values>: written as a list of those
+as_list() {
+	local v
+	uci -q delete "$1"
+	for v in $2; do uci add_list "$1=$v"; done
+}
+# `uci get` gives a list of one as it gives an option: which of these is an
+# option somewhere shows in the file
+single=$(sed -E -n 's/^[[:space:]]*option[[:space:]]+(src_ip|dest_ip|icmp_type)[[:space:]].*/\1/p' /etc/config/firewall 2> /dev/null | sort -u | tr '\n' ' ')
+for r in $(sections firewall rule); do
+	fill "firewall.$r.enabled" 1
+	for o in $single; do
+		v=$(uci -q get "firewall.$r.$o") || continue
+		[ "$o" = icmp_type ] || as_list "firewall.$r.$o" "$v"
+	done
+	types=$(uci -q get "firewall.$r.icmp_type") || continue
+	ordered=
+	for t in $LUCI_ICMP; do
+		case " $types " in *" $t "*) ordered="${ordered:+$ordered }$t" ;; esac
+	done
+	# each type once and all of them LuCI's: else LuCI's dialog drops some anyway
+	set -- $types
+	n=$#
+	set -- $ordered
+	[ "$#" = "$n" ] || continue
+	case " $single " in *" icmp_type "*) ;; *) [ "$ordered" != "$types" ] || continue ;; esac
+	as_list "firewall.$r.icmp_type" "$ordered"
+done
+for r in $(sections firewall redirect) $(sections firewall nat); do
+	drop "firewall.$r.enabled" 1
+done
+uci -q commit firewall
+
+# System → System: the log server's protocol UDP and cron's log level 7,
+# what logd and cron take unset; the console's log level as the kernel has
+# it (LuCI's choices go to 8, Debug, which shows every message, as the
+# MT7986 kernel's 15 does). Time synchronisation on and serving no one,
+# sysntpd's defaults, which LuCI leaves out.
+for s in $(sections system system); do
+	fill "system.$s.log_proto" udp
+	fill "system.$s.cronloglevel" 7
+	[ -z "$(uci -q get "system.$s.conloglevel")" ] || continue
+	level=$(cut -f 1 /proc/sys/kernel/printk 2> /dev/null)
+	case "$level" in
+		[1-8]) uci set "system.$s.conloglevel=$level" ;;
+		9 | [1-9][0-9]) uci set "system.$s.conloglevel=8" ;;
+	esac
+done
+drop system.ntp.enabled 1
+drop system.ntp.enable_server 0
+drop system.ntp.use_dhcp 1
+uci -q commit system
+
+# System → Administration → SSH Access: an instance on, root's password
+# logins allowed and gateway ports off, dropbear's defaults, which LuCI
+# leaves out (password logins it writes, as "on").
+for s in $(sections dropbear dropbear); do
+	drop "dropbear.$s.enable" 1
+	drop "dropbear.$s.RootPasswordAuth" on
+	drop "dropbear.$s.GatewayPorts" off
+done
+uci -q commit dropbear
+exit 0

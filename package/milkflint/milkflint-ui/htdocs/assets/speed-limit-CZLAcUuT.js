@@ -1,1 +1,0 @@
-function e(e){return e===``||/^\d+(\.\d)?$/.test(e)&&Number(e)>=.5&&Number(e)<=1e4}var t=`Use 0.5 to 10,000 Mbit/s, or leave it empty for no limit.`;export{e as n,t};

@@ -1,0 +1,51 @@
+#!/bin/sh
+# USB storage (ui feature "storage"): file sharing (Samba 4, with wsdd2 for
+# Windows' Network view) and the media server (minidlna) are in the image and
+# off until they're turned on on the page: off is not running, not started
+# at boot, and no port open. The first time (a new install, or an upgrade
+# from a MilkFlint without them), MilkFlint's choices: both switches off and
+# the sharing account's name; Samba on the main network only (lan), without
+# NetBIOS (SMB2 and newer only), named after the router, with no shares
+# until the page adds some; minidlna off, on the main network's bridge, named
+# after the router, serving /mnt (where the drives are mounted). Safe to run
+# again (it is, after every upgrade): then it only keeps the services' start
+# at boot in step with the switches. Drives mount by themselves whatever the
+# switches say (hotplug.d/block, USB drives only).
+[ -x /etc/init.d/samba4 ] || [ -x /etc/init.d/minidlna ] || exit 0
+
+if [ -z "$(uci -q get milkflint.storage)" ]; then
+	host="$(uci -q get system.@system[0].hostname)"
+	[ -n "$host" ] || host=MilkFlint
+	uci -q batch <<-UCI
+	set milkflint.storage=storage
+	set milkflint.storage.sharing='0'
+	set milkflint.storage.media='0'
+	set milkflint.storage.account='share'
+	UCI
+	if [ -x /etc/init.d/samba4 ]; then
+		[ -n "$(uci -q get samba4.@samba[0])" ] || uci -q add samba4 samba > /dev/null
+		uci -q set samba4.@samba[0].interface='lan'
+		uci -q set samba4.@samba[0].disable_netbios='1'
+		uci -q set "samba4.@samba[0].description=$host"
+		uci -q commit samba4
+	fi
+	if [ -x /etc/init.d/minidlna ]; then
+		uci -q set minidlna.config.enabled='0'
+		uci -q set minidlna.config.interface='br-lan'
+		uci -q set "minidlna.config.friendly_name=$host"
+		[ -n "$(uci -q get minidlna.config.media_dir)" ] || uci -q add_list minidlna.config.media_dir='/mnt'
+		uci -q commit minidlna
+	fi
+	uci -q commit milkflint
+fi
+
+# wsdd2 never through its own service: milkflint-storage runs it
+[ ! -x /etc/init.d/wsdd2 ] || /etc/init.d/wsdd2 disable
+if [ "$(uci -q get milkflint.storage.sharing)" != 1 ] && [ -x /etc/init.d/samba4 ]; then
+	/etc/init.d/samba4 disable
+fi
+if [ "$(uci -q get milkflint.storage.media)" != 1 ] && [ -x /etc/init.d/minidlna ]; then
+	/etc/init.d/minidlna disable
+fi
+/etc/init.d/milkflint-storage enable
+exit 0

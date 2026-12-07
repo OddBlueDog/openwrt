@@ -12,6 +12,10 @@
 	"asn_entries": 500,
 	"unknown_entries": 5000,
 	"feeds": {
+		"abuseipdb": {
+			"v4": 120000,
+			"kb": 6300
+		},
 		"backscatterer": {
 			"v4": 12000,
 			"kb": 160
@@ -119,6 +123,7 @@
 			"v4": 1800,
 			"kb": 29
 		},
+		"threatfox": {},
 		"threatview": {
 			"v4": 15000,
 			"v6": 440,

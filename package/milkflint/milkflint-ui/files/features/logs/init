@@ -1,6 +1,7 @@
 #!/bin/sh /etc/rc.common
 # MilkFlint logs (ui feature "logs"): /usr/libexec/milkflint/logs-keeper
-# keeps the system log on the router's storage (milkflint.logs.persist),
+# keeps the system log on the router's storage (milkflint.logs.persist, off
+# by default: then every log is in RAM and nothing is written to the flash),
 # writes the Wi-Fi log (milkflint.logs.wifi, with what it adds to the
 # devices' lines: wifi_channel, wifi_mu, wifi_rrm, wifi_net; on by default)
 # and, for chasing a dropout, the debug log (milkflint.logs.debug_counters,

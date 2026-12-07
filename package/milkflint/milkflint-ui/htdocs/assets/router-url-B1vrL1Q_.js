@@ -1,0 +1,1 @@
+import{h as e}from"./network-j18-LmIG.js";function t(){if(typeof location<`u`)return e(location.hostname)===void 0?void 0:location.hostname}function n(){return typeof location>`u`?void 0:location.protocol}function r(e,t=n()){return`${t===`https:`?`https`:`http`}://${e}/`}export{r as n,t};

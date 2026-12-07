@@ -5,14 +5,74 @@
 # otherwise. Stopping it writes its database, so the counts so far are kept
 # for when it's turned back on.
 #
+# Where: nlbwmon's database_directory, in RAM (/var/lib/nlbwmon, OpenWrt's)
+# unless the Logs page keeps data usage after a restart, on the router's
+# storage (/etc/nlbwmon). When it changes the counts so far move with it
+# (move_db), so this runs on nlbwmon's config changes too.
+#
 # Opt-in 24-hour history (milkflint.datastats.history '1', and Data usage
 # on): the instance "history" samples every device's traffic every 5 minutes
-# into /root/milkflint-usage. Anywhere else the directory is removed at every
-# start and reload, so a switch turned off with uci or LuCI by hand deletes the
+# into /tmp/milkflint-usage, or /root/milkflint-usage while nlbwmon's database
+# is on the storage. Anywhere else the folders are removed at every start
+# and reload, so a switch turned off with uci or LuCI by hand deletes the
 # figures too.
 
 START=95
 USE_PROCD=1
+
+# the folder last seen (none at boot)
+SEEN=/var/run/milkflint/nlbwmon-dir
+
+db_dir() {
+	local d
+	d=$(uci -q get nlbwmon.@nlbwmon[0].database_directory)
+	echo "${d:-/var/lib/nlbwmon}"
+}
+
+# whether a folder holds a database nlbwmon wrote (compressed or not)
+has_db() {
+	local f
+	for f in "$1"/*.db "$1"/*.db.gz; do
+		[ -f "$f" ] && return 0
+	done
+	return 1
+}
+
+# nlbwmon's database moved to the folder it's set to use now, if that
+# changed. Until nlbwmon writes them (once a day, when asked, as it stops)
+# the counts so far are only in its memory: so it's asked to and stopped
+# first, whichever folder it runs with, then the files go across and it
+# starts again. In either order with nlbwmon's own reload (both follow its
+# config): run after it, the counts are in the old folder already, and the
+# few seconds it ran on the new one are written over. At boot, a database
+# left on the storage while it's set to RAM moves too.
+move_db() {
+	local want last running='' i=0 f
+	want=$(db_dir)
+	last=$(cat $SEEN 2> /dev/null)
+	[ -n "$last" ] || [ "$want" != /var/lib/nlbwmon ] || ! has_db /etc/nlbwmon || last=/etc/nlbwmon
+	if [ -n "$last" ] && [ "$last" != "$want" ]; then
+		if [ -x /etc/init.d/nlbwmon ] && /etc/init.d/nlbwmon running; then
+			running=1
+			/usr/sbin/nlbw -c commit > /dev/null 2>&1
+			/etc/init.d/nlbwmon stop
+			# procd kills it after 5 s if it hasn't gone
+			while pidof nlbwmon > /dev/null && [ $i -lt 10 ]; do
+				sleep 1
+				i=$((i + 1))
+			done
+		fi
+		if has_db "$last"; then
+			mkdir -p "$want"
+			for f in "$last"/*.db "$last"/*.db.gz; do
+				[ -f "$f" ] && cp -p "$f" "$want"/ && rm -f "$f"
+			done
+			rmdir "$last" 2> /dev/null
+		fi
+		[ -z "$running" ] || /etc/init.d/nlbwmon start
+	fi
+	mkdir -p "${SEEN%/*}" && echo "$want" > $SEEN
+}
 
 start_history() {
 	if [ "$(uci -q get milkflint.datastats.enabled)" != "0" ] &&
@@ -20,16 +80,20 @@ start_history() {
 		procd_open_instance history
 		# milkflintd's sampler (rust/crates/milkflint-collectors)
 		procd_set_param command /usr/libexec/milkflint/usage-history
+		# nlbwmon's folder, so procd starts it again when that changes: its
+		# first look moves the hour files across (storage or RAM)
+		procd_set_param env "MILKFLINT_USAGE_DB=$(db_dir)"
 		procd_set_param respawn 3600 5 0
 		procd_set_param stdout 1
 		procd_set_param stderr 1
 		procd_close_instance
 	else
-		rm -rf /root/milkflint-usage /tmp/milkflint/usage-history.json
+		rm -rf /root/milkflint-usage /tmp/milkflint-usage /tmp/milkflint/usage-history.json
 	fi
 }
 
 start_service() {
+	move_db
 	start_history
 	[ -x /etc/init.d/nlbwmon ] || return 0
 	if [ "$(uci -q get milkflint.datastats.enabled)" != "0" ]; then
@@ -42,5 +106,5 @@ start_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "milkflint"
+	procd_add_reload_trigger "milkflint" "nlbwmon"
 }

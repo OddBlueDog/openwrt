@@ -1,0 +1,1 @@
+import{r as e,t}from"./react-yIOJJ3r4.js";import{r as n}from"./router-Dfj-f7K8.js";import{t as r}from"./useNavigate-BHkN9Cz5.js";var i=e(t(),1);function a(){let e=r();return(0,i.useEffect)(()=>{e({...n(`admin-password`,`https`),replace:!0})},[e]),null}export{a as HttpsPage};

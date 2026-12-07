@@ -1,0 +1,13 @@
+# USB storage (ui feature "storage"): a USB drive mounts by itself at
+# /mnt/<UUID> (its file system's, so a share always means the same drive,
+# whatever the kernel names it) as it's plugged in, nosuid and nodev, in a
+# format the router reads (exFAT, NTFS, FAT32, ext4); NTFS that Windows
+# didn't finish with mounts read-only. Its mount point goes with it.
+# Only USB drives: never the router's own storage. It runs after
+# block-mount's (10-mount), which mounts what fstab names; a drive mounted
+# there already is left alone. milkflintd's storage-mount does it.
+# hotplug-call sources this, so it returns rather than exits.
+
+case "$ACTION" in add | remove) ;; *) return 0 ;; esac
+[ -x /usr/libexec/milkflint/storage-mount ] || return 0
+/usr/libexec/milkflint/storage-mount "$ACTION" "$DEVNAME" < /dev/null > /dev/null 2>&1

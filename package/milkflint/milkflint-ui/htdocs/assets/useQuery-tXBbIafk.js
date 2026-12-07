@@ -1,0 +1,1 @@
+import{c as e,o as t}from"./dist-CMacj2IP.js";function n(n,r){return t(n,e,r)}export{n as t};

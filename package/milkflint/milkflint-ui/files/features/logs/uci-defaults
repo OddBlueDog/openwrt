@@ -2,10 +2,18 @@
 # Logs defaults: the Wi-Fi log on, in RAM, sampling every 10 s, with
 # everything it adds to the devices' lines (channel use, MU/OFDMA, 802.11k,
 # Network Quality; an older config without these options has them on too);
-# the radar log on; the logs kept across reboots only once that's turned
-# on; 3 MB per log. The debug log's counters and snapshots and the DNS log
-# are off: they're for chasing a dropout or slow lookups. So is the kernel's
-# memory error checker (KFENCE): for chasing a crash.
+# the radar log on; 3 MB per log. The debug log's counters and snapshots and
+# the DNS log are off: they're for chasing a dropout or slow lookups. So is
+# the kernel's memory error checker (KFENCE): for chasing a crash.
+#
+# Nothing is kept on the router's storage (its eMMC flash) until it's turned
+# on, so a router left as it came writes nothing there but the settings
+# saved: the logs (persist), Network Quality's history (persist_netquality)
+# and when each device was first seen (persist_seen) are in RAM, and a
+# restart clears them; data usage follows nlbwmon's own database folder
+# (/var/lib/nlbwmon, in RAM, as OpenWrt has it). A router upgraded from
+# before persist_netquality and persist_seen kept those two on its storage:
+# it still does, until they're turned off.
 [ -f /etc/config/milkflint ] || touch /etc/config/milkflint
 if ! uci -q get milkflint.logs > /dev/null; then
 	uci -q batch <<-UCI
@@ -23,8 +31,14 @@ if ! uci -q get milkflint.logs > /dev/null; then
 		set milkflint.logs.debug_snapshot='0'
 		set milkflint.logs.dns='0'
 		set milkflint.logs.kfence='0'
+		set milkflint.logs.persist_netquality='0'
+		set milkflint.logs.persist_seen='0'
 		commit milkflint
 	UCI
 fi
+for o in persist_netquality persist_seen; do
+	[ -n "$(uci -q get milkflint.logs.$o)" ] || uci -q set "milkflint.logs.$o=1"
+done
+uci -q commit milkflint
 /etc/init.d/milkflint-logs enable
 exit 0

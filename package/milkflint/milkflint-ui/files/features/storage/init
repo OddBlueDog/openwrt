@@ -1,0 +1,197 @@
+#!/bin/sh /etc/rc.common
+# USB storage (ui feature "storage"): keeps file sharing (Samba 4 and wsdd2)
+# and the media server (minidlna) in step with the page's two switches,
+# milkflint.storage.sharing and .media: on is enabled at boot and running,
+# off is stopped and not started at boot. The page only writes UCI; this
+# runs at start and again whenever MilkFlint's, Samba's, minidlna's or the
+# network's settings change, and when the main network comes up. A run that
+# finds everything in step changes nothing.
+#
+# wsdd2 (Windows' Network view) runs as this service's own instance, not
+# through its package's init, which starts it on every interface when the
+# main network has no device yet, and with LLMNR: here it's WS-Discovery
+# only (-w; the router's name resolves through its DNS), on the main
+# network's device only (-i), and not at all until that device is known
+# (the main network coming up runs this again).
+#
+# While either is on, the table inet milkflint_storage keeps their ports to
+# the main network (and the router itself, and Remote access's tunnels,
+# which the firewall lets in only when they may reach the router): Samba
+# listens on the main network's addresses, but a guest network or subnet
+# allowed to reach the router could reach those addresses too. Every port
+# they open: Samba's 445 (and 139 and NetBIOS's 137 and 138, should those
+# ever be turned on), wsdd2's WS-Discovery (3702, UDP and TCP; 5357 is
+# WS-Discovery's other usual port), LLMNR's 5355 (UDP and TCP, should it
+# ever be turned on), and minidlna's web server (8200). minidlna's SSDP
+# (1900) is shared with UPnP's miniupnpd, so it isn't here; minidlna
+# answers only searches from the main network's own addresses.
+#
+# At start (boot) it also mounts any USB drive the hotplug script hasn't
+# mounted yet, in the background so the rest of boot doesn't wait on a
+# slow drive (storage-mount has the media server read the drives again
+# when it mounts one; Samba finds a share's folder as it's opened), after
+# clearing away the empty mount points a power cut left (a share whose
+# drive isn't there must find no folder, not an empty one on the router's
+# own storage). At shutdown it unmounts them once the services are
+# stopped, so a reboot leaves no drive marked as not removed safely. And
+# on every run it removes the sharing accounts no settings use any more
+# (one a new account name replaced), once the save that replaced it went
+# through.
+
+# after the network, before Samba (98); at shutdown after Samba (05)
+START=97
+STOP=10
+USE_PROCD=1
+
+TOOL=/usr/libexec/milkflint/storage-mount
+ACCOUNTS=/usr/libexec/milkflint/storage-accounts
+SUMS=/var/run/milkflint/storage-minidlna.sum
+
+on() {
+	[ "$(uci -q get milkflint.storage."$1")" = 1 ]
+}
+
+# the main network's device (br-lan, or br-lan.1 once VLANs are on its
+# ports); nothing when it isn't up
+main_dev() {
+	local d
+	. /lib/functions/network.sh
+	network_get_device d lan
+	echo "$d"
+}
+
+# <service> <on|off>
+follow() {
+	[ -x /etc/init.d/"$1" ] || return 0
+	if [ "$2" = on ]; then
+		/etc/init.d/"$1" enabled || /etc/init.d/"$1" enable
+	else
+		/etc/init.d/"$1" running && /etc/init.d/"$1" stop
+		/etc/init.d/"$1" enabled && /etc/init.d/"$1" disable
+	fi
+	return 0
+}
+
+sharing() {
+	# never wsdd2's own service: this one runs it (wsdd below)
+	follow wsdd2 off
+	if on sharing; then
+		follow samba4 on
+		# procd keeps it running, or restarts it when its smb.conf changed
+		[ ! -x /etc/init.d/samba4 ] || /etc/init.d/samba4 start
+	else
+		follow samba4 off
+	fi
+	[ ! -x $ACCOUNTS ] || $ACCOUNTS prune
+}
+
+# wsdd2 as this service's instance, while sharing is on and the main
+# network has its device
+wsdd() {
+	local dev board model
+	on sharing && [ -x /usr/bin/wsdd2 ] && [ -x /etc/init.d/samba4 ] || return 0
+	dev=$(main_dev)
+	[ -n "$dev" ] || return 0
+	procd_open_instance wsdd2
+	procd_set_param command /usr/bin/wsdd2 -w -i "$dev" \
+		-N "$(sed 's/\..*//' /proc/sys/kernel/hostname)" \
+		-G "$(uci -q get samba4.@samba[0].workgroup || echo WORKGROUP)"
+	# the maker and model Windows shows, as wsdd2's own init gives them
+	board=$(sed 's/,.*//' /tmp/sysinfo/board_name 2> /dev/null | tr ' :' '__')
+	model=$(sed 's/:.*//' /tmp/sysinfo/model 2> /dev/null | tr ' ,' '_-')
+	[ -z "$board" ] || [ -z "$model" ] || procd_append_param command -b "vendor:$board,model:$model"
+	procd_set_param respawn
+	procd_close_instance
+}
+
+media() {
+	[ -x /etc/init.d/minidlna ] || return 0
+	local want=0 sum dev changed=
+	! on media || want=1
+	if [ "$(uci -q get minidlna.config.enabled)" != "$want" ]; then
+		uci -q set minidlna.config.enabled="$want"
+		changed=1
+	fi
+	if [ $want = 1 ]; then
+		# on the main network's device, as Samba and wsdd2 are: br-lan, or
+		# br-lan.1 once VLANs are on its ports (br-lan itself then has no
+		# address, and minidlna would announce nothing and answer nothing)
+		dev=$(main_dev)
+		[ -n "$dev" ] || dev=br-lan
+		if [ "$(uci -q get minidlna.config.interface)" != "$dev" ]; then
+			uci -q set minidlna.config.interface="$dev"
+			changed=1
+		fi
+	fi
+	[ -z "$changed" ] || uci -q commit minidlna
+	if [ $want = 1 ]; then
+		follow minidlna on
+		# its init has procd restart it for nothing: a settings change
+		# (another folder) needs a restart of its own
+		sum="$(uci -q show minidlna | md5sum)"
+		if /etc/init.d/minidlna running && [ "$sum" != "$(cat $SUMS 2> /dev/null)" ]; then
+			/etc/init.d/minidlna restart
+		else
+			/etc/init.d/minidlna start
+		fi
+		mkdir -p "${SUMS%/*}"
+		echo "$sum" > $SUMS
+	else
+		follow minidlna off
+		rm -f $SUMS
+	fi
+}
+
+guard() {
+	local dev
+	if on sharing || on media; then
+		dev=$(main_dev)
+		[ -n "$dev" ] || dev=br-lan
+		nft -f - <<-NFT
+		table inet milkflint_storage
+		delete table inet milkflint_storage
+		table inet milkflint_storage {
+			chain input {
+				type filter hook input priority filter - 1; policy accept;
+				iifname { "lo", "$dev", "wg_in", "ovpn_in" } return
+				meta l4proto tcp th dport { 139, 445, 3702, 5355, 5357, 8200 } counter drop comment "MilkFlint: file sharing and the media server, main network only"
+				meta l4proto udp th dport { 137, 138, 3702, 5355 } counter drop comment "MilkFlint: file sharing and the media server, main network only"
+			}
+		}
+		NFT
+	else
+		nft delete table inet milkflint_storage 2> /dev/null
+	fi
+	return 0
+}
+
+start_service() {
+	# (a start, not a reload: the drives not mounted yet, in the background)
+	[ -n "$RELOADING" ] || [ ! -x $TOOL ] || ( $TOOL all < /dev/null > /dev/null 2>&1 & )
+	guard
+	sharing
+	media
+	wsdd
+}
+
+# started again, without the drives: procd swaps wsdd2's instance for the
+# new one (another device or name), or ends it (sharing off)
+reload_service() {
+	RELOADING=1
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger milkflint samba4 minidlna network
+	procd_add_reload_interface_trigger lan
+}
+
+shutdown() {
+	local s
+	# this service's wsdd2, then the services that have the drives open
+	stop
+	for s in minidlna samba4; do
+		[ ! -x /etc/init.d/$s ] || /etc/init.d/$s stop
+	done
+	[ ! -x $TOOL ] || $TOOL unmount
+}

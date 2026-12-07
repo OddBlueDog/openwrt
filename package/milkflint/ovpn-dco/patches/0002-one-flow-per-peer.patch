@@ -1,0 +1,33 @@
+Subject: [PATCH] ovpn: a peer's UDP packets are one flow to the qdisc
+
+An encrypted packet kept the flow hash of the packet inside it
+(iptunnel_xmit keeps an L4 hash), so a qdisc that queues by skb->hash
+(CAKE, fq_codel, fq) split one peer's packets into a queue per
+connection inside the tunnel and sent them out interleaved. The peer
+then saw packet IDs out of order, and those further back than its
+replay window (OpenVPN's default is 64) were dropped as replays: TCP
+in the tunnel collapsed whenever the qdisc held a queue. Clear the hash
+so the qdisc hashes the outer UDP flow, as for OpenVPN without offload.
+
+The tunnel is then one flow to the qdisc, so the connections inside it
+share one queue there; a qdisc on the tunnel's own device keeps them
+apart.
+---
+ drivers/net/ovpn/udp.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+--- a/drivers/net/ovpn/udp.c
++++ b/drivers/net/ovpn/udp.c
+@@ -347,6 +347,12 @@
+ 	skb->mark = READ_ONCE(sk->sk_mark);
+ 	/* no checksum performed at this layer */
+ 	skb->ip_summed = CHECKSUM_NONE;
++	/* the hash of the packet inside would have a qdisc that queues by it
++	 * (CAKE, fq_codel, fq) split one peer into a queue per connection in
++	 * the tunnel and send them out interleaved, reordering packet IDs past
++	 * the peer's replay window. To the qdisc a peer is one UDP flow.
++	 */
++	skb_clear_hash(skb);
+ 
+ 	/* crypto layer -> transport (UDP) */
+ 	ret = ovpn_udp_output(peer, &peer->dst_cache, sk, skb);
