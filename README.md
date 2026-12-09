@@ -72,11 +72,12 @@ images on the Releases page.
 | `package/kernel/mt76/patches/` | The mt76 driver fork, on upstream mt76 of the date in its Makefile |
 | `package/milkflint/milkflint-ui/` | The web interface package (`htdocs/` is the built interface) |
 | `package/milkflint/milkflint-daemon/` | The Rust router-side daemon and helpers (`milkflintd`, built from `milkflint/rust/`) |
+| `package/milkflint/milkflint-dns/` | Filtered Milk's program, the DNS filter (`milkflint-dns`, built from `milkflint/rust/dns/`); off until its page turns it on |
 | `package/milkflint/` | Newer versions of dnsproxy, miniupnpd, nlbwmon and sqm-scripts; they replace the feeds' copies |
 | `package/milkflint/adguardhome/` | AdGuard Home (GPL-3.0), packaging AdGuard's official Linux arm64 release with MilkFlint's init and jail; off until its page turns it on (see [AdGuard Home](#adguard-home)) |
 | `package/milkflint/gawk/` | GNU awk (GPL-3.0) from OpenWrt's packages feed, installed as `gawk` only (not as the system's `awk`) and without readline, for banIP |
 | `milkflint/ui/` | The web interface's source (React, TypeScript) |
-| `milkflint/rust/` | The router-side Rust workspace (`milkflintd`) |
+| `milkflint/rust/` | The router-side Rust workspace (`milkflintd`), and in `dns/` the DNS filter's own workspace (`milkflint-dns`) |
 | `milkflint/diffconfig` | The build configuration |
 
 ## Building
@@ -124,7 +125,7 @@ picks the Rust version and the router's target
 ## AdGuard Home
 
 The images include [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome),
-off until it's turned on on the router's AdGuard Home page (under Security).
+off until it's turned on on the router's AdGuard Home page (under Blocking).
 Its filtering is set in its own web interface. MilkFlint keeps the DNS
 chain around it: devices still ask the router, which sends their lookups
 to AdGuard Home with their own address, and AdGuard Home sends what it
