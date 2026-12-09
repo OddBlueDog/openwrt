@@ -1,0 +1,7 @@
+# MilkFlint (ui feature "dnsfilter"): the DNS lookups the filter's monitor
+# sends to its front (port 53 redirected to 5470, table inet
+# milkflint_dnsfilter) are let in from every inside zone, as the lookups to
+# port 53 they were. Sent to the front's ports directly, from anywhere but
+# the router itself, they are dropped: only that redirect reaches it.
+meta l4proto { tcp, udp } th dport 5470-5485 ct status dnat ct original proto-dst 53 counter accept comment "MilkFlint: DNS redirected to the DNS filter"
+meta l4proto { tcp, udp } th dport 5470-5485 iifname != "lo" counter drop comment "MilkFlint: the DNS filter only through its redirect"

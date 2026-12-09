@@ -16,6 +16,8 @@ banip-monitor
 banip-sync
 banip-install
 adguardhome-monitor
+dnsfilter-monitor
+dnsfilter
 bench-runner
 bench-prober
 bench-dns

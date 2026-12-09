@@ -1,0 +1,1 @@
+import{r as e,t}from"./react-yIOJJ3r4.js";import{l as n}from"./format-BPrB6Y3c.js";import{O as r,k as i,t as a}from"./queries-Dgi83p4d.js";var o=e(t(),1);function s(){let{data:e,refetch:t}=n(a.wed()),s=(0,o.useCallback)(t=>e===void 0?[]:r(e,t),[e]),c=(0,o.useCallback)(()=>{t()},[t]);return{on:e!==void 0&&i(e.milkflint),known:e!==void 0,offChanges:s,reload:c}}export{s as t};

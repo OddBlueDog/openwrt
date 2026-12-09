@@ -1,0 +1,107 @@
+#!/bin/sh /etc/rc.common
+# The DNS filter (ui feature "dnsfilter"): runs while it is turned on
+# (milkflint.dnsfilter.enabled) and the router isn't an access point. The
+# front (milkflint-dns, its own user, jailed) answers the devices' lookups
+# on port 5470 from the index of the chosen lists and passes the rest to
+# dnsmasq; the monitor (milkflintd's dnsfilter-monitor) sends the devices'
+# lookups to it while it answers. Off, or stopped, its nftables table is gone
+# and dnsmasq answers everyone, as without the filter.
+#
+# The front is never sent SIGHUP: it has no reload signal, and a reload
+# signals the monitor alone, which tells the front to read its settings
+# again over its control socket (and starts it again when its ports change).
+
+START=96
+STOP=05
+USE_PROCD=1
+
+TABLE=milkflint_dnsfilter
+PROG=/usr/bin/milkflint-dns
+TOOL=/usr/libexec/milkflint/dnsfilter
+
+wanted() {
+	[ -x $PROG ] || return 1
+	grep -q '^mfdns:' /etc/passwd || return 1
+	[ "$(uci -q get milkflint.dnsfilter.enabled)" = 1 ] || return 1
+	[ "$(uci -q get milkflint.mode.mode)" != ap ] || return 1
+	return 0
+}
+
+# Turned off, or an access point now: what the filter keeps in RAM goes
+# too, as at a restart of the router (the index and the ones beside it,
+# several MB; a build's leftovers; the updates' state, which describes that
+# index). A plain restart keeps it all.
+forget() {
+	rm -f /var/run/milkflint/dnsfilter.json \
+		/var/run/milkflint/dnsfilter-update.json \
+		/var/run/milkflint/dnsfilter.nft \
+		/var/run/mfdns/index /var/run/mfdns/index.* \
+		/var/run/mfdns-build/* /var/run/mfdns-job/*
+}
+
+start_service() {
+	if ! wanted; then
+		nft delete table inet $TABLE 2> /dev/null
+		forget
+		$TOOL off
+		return 0
+	fi
+	# the roles' directories, the front's settings and the schedule
+	$TOOL prepare
+
+	procd_open_instance front
+	procd_set_param command $PROG front \
+		--settings /var/run/mfdns-settings/settings \
+		--rules /etc/milkflint/dnsfilter/rules \
+		--index /var/run/mfdns/index \
+		--control /var/run/mfdns/control
+	procd_set_param user mfdns
+	procd_set_param group mfdns
+	procd_set_param no_new_privs 1
+	# back within a second, however often: the monitor's crash-loop guard,
+	# not procd's, decides whether the redirect comes back; once it trips,
+	# the monitor takes this instance away, and the next start (a change of
+	# settings, or the service started again) puts it back
+	procd_set_param respawn 60 1 0
+	# its listeners, the devices' TCP lookups and the asks to dnsmasq; the
+	# index mapped twice while a new one is loaded
+	procd_set_param limits nofile="1024 1024" as="268435456 268435456"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_add_jail mfdns ronly log
+	procd_add_jail_mount /var/run/mfdns-settings /etc/milkflint/dnsfilter
+	procd_add_jail_mount_rw /var/run/mfdns
+	procd_close_instance
+
+	procd_open_instance monitor
+	procd_set_param command /usr/libexec/milkflint/dnsfilter-monitor
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	nft delete table inet $TABLE 2> /dev/null
+	wanted || forget
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger milkflint firewall network dhcp system
+}
+
+# A change of settings, zones or networks: the monitor reads them again
+# (SIGHUP), the front and the redirect staying meanwhile; turned off, or now
+# an access point: it stops.
+reload_service() {
+	if ! wanted; then
+		stop
+		$TOOL off
+	elif /etc/init.d/milkflint-dnsfilter running; then
+		start
+		procd_send_signal milkflint-dnsfilter monitor HUP
+	else
+		start
+	fi
+}

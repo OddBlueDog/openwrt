@@ -68,6 +68,7 @@ define Package/milkflint-ui/install
 		[ ! -f $$$$f/uci-defaults ] || $(INSTALL_BIN) $$$$f/uci-defaults $(1)/etc/uci-defaults/91-milkflint-$$$$id; \
 		[ ! -f $$$$f/preinit ] || $(INSTALL_DATA) $$$$f/preinit $(1)/lib/preinit/81_milkflint-$$$$id; \
 		[ ! -f $$$$f/upgrade ] || $(INSTALL_DATA) $$$$f/upgrade $(1)/lib/upgrade/milkflint-$$$$id.sh; \
+		[ ! -f $$$$f/lists.json ] || { $(INSTALL_DIR) $(1)/usr/share/milkflint && $(INSTALL_DATA) $$$$f/lists.json $(1)/usr/share/milkflint/$$$$id-lists.json; }; \
 		for b in $$$$f/bin/*; do [ ! -f $$$$b ] || $(INSTALL_BIN) $$$$b $(1)/usr/libexec/milkflint/; done; \
 		[ ! -d $$$$f/nftables.d ] || { $(INSTALL_DIR) $(1)/usr/share/nftables.d && $(CP) $$$$f/nftables.d/* $(1)/usr/share/nftables.d/; }; \
 		[ ! -d $$$$f/hotplug.d ] || { $(INSTALL_DIR) $(1)/etc/hotplug.d && $(CP) $$$$f/hotplug.d/* $(1)/etc/hotplug.d/; }; \

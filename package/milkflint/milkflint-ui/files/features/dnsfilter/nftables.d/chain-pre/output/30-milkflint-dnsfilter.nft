@@ -1,0 +1,9 @@
+# MilkFlint (ui feature "dnsfilter"): what the filter's programs may reach,
+# by their users' ids (milkflint-dns's USERID). The front (mfdns, 855) asks
+# dnsmasq on the router and nothing that leaves it; its answers to the
+# devices are replies, not new connections. The builder (mfdns-build, 856)
+# asks dnsmasq for the lists' addresses and fetches them over HTTPS, and
+# nothing else.
+meta skuid 855 ct state new oifname != "lo" counter reject comment "MilkFlint: the DNS filter's front stays on the router"
+meta skuid 856 ct state new oifname != "lo" meta l4proto != tcp counter reject comment "MilkFlint: the DNS filter's builder only fetches"
+meta skuid 856 ct state new oifname != "lo" tcp dport != 443 counter reject comment "MilkFlint: the DNS filter's builder only fetches over HTTPS"

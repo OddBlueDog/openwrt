@@ -1,0 +1,13 @@
+{
+	"milkflint-dnsfilter": {
+		"description": "MilkFlint web interface: the DNS filter",
+		"read": {
+			"ubus": { "milkflint.dnsfilter": [ "status", "catalog", "check", "hours", "top", "recent", "rules" ] },
+			"uci": [ "milkflint" ]
+		},
+		"write": {
+			"ubus": { "milkflint.dnsfilter": [ "enable", "update", "pause", "clear", "rules_set", "allow", "import", "remove" ] },
+			"uci": [ "milkflint" ]
+		}
+	}
+}

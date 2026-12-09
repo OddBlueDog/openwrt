@@ -1,0 +1,32 @@
+#!/bin/sh
+# The DNS filter (ui feature "dnsfilter"): off until it's turned on on its
+# page. The first time, its settings: the catalog's first_boot lists turned
+# on, so turning it on needs no other choice, and an update daily at a time
+# of its own between 3 and 6 a.m., so routers don't all fetch the lists at
+# once.
+CATALOG=/usr/share/milkflint/dnsfilter-lists.json
+if [ -z "$(uci -q get milkflint.dnsfilter)" ]; then
+	# the minute of those three hours from the kernel's random source: awk's
+	# srand() takes the clock, which on a fresh install is the image's own
+	# time plus the seconds since boot, nearly the same on every router
+	# flashed with one image (the leading 1 keeps a leading 0 from reading
+	# as octal)
+	n=$(tr -cd 0-9 < /dev/urandom | head -c 6)
+	n=$((1$n % 180))
+	uci -q batch <<-UCI
+	set milkflint.dnsfilter=dnsfilter
+	set milkflint.dnsfilter.enabled='0'
+	set milkflint.dnsfilter.schedule='daily'
+	set milkflint.dnsfilter.time='$(printf '%02d:%02d' $((3 + n / 60)) $((n % 60)))'
+	UCI
+	for id in $(jsonfilter -i $CATALOG -e '@.first_boot[*]' 2> /dev/null); do
+		s=list_$(echo "$id" | tr -c 'a-z0-9_\n' '_')
+		uci -q batch <<-UCI
+		set milkflint.$s=dnsfilter_list
+		set milkflint.$s.id='$id'
+		set milkflint.$s.enabled='1'
+		UCI
+	done
+	uci commit milkflint
+fi
+exit 0

@@ -22,7 +22,10 @@
 # At every start and reload it first keeps the sites that go direct in step
 # with their list (milkflintd's vpn-direct): a name taken off it, by the VPN
 # page, LuCI or uci, has fw4's sets flushed after dnsmasq has the new list.
-# The forwarders' arguments and table come from milkflintd's vpn-dns.
+# The forwarders' arguments and table come from milkflintd's vpn-dns; the
+# sites reach them in a file vpn-direct keeps (/var/run/milkflint/
+# vpn-direct.servers), not as an argument each: procd hands ubus every
+# instance's command line as one argument, 128 KB at most.
 #
 # wg_sync, on every change to the network config: each WireGuard interface
 # that's up reads its peers again. netifd's reload takes an interface's own
@@ -92,6 +95,9 @@ dns_instance() {
 	# started as root and dropping to dnsmasq itself, as OpenWrt's dnsmasq
 	# does: it keeps NET_RAW, which a server bound to a device needs
 	procd_set_param command /usr/sbin/dnsmasq $2 --user=dnsmasq --group=dnsmasq
+	# the sites that go direct, which vpn-direct keeps in this file (a
+	# --servers-file argument when there are any): started again when it changed
+	procd_set_param file /var/run/milkflint/vpn-direct.servers
 	procd_set_param no_new_privs 1
 	# dnsmasq keeps the index the tunnel's device had when it started: the
 	# iface hotplug compares this with the device's when the tunnel comes
