@@ -287,6 +287,93 @@
   }
 }
 
+/* Filtered Milk's drop beside its page's title (components/milk-drop.tsx): a
+   drop of milk, white and shiny, slowly changing shape. Its shading is the
+   milk's own, white into a cool grey toward its edge, with a gloss and a
+   smaller glint; its outline and shadow are the theme's ink, faint, so it
+   shows on a white page as on a dark one. Sized by the text it sits in,
+   moved by transform and its corners alone (never its box), so nothing
+   around it moves. Still under reduced motion; gone in forced colours,
+   where it would be a blank box. */
+.milk-drop {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 0.78em;
+  height: 0.78em;
+  vertical-align: -0.04em;
+  border-radius: 52% 48% 50% 50% / 58% 56% 44% 42%;
+  background: radial-gradient(
+    130% 130% at 38% 30%,
+    oklch(0.975 0.004 250) 0%,
+    oklch(0.95 0.007 250) 30%,
+    oklch(0.88 0.014 250) 62%,
+    oklch(0.79 0.02 250) 100%
+  );
+  /* the edge and the shadow: the theme's ink, faint; light caught along the foot, inside */
+  --milk-edge: color-mix(in oklab, var(--foreground) 16%, transparent);
+  --milk-shadow: color-mix(in oklab, var(--foreground) 22%, transparent);
+  box-shadow:
+    0 0 0 1px var(--milk-edge),
+    0 0.05em 0.14em var(--milk-shadow),
+    inset 0 -0.09em 0.08em -0.04em oklch(1 0 0 / 0.75);
+  transform-origin: 50% 70%;
+}
+/* white shows by itself on a dark page: a shadow there would glow */
+[data-darkmode='true'] .milk-drop {
+  --milk-shadow: transparent;
+}
+/* the gloss, top left, and a small glint low on the right: light on liquid */
+.milk-drop::before,
+.milk-drop::after {
+  content: '';
+  position: absolute;
+  border-radius: 50%;
+  rotate: -35deg;
+  background: radial-gradient(closest-side, oklch(1 0 0) 55%, oklch(1 0 0 / 0));
+}
+.milk-drop::before {
+  left: 14%;
+  top: 14%;
+  width: 38%;
+  height: 22%;
+}
+.milk-drop::after {
+  left: 63%;
+  top: 66%;
+  width: 13%;
+  height: 8%;
+  opacity: 0.85;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .milk-drop {
+    animation: milk-drop 11s ease-in-out infinite alternate;
+  }
+}
+@media (forced-colors: active) {
+  .milk-drop {
+    display: none;
+  }
+}
+@keyframes milk-drop {
+  0% {
+    border-radius: 52% 48% 50% 50% / 58% 56% 44% 42%;
+    transform: rotate(-3deg) scale(1, 1);
+  }
+  30% {
+    border-radius: 40% 60% 62% 38% / 48% 62% 38% 52%;
+    transform: rotate(3deg) scale(1.07, 0.94);
+  }
+  65% {
+    border-radius: 62% 38% 44% 56% / 56% 42% 58% 44%;
+    transform: rotate(-2deg) scale(0.95, 1.06);
+  }
+  100% {
+    border-radius: 46% 54% 38% 62% / 64% 50% 50% 36%;
+    transform: rotate(4deg) scale(1.04, 0.97);
+  }
+}
+
 /* TanStack Charts' tooltip (components/charts/time-chart.tsx) as the app's
    popover: on its own class, so a portalled one (a sparkline's) has it too */
 .mf-chart-tooltip {

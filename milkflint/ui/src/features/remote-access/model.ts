@@ -9,10 +9,10 @@
 // keeps a server's every part (LuCI shows them turned off) and closes its
 // port; Remove deletes both.
 import { z } from 'zod';
-import { intToIp, ipToInt, netmaskOf, overlaps, prefixLength } from '@/lib/api/network';
+import { intToIp, ipToInt, isIpv6, netmaskOf, overlaps, prefixLength } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import { listText } from '@/lib/format';
-import { isPrivateIpv4 } from '@/lib/schemas';
+import { ipv4Error, isPrivateIpv4, leadingZerosError, looksLikeIpv4 } from '@/lib/schemas';
 import { type Owned, reconcile, type Wanted } from '@/lib/api/owned';
 import { randomId } from '@/lib/api/openvpn';
 import { str, type Section } from '@/lib/api/uci';
@@ -367,10 +367,6 @@ export function reachedExtras(f: ServerForm, d: ServerData): Extra[] {
 
 const HOSTNAME = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
-function isIpv6(v: string): boolean {
-  return v.includes(':') && /^[0-9a-f:.]+$/i.test(v);
-}
-
 /** Whether fw4's port spec ("51820", "8000-8100", "80 443") covers `port`. */
 function covers(spec: string, port: number): boolean {
   return spec.split(/\s+/).some((part) => {
@@ -462,6 +458,8 @@ function portError(value: string, proto: 'tcp' | 'udp', d: ServerData): string |
 
 /** A tunnel address's problem: not private, an end of its network, on another network. */
 function addressError(address: string, prefix: number, d: ServerData): string | undefined {
+  const bad = ipv4Error(address, 'An IPv4 address, like 10.42.17.1.');
+  if (bad !== undefined) return bad;
   const ip = ipToInt(address);
   if (ip === undefined) return 'An IPv4 address, like 10.42.17.1.';
   if (!isPrivate(ip)) return 'A private address: 10.x.x.x, 172.16–31.x.x or 192.168.x.x.';
@@ -511,8 +509,14 @@ function checks(f: ServerForm, d: ServerData): Errors {
   }
 
   const endpoint = f.endpoint.trim();
-  if (endpoint !== '' && ipToInt(endpoint) === undefined && !isIpv6(endpoint) && !HOSTNAME.test(endpoint))
-    e['endpoint'] = 'A hostname (home.example.com) or an address.';
+  const endpointMessage = 'A hostname (home.example.com) or an address.';
+  // four numbers are an address to the device, never a name: 203.0.113.010 would be read as octal or not at all
+  const endpointError = looksLikeIpv4(endpoint)
+    ? ipv4Error(endpoint, endpointMessage)
+    : endpoint !== '' && !isIpv6(endpoint) && !HOSTNAME.test(endpoint)
+      ? endpointMessage
+      : undefined;
+  if (endpointError !== undefined) e['endpoint'] = endpointError;
 
   // one list of devices: names are unique across both
   const names = new Set<string>();
@@ -527,7 +531,9 @@ function checks(f: ServerForm, d: ServerData): Errors {
     const at = `peer-${p.section}`;
     name(at, p.name);
     const pip = ipToInt(p.ip);
-    if (!inTunnel(pip, wgIp, f.prefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
+    const zeros = leadingZerosError(p.ip);
+    if (zeros !== undefined) e[`${at}-ip`] = zeros;
+    else if (!inTunnel(pip, wgIp, f.prefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
     else if (pip !== undefined && wgIps.has(pip)) e[`${at}-ip`] = 'Another device has this address.';
     if (pip !== undefined) wgIps.add(pip);
     if (!isKey(p.publicKey)) e[`${at}-key`] = 'Its public key isn’t a WireGuard key.';
@@ -538,7 +544,9 @@ function checks(f: ServerForm, d: ServerData): Errors {
     const at = `ovpn-${p.section}`;
     name(at, p.name);
     const pip = ipToInt(p.ip);
-    if (!inTunnel(pip, ovpnIp, f.ovpnPrefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
+    const zeros = leadingZerosError(p.ip);
+    if (zeros !== undefined) e[`${at}-ip`] = zeros;
+    else if (!inTunnel(pip, ovpnIp, f.ovpnPrefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
     else if (pip !== undefined && ovpnIps.has(pip)) e[`${at}-ip`] = 'Another device has this address.';
     if (pip !== undefined) ovpnIps.add(pip);
   }

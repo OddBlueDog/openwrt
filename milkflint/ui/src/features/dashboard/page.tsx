@@ -31,6 +31,7 @@ import { useOnRequest } from '@/lib/presentation';
 import { useTheme } from '@/lib/theme';
 import { cn, errorMessage } from '@/lib/utils';
 import { AdGuardHomeNote } from '../adguardhome/dashboard-note';
+import { DnsFilterNote } from '../dnsfilter/dashboard-note';
 import { BanipNote } from '../banip/dashboard-note';
 import { type Live, useLive } from '../network-quality/live';
 import { AddWidgetSheet } from './add-widget-sheet';
@@ -305,6 +306,7 @@ export function DashboardPage(): ReactElement {
           <div className="flex flex-col gap-2 empty:hidden">
             <SetupNote />
             <AdGuardHomeNote />
+            <DnsFilterNote />
             <BanipNote />
           </div>
           {layout.length === 0 ? (

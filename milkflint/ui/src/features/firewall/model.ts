@@ -7,7 +7,7 @@
 // here: a zone's policies fall back to the global ones, which fall back to
 // drop; rules and port forwards are TCP and UDP unless they say otherwise.
 import { devctlPart } from '../device-control/names';
-import { isPortOrRange } from '@/lib/schemas';
+import { isIpv4, isPortOrRange } from '@/lib/schemas';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { BLOCK_DOT, INTERCEPT_SECTIONS } from '../dns/intercept';
 import type { FeatureId } from '../ids';
@@ -693,12 +693,6 @@ export function zoneUsers(cfg: FirewallConfig, name: string): string[] {
 
 // ---- Checking what's typed ----
 
-const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-
-export function isIpv4(v: string): boolean {
-  return IPV4.test(v);
-}
-
 /** An IPv4 or IPv6 address, optionally with /prefix (what fw4 takes for src_ip and dest_ip). */
 export function isAddress(v: string): boolean {
   const [ip = '', prefix, more] = v.split('/');
@@ -710,7 +704,7 @@ export function isAddress(v: string): boolean {
   return /^\d{1,3}$/.test(prefix) && Number(prefix) <= (v4 ? 32 : 128);
 }
 
-export { isMac } from '@/lib/schemas';
+export { isIpv4, isMac } from '@/lib/schemas';
 
 /** A port or range (8000-8010, as fw4 also takes 8000:8010); undefined when fine. */
 export function portError(value: string): string | undefined {

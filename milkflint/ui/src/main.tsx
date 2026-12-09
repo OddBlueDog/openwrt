@@ -3,6 +3,8 @@ import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { queryClient } from './lib/query/client';
 import { QueryProvider } from './lib/query/provider';
+import { onSignedOut } from './lib/session';
+import { checkForUpdate, refreshEntryPage } from './lib/update';
 import { createAppRouter } from './router';
 import 'virtual:milkflint-themes.css';
 import './styles.css';
@@ -18,6 +20,25 @@ const RouterDevtools = DEVTOOLS
   : null;
 
 const router = createAppRouter(queryClient);
+
+// On the router (not in development or the demo): a tab left open over a firmware update reloads into the new
+// build when it's shown again, moves to another page or loses its sign-in (lib/update.ts)
+if (import.meta.env.PROD && import.meta.env.MODE !== 'demo') {
+  const check = (): void => {
+    // this module is the entry bundle: its address is the build that's running
+    void checkForUpdate(import.meta.url);
+  };
+  router.subscribe('onBeforeNavigate', check);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') check();
+  });
+  // back from the browser's back-forward cache
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) check();
+  });
+  onSignedOut(check);
+  window.setTimeout(refreshEntryPage, 3000);
+}
 
 const root = document.getElementById('root');
 if (root === null) throw new Error('missing #root');

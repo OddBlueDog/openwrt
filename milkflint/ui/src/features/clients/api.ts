@@ -1,8 +1,9 @@
 // Every device the router knows of, from what it already keeps: DHCP leases
 // (IPv4 and DHCPv6), the neighbour table, the host hints, the Wi-Fi stations
-// and the DHCP host sections (names and reserved addresses). And the
-// networks it hands addresses out on (the main one, guest networks,
-// subnets), and devices that have left forgotten.
+// and the DHCP host sections (names and fixed addresses, one per network).
+// And the networks it has an address on (the main one, guest networks,
+// subnets), which of them it hands addresses out on, and devices that have
+// left forgotten.
 import {
   getDhcpLeases,
   getHostHints,
@@ -11,7 +12,6 @@ import {
   type HostHints,
   hintName,
   ifaceAddress,
-  inSubnet,
   ipToInt,
   isReachable,
   type Lease6,
@@ -20,12 +20,25 @@ import {
 import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
+import { extraLabels, isExtraNetwork } from '../networks';
 import { type DeviceLimit, hwOffloadOn, readLimits } from './limits';
+import { addressLines, networkOf } from './reservations';
+
+export { networkOf } from './reservations';
 
 export interface Device {
   mac: string;
   name: string | undefined;
+  /**
+   * The IPv4 address to show for it: the one it has now; an offline one's
+   * fixed address on the network it was last on, else its first fixed one,
+   * else the one it had last.
+   */
   ip: string | undefined;
+  /** the IPv4 address it has now, or had last (where it answers, else its newest lease's): never just a fixed one */
+  now: string | undefined;
+  /** the IPv4 addresses its DHCP leases hold, newest first (one that moved network can hold two) */
+  leases: string[];
   /** its IPv6 addresses (leased or picked itself), global ones first; never link-local */
   ipv6: string[];
   /** the DUIDs of its DHCPv6 leases */
@@ -41,55 +54,115 @@ export interface Device {
       }
     | undefined;
   online: boolean;
-  /** seconds left on its DHCP lease */
+  /** seconds left on the DHCP lease of the address it has now */
   leaseExpires: number | undefined;
-  reservation: Section | undefined;
+  /** its dhcp host sections (its name; its fixed addresses, one each), in the config's order */
+  hosts: Section[];
+  /** its fixed addresses, the main network's first */
+  fixed: string[];
 }
 
-/** A network the router hands addresses out on: its name (the interface), the router's address on it, and its size. */
+/** A network the router has an address on: its interface's name, the router's address on it, its size and what the pages call it. */
 export interface Network {
   name: string;
   ip: string;
   prefix: number;
+  /** "Main network", a guest network's or subnet's label, else (one made in LuCI) the interface's name */
+  label: string;
 }
 
 export interface ClientsData {
   devices: Device[];
   /** the main network first, then the guest networks and subnets with DHCP on */
   networks: Network[];
+  /** the router's other networks with an address of its own: DHCP is off on them */
+  unserved: Network[];
+  /** every dhcp host section, in the config's order (each device has its own in `hosts`) */
+  hosts: Section[];
+}
+
+/** What the pages call a network: the main one, a guest network or subnet by its label, else its interface's name. */
+export function networkLabel(name: string, labels: Readonly<Record<string, string>>): string {
+  if (name === 'lan') return 'Main network';
+  return isExtraNetwork(name) ? (labels[name] ?? name) : name;
 }
 
 /**
- * The networks the router hands addresses out on: the main one (LAN) always
- * first, as the page has always taken it, then every other interface with
- * an IPv4 address of its own and a DHCP pool that isn't switched off
- * (guest networks, Subnets & VLANs' subnets, LuCI's). dnsmasq gives a
- * reserved address on whichever of them the device joins.
+ * The networks the router has an address on: those it hands addresses out
+ * on, the main one (LAN) always first, as the page has always taken it,
+ * then every other interface with an IPv4 address of its own and a DHCP
+ * pool that isn't switched off (guest networks, Subnets & VLANs' subnets,
+ * LuCI's), in their pools' order; and the others, with DHCP off, where a
+ * fixed address does nothing. dnsmasq gives a fixed address on whichever
+ * served one the device joins.
  */
-export function servedNetworks(network: readonly Section[], dhcp: readonly Section[]): Network[] {
+export function routerNetworks(
+  network: readonly Section[],
+  dhcp: readonly Section[],
+  milkflint: readonly Section[] = [],
+): { served: Network[]; unserved: Network[] } {
+  const labels = extraLabels(milkflint);
   const lan = network.find((s) => s['.name'] === 'lan');
   const lanAddr = str(lan, 'ipaddr');
   const main: Network = {
     name: 'lan',
     ip: lanAddr?.split('/')[0] ?? '192.168.1.1',
     prefix: lanAddr?.includes('/') === true ? Number(lanAddr.split('/')[1]) : prefixLength(str(lan, 'netmask')),
+    label: networkLabel('lan', labels),
   };
-  const others = dhcp.flatMap((pool): Network[] => {
+  const pools = dhcp.flatMap((pool) => {
     const name = str(pool, 'interface');
-    if (pool['.type'] !== 'dhcp' || name === undefined || name === 'lan' || bool(pool, 'ignore')) return [];
-    const iface = network.find((s) => s['.type'] === 'interface' && s['.name'] === name);
+    return pool['.type'] !== 'dhcp' || name === undefined || bool(pool, 'ignore') ? [] : [name];
+  });
+  const others = network.flatMap((iface): Network[] => {
+    const name = iface['.name'];
+    if (iface['.type'] !== 'interface' || ['lan', 'loopback', 'wan', 'wan6'].includes(name)) return [];
     if (str(iface, 'proto') !== 'static') return [];
     const a = ifaceAddress(list(iface, 'ipaddr')[0], str(iface, 'netmask'));
     if (a === undefined || ipToInt(a.ip) === undefined || !(a.prefix >= 8 && a.prefix <= 30)) return [];
-    return [{ name, ip: a.ip, prefix: a.prefix }];
+    return [{ name, ip: a.ip, prefix: a.prefix, label: networkLabel(name, labels) }];
   });
-  return [main, ...others];
+  const served = others.filter((n) => pools.includes(n.name)).sort((a, b) => pools.indexOf(a.name) - pools.indexOf(b.name));
+  return { served: [main, ...served], unserved: others.filter((n) => !pools.includes(n.name)) };
 }
 
-/** The network `ip` is a device's address on, if any (the router's own addresses aren't). */
-export function networkOf(ip: string | undefined, networks: readonly Network[]): Network | undefined {
-  if (ip === undefined) return undefined;
-  return networks.find((n) => inSubnet(ip, n.ip, n.prefix) && ip !== n.ip);
+/** The networks the router hands addresses out on (routerNetworks' served), the main one first. */
+export function servedNetworks(
+  network: readonly Section[],
+  dhcp: readonly Section[],
+  milkflint: readonly Section[] = [],
+): Network[] {
+  return routerNetworks(network, dhcp, milkflint).served;
+}
+
+/**
+ * The address a device has now, from what the router saw: of its leases
+ * (newest first), the one on a network where it answers now; else where it
+ * answers; else its newest lease's; else where it was seen last. One that
+ * moved network keeps its old lease until it runs out: where it answers
+ * says which is current.
+ */
+export function currentAddress(
+  leases: readonly string[],
+  answering: readonly string[],
+  seen: string | undefined,
+  networks: readonly Network[],
+): string | undefined {
+  const on = (ip: string): string | undefined => networkOf(ip, networks)?.name;
+  const where = new Set(answering.map(on));
+  return leases.find((ip) => where.has(on(ip))) ?? answering[0] ?? leases[0] ?? seen;
+}
+
+/**
+ * The address to show for a device: the one it has now while it's online;
+ * an offline one's fixed address on the network it was last on, else its
+ * first fixed one (it comes back to one of those), else the one it had.
+ */
+export function shownAddress(d: Pick<Device, 'online' | 'now' | 'fixed'>, networks: readonly Network[]): string | undefined {
+  const last = networkOf(d.now, networks)?.name;
+  const there = last === undefined ? undefined : d.fixed.find((ip) => networkOf(ip, networks)?.name === last);
+  if (d.online) return d.now ?? there ?? d.fixed[0];
+  return there ?? d.fixed[0] ?? d.now;
 }
 
 /** What `forget` did: neighbour entries deleted, leases dnsmasq dropped, and the MACs it left (answering now) or whose lease dnsmasq kept. */
@@ -104,7 +177,7 @@ export interface Forgot {
  * Forgets devices that have left (milkflint.devices forget): their entries
  * in the neighbour table and their DHCP leases (released to dnsmasq), so
  * the list stops showing them. One that answers now is left alone. Their
- * names and reservations are UCI's (editChanges, forgetChanges).
+ * names and fixed addresses are UCI's (forgetChanges).
  */
 export function forgetDevices(macs: readonly string[]): Promise<Forgot> {
   return call('milkflint.devices', 'forget', { macs: [...macs] });
@@ -145,15 +218,18 @@ export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease
 }
 
 export async function loadClients(): Promise<ClientsData> {
-  const [leases, hints, neighbors, aps, dhcp, network] = await Promise.all([
+  const [leases, hints, neighbors, aps, dhcp, network, milkflint] = await Promise.all([
     getDhcpLeases().catch(() => ({ v4: [], v6: [] })),
     getHostHints().catch(() => ({})),
     getNeighbors().catch(() => []),
     getAccessPoints().catch(() => []),
     getConfig('dhcp'),
     getConfig('network'),
+    // the guest networks' and subnets' labels
+    getConfig('milkflint').catch((): Section[] => []),
   ]);
-  const networks = servedNetworks(network, dhcp);
+  const { served: networks, unserved } = routerNetworks(network, dhcp, milkflint);
+  const hosts = dhcp.filter((s) => s['.type'] === 'host');
 
   const devices = new Map<string, Device>();
   const get = (mac: string): Device => {
@@ -164,12 +240,15 @@ export async function loadClients(): Promise<ClientsData> {
         mac: key,
         name: undefined,
         ip: undefined,
+        now: undefined,
+        leases: [],
         ipv6: [],
         duids: [],
         wifi: undefined,
         online: false,
         leaseExpires: undefined,
-        reservation: undefined,
+        hosts: [],
+        fixed: [],
       };
       devices.set(key, d);
     }
@@ -179,21 +258,30 @@ export async function loadClients(): Promise<ClientsData> {
   // Devices that answered recently on the router's networks. (The router's
   // own addresses and anything outside them, like the WAN gateway, aren't
   // clients.)
+  const answering = new Map<string, string[]>();
+  const seen = new Map<string, string>();
   for (const n of neighbors) {
     if (networkOf(n.ip, networks) === undefined) continue;
     const d = get(n.mac);
-    d.ip = n.ip;
-    if (isReachable(n)) d.online = true;
+    seen.set(d.mac, n.ip);
+    if (isReachable(n)) {
+      d.online = true;
+      answering.set(d.mac, [...(answering.get(d.mac) ?? []), n.ip]);
+    }
   }
   for (const [mac, h] of Object.entries(hints)) {
     const d = devices.get(mac.toLowerCase());
     if (d !== undefined) d.name = hintName(h) ?? d.name;
   }
-  for (const l of leases.v4) {
+  // the newest first: one that never runs out, then the most time left
+  const left = (e: number | false | undefined): number => (e === false ? Infinity : (e ?? 0));
+  const expires = new Map<string, number | undefined>();
+  for (const l of [...leases.v4].sort((a, b) => left(b.expires) - left(a.expires))) {
     const d = get(l.macaddr);
     d.name = l.hostname ?? d.name;
-    d.ip = l.ipaddr ?? d.ip;
-    d.leaseExpires = l.expires === false ? undefined : l.expires;
+    if (l.ipaddr === undefined) continue;
+    d.leases.push(l.ipaddr);
+    if (!expires.has(`${d.mac} ${l.ipaddr}`)) expires.set(`${d.mac} ${l.ipaddr}`, l.expires === false ? undefined : l.expires);
   }
   for (const ap of aps) {
     for (const s of ap.stations) {
@@ -209,14 +297,26 @@ export async function loadClients(): Promise<ClientsData> {
       };
     }
   }
-  for (const host of dhcp.filter((s) => s['.type'] === 'host')) {
+  for (const host of hosts) {
     for (const mac of list(host, 'mac')) {
       const d = get(mac);
-      d.reservation = host;
-      d.name = str(host, 'name') ?? d.name;
-      // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
-      if (!d.online || d.ip === undefined) d.ip = str(host, 'ip') ?? d.ip;
+      if (!d.hosts.includes(host)) d.hosts.push(host);
     }
+  }
+  for (const d of devices.values()) {
+    d.now = currentAddress(d.leases, answering.get(d.mac) ?? [], seen.get(d.mac), networks);
+    d.leaseExpires = d.now === undefined ? undefined : expires.get(`${d.mac} ${d.now}`);
+    d.fixed = addressLines(d.hosts, networks).map((l) => l.ip);
+    // the name you gave it wins
+    for (const h of d.hosts) {
+      const given = str(h, 'name');
+      if (given !== undefined && given !== '') {
+        d.name = given;
+        break;
+      }
+    }
+    // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
+    d.ip = shownAddress(d, networks);
   }
   addIpv6(devices, leases.v6, hints);
 
@@ -224,7 +324,7 @@ export async function loadClients(): Promise<ClientsData> {
     if (a.online !== b.online) return a.online ? -1 : 1;
     return (ipToInt(a.ip ?? '') ?? 1e10) - (ipToInt(b.ip ?? '') ?? 1e10);
   });
-  return { devices: sorted, networks };
+  return { devices: sorted, networks, unserved, hosts };
 }
 
 /** The devices' speed limits, and what the sheet says beside them: the configs a subnet's limit and hardware offloading are in. */

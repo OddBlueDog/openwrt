@@ -68,12 +68,26 @@ function Details({ c }: { c: Client }): ReactElement {
             <dd>{c.ssid}</dd>
           </>
         )}
-        {c.reservedIp !== undefined && (
+        {c.reservedIps.length === 1 && (
           <>
             <dt className="opacity-70">Address</dt>
             <dd className="flex flex-wrap items-center gap-1">
-              <span>Reserved: always gets {c.reservedIp}</span>
-              <CopyButton value={c.reservedIp} label="reserved IP address" tone="inverted" />
+              <span>Reserved: always gets {c.reservedIps[0]}</span>
+              <CopyButton value={c.reservedIps[0] ?? ''} label="reserved IP address" tone="inverted" />
+            </dd>
+          </>
+        )}
+        {c.reservedIps.length > 1 && (
+          <>
+            <dt className="opacity-70">Addresses</dt>
+            <dd className="flex flex-col gap-0.5">
+              <span>Reserved, one on each network:</span>
+              {c.reservedIps.map((ip) => (
+                <span key={ip} className="flex items-center gap-1">
+                  <span className="font-mono">{ip}</span>
+                  <CopyButton value={ip} label={`reserved IP address ${ip}`} tone="inverted" />
+                </span>
+              ))}
             </dd>
           </>
         )}

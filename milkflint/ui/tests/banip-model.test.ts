@@ -474,3 +474,11 @@ test('the page’s lists are the banIP it ships: every described and preset list
     assert.equal(web, limited, `${name}: the text and the feed’s port limit (${feeds[name]?.flag ?? 'none'}) disagree`);
   }
 });
+
+test('the resolver’s address is checked as the router reads it: no leading zeros, a whole IPv6 address', () => {
+  assert.equal(checkValue('ban_resolver', '192.168.1.10'), null);
+  assert.equal(checkValue('ban_resolver', '2620:fe::fe'), null);
+  assert.equal(checkValue('ban_resolver', '192.168.1.010'), 'format');
+  assert.equal(checkValue('ban_resolver', '192.168.1.256'), 'format');
+  assert.equal(checkValue('ban_resolver', '2620:fe:::fe'), 'format');
+});

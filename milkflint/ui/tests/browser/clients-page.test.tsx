@@ -12,6 +12,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { ClientsPage } from '@/features/clients/page';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
+import { extraHosts } from './router';
 
 /** The neighbour table (devices that left linger in it), and what forget was asked. */
 const pretend = vi.hoisted(() => ({
@@ -19,12 +20,20 @@ const pretend = vi.hoisted(() => ({
   forgot: [] as string[][],
   /** told of each uci write call (set, add, delete, apply…) */
   onUci: undefined as ((method: string) => void) | undefined,
+  /** the uci writes a save made, each its method and arguments */
+  writes: [] as { method: string; params: Record<string, unknown> }[],
+  /** the Apple TV answers again by the time it's forgotten */
+  tvBack: true,
 }));
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
   return {
     ...real,
+    exec: (object: string, method: string, params: Record<string, unknown> = {}) => {
+      if (object === 'uci' && method !== 'revert') pretend.writes.push({ method, params });
+      return Promise.resolve();
+    },
     call: async (
       object: string,
       method: string,
@@ -34,6 +43,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       const { answer } = await import('./router');
       let raw: unknown;
       if (`${object} ${method}` === 'milkflint neighbors') raw = { neighbors: pretend.neighbors };
+      else if (`${object} ${method}` === 'uci changes') raw = { changes: {} };
       else if (`${object} ${method}` === 'milkflint.devices forget') {
         const macs = params['macs'] as string[];
         pretend.forgot.push(macs);
@@ -42,7 +52,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         raw = {
           neighbors: macs.length,
           released: 0,
-          online: macs.filter((m) => m === '5c:e9:1e:00:00:a0'),
+          online: macs.filter((m) => m === '5c:e9:1e:00:00:a0' && pretend.tvBack),
           kept: macs.filter((m) => m === 'aa:00:00:00:01:20'),
         };
       } else {
@@ -60,7 +70,16 @@ afterEach(async () => {
   pretend.neighbors = [];
   pretend.forgot = [];
   pretend.onUci = undefined;
+  pretend.writes = [];
+  pretend.tvBack = true;
+  extraHosts.sections = [];
 });
+
+/** The TV's fixed address on Visitors, a guest network, beside its one on the main network. */
+const TV_ON_GUEST: [string, Record<string, string | string[]>] = [
+  'tv_guest',
+  { name: 'lounge-apple-tv-4k', mac: ['5c:e9:1e:00:00:a0'], ip: '192.168.9.100' },
+];
 
 const TABLE = 'table[aria-label="Devices"]';
 const rows = (): number => document.querySelectorAll(`${TABLE} tbody tr`).length;
@@ -143,24 +162,62 @@ test('a device’s sheet lists its IPv4 and IPv6 addresses, its MAC and its DUID
   await expect.element(sheet.getByRole('button', { name: 'Copied DUID' })).toBeVisible();
 });
 
-test('a fixed address can be on a guest network, not outside the router’s networks', async () => {
+test('a fixed address on a guest network beside the main network’s: its own section, named and copied from the first', async () => {
   const screen = await draw();
   await screen.getByRole('button', { name: 'Edit lounge-apple-tv-4k' }).click();
   const sheet = screen.getByRole('dialog', { name: 'lounge-apple-tv-4k' });
-  const ip = sheet.getByRole('textbox', { name: 'IP address' });
-  await expect.element(ip).toHaveValue('192.168.1.100');
-  // Visitors, a guest network: 192.168.9.0/24
-  await ip.fill('192.168.9.50');
-  await expect.element(sheet.getByRole('button', { name: 'Save & apply' })).toBeEnabled();
-  await ip.fill('10.0.0.5');
-  await expect
-    .element(
-      sheet.getByText(
-        'Use an address in one of your networks (192.168.1.1/24, 192.168.9.1/24, 192.168.10.1/24 or 192.168.11.1/24).',
-      ),
-    )
-    .toBeVisible();
+  await expect.element(sheet.getByRole('textbox', { name: 'Main network' })).toHaveValue('192.168.1.100');
+  await sheet.getByRole('combobox', { name: 'Add an address on another network' }).click();
+  // the guest networks by the names Guest Wi-Fi gives them
+  for (const name of ['Visitors 192.168.9.0/24', 'Kids 192.168.10.0/24', 'Attic workshop and garden office 192.168.11.0/24'])
+    await expect.element(screen.getByRole('option', { name })).toBeVisible();
+  await screen.getByRole('option', { name: /Visitors/ }).click();
+  const visitors = sheet.getByRole('textbox', { name: 'Visitors' });
+  // the same host number as on the main network
+  await expect.element(visitors).toHaveValue('192.168.9.100');
+  await visitors.fill('10.0.0.5');
+  await expect.element(sheet.getByText('Use an address on Visitors (192.168.9.0/24).')).toBeVisible();
   await expect.element(sheet.getByRole('button', { name: 'Save & apply' })).toBeDisabled();
+  await visitors.fill('192.168.9.50');
+  await sheet.getByRole('button', { name: 'Save & apply' }).click();
+  await vi.waitFor(() => {
+    expect(pretend.writes.map((w) => w.method)).toEqual(['add', 'set', 'apply']);
+  });
+  // both with the DHCPv6 host ID odhcpd would take from the main network's address (…1.100 → 0x100)
+  expect(pretend.writes[0]?.params).toEqual({
+    config: 'dhcp',
+    type: 'host',
+    values: { mac: '5c:e9:1e:00:00:a0', name: 'lounge-apple-tv-4k', ip: '192.168.9.50', hostid: '100' },
+  });
+  expect(pretend.writes[1]?.params).toEqual({ config: 'dhcp', section: 'tv', values: { hostid: '100' } });
+});
+
+test('a device with a fixed address on two networks: both in its sheet, found by either, and both go when it’s removed', async () => {
+  extraHosts.sections = [TV_ON_GUEST];
+  pretend.tvBack = false;
+  const screen = await draw();
+  // the row shows the main network's; a search by the other finds it and says so
+  await screen.getByRole('searchbox', { name: 'Search devices' }).fill('192.168.9.100');
+  await vi.waitFor(() => {
+    expect(rows()).toBe(1);
+  });
+  const row = screen.getByRole('row').filter({ hasText: 'lounge-apple-tv-4k' });
+  await expect.element(row.getByText('Fixed address')).toBeVisible();
+  await expect.element(row.getByRole('button', { name: 'Copy lounge-apple-tv-4k fixed address' })).toBeVisible();
+  await screen.getByRole('button', { name: 'Edit lounge-apple-tv-4k' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'lounge-apple-tv-4k' });
+  await expect.element(sheet.getByRole('textbox', { name: 'Main network' })).toHaveValue('192.168.1.100');
+  await expect.element(sheet.getByRole('textbox', { name: 'Visitors' })).toHaveValue('192.168.9.100');
+  await sheet.getByRole('button', { name: 'Remove', exact: true }).click();
+  const dialog = screen.getByRole('dialog', { name: 'Remove lounge-apple-tv-4k?' });
+  await expect.element(dialog.getByText(/forgets its address lease and its name and 2 fixed addresses/)).toBeVisible();
+  await dialog.getByRole('button', { name: 'Remove' }).click();
+  await vi.waitFor(() => {
+    expect(
+      pretend.writes.map((w) => `${w.method} ${typeof w.params['section'] === 'string' ? w.params['section'] : ''}`),
+    ).toEqual(['delete tv', 'delete tv_guest', 'apply ']);
+  });
+  expect(pretend.forgot).toEqual([['5c:e9:1e:00:00:a0']]);
 });
 
 test('an offline device can be removed from its sheet; its name and fixed address go with it', async () => {

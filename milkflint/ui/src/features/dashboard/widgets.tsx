@@ -10,6 +10,7 @@ import {
   ArrowLeftRightIcon,
   CableIcon,
   CalendarClockIcon,
+  ChartAreaIcon,
   ChartBarDecreasingIcon,
   ChartColumnIcon,
   CpuIcon,
@@ -18,6 +19,7 @@ import {
   GlobeIcon,
   type LucideIcon,
   MemoryStickIcon,
+  MilkIcon,
   MonitorSmartphoneIcon,
   NetworkIcon,
   RadioTowerIcon,
@@ -50,7 +52,7 @@ import { RadiosCard } from './radios-card';
 import { CpuCard, MemoryCard } from './resources-cards';
 import { ResponsivenessCard } from './responsiveness-card';
 import { ScheduleCard } from './schedule-card';
-import { AdGuardCard, AdGuardInsightsCard, BanipCard } from './security-cards';
+import { AdGuardCard, AdGuardInsightsCard, BanipCard, DnsFilterCard, DnsFilterInsightsCard } from './security-cards';
 import { SqmCard } from './sqm-card';
 import { SystemCard } from './system-card';
 import { TemperaturesCard } from './temperatures-card';
@@ -75,7 +77,7 @@ export interface WidgetProps extends HomeData {
 }
 
 /** The catalogue's groups, in its order. */
-export const GROUPS = ['Internet', 'Wi-Fi', 'Devices', 'Security', 'VPN', 'Router'] as const;
+export const GROUPS = ['Internet', 'Wi-Fi', 'Devices', 'Blocking', 'VPN', 'Router'] as const;
 export type Group = (typeof GROUPS)[number];
 
 export interface WidgetDef {
@@ -284,17 +286,36 @@ export const widgets = {
     title: 'banIP',
     description: 'The addresses on its block lists, and what it blocked in the last hour.',
     icon: ShieldXIcon,
-    group: 'Security',
+    group: 'Blocking',
     sizes: [size(1, 1), size(2, 1)],
     render: () => <BanipCard />,
     // the main router faces the internet
+    hidden: ({ ap }) => ap,
+  },
+  dnsfilter: {
+    title: 'Filtered Milk',
+    description: 'The share of your devices’ lookups it blocked today.',
+    icon: MilkIcon,
+    group: 'Blocking',
+    sizes: [size(1, 1)],
+    render: () => <DnsFilterCard />,
+    // the main router answers lookups
+    hidden: ({ ap }) => ap,
+  },
+  'dnsfilter-insights': {
+    title: 'Filtered Milk lookups',
+    description: 'Lookups and blocks over the day, the names it blocked and let through most, and the devices asking most.',
+    icon: ChartAreaIcon,
+    group: 'Blocking',
+    sizes: [size(4, 2), size(3, 2), size(2, 1)],
+    render: ({ size: s }) => <DnsFilterInsightsCard size={s} />,
     hidden: ({ ap }) => ap,
   },
   adguardhome: {
     title: 'AdGuard Home',
     description: 'The share of your devices’ lookups it blocked, and how quickly it answers.',
     icon: ShieldBanIcon,
-    group: 'Security',
+    group: 'Blocking',
     sizes: [size(1, 1)],
     render: () => <AdGuardCard />,
     // the main router answers lookups
@@ -304,7 +325,7 @@ export const widgets = {
     title: 'AdGuard Home lookups',
     description: 'Lookups and blocks over the day, the names asked for and blocked most, and the devices asking most.',
     icon: ScanSearchIcon,
-    group: 'Security',
+    group: 'Blocking',
     sizes: [size(4, 2), size(3, 2)],
     render: () => <AdGuardInsightsCard />,
     hidden: ({ ap }) => ap,

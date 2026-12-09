@@ -72,7 +72,7 @@ function clients(count: number): Client[] {
     privateMac: name === undefined,
     generation: [6, 7, 5, 6][i % 4],
     ip: `192.168.1.${String(100 + i * 17)}`,
-    reservedIp: i === 1 ? '192.168.1.117' : undefined,
+    reservedIps: i === 1 ? ['192.168.1.117'] : i === 3 ? ['192.168.1.151', '192.168.9.151'] : [],
     ipv6: i === 0 ? ['2001:db8:a1b2:3c00:1c4f:9e2a:77d0:4b11'] : [],
     band: i % 3 === 2 ? '2.4 GHz' : '5 GHz',
     ssid: i % 3 === 2 ? 'Brightwater' : 'Brightwater_5ghz',

@@ -4,7 +4,9 @@
 // it gets. Plain functions without the app's imports, so ui/tests can run
 // them.
 import { z } from 'zod';
+import { ipToInt, netmaskOf } from '@/lib/api/network';
 import { listText } from '@/lib/format';
+import { addressListError, ipv4Error, isIpv4 } from '@/lib/schemas';
 import { isGuestNetwork } from '../wifi-guest/guest';
 
 /** An interface's address with its prefix, as netifd has it ("192.168.0.2/24"); none: undefined. */
@@ -50,21 +52,7 @@ export interface Uplink {
 
 export const prefixes = ['24', '23', '22', '21', '20', '16'] as const;
 
-export function ipToInt(ip: string): number | undefined {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
-  if (m === null) return undefined;
-  const parts = m.slice(1).map(Number);
-  if (parts.some((p) => p > 255)) return undefined;
-  return ((parts[0] ?? 0) * 16777216 + (parts[1] ?? 0) * 65536 + (parts[2] ?? 0) * 256 + (parts[3] ?? 0)) >>> 0;
-}
-
-export function intToIp(n: number): string {
-  return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-}
-
-export function netmaskOf(prefix: number): string {
-  return intToIp(prefix === 0 ? 0 : (2 ** 32 - 2 ** (32 - prefix)) >>> 0);
-}
+export { netmaskOf };
 
 export function dnsList(text: string): string[] {
   return text.split(/[\s,]+/).filter((s) => s !== '');
@@ -87,20 +75,24 @@ export function initialForm(uplink: Uplink | null | undefined, bridgeOffload: bo
 export const apFormSchema = apFields.superRefine((f, ctx) => {
   const e: Partial<Record<'ipaddr' | 'gateway' | 'dns', string>> = {};
   if (f.proto === 'static') {
-    const ip = ipToInt(f.ipaddr);
+    const ipError = ipv4Error(f.ipaddr.trim(), 'Enter an IPv4 address on your main router’s network, e.g. 192.168.0.2.');
+    const gwError = ipv4Error(f.gateway.trim(), 'Enter your main router’s address, e.g. 192.168.0.1.');
+    const ip = ipError === undefined ? ipToInt(f.ipaddr.trim()) : undefined;
+    const gw = gwError === undefined ? ipToInt(f.gateway.trim()) : undefined;
     const prefix = Number(f.prefix);
     const size = 2 ** (32 - prefix);
     const network = (n: number): number => Math.floor(n / size);
-    if (ip === undefined) e.ipaddr = 'Enter an IPv4 address on your main router’s network, e.g. 192.168.0.2.';
-    else if (ip % size === 0 || ip % size === size - 1) e.ipaddr = 'That’s the network’s own or broadcast address.';
-    const gw = ipToInt(f.gateway);
-    if (gw === undefined) e.gateway = 'Enter your main router’s address, e.g. 192.168.0.1.';
-    else if (ip !== undefined && network(gw) !== network(ip))
+    if (ipError !== undefined) e.ipaddr = ipError;
+    else if (ip !== undefined && (ip % size === 0 || ip % size === size - 1))
+      e.ipaddr = 'That’s the network’s own or broadcast address.';
+    if (gwError !== undefined) e.gateway = gwError;
+    else if (gw !== undefined && ip !== undefined && network(gw) !== network(ip))
       e.gateway = 'Your main router has to be on the same network as this address.';
-    else if (gw === ip) e.gateway = 'That’s the address you picked for MilkFlint.';
+    else if (gw !== undefined && gw === ip) e.gateway = 'That’s the address you picked for MilkFlint.';
     const dns = dnsList(f.dns);
+    const dnsError = addressListError(dns, isIpv4, 'IPv4 addresses, separated by spaces.');
     if (dns.length > 3) e.dns = 'Up to three.';
-    else if (dns.some((d) => ipToInt(d) === undefined)) e.dns = 'IPv4 addresses, separated by spaces.';
+    else if (dnsError !== undefined) e.dns = dnsError;
   }
   for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });
 });

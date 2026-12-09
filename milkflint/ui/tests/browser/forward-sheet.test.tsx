@@ -13,6 +13,7 @@ import { ForwardSheet } from '@/features/port-forwards/forward-sheet';
 import type { Change } from '@/lib/api/uci';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
+import { extraHosts } from './router';
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
@@ -28,6 +29,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 afterEach(async () => {
+  extraHosts.sections = [];
   await cleanup();
 });
 
@@ -85,6 +87,44 @@ test('a save that fails keeps the sheet open with the failure', async () => {
   const changes = onSubmit.mock.calls[0]?.[0];
   expect(changes?.[0]).toMatchObject({ op: 'add', config: 'firewall', type: 'redirect' });
   expect(onClose).not.toHaveBeenCalled();
+});
+
+test('studio-mac’s address free: “Keep” on, and saved with the forward', async () => {
+  const data = await loadFirewall();
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await draw(data, onSubmit);
+  await fillIn(screen);
+  await expect.element(screen.getByRole('switch', { name: 'Keep 192.168.1.20 for studio-mac' })).toBeChecked();
+  await screen.getByRole('button', { name: 'Open the port' }).click();
+  await vi.waitFor(() => {
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+  const dhcp = (onSubmit.mock.calls[0]?.[0] ?? []).filter((c) => c.config === 'dhcp');
+  expect(dhcp).toEqual([
+    {
+      op: 'add',
+      config: 'dhcp',
+      type: 'host',
+      values: { mac: 'aa:00:00:00:01:20', name: 'studio-mac', dns: '1', ip: '192.168.1.20' },
+    },
+  ]);
+});
+
+test('an address another device has reserved: no “Keep” for the one using it, the sheet says whose it is, nothing written to dhcp', async () => {
+  extraHosts.sections = [['nas_fixed', { name: 'nas', mac: ['02:00:00:00:00:51'], ip: '192.168.1.20' }]];
+  const data = await loadFirewall();
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await draw(data, onSubmit);
+  await fillIn(screen);
+  await expect
+    .element(screen.getByText('192.168.1.20 is the fixed address of nas, so it can’t be kept for studio-mac.'))
+    .toBeVisible();
+  expect(screen.getByRole('switch', { name: /^Keep / }).elements()).toHaveLength(0);
+  await screen.getByRole('button', { name: 'Open the port' }).click();
+  await vi.waitFor(() => {
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+  expect((onSubmit.mock.calls[0]?.[0] ?? []).filter((c) => c.config === 'dhcp')).toEqual([]);
 });
 
 test('a save that goes through hands over the changes once', async () => {

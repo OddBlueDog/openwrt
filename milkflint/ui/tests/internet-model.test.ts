@@ -336,3 +336,13 @@ test('where the page says Smart Queue goes, as its changes move it', () => {
   assert.equal(sqmQueueTo(form({ proto: 'static', sqmQueue: q }), form({ sqmQueue: q })), undefined);
   assert.equal(sqmQueueTo(form({ proto: 'pppoe' }), form()), undefined, 'no queue');
 });
+
+test('a fixed address: leading zeros in any of its fields say how to write it', () => {
+  const fixed = form({ proto: 'static', ipaddr: '203.0.113.10', gateway: '203.0.113.1', staticDns: '9.9.9.9' });
+  assert.deepEqual(validate(fixed), {});
+  assert.equal(validate({ ...fixed, ipaddr: '203.0.113.010' }).ipaddr, 'Write it without leading zeros: 203.0.113.10.');
+  assert.equal(validate({ ...fixed, netmask: '255.255.255.000' }).netmask, 'Write it without leading zeros: 255.255.255.0.');
+  assert.equal(validate({ ...fixed, gateway: '203.000.113.1' }).gateway, 'Write it without leading zeros: 203.0.113.1.');
+  assert.equal(validate({ ...fixed, staticDns: '9.9.9.9, 1.1.1.01' }).staticDns, 'Write it without leading zeros: 1.1.1.1.');
+  assert.equal(validate({ ...fixed, staticDns: '' }).staticDns, 'Enter one or more IPv4 addresses, separated by commas.');
+});

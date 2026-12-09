@@ -66,10 +66,12 @@ import {
   otherPicks,
   plan,
   serverPicks,
+  serverZerosError,
   splitList,
   toChanges,
 } from './model';
 import { dnsQueries } from './queries';
+import { dnsFilterQueries } from '../dnsfilter/queries';
 import { isProviderId, type Proto, protoLabels, type ProviderId, providers } from './providers';
 import {
   backupDnssecWarning,
@@ -330,9 +332,13 @@ function PasteList({
   const items = [...new Set(listItems(text))];
   const ok = mode === 'static' ? isAddress : isEncryptedUrl;
   const bad = items.filter((x) => !ok(x));
+  // only leading zeros wrong: how to write the first
+  const zeros = bad.map((x) => serverZerosError(mode, x));
   const problem =
     bad.length > 0
-      ? `${bad.length === 1 ? 'Not a server address' : 'Not server addresses'}: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}`
+      ? zeros.every((z) => z !== undefined)
+        ? zeros[0]
+        : `${bad.length === 1 ? 'Not a server address' : 'Not server addresses'}: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}`
       : items.length > MAX_SERVERS
         ? `Up to ${String(MAX_SERVERS)} servers: this list has ${String(items.length)}.`
         : undefined;
@@ -397,6 +403,7 @@ const noErrors: ReturnType<typeof dnsErrors> = { form: {}, others: {}, records: 
 function DnsSettings(): ReactElement {
   const { data } = useSuspenseQuery(dnsQueries.settings());
   const status = useLive(dnsQueries.status()).data;
+  const filterOn = useLive(dnsFilterQueries.statusEvery15s()).data?.enabled === true;
   // AdGuard Home on the router, filtering in front of these settings (a firmware without it: nothing)
   const agh = useQuery(dnsQueries.adguard()).data ?? undefined;
   const aghOn = agh?.installed === true && agh.enabled === true && agh.mode !== 'ap';
@@ -571,6 +578,14 @@ function DnsSettings(): ReactElement {
                   {outsideWarning !== undefined && (
                     <Note tone="warning" icon={warn} title={outsideWarning.title}>
                       {outsideWarning.text}
+                    </Note>
+                  )}
+                  {filterOn && (
+                    <Note tone="info" icon={<ShieldBanIcon />}>
+                      <Link {...pageLink('dnsfilter')} className="font-medium link underline-offset-4">
+                        Filtered Milk
+                      </Link>{' '}
+                      is on: your devices’ lookups go through it first, and what it doesn’t block comes here.
                     </Note>
                   )}
                   {aghOn && (

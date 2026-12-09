@@ -74,6 +74,19 @@ test('Busiest devices: All, then LAN (from the connections, no Wi-Fi columns), t
   expect(localStorage.getItem('milkflint.home.busiest')).toBe('"wifi"');
 });
 
+test('Busiest devices: a device’s details give its fixed address, or each when it has one on several networks', async () => {
+  const screen = await draw('busiest-devices');
+  const tip = (): string => document.querySelector('[role="tooltip"]')?.textContent ?? '';
+  (screen.getByRole('button', { name: 'About Sam’s MacBook Pro (16-inch, 2024)' }).element() as HTMLElement).focus();
+  await vi.waitFor(() => {
+    expect(tip()).toMatch(/Reserved: always gets 192\.168\.1\.117/);
+  });
+  (screen.getByRole('button', { name: 'About DESKTOP-7Q2LX9K' }).element() as HTMLElement).focus();
+  await vi.waitFor(() => {
+    expect(tip()).toMatch(/Reserved, one on each network:\s*192\.168\.1\.151.*192\.168\.9\.151/);
+  });
+});
+
 test('Ethernet ports: a port’s details on focus, with why its link is slow', async () => {
   const d = dashboard('busy');
   d.ports = d.ports.map((p) =>

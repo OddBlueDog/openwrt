@@ -5,7 +5,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { busyDevices, wiredSums } from '@/features/dashboard/model';
+import { reservedFirstHere } from '@/features/dashboard/readings';
 import type { Client } from '@/features/dashboard/use-dashboard';
+import type { Section } from '@/lib/api/uci';
 
 const names = new Map([
   ['192.168.1.20', { mac: 'aa:00:00:00:00:20', name: 'desktop' }],
@@ -55,4 +57,17 @@ test('All, Wi-Fi or LAN, busiest first; a Wi-Fi device’s connections don’t m
     busyDevices(wifi, wired, 'lan').map((d) => d.name),
     ['desktop'],
   );
+});
+
+test('a device’s fixed addresses for its details: one per network, the one on the network it’s on now first', () => {
+  const host = (name: string, ip: string): Section => ({ '.type': 'host', '.name': name, mac: '02:00:00:00:00:05', ip });
+  const hosts = [host('h1', '192.168.1.20'), host('h2', '192.168.9.20'), host('h3', 'ignore')];
+  const subnets = [
+    { ip: '192.168.1.1', prefix: 24 },
+    { ip: '192.168.9.1', prefix: 24 },
+  ];
+  assert.deepEqual(reservedFirstHere(hosts, '192.168.9.130', subnets), ['192.168.9.20', '192.168.1.20']);
+  assert.deepEqual(reservedFirstHere(hosts, '192.168.1.130', subnets), ['192.168.1.20', '192.168.9.20']);
+  assert.deepEqual(reservedFirstHere(hosts, undefined, subnets), ['192.168.1.20', '192.168.9.20']);
+  assert.deepEqual(reservedFirstHere([], '192.168.1.130', subnets), []);
 });

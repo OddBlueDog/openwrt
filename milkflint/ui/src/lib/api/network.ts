@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isIpv4 } from '@/lib/schemas';
 import { call } from '@/lib/ubus';
 
 const address = z.object({ address: z.string(), mask: z.number() });
@@ -273,6 +274,11 @@ export function prefixLength(netmask: string | undefined): number {
     .reduce((a, b) => a + b, 0);
 }
 
+/**
+ * A dotted IPv4 address as a number, each part read as decimal: for reading
+ * what the router has (a saved 192.168.1.020 is 192.168.1.20), not for
+ * checking what's typed, which is isIpv4's or ipv4Error's (lib/schemas.ts).
+ */
 export function ipToInt(ip: string): number | undefined {
   const parts = ip.split('.');
   if (parts.length !== 4) return undefined;
@@ -297,10 +303,10 @@ export function isIpv6(v: string): boolean {
   if (halves.length > 2) return false;
   const groups = (s: string): string[] => (s === '' ? [] : s.split(':'));
   const all = [...groups(halves[0] ?? ''), ...groups(halves[1] ?? '')];
-  // an IPv4 address may end it, in place of the last two groups
+  // an IPv4 address may end it, in place of the last two groups (no leading zeros there either)
   const last = all[all.length - 1] ?? '';
   const v4 = last.includes('.');
-  if (v4 && ipToInt(last) === undefined) return false;
+  if (v4 && !isIpv4(last)) return false;
   const hex = v4 ? all.slice(0, -1) : all;
   if (!hex.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return false;
   const count = hex.length + (v4 ? 2 : 0);

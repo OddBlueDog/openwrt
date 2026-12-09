@@ -164,9 +164,10 @@ async function drawn(scenario: Scenario, width: string, editing?: Editing): Prom
   );
   const grid = screen.container.querySelector('[class*="@container/home"] > div');
   if (grid === null) throw new Error('no grid');
-  // the widgets that read the router themselves have their answers, and what doesn't fit has gone
+  // the widgets that read the router themselves have their answers ("Reading the guest networks…", "Reading its
+  // figures…"), and what doesn't fit has gone
   await vi.waitFor(() => {
-    expect(grid.textContent).not.toMatch(/Reading the|Loading…/);
+    expect(grid.textContent).not.toMatch(/Reading [^…]*…|Loading…/);
   });
   await frame();
   await frame();

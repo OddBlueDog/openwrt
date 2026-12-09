@@ -37,13 +37,24 @@ export function leasedNames(v4: Lease[], v6: Lease6[]): Map<string, string | und
   return leased;
 }
 
+/**
+ * The names you gave devices, by MAC (lower case): a device's first host
+ * section with one (it has a section on each network it has a fixed
+ * address on, and one without a name never erases another's).
+ */
+export function givenNames(dhcp: readonly Section[]): Map<string, string> {
+  const given = new Map<string, string>();
+  for (const h of dhcp) {
+    const name = str(h, 'name');
+    if (h['.type'] !== 'host' || name === undefined || name === '') continue;
+    for (const mac of list(h, 'mac')) if (!given.has(mac.toLowerCase())) given.set(mac.toLowerCase(), name);
+  }
+  return given;
+}
+
 /** The names from what the router said: its leases, host hints and dhcp config. */
 export function namesFromRouter(leases: { v4: Lease[]; v6: Lease6[] }, hints: HostHints, dhcp: Section[]): Map<string, string> {
-  const given = new Map(
-    dhcp
-      .filter((s) => s['.type'] === 'host')
-      .flatMap((h) => list(h, 'mac').map((mac) => [mac.toLowerCase(), str(h, 'name')] as const)),
-  );
+  const given = new Map<string, string | undefined>(givenNames(dhcp));
   const hinted = new Map(Object.entries(hints).map(([mac, h]) => [mac, h.name] as const));
   return namesFrom(given, leasedNames(leases.v4, leases.v6), hinted);
 }

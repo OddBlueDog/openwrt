@@ -381,21 +381,46 @@ export function DataTable<T extends RowData>({
           )
         : frame(<div className={scroll}>{tableView}</div>)}
       {limit === undefined && shownCount !== undefined && sorted.length > shown.length && (
-        <div className={cn('flex flex-wrap items-center gap-3 text-sm text-muted-foreground', inset && 'px-5 pb-4')}>
-          <span>
-            Showing {shown.length.toLocaleString('en-GB')} of {sorted.length.toLocaleString('en-GB')}.
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setShownCount(shownCount + (pageSize ?? 0));
-            }}
-          >
-            Show {Math.min(pageSize ?? 0, sorted.length - shown.length).toLocaleString('en-GB')} more
-          </Button>
-        </div>
+        <ShowMore
+          shown={shown.length}
+          total={sorted.length}
+          step={pageSize ?? 0}
+          onMore={() => {
+            setShownCount(shownCount + (pageSize ?? 0));
+          }}
+          className={cn(inset && 'px-5 pb-4')}
+        />
       )}
+    </div>
+  );
+}
+
+/**
+ * "Showing 50 of 1,900." and a button for `step` more: under a table that
+ * draws its rows a page at a time (`pageSize`), or one whose rows are asked
+ * for a page at a time.
+ */
+export function ShowMore({
+  shown,
+  total,
+  step,
+  onMore,
+  className,
+}: {
+  shown: number;
+  total: number;
+  step: number;
+  onMore: () => void;
+  className?: string | undefined;
+}): ReactElement {
+  return (
+    <div className={cn('flex flex-wrap items-center gap-3 text-sm text-muted-foreground', className)}>
+      <span>
+        Showing {shown.toLocaleString('en-GB')} of {total.toLocaleString('en-GB')}.
+      </span>
+      <Button variant="outline" size="sm" onClick={onMore}>
+        Show {Math.min(step, total - shown).toLocaleString('en-GB')} more
+      </Button>
     </div>
   );
 }

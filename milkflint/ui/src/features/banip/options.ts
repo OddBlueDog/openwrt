@@ -3,6 +3,8 @@
 // which milkflint.banip checks every value against) mirrored here for the
 // page's own checks, then each option's words for the Advanced sheet.
 // tests/banip-model.test.ts checks the two specs agree.
+import { isIpv6 } from '@/lib/api/network';
+import { isIpv4 } from '@/lib/schemas';
 
 export type OptionType = 'bool' | 'int' | 'enum' | 'string' | 'path' | 'list';
 export type Apply = 'own' | 'restart' | 'none';
@@ -178,10 +180,9 @@ function regexOk(term: string): boolean {
   }
 }
 
+// as the router checks it (inet_pton): no leading zeros in an IPv4 address
 function addressOk(v: string): boolean {
-  return /^(\d{1,3}\.){3}\d{1,3}$/.test(v)
-    ? v.split('.').every((o) => Number(o) <= 255)
-    : /^[0-9a-f:]+$/i.test(v) && v.includes(':');
+  return v.includes(':') ? isIpv6(v) : isIpv4(v);
 }
 
 /**

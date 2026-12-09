@@ -104,6 +104,8 @@ const errors: Record<string, string> = {
   not_configured: 'Turn it on first: that writes its settings.',
   not_running: 'AdGuard Home isn’t running right now.',
   access_point: 'In access point mode the main router answers DNS.',
+  dns_filter_on:
+    'Filtered Milk is on. Only one of them can filter your devices’ lookups: turn Filtered Milk off on its page first.',
   router_login_off: 'Router sign-in is off: sign in at AdGuard Home with its own password.',
   login: 'The router couldn’t sign in to AdGuard Home.',
   user: 'The user name: letters, digits and . _ @ - (not “milkflint”, MilkFlint’s own).',

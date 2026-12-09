@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { type Owned, sectionChanges, type Wanted } from '@/lib/api/owned';
 import { ifaceAddress, intToIp, ipToInt, netmaskOf, overlaps } from '@/lib/api/network';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
-import { isPrivateIpv4 } from '@/lib/schemas';
+import { addressListError, ipv4Error, isIpv4, isPrivateIpv4, leadingZerosError } from '@/lib/schemas';
 import { addIntercept, interceptSection } from '../dns/intercept';
 import { defaultExtraLabel, EXTRA_IDS, type ExtraId, extraBridge, extraFirewallSections } from '../networks';
 import { SPEED_ERROR, speedOk } from '../speed-limit';
@@ -53,6 +53,8 @@ const wifiFields = z.object({
   own: z.record(z.string(), credsFields),
   /** Wi-Fi devices on it can't reach each other (wired ones still can, through a switch). */
   isolate: z.boolean(),
+  /** Its name is left out of what devices list (`hidden`): they join by typing it, or with the QR code. */
+  hidden: z.boolean(),
   /** The newest Wi-Fi standard it shows (net-standard.ts): older devices that balk at Wi-Fi 6 join a Wi-Fi 4 one. */
   standard: z.enum(NET_STANDARDS),
 });
@@ -447,6 +449,7 @@ export function readVnet(
         creds,
         own,
         isolate: first === undefined ? fresh.isolate : bool(first, 'isolate'),
+        hidden: first !== undefined && bool(first, 'hidden'),
         standard: first === undefined ? fresh.standard : standardOf(list(first, 'hostapd_bss_options')),
       },
       downMbit: mbit('upload'),
@@ -473,6 +476,7 @@ function newWifi(k: (typeof kinds)[Kind], ctx: Pick<VnetContext, 'radios' | 'mai
     creds,
     own: Object.fromEntries(ctx.radios.map((r) => [r.name, { ...creds }])),
     isolate: k.wifi.isolate,
+    hidden: false,
     standard: 'ax',
   };
 }
@@ -568,10 +572,13 @@ export function vnetErrors(
   if (f.label.trim() === '') e['label'] = 'Give it a name, e.g. Cameras.';
   const ip = ipToInt(f.ipaddr);
   const prefix = Number(f.prefix);
-  if (!net.addressFixed && changed('ipaddr', 'prefix')) {
-    if (ip === undefined) e['ipaddr'] = 'Enter an IPv4 address, e.g. 192.168.20.1.';
-    else if (!isPrivateIpv4(ip)) e['ipaddr'] = 'Use a private address (10.x, 172.16–31.x or 192.168.x).';
-    else {
+  // leading zeros are checked as saved too (LuCI takes them): netifd and dnsmasq won't use them
+  const zeros = (v: string): boolean => leadingZerosError(v) !== undefined;
+  if (!net.addressFixed && (changed('ipaddr', 'prefix') || zeros(f.ipaddr))) {
+    const ipError = ipv4Error(f.ipaddr, 'Enter an IPv4 address, e.g. 192.168.20.1.');
+    if (ipError !== undefined) e['ipaddr'] = ipError;
+    else if (ip !== undefined && !isPrivateIpv4(ip)) e['ipaddr'] = 'Use a private address (10.x, 172.16–31.x or 192.168.x).';
+    else if (ip !== undefined) {
       const { base, size } = block(ip, prefix);
       const clash = used.find((u) => overlaps(ip, prefix, u.ip, u.prefix));
       if (ip === base || ip === base + size - 1)
@@ -584,16 +591,21 @@ export function vnetErrors(
     const from = ipToInt(f.dhcpFrom);
     const to = ipToInt(f.dhcpTo);
     const inside = (x: number): boolean => x > base && x < base + size - 1;
-    if (from === undefined || !inside(from)) e['dhcpFrom'] = `An address inside the network, e.g. ${intToIp(base + 100)}.`;
+    const fromZeros = leadingZerosError(f.dhcpFrom);
+    const toZeros = leadingZerosError(f.dhcpTo);
+    if (fromZeros !== undefined) e['dhcpFrom'] = fromZeros;
+    else if (from === undefined || !inside(from)) e['dhcpFrom'] = `An address inside the network, e.g. ${intToIp(base + 100)}.`;
+    else if (toZeros !== undefined) e['dhcpTo'] = toZeros;
     else if (to === undefined || !inside(to))
       e['dhcpTo'] = `An address inside the network, e.g. ${intToIp(base + Math.min(249, size - 2))}.`;
     else if (to < from) e['dhcpTo'] = 'The last address comes after the first.';
   }
   const dns = dnsList(f.dns);
-  if (!changed('dns')) {
+  const dnsError = addressListError(dns, isIpv4, 'IPv4 addresses, e.g. 9.9.9.9, 149.112.112.112.');
+  if (!changed('dns') && !dns.some(zeros)) {
     // as LuCI set it
   } else if (dns.length > 2) e['dns'] = 'Up to two servers.';
-  else if (dns.some((d) => ipToInt(d) === undefined)) e['dns'] = 'IPv4 addresses, e.g. 9.9.9.9, 149.112.112.112.';
+  else if (dnsError !== undefined) e['dns'] = dnsError;
   if (f.wifi.enabled) {
     const check = (c: Creds, at: string): void => {
       const bytes = new TextEncoder().encode(c.ssid).length;
@@ -810,6 +822,8 @@ export function vnetWanted(
       (ap === undefined || f.wifi.standard !== net.form.wifi.standard) && standardOf(raw) !== f.wifi.standard
         ? { hostapd_bss_options: withStandard(raw, f.wifi.standard) }
         : {};
+    // a hidden name likewise: a band LuCI hid or showed by itself stays so through other saves; shown, the option goes
+    const hidden = ap === undefined || f.wifi.hidden !== net.form.wifi.hidden ? { hidden: f.wifi.hidden ? '1' : undefined } : {};
     w('wireless', 'wifi-iface', ap?.['.name'] ?? `${id}_${r.name}`, {
       device: r.name,
       mode: 'ap',
@@ -820,6 +834,7 @@ export function vnetWanted(
       isolate: f.wifi.isolate ? '1' : '0',
       bridge_isolate: f.wifi.isolate ? '1' : '0',
       ...standard,
+      ...hidden,
       ...(ap === undefined && ctx.dtim !== undefined ? { dtim_period: ctx.dtim } : {}),
       disabled: '0',
     });
@@ -924,7 +939,7 @@ export function joinCodesOf(f: Pick<VnetForm, 'wifi'>, radios: readonly Radio[])
     const encryption = creds.encryption === 'owe' ? 'none' : creds.encryption;
     if (encryption !== 'none' && !/^(psk|sae)/.test(encryption)) return [];
     if (creds.ssid === '') return [];
-    return [{ key: radio.name, ssid: creds.ssid, band, encryption, password: creds.key }];
+    return [{ key: radio.name, ssid: creds.ssid, band, encryption, password: creds.key, hidden: f.wifi.hidden }];
   });
 }
 

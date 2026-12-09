@@ -14,7 +14,8 @@ import { Input } from '@/components/ui/input';
 import type { Change } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
 import { useSheetForm } from '@/lib/form/use-sheet-form';
-import { type FirewallData, unreservedDevice } from '../firewall/api';
+import { fixedOnNetworkOf } from '../clients/reservations';
+import { type FirewallData, forwardTargets, homeNetworksOf, reservedOther, unreservedDevice } from '../firewall/api';
 import { isInternetZone, isIpv4, type Redirect, wanZone, zonePhrase, zoneTitle } from '../firewall/model';
 import { DeviceSelect, SwitchRow } from '../firewall/parts';
 import { UciPreview } from '../firewall/sheet-parts';
@@ -72,6 +73,12 @@ export function ForwardSheet({
   // the checks as they stand, whatever was touched: Save stays off until they pass
   const errors = formErrors(schema, f);
   const device = f.ip === ROUTER ? undefined : unreservedDevice(data, f.ip);
+  // a device using an address another has reserved: it can't be kept for it (dnsmasq won't start with one address twice)
+  const using =
+    f.ip === ROUTER ? undefined : data.devices.find((x) => !x.reserved.includes(f.ip) && (x.ip === f.ip || x.now === f.ip));
+  const heldBy = using === undefined ? undefined : reservedOther(data, f.ip, using.mac);
+  // its fixed address on that network, which keeping this one replaces (one per network)
+  const replaces = device === undefined ? undefined : fixedOnNetworkOf(f.ip, device.hosts, homeNetworksOf(data));
   const fromInternet = data.cfg.zones.some((z) => z.name === f.src && isInternetZone(z));
   const from = fromInternet ? 'the internet' : zonePhrase(f.src, 'src', data.cfg);
   const services = servicesReached(f);
@@ -179,7 +186,7 @@ export function ForwardSheet({
                   ) : (
                     <DeviceSelect
                       id={control.id}
-                      devices={data.devices.filter((d) => d.ip !== undefined && isIpv4(d.ip) && d.ip !== data.routerIp)}
+                      devices={forwardTargets(data).filter((d) => d.ip !== undefined && isIpv4(d.ip) && d.ip !== data.routerIp)}
                       value={field.state.value}
                       by="ip"
                       extra={[{ value: ROUTER, label: 'This router' }]}
@@ -214,9 +221,18 @@ export function ForwardSheet({
               form.setFieldValue('reserve', v);
             }}
             title={`Keep ${f.ip} for ${device.name ?? 'this device'}`}
-            hint="So the device gets the same address every time and the forward keeps working."
-            why="Reserves the address as the Clients page does: a host entry in /etc/config/dhcp with the device’s MAC address. Without it, the device can get another address and the forward then goes nowhere."
+            hint={
+              replaces === undefined
+                ? 'So the device gets the same address every time and the forward keeps working.'
+                : `So the device gets the same address every time and the forward keeps working. It takes the place of its fixed address on that network, ${replaces}.`
+            }
+            why="Reserves the address as All devices does: a host entry in /etc/config/dhcp with the device’s MAC address, one for each network it has a fixed address on. Without it, the device can get another address and the forward then goes nowhere."
           />
+        )}
+        {heldBy !== undefined && errors['ip'] === undefined && (
+          <p className="text-xs text-muted-foreground">
+            {f.ip} is the fixed address of {heldBy}, so it can’t be kept for {using?.name ?? 'the device using it now'}.
+          </p>
         )}
         <form.Field name="name">
           {(field) => (

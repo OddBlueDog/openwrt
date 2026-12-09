@@ -364,6 +364,22 @@ export function SubnetSheet({
                   </Field>
                 )}
                 <Field
+                  id={`${id}-hidden`}
+                  label="Hide the Wi-Fi name"
+                  {...explain(
+                    'Left out of the Wi-Fi networks devices list: one joins by typing the name, or with the QR code. It’s the password that keeps others out, not this.',
+                    [...aps.map((a) => `wireless.${a}.hidden`)],
+                  )}
+                >
+                  <Switch
+                    id={`${id}-hidden`}
+                    checked={f.wifi.hidden}
+                    onCheckedChange={(hidden) => {
+                      set({ wifi: { ...f.wifi, hidden } });
+                    }}
+                  />
+                </Field>
+                <Field
                   id={`${id}-isolate`}
                   label="Keep Wi-Fi devices apart"
                   {...explain(

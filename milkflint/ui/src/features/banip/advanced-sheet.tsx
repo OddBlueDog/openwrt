@@ -24,6 +24,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { TabPanel, Tabs } from '@/components/ui/tabs';
+import { leadingZerosError } from '@/lib/schemas';
 import { cn, errorMessage } from '@/lib/utils';
 import { Opt } from '../firewall/sheet-parts';
 import {
@@ -931,8 +932,12 @@ export function AdvancedSheet({
   const feeds = new Set((c.catalogue ?? []).map((f) => f.name));
   const errors: Partial<Record<OptionName, string>> = {};
   for (const n of names) {
-    const e = checkValue(n, o[n] ?? null, { feeds });
-    if (e !== null) errors[n] = ERR[e] ?? e;
+    const v = o[n] ?? null;
+    const e = checkValue(n, v, { feeds });
+    // an address that's only wrong by its leading zeros says how to write it
+    const spec: OptionSpec = OPTIONS[n];
+    const zeros = e === 'format' && spec.check === 'address' && typeof v === 'string' ? leadingZerosError(v) : undefined;
+    if (e !== null) errors[n] = zeros ?? ERR[e] ?? e;
   }
   const split = Number(effective(o, 'ban_splitsize'));
   if (split > 0 && split < 512) errors.ban_splitsize = '0, or 512 and more.';

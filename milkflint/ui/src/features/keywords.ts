@@ -35,6 +35,7 @@ export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
   tuning: 'performance rss rps gro offload steering irq cores',
   firewall: 'rules ports zones nat block forward allow drop reject',
   adguardhome: 'ads adblock filtering dns blocklist trackers',
+  dnsfilter: 'dns filter ads adblock blocklist trackers malware phishing parental',
   banip: 'blocklist ban ip country asn threats',
   upnp: 'upnp nat-pmp ports games console',
   'port-forwards': 'port forward nat dmz open ports games console camera server',

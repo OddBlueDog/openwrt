@@ -63,6 +63,7 @@ export function GuestList({
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{label}</span>
                     {f.wifi.enabled ? <Badge variant="success">On</Badge> : <Badge variant="outline">Off</Badge>}
+                    {f.wifi.enabled && f.wifi.hidden && <Badge variant="outline">Name hidden</Badge>}
                   </span>
                   <span className="text-sm break-words text-muted-foreground sm:truncate">
                     {wifiSummary(f, radios)}

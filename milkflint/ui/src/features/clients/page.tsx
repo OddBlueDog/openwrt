@@ -1,6 +1,6 @@
 // All devices: every device the router knows of, opening on how many are
 // online and how (Wi-Fi by band, or wired), then the list. A row opens the
-// device's side sheet: rename it, reserve its address, limit its speed, and
+// device's side sheet: rename it, fix its address on each network, limit its speed, and
 // the way to block it or see its data usage. A limited device's row says so. The list shows all of them, or those on Wi-Fi or
 // on a cable now, and searches by name, IPv4 or IPv6 address, MAC or DUID.
 // Devices that have left can be removed: one from its sheet, or the
@@ -342,7 +342,7 @@ export function ClientsPage(): ReactElement {
             }
             const d = removing.device;
             close();
-            void remove([d.mac], forgetChanges(d.mac, d.reservation, limits?.limits.get(d.mac)?.section), deviceLabel(d.name));
+            void remove([d.mac], forgetChanges(d.mac, d.hosts, limits?.limits.get(d.mac)?.section), deviceLabel(d.name));
           }}
         />
       )}

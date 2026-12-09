@@ -11,6 +11,7 @@ import {
   getInterfaces,
   getLeases,
   globalIpv6,
+  inSubnet,
   isPrivateMac,
   type getNeighbors,
   type NetworkInterface,
@@ -19,9 +20,10 @@ import { getSqmStatus, getStats, type Stats } from '@/lib/api/stats';
 import { mergeSeries } from '@/lib/merge-series';
 import { rate } from '@/lib/rates';
 import { getBoard, getInfo, memoryInUse, type Board, type SystemInfo } from '@/lib/api/system';
-import { getConfig, list, str } from '@/lib/api/uci';
+import { getConfig, list, type Section } from '@/lib/api/uci';
 import { bandOf, describeRate, generationOf, getAccessPoints, getWirelessStatus, stationSnr } from '@/lib/api/wireless';
 import { deviceName } from '../clients/model';
+import { givenName, reservedIp } from '../clients/reservations';
 import { type DirectionSummary, type OtherShapers, shapersOf, summarize } from '../sqm/cake';
 import type { HomeHistory } from './api';
 import { wiredDevices } from './model';
@@ -140,8 +142,8 @@ export interface Client {
   /** The newest Wi-Fi generation it's been seen using (7, 6, 5, 4; 0 for older). */
   generation: number | undefined;
   ip: string | undefined;
-  /** The address reserved for it (it always gets this one). */
-  reservedIp: string | undefined;
+  /** The addresses reserved for it, one per network (it always gets the one on the network it joins): the one on its network now first. */
+  reservedIps: string[];
   ipv6: string[];
   band: string | undefined;
   ssid: string | undefined;
@@ -237,6 +239,25 @@ export interface Readings {
   t: number;
 }
 
+/**
+ * A device's fixed addresses (one per network, a host section each), the
+ * one on the network of `ip` (the address it has now) first, by the
+ * router's own subnets.
+ */
+export function reservedFirstHere(
+  hosts: readonly Section[],
+  ip: string | undefined,
+  subnets: readonly { ip: string; prefix: number }[],
+): string[] {
+  const here = (r: string): boolean =>
+    ip !== undefined && subnets.some((n) => inSubnet(r, n.ip, n.prefix) && inSubnet(ip, n.ip, n.prefix));
+  const all = hosts.flatMap((h) => {
+    const r = reservedIp(h);
+    return r === undefined ? [] : [r];
+  });
+  return [...all.filter(here), ...all.filter((r) => !here(r))];
+}
+
 export async function getReadings(): Promise<Readings> {
   const [board, info, stats, devices, interfaces, wireless, leases, hints, dhcp, sqm] = await Promise.all([
     getBoard(),
@@ -321,20 +342,30 @@ export function nextDashboard(
       };
     });
 
-  // Names as All devices finds them.
-  const leaseByMac = new Map(leases.map((l) => [l.macaddr.toLowerCase(), l]));
-  const hintByMac = new Map(Object.entries(hints).map(([mac, h]) => [mac.toLowerCase(), h]));
-  const hostByMac = new Map(
-    dhcp.filter((s) => s['.type'] === 'host').flatMap((h) => list(h, 'mac').map((mac) => [mac.toLowerCase(), h] as const)),
+  // Names as All devices finds them. A device that moved network holds two leases a while: the newest is the one it uses.
+  const left = (e: number | false | undefined): number => (e === false ? Infinity : (e ?? 0));
+  const leaseByMac = new Map(
+    [...leases].sort((a, b) => left(a.expires) - left(b.expires)).map((l) => [l.macaddr.toLowerCase(), l]),
   );
+  const hintByMac = new Map(Object.entries(hints).map(([mac, h]) => [mac.toLowerCase(), h]));
+  // a device has a host section on each network it has a fixed address on
+  const hostsByMac = new Map<string, Section[]>();
+  for (const h of dhcp) {
+    if (h['.type'] !== 'host') continue;
+    for (const mac of list(h, 'mac')) hostsByMac.set(mac.toLowerCase(), [...(hostsByMac.get(mac.toLowerCase()) ?? []), h]);
+  }
+  const subnets = interfaces.flatMap((i) => (i['ipv4-address'] ?? []).map((a) => ({ ip: a.address, prefix: a.mask })));
   const seen = new Map<string, number>();
   const clients: Client[] = live.flatMap((l) =>
     l.stations.map((s): Client => {
       const mac = s.mac.toLowerCase();
       const lease = leaseByMac.get(mac);
       const hint = hintByMac.get(mac);
-      const host = hostByMac.get(mac);
-      const name = deviceName(str(host, 'name'), lease?.hostname, hint?.name);
+      const hosts = hostsByMac.get(mac) ?? [];
+      const given = givenName(hosts);
+      const name = deviceName(given, lease?.hostname, hint?.name);
+      const ip = lease?.ipaddr ?? hint?.ipaddrs?.[0];
+      const reservedIps = reservedFirstHere(hosts, ip, subnets);
       const generation = [generationOf(s.rx), generationOf(s.tx), carry.generations.get(mac)].reduce<number | undefined>(
         (a, b) => (b === undefined ? a : Math.max(a ?? 0, b)),
         undefined,
@@ -344,17 +375,11 @@ export function nextDashboard(
         mac,
         name,
         nameFrom:
-          name === undefined
-            ? undefined
-            : str(host, 'name') !== undefined
-              ? 'you'
-              : lease?.hostname !== undefined
-                ? 'device'
-                : 'router',
+          name === undefined ? undefined : given !== undefined ? 'you' : lease?.hostname !== undefined ? 'device' : 'router',
         privateMac: isPrivateMac(mac),
         generation,
-        ip: lease?.ipaddr ?? hint?.ipaddrs?.[0] ?? str(host, 'ip'),
-        reservedIp: str(host, 'ip'),
+        ip: ip ?? reservedIps[0],
+        reservedIps,
         ipv6: globalIpv6(hint?.ip6addrs),
         band: bandOf(l.info?.frequency),
         ssid: l.ssid,

@@ -782,3 +782,28 @@ test('an OpenVPN device’s name stays on its one line of the file', () => {
   assert.ok(!conf.split('\n').some((l) => l.startsWith('redirect-gateway') || l.startsWith('up ')));
   assert.ok(conf.includes('setenv FRIENDLY_NAME "Laptop redirect-gateway def1 up /bin/sh"\n'));
 });
+
+test('a tunnel address, a device’s address or the endpoint written with leading zeros says how to write it', () => {
+  const errors = (over: Partial<ServerForm>): Record<string, string | undefined> => validate(form(over), data(form(over)));
+  assert.equal(errors({ address: '10.42.17.01' })['address'], 'Write it without leading zeros: 10.42.17.1.');
+  assert.equal(
+    errors({ peers: [peer({ ip: '10.42.17.02' })] })['peer-wg_in_device1-ip'],
+    'Write it without leading zeros: 10.42.17.2.',
+  );
+  assert.equal(errors({ endpoint: '203.0.113.010' })['endpoint'], 'Write it without leading zeros: 203.0.113.10.');
+  assert.equal(errors({ endpoint: '203.0.113.10' })['endpoint'], undefined);
+  assert.equal(errors({ endpoint: 'home.example.com' })['endpoint'], undefined);
+  assert.equal(errors({ endpoint: '2001:db8::1' })['endpoint'], undefined);
+  assert.equal(errors({ endpoint: 'not an address' })['endpoint'], 'A hostname (home.example.com) or an address.');
+});
+
+test('the OpenVPN server’s address and its devices’ addresses: leading zeros say how to write them', () => {
+  const errors = (over: Partial<ServerForm>): Record<string, string | undefined> => validate(both(over), data(both(over)));
+  assert.equal(errors({})['ovpnAddress'], undefined);
+  assert.equal(errors({ ovpnAddress: '10.43.09.1' })['ovpnAddress'], 'Write it without leading zeros: 10.43.9.1.');
+  assert.equal(
+    errors({ ovpnDevices: [device({ ip: '10.43.9.02' })] })['ovpn-ovpn_in_0a1b2c3d-ip'],
+    'Write it without leading zeros: 10.43.9.2.',
+  );
+  assert.equal(errors({ ovpnDevices: [device({ ip: '10.43.9.2' })] })['ovpn-ovpn_in_0a1b2c3d-ip'], undefined);
+});

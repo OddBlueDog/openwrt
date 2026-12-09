@@ -7,6 +7,13 @@
 // Any element can carry both attributes to show a theme inside another, as the
 // development specimen page does. The first theme also answers for :root, so a
 // page with no attribute yet still has every token.
+//
+// That answer is written as :where(:root), which weighs nothing, so a theme
+// that is set always outweighs it. A plain :root weighs the same as
+// [data-theme='…'] and the later rule would win: the custom themes' sheet is
+// in <head> before this one after a refresh (index.html writes this browser's
+// copy before the stylesheets load) and after it once the page has saved one,
+// so a custom theme's colours would hold in one order and not the other.
 import { CHART_SERIES, COLOR_TOKENS, ELEVATION_TOKENS, RADII, type Scheme, TEXT_SIZES, type Theme } from './contract.ts';
 
 /** The custom property each token is written to. */
@@ -63,7 +70,9 @@ export function schemesOf(theme: Theme): { light: Scheme; dark: Scheme } {
 
 /**
  * `root: false` (custom themes, written in the browser beside the built-in
- * ones): no :root block and no reduced-motion rule, which the built-in CSS has.
+ * ones): no :root block. Each sheet ends with its own reduced-motion rule: a
+ * theme's durations weigh the same as that rule, so the built-in sheet's would
+ * only hold for the themes written before it.
  */
 export function themeCss(themes: readonly Theme[], { root = true }: { root?: boolean } = {}): string {
   const blocks: string[] = [
@@ -74,10 +83,13 @@ export function themeCss(themes: readonly Theme[], { root = true }: { root?: boo
   const more: string[] = [];
   themes.forEach((theme, i) => {
     const first = root && i === 0;
-    const base = first ? `:root,\n[data-theme='${theme.id}']` : `[data-theme='${theme.id}']`;
+    const base = first ? `:where(:root),\n[data-theme='${theme.id}']` : `[data-theme='${theme.id}']`;
     const darkSel = first
-      ? `:root[data-darkmode='true'],\n[data-theme='${theme.id}'][data-darkmode='true']`
+      ? `:where(:root[data-darkmode='true']),\n[data-theme='${theme.id}'][data-darkmode='true']`
       : `[data-theme='${theme.id}'][data-darkmode='true']`;
+    // the raised-contrast light colours, for a page with no theme set, only while it isn't dark: weighing
+    // nothing, they'd otherwise follow the dark scheme's block and write over it
+    const moreBase = first ? `:where(:root:not([data-darkmode='true'])),\n[data-theme='${theme.id}']` : base;
     const { light, dark } = schemesOf(theme);
     const lightIsDark = theme.schemes.light === undefined;
     blocks.push(
@@ -87,14 +99,14 @@ export function themeCss(themes: readonly Theme[], { root = true }: { root?: boo
     const overrides = (scheme: Scheme): [string, string][] =>
       Object.entries(scheme.more ?? {}).map(([t, v]): [string, string] => [cssVar.color(t), v]);
     if (overrides(light).length > 0)
-      more.push(`  ${base.replaceAll('\n', '\n  ')} {\n  ${declarations(overrides(light)).replaceAll('\n', '\n  ')}\n  }`);
+      more.push(`  ${moreBase.replaceAll('\n', '\n  ')} {\n  ${declarations(overrides(light)).replaceAll('\n', '\n  ')}\n  }`);
     if (overrides(dark).length > 0)
       more.push(`  ${darkSel.replaceAll('\n', '\n  ')} {\n  ${declarations(overrides(dark)).replaceAll('\n', '\n  ')}\n  }`);
   });
   if (more.length > 0) blocks.push(`@media (prefers-contrast: more) {\n${more.join('\n')}\n}`);
-  if (!root) return `${blocks.join('\n\n')}\n`;
+  const still = root ? ':root,\n  [data-theme]' : '[data-theme]';
   blocks.push(
-    `@media (prefers-reduced-motion: reduce) {\n  :root,\n  [data-theme] {\n    --mf-duration-fast: 0ms;\n    --mf-duration-base: 0ms;\n    --mf-duration-slow: 0ms;\n  }\n}`,
+    `@media (prefers-reduced-motion: reduce) {\n  ${still} {\n    --mf-duration-fast: 0ms;\n    --mf-duration-base: 0ms;\n    --mf-duration-slow: 0ms;\n  }\n}`,
   );
   return `${blocks.join('\n\n')}\n`;
 }

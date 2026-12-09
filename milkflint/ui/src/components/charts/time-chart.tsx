@@ -39,6 +39,8 @@ export interface ChartLine {
   upper?: readonly TimePoint[] | undefined;
   /** Words beside a time's value when hovering, or in its place where it has none ("worst 40 ms", "lost"). */
   notes?: ReadonlyMap<number, string> | undefined;
+  /** A dot at every point, not only a lone one: a line of a few points (a count only hours old) reads as points. */
+  dots?: boolean | undefined;
 }
 
 export interface ChartMarks {
@@ -203,10 +205,13 @@ export function TimeChart({
               strokeWidth: 1.75,
               ...(dash === undefined ? {} : { strokeDasharray: dash }),
             }),
-            // an isolated point (e.g. first reading after boot, or one sample between gaps) draws a visible dot
+            // an isolated point (e.g. first reading after boot, or one sample between gaps) draws a visible dot;
+            // with `dots`, every point does
             ...(() => {
-              const lone = isolatedPoints(data);
-              return lone.length === 0 ? [] : [decorative(dot(lone, { x: 't', y: 'v', r: 2.5, fill: l.color }))];
+              const shown = l.dots === true ? data.filter((r) => r.v !== null) : isolatedPoints(data);
+              return shown.length === 0
+                ? []
+                : [decorative(dot(shown, { x: 't', y: 'v', r: l.dots === true ? 3.5 : 2.5, fill: l.color }))];
             })(),
             whenFocused(dot(data, { x: 't', y: 'v', z: 'line', r: 4, fill: l.color, stroke: 'var(--card)', strokeWidth: 2 }), {
               match: 'x',

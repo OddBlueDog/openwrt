@@ -100,7 +100,7 @@ test('a custom theme is its base with its colours changed, and the rest of the b
   );
 });
 
-test('custom CSS: only the custom themes, no :root, every colour', () => {
+test('custom CSS: only the custom themes, no :root, every colour, and its own reduced-motion rule', () => {
   const t = resolveCustom(
     { id: 'custom-sea', name: 'Sea', base: 'plain-milk', colors: { light: { primary: '#0a5f8e' }, dark: {} } },
     themes,
@@ -109,7 +109,11 @@ test('custom CSS: only the custom themes, no :root, every colour', () => {
   assert.ok(!css.includes(':root'));
   assert.ok(css.includes("[data-theme='custom-sea'] {"));
   assert.ok(css.includes('--primary: #0a5f8e;'));
-  assert.ok(!css.includes('prefers-reduced-motion'));
+  // last in the sheet, so it holds over the custom themes' own durations wherever the built-in sheet sits
+  assert.match(
+    css,
+    /@media \(prefers-reduced-motion: reduce\) \{\n {2}\[data-theme\] \{[^}]*--mf-duration-base: 0ms;[^}]*\}\n\}\n$/,
+  );
 });
 
 test('picking the accent brings its hover, tints, focus rings and ramp; a pick back to the base is no change', () => {

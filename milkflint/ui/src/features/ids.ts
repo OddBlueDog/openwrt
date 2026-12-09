@@ -31,6 +31,7 @@ export const featureIds = [
   'wifi-driver',
   'firewall',
   'port-forwards',
+  'dnsfilter',
   'adguardhome',
   'banip',
   'upnp',

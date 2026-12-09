@@ -1,7 +1,7 @@
 // A pretend router for the browser tests: the raw ubus answers a real one
 // gives the widgets that read it themselves (Guest Wi-Fi, banIP, AdGuard
-// Home, VPN, Remote access, Scheduled tasks, Data usage, the sensors'
-// history), for the scenarios in fixtures.ts. home-fit.test.tsx puts
+// Home, Filtered Milk, VPN, Remote access, Scheduled tasks, Data usage, the
+// sensors' history), for the scenarios in fixtures.ts. home-fit.test.tsx puts
 // `answer` in place of lib/ubus.ts's call, so each answer still goes through
 // the page's own schema and loader: one that drifts from them fails the test.
 // A call it has no answer for fails as on a router without that method.
@@ -37,10 +37,22 @@ const PEERS = [
 export const SAM = { id: 'devctl_s4m0', devices: ['aa:00:00:00:00:01', 'aa:00:00:00:00:02'] } as const;
 export const ALEX = { id: 'devctl_a1ex', devices: ['aa:00:00:00:00:03'] } as const;
 
+/** Filtered Milk's switches for its figures (on unless set otherwise, as on a router), for the tests that turn one off. */
+export const dnsfilterSwitches = { stats: true, names: true };
+
 function milkflint(s: Scenario): unknown {
   return uci([
     ['mode', 'mode', { mode: s === 'ap' ? 'ap' : 'router' }],
     ['datastats', 'datastats', { enabled: s === 'quiet' ? '0' : '1', ...(usageHistory.on ? { history: '1' } : {}) }],
+    [
+      'dnsfilter',
+      'dnsfilter',
+      {
+        enabled: s === 'quiet' ? '0' : '1',
+        ...(dnsfilterSwitches.stats ? {} : { stats: '0' }),
+        ...(dnsfilterSwitches.names ? {} : { stats_names: '0' }),
+      },
+    ],
     ...(s === 'busy' ? [...GUESTS.map((g) => [g.id, 'guest_network', { label: g.label }] as const)] : []),
     ...(s === 'busy'
       ? ([
@@ -297,6 +309,9 @@ function firewall(s: Scenario): unknown {
 /** What the DHCPv6 setting of the lan dhcp section is, for the tests that look at its meaning (unset = off). */
 export const dhcpv6Setting: { value: string | undefined } = { value: 'server' };
 
+/** Host sections a test adds to dhcp after the TV's (a fixed address on another network, say); emptied by the test. */
+export const extraHosts: { sections: [string, Record<string, string | string[]>][] } = { sections: [] };
+
 function dhcp(s: Scenario): unknown {
   return uci([
     [
@@ -311,6 +326,7 @@ function dhcp(s: Scenario): unknown {
       },
     ],
     ['tv', 'host', { name: 'lounge-apple-tv-4k', mac: ['5c:e9:1e:00:00:a0'], ip: '192.168.1.100' }],
+    ...extraHosts.sections.map(([name, options]) => [name, 'host', options] as const),
     ...(s === 'busy'
       ? GUESTS.map((g) => [g.id, 'dhcp', { interface: g.id, start: '100', limit: '150', leasetime: '1h' }] as const)
       : []),
@@ -526,6 +542,111 @@ function adguardInsights(): unknown {
   };
 }
 
+/** How long the busy router's filter has run, in seconds: over a day, so its chart is a whole day. */
+const FRONT_UP = 30 * 3600 + 1200;
+
+/** Filtered Milk's status: filtering on the busy router, off on the quiet one, stopped on an access point. */
+function dnsfilter(s: Scenario): unknown {
+  const memory = { lists: 3, unknown: 0, needed_kb: 9_000, available_kb: 500_000, reserve_kb: 50_000, ok: true };
+  const base = { installed: true, mode: 'block', fallback: 'open', adguardhome: false, memory, update: null };
+  if (s === 'quiet') return { ...base, enabled: false, state: null, front: null, access_point: false };
+  if (s === 'ap') return { ...base, enabled: true, state: null, front: null, access_point: true };
+  return {
+    ...base,
+    enabled: true,
+    access_point: false,
+    state: { state: 'filtering', redirect: true, index: 'a1b2c3', ends: 0 },
+    front: {
+      uptime: FRONT_UP,
+      index: 'a1b2c3',
+      entries: 412_877,
+      lists: 3,
+      asked: 151_204,
+      blocked: 18_432,
+      paused: 0,
+      quarantined: null,
+    },
+    using: { index_kb: 8_806, kept_kb: 0, programs_kb: 4_500 },
+    updating: null,
+  };
+}
+
+/** The busy router's lookups: busy by day, quiet at night, a sixth of them blocked. */
+function dnsfilterHours(): unknown {
+  const asked = (n: number, per: number): number => Math.round(per * (n % 24 > 7 ? 1 + ((n * 37) % 11) / 10 : 0.2));
+  const newestHour = Math.floor(FRONT_UP / 3600);
+  const newestFive = Math.floor(FRONT_UP / 300);
+  const hours = Array.from({ length: 24 }, (_, i) => {
+    const number = newestHour - 23 + i;
+    const n = asked(number, 6_000);
+    return { number, asked: n, blocked: Math.round(n / 6), forwarded: n - Math.round(n / 6), failed: 3, took: [], by_list: [] };
+  });
+  const slots = Array.from({ length: 288 }, (_, i) => {
+    const number = newestFive - 287 + i;
+    const n = asked(Math.floor(number / 12), 500) + ((number * 13) % 40);
+    return { number, asked: n, blocked: Math.round(n / 6) };
+  });
+  return { now: FRONT_UP, hours, bounds_us: [], five_minutes: { now: FRONT_UP, secs: 300, slots } };
+}
+
+/** The busy router's busiest: twelve of each (more than a widget shows), made-up names and devices. */
+function dnsfilterTop(params: Record<string, unknown>): unknown {
+  const row = (key: string, count: number, name: string | null = null, blocked = 0) => ({ key, name, count, over: 0, blocked });
+  if (params['list'] === 'devices')
+    return {
+      rows: [
+        row(MAC4, 41_200, 'studio-mac', 5_100),
+        row(MAC6A, 22_870, null, 3_020),
+        row('192.168.1.31', 18_400, 'Sam’s MacBook Pro (16-inch, 2024)', 2_200),
+        row('192.168.1.32', 9_100, 'Samsung-Galaxy-S24-Ultra-of-Alex', 1_900),
+        ...Array.from({ length: 8 }, (_, i) =>
+          row(`192.168.1.${String(40 + i)}`, 4_000 - i * 400, i % 2 === 0 ? null : `device-${String(i)}`),
+        ),
+      ],
+    };
+  const names =
+    params['list'] === 'blocked'
+      ? [
+          'ads.example',
+          'tracker.example.net',
+          'metrics.example.com',
+          'pixel.example.org',
+          'telemetry.a-rather-long-subdomain.example',
+        ]
+      : [
+          'example.com',
+          'cdn.example.net',
+          'api.example.org',
+          'video.example.com',
+          'news.example',
+          'a-very-long-name.cdn.example.net',
+        ];
+  return {
+    rows: Array.from({ length: 12 }, (_, i) => {
+      const name = names[i % names.length] ?? 'example.com';
+      return row(i < names.length ? name : `${String(i)}.${name}`, Math.round(9_000 / (i + 1)));
+    }),
+  };
+}
+
+/** Filtered Milk's catalog: one list, on. */
+function dnsfilterCatalog(): unknown {
+  const list = {
+    id: 'ads',
+    name: 'Ads list',
+    description: 'Ads and trackers.',
+    home: '',
+    group: 'ads',
+    role: 'block',
+    rules: 120_000,
+    index_bytes: null,
+    on: true,
+    last: null,
+    left_out_since: null,
+  };
+  return { lists: [list], own: [] };
+}
+
 /** milkflint.packages status: banIP and AdGuard Home on MilkFlint's own release numbers, nothing newer tested. */
 function packageUpdates(params: Record<string, unknown>): unknown {
   const name = params['name'];
@@ -661,6 +782,15 @@ export function answer(s: Scenario, object: string, method: string, params: Reco
       return adguard(s);
     case 'milkflint.adguardhome insights':
       return adguardInsights();
+    case 'milkflint.dnsfilter status':
+      return dnsfilter(s);
+    // the front runs only on the busy router: elsewhere it refuses, as a router's does
+    case 'milkflint.dnsfilter hours':
+      return s === 'busy' ? dnsfilterHours() : { error: 'not_running' };
+    case 'milkflint.dnsfilter top':
+      return s === 'busy' ? dnsfilterTop(params) : { error: 'not_running' };
+    case 'milkflint.dnsfilter catalog':
+      return dnsfilterCatalog();
     case 'milkflint.packages status':
       return packageUpdates(params);
     case 'milkflint.vpn status':

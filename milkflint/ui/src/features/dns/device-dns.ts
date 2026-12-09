@@ -9,8 +9,9 @@
 //   server off): otherwise odhcpd announces the router, and devices that
 //   prefer IPv6 skip the other server.
 // Other DHCP options, and DNS options with a tag (tag:guest,6,…), stay.
-import { inSubnet, ipToInt } from '@/lib/api/network';
+import { inSubnet } from '@/lib/api/network';
 import { type Change, list, type Section, str } from '@/lib/api/uci';
+import { addressListError, isIpv4 } from '@/lib/schemas';
 
 export interface DeviceDns {
   /** Devices are told to use another server, not the router. */
@@ -50,8 +51,9 @@ export function validateDeviceDns(d: DeviceDns, routerIp: string, prefix: number
   const e: Partial<Record<'ipv4' | 'ipv6', string>> = {};
   const v4 = splitAddresses(d.ipv4);
   const v6 = splitAddresses(d.ipv6);
+  const bad = addressListError(v4, isIpv4, 'IPv4 addresses, separated by commas.');
   if (v4.length === 0 && v6.length === 0) e.ipv4 = 'Enter your DNS server’s address.';
-  else if (v4.some((ip) => ipToInt(ip) === undefined)) e.ipv4 = 'IPv4 addresses, separated by commas.';
+  else if (bad !== undefined) e.ipv4 = bad;
   else if (v4.includes(routerIp)) e.ipv4 = 'That’s the router: choose This router above instead.';
   else if (!v4.every((ip) => inSubnet(ip, routerIp, prefix))) {
     e.ipv4 = `An address on your home network (the router is ${routerIp}). For a DNS service on the internet, use DNS servers above.`;

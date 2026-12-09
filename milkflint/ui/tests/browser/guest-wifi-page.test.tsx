@@ -1,6 +1,6 @@
 // Guest Wi-Fi against a pretend Flint 2: a guest network an earlier version
 // made shows in the list, on, and its switch turns it off at once (its access
-// points off, the rest kept); with none, Add a guest network opens the same
+// points off, the rest kept), and Edit hides its name; with none, Add a guest network opens the same
 // sheet Subnets & VLANs has, on the Guests kind, and one save makes it; a
 // subnet with Wi-Fi of its own shows under Other networks, with its switch.
 import 'virtual:milkflint-themes.css';
@@ -196,6 +196,22 @@ test('a guest network an earlier version made: listed on, and its switch turns i
   expect(cfg('wireless', 'guest_radio1')?.['disabled']).toBe('1');
   expect(cfg('wireless', 'guest_radio1')?.['ssid']).toBe('Home-Guest');
   expect(cfg('network', 'guest')?.['ipaddr']).toEqual(['192.168.9.1/24']);
+});
+
+test('Hide the Wi-Fi name: set from Edit on each band, and the list says so', async () => {
+  addGuest();
+  const screen = await openPage();
+  await screen.getByRole('button', { name: 'Edit Guests' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'Guests' });
+  const hide = sheet.getByRole('switch', { name: 'Hide the Wi-Fi name' });
+  await expect.element(hide).not.toBeChecked();
+  await hide.click();
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await vi.waitFor(() => {
+    expect(cfg('wireless', 'guest_radio0')?.['hidden']).toBe('1');
+  });
+  expect(cfg('wireless', 'guest_radio1')?.['hidden']).toBe('1');
+  await expect.element(screen.getByText('Name hidden')).toBeVisible();
 });
 
 test('none yet: Add a guest network opens the subnet sheet on Guests, and one save makes it', async () => {

@@ -16,7 +16,9 @@ const titles: Partial<Record<(typeof featureIds)[number], [string, GroupId]>> = 
   'wifi-guest': ['Guest Wi-Fi', 'wifi'],
   'wifi-scan': ['Nearby networks', 'wifi'],
   firewall: ['Firewall', 'security'],
-  banip: ['banIP', 'security'],
+  banip: ['banIP', 'blocking'],
+  dnsfilter: ['Filtered Milk', 'blocking'],
+  adguardhome: ['AdGuard Home', 'blocking'],
   logs: ['Logs', 'system'],
   processes: ['Processes', 'system'],
   diagnostics: ['Diagnostics', 'network'],
@@ -141,4 +143,18 @@ test('the real menu: radar opens the radar scan and the radar log, wifi finds th
       routerPages.some((p) => p.id === s.page),
       `${s.page} is in the menu`,
     );
+});
+
+test('Filtered Milk, whose name says nothing of DNS, is found by what it does; the Blocking group by its name', async () => {
+  const { groupOf: realGroupOf, menuFor } = await import('@/features/index');
+  const pagesOf = (mode: 'router' | 'ap'): Feature[] =>
+    menuFor(mode).flatMap((e): Feature[] => (e.kind === 'page' ? [e.feature] : [...e.group.features]));
+  const hits = (q: string, mode: 'router' | 'ap' = 'router'): string[] =>
+    searchPages(q, pagesOf(mode), realGroupOf).map((m) => m.href);
+  for (const q of ['filtered milk', 'dns filter', 'ad block', 'adblock', 'blocklist', 'block ads'])
+    assert.ok(hits(q).includes('#/dnsfilter'), q);
+  assert.equal(hits('filtered milk')[0], '#/dnsfilter');
+  for (const page of ['#/dnsfilter', '#/adguardhome', '#/banip']) assert.ok(hits('blocking').includes(page), page);
+  // a router's pages, all three: not in access point mode
+  assert.ok(!hits('blocking', 'ap').some((h) => ['#/dnsfilter', '#/adguardhome', '#/banip'].includes(h)));
 });

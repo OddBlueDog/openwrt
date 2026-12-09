@@ -22,7 +22,11 @@ export function JoinButton({ label, codes }: { label: string; codes: readonly Jo
         className="flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border bg-card p-1 pr-3 text-sm font-medium transition-colors duration-fast hover:border-primary"
       >
         <span className="rounded-md bg-white p-0.5" aria-hidden>
-          <QrCode text={wifiQrText(first.ssid, first.encryption, first.password)} label="QR code" className="block size-10" />
+          <QrCode
+            text={wifiQrText(first.ssid, first.encryption, first.password, first.hidden)}
+            label="QR code"
+            className="block size-10"
+          />
         </span>
         Join
       </button>
@@ -36,7 +40,7 @@ export function JoinButton({ label, codes }: { label: string; codes: readonly Jo
             {codes.map((c) => (
               <figure key={c.key} className="flex flex-col items-center gap-1.5">
                 <QrCode
-                  text={wifiQrText(c.ssid, c.encryption, c.password)}
+                  text={wifiQrText(c.ssid, c.encryption, c.password, c.hidden)}
                   label={`QR code to join ${c.ssid}`}
                   className="size-56 rounded-lg border bg-white p-1"
                 />

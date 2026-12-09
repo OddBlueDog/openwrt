@@ -130,12 +130,18 @@ test('hardware flow offloading: read, and turned off with software offloading le
 });
 
 test('the sheet checks a limit once it differs from the router’s', () => {
-  const data = { devices: [], networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }] };
-  const form = { name: '', reserve: false, ip: '', downMbit: '12.34', upMbit: '' };
+  const data = {
+    devices: [],
+    networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24, label: 'Main network' }],
+    unserved: [],
+    hosts: [],
+  };
+  const device = { mac: MAC, now: undefined, online: false };
+  const form = { name: '', reserve: false, lines: [], downMbit: '12.34', upMbit: '' };
   // as the router has it (set by hand): left alone
-  assert.deepEqual(formErrors(deviceFormSchema(MAC, data, { downMbit: '12.34', upMbit: '' }), form), {});
+  assert.deepEqual(formErrors(deviceFormSchema(device, data, { downMbit: '12.34', upMbit: '' }), form), {});
   // typed: checked
-  assert.deepEqual(formErrors(deviceFormSchema(MAC, data, { downMbit: '', upMbit: '' }), form), {
+  assert.deepEqual(formErrors(deviceFormSchema(device, data, { downMbit: '', upMbit: '' }), form), {
     downMbit: speedError('12.34'),
   });
   for (const ok of ['', '0.5', '25', '10000', '5.5']) assert.equal(speedError(ok), undefined, ok);

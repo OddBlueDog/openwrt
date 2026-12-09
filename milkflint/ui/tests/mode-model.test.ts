@@ -126,3 +126,10 @@ test('what to do before access point mode: remove VLAN networks, take guest netw
   );
   assert.equal(firstSteps([n('iot', 'iot')]), 'In LuCI, remove iot (Network → Interfaces) first.');
 });
+
+test('an address, gateway or DNS server written with leading zeros says how to write it', () => {
+  assert.equal(validate(fixed({ ipaddr: '192.168.0.02' })).ipaddr, 'Write it without leading zeros: 192.168.0.2.');
+  assert.equal(validate(fixed({ gateway: '192.168.000.1' })).gateway, 'Write it without leading zeros: 192.168.0.1.');
+  assert.equal(validate(fixed({ dns: '9.9.9.9 1.1.1.01' })).dns, 'Write it without leading zeros: 1.1.1.1.');
+  assert.equal(validate(fixed({ dns: '9.9.9.9 dns.example' })).dns, 'IPv4 addresses, separated by spaces.');
+});

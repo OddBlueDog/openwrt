@@ -2,6 +2,7 @@
 // (NTP), with the UCI changes that save them.
 import { z } from 'zod';
 import type { Change } from '@/lib/api/uci';
+import { addressListError, isIpv4, looksLikeIpv4 } from '@/lib/schemas';
 
 const HOSTNAME = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const SERVER = /^[A-Za-z0-9.-]+$/;
@@ -20,8 +21,13 @@ export const timeFormSchema = z
     servers: z.string(),
   })
   .superRefine((f, ctx) => {
-    if (f.ntp && (serversOf(f.servers).length === 0 || !serversOf(f.servers).every((s) => SERVER.test(s))))
-      ctx.addIssue({ code: 'custom', path: ['servers'], message: 'One server name per line, e.g. 0.openwrt.pool.ntp.org.' });
+    if (!f.ntp) return;
+    const servers = serversOf(f.servers);
+    const message = 'One server name per line, e.g. 0.openwrt.pool.ntp.org.';
+    // four numbers are an address, never a name: ntpd would read 192.168.1.010 as octal
+    const ok = (s: string): boolean => SERVER.test(s) && (!looksLikeIpv4(s) || isIpv4(s));
+    const error = servers.length === 0 ? message : addressListError(servers, ok, message);
+    if (error !== undefined) ctx.addIssue({ code: 'custom', path: ['servers'], message: error });
   });
 
 export type TimeForm = z.infer<typeof timeFormSchema>;

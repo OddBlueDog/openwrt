@@ -3,6 +3,7 @@
 // iputils variants, arp-scan, NUD neighbour states) is thoroughly unit-tested
 // under node --test.
 import { hintName, type HostHints, ipToInt, type Lease, type Lease6, type NetworkInterface } from '@/lib/api/network';
+import { ipv4Error, looksLikeIpv4 } from '@/lib/schemas';
 import type { AddressFamily, DiagnosticNeighbour, DiagnosticsCapabilities, DnsRecordType } from './api';
 
 export const ADDRESS_FAMILY_OPTIONS: readonly { value: AddressFamily; label: string }[] = [
@@ -72,6 +73,8 @@ export function validateHost(raw: string, allowUnderscore = false): string | und
   if (s.includes(':')) {
     return isIpv6Literal(s) ? undefined : 'Enter a valid IPv6 address.';
   }
+  // four numbers are an address, never a name: ping would read 192.168.1.010 as octal, 192.168.1.8
+  if (looksLikeIpv4(s)) return ipv4Error(s, 'Enter a valid IPv4 address.');
   const pattern = allowUnderscore ? /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ : /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
   return pattern.test(s) ? undefined : 'Use letters, numbers, dots and hyphens only.';
 }

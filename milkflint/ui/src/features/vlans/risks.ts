@@ -86,6 +86,7 @@ export function wifiChange(f: VnetForm, before: VnetForm | undefined, radios: re
     [...now.keys()].some((r) => !was.has(r)) ||
     kept.some(([r, c]) => c.encryption !== was.get(r)?.encryption) ||
     f.wifi.isolate !== before.wifi.isolate ||
+    f.wifi.hidden !== before.wifi.hidden ||
     f.wifi.standard !== before.wifi.standard;
   return restarted ? `${label}’s Wi-Fi restarts where it changes: its devices reconnect within a few seconds.` : undefined;
 }

@@ -1,14 +1,13 @@
-// A device's entry in dhcp: a host section can hold just a name, and only one
-// with an address is a reservation. And what the All devices page says about
-// them: how many are online and how, and what's wrong with an edit. And a
-// device's name, the same on every page that lists devices (All devices,
-// Data usage, Home).
+// What the All devices page says about the devices: how many are online and
+// how, what a search found, and what's wrong with an edit (its fixed
+// addresses: ./reservations.ts). And a device's name, the same on every page
+// that lists devices (All devices, Data usage, Home).
 import { z } from 'zod';
-import { intToIp, ipToInt } from '@/lib/api/network';
-import { type Change, list, type Section, str } from '@/lib/api/uci';
+import { type Change, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
 import { SPEED_ERROR, speedOk } from '../speed-limit';
-import { type Device, type Network, networkOf } from './api';
+import type { Device } from './api';
+import { type AddressLine, forgetHostChanges, givenName, lineStates, type ReserveContext } from './reservations';
 
 /** What a device without a name is called, wherever devices are listed; its address goes beside or under it. */
 export const UNNAMED_DEVICE = 'Unnamed device';
@@ -23,20 +22,6 @@ export const deviceLabel = (name: string | undefined): string => name ?? UNNAMED
  */
 export function deviceName(given: string | undefined, lease: string | undefined, hint: string | undefined): string | undefined {
   return [given, lease, hint?.split('.')[0]].find((n) => n !== undefined && n !== '');
-}
-
-/** The address reserved for a device; a section that only names it has none. */
-export const reservedIp = (host: Section | undefined): string | undefined => str(host, 'ip');
-
-/** The changes for saving the editor; `section` is the device's host section, if it has one. */
-export function editChanges(section: string | undefined, mac: string, name: string, reserve: boolean, ip: string): Change[] {
-  if (!reserve && name === '') return section === undefined ? [] : [{ op: 'delete', config: 'dhcp', section }];
-  const values = { ...(name === '' ? {} : { name }), ...(reserve ? { ip } : {}) };
-  if (section === undefined) return [{ op: 'add', config: 'dhcp', type: 'host', values: { mac, dns: '1', ...values } }];
-  const changes: Change[] = [{ op: 'set', config: 'dhcp', section, values }];
-  const unset = [...(name === '' ? ['name'] : []), ...(reserve ? [] : ['ip'])];
-  if (unset.length > 0) changes.push({ op: 'unset', config: 'dhcp', section, options: unset });
-  return changes;
 }
 
 export interface DeviceCounts {
@@ -90,9 +75,9 @@ export function ofKind(d: Pick<Device, 'online' | 'wifi'>, kind: DeviceKind): bo
   return kind === 'wifi' ? d.wifi !== undefined : d.online && d.wifi === undefined;
 }
 
-/** What the search found that a device's row doesn't show. */
+/** What the search found that a device's row doesn't show: an IPv6 address, a DUID, or a fixed address on another network. */
 export interface HiddenMatch {
-  label: 'IPv6' | 'DUID';
+  label: 'IPv6' | 'DUID' | 'Fixed';
   value: string;
 }
 
@@ -118,14 +103,15 @@ export function fullIpv6(s: string): string | undefined {
 /**
  * Whether a device matches what's typed in the search, and where: 'shown'
  * when its name, IPv4 address, MAC or Wi-Fi network does (what its row
- * shows), else the IPv6 address or DUID that does. A MAC or DUID matches
- * however it's written (colons, dashes or neither) and an IPv6 address in
- * full or shortened. Those two need four characters or more, so a few
- * digits typed towards an IPv4 address don't find every device by them.
- * Undefined: no match.
+ * shows), else the IPv6 address, DUID or fixed address (one on another
+ * network than the one shown) that does. A MAC or DUID matches however it's
+ * written (colons, dashes or neither) and an IPv6 address in full or
+ * shortened. Those need four characters or more, so a few digits typed
+ * towards an IPv4 address don't find every device by them. Undefined: no
+ * match.
  */
 export function searchMatch(
-  d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids'>,
+  d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids' | 'fixed'>,
   query: string,
 ): 'shown' | HiddenMatch | undefined {
   const q = query.trim().toLowerCase();
@@ -135,6 +121,8 @@ export function searchMatch(
   const hexHas = (v: string): boolean => hex !== undefined && bareHex(v).includes(hex);
   if ([d.name, d.ip, d.mac, d.wifi?.ssid].some(has) || hexHas(d.mac)) return 'shown';
   if (q.length < 4) return undefined;
+  const fixed = d.fixed.find(has);
+  if (fixed !== undefined) return { label: 'Fixed', value: fixed };
   const full = fullIpv6(q);
   const v6 = d.ipv6.find((a) => has(a) || (full !== undefined && fullIpv6(a) === full));
   if (v6 !== undefined) return { label: 'IPv6', value: v6 };
@@ -143,7 +131,7 @@ export function searchMatch(
 }
 
 /** Whether a device matches what's typed in the search (searchMatch, anywhere). */
-export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids'>, query: string): boolean {
+export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids' | 'fixed'>, query: string): boolean {
   return searchMatch(d, query) !== undefined;
 }
 
@@ -154,99 +142,45 @@ export function nameError(name: string): string | undefined {
     : undefined;
 }
 
-/** A network as "192.168.1.1/24": the router's address on it and its size. */
-const networkText = (n: Network): string => `${n.ip}/${String(n.prefix)}`;
-
-/** "a, b or c". */
-const orText = (items: readonly string[]): string =>
-  items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} or ${items.at(-1) ?? ''}`;
-
-/** What's wrong with reserving `ip` for the device `mac`, if anything: it must be in one of the networks the router hands addresses out on. */
-export function reserveError(
-  ip: string,
-  mac: string,
-  data: { devices: readonly Pick<Device, 'mac' | 'name' | 'reservation'>[]; networks: readonly Network[] },
-): string | undefined {
-  if (data.networks.some((n) => n.ip === ip)) return 'That’s the router’s own address.';
-  if (networkOf(ip, data.networks) === undefined) {
-    const nets = data.networks.map(networkText);
-    return nets.length === 1
-      ? `Use an address in your network (${nets[0] ?? ''}).`
-      : `Use an address in one of your networks (${orText(nets)}).`;
-  }
-  const takenBy = data.devices.find((d) => d.mac !== mac && reservedIp(d.reservation) === ip);
-  return takenBy === undefined ? undefined : `Already reserved for ${takenBy.name ?? takenBy.mac}.`;
-}
-
-/** "192.168.20.0/24": the network a router address is on. */
-function networkAddress(n: Network): string {
-  const size = 2 ** (32 - n.prefix);
-  return `${intToIp(Math.floor((ipToInt(n.ip) ?? 0) / size) * size)}/${String(n.prefix)}`;
-}
-
-/**
- * A word on a reservation for a device online on another network than the
- * address's: dnsmasq gives it only on the address's own network, so it
- * moves once the device joins that one (its Wi-Fi or port). Undefined: no
- * word needed.
- */
-export function reserveNote(ip: string, device: Pick<Device, 'ip' | 'online'>, networks: readonly Network[]): string | undefined {
-  const to = networkOf(ip, networks);
-  const now = device.online ? networkOf(device.ip, networks) : undefined;
-  if (to === undefined || now === undefined || to.name === now.name) return undefined;
-  return `It’s on ${networkAddress(now)} now: it gets this address once it joins ${networkAddress(to)}.`;
-}
-
-/** The device sheet's form: its name, and whether to reserve an address and which. */
-export interface DeviceFormData {
-  devices: readonly Pick<Device, 'mac' | 'name' | 'reservation'>[];
-  networks: readonly Network[];
-}
-
 /**
  * Whether a device can be removed from the list: it isn't online. What
  * keeps it there is the router's memory of it (a lease, a neighbour
- * entry), and its name, reserved address and speed limit if it has them.
+ * entry), and its name, fixed addresses and speed limit if it has them.
  */
 export const removable = (d: Pick<Device, 'online'>): boolean => !d.online;
 
 /**
  * The devices "Remove those that have left" takes: offline, with no name
- * or reserved address given here (a host section) and no speed limit.
+ * or fixed address given here (no host section) and no speed limit.
  * Those are ones you set up, so they stay until removed one by one.
  */
 export function leftDevices(
-  devices: readonly Pick<Device, 'mac' | 'online' | 'reservation'>[],
+  devices: readonly Pick<Device, 'mac' | 'online' | 'hosts'>[],
   limited: (mac: string) => boolean,
 ): string[] {
-  return devices.filter((d) => removable(d) && d.reservation === undefined && !limited(d.mac)).map((d) => d.mac);
+  return devices.filter((d) => removable(d) && d.hosts.length === 0 && !limited(d.mac)).map((d) => d.mac);
 }
 
 /**
- * The UCI changes that go with removing the device `mac`: its host section
- * (name, reserved address; one LuCI gave several MACs only loses this one)
- * and its speed limit's section, where it has them.
+ * The UCI changes that go with removing the device `mac`: its host sections
+ * (its name, its fixed address on each network; one LuCI gave several MACs
+ * only loses this one) and its speed limit's section, where it has them.
  */
-export function forgetChanges(mac: string, host: Section | undefined, limitSection: string | undefined): Change[] {
-  const changes: Change[] = [];
-  if (host !== undefined) {
-    const others = list(host, 'mac').filter((m) => m.toLowerCase() !== mac.toLowerCase());
-    changes.push(
-      others.length === 0
-        ? { op: 'delete', config: 'dhcp', section: host['.name'] }
-        : { op: 'set', config: 'dhcp', section: host['.name'], values: { mac: others } },
-    );
-  }
-  if (limitSection !== undefined) changes.push({ op: 'delete', config: 'milkflint', section: limitSection });
-  return changes;
+export function forgetChanges(mac: string, hosts: readonly Section[], limitSection: string | undefined): Change[] {
+  return [
+    ...forgetHostChanges(mac, hosts),
+    ...(limitSection === undefined ? [] : [{ op: 'delete', config: 'milkflint', section: limitSection } as const]),
+  ];
 }
 
 /** What a removal's confirm says goes with the device, from what it has: "its name and fixed address". Undefined: nothing but what the router remembers. */
-export function forgetWhat(d: Pick<Device, 'reservation'>, hasLimit: boolean): string | undefined {
+export function forgetWhat(d: Pick<Device, 'hosts' | 'fixed'>, hasLimit: boolean): string | undefined {
   const parts = [
-    ...(str(d.reservation, 'name') !== undefined ? ['name'] : []),
-    ...(reservedIp(d.reservation) !== undefined ? ['fixed address'] : []),
+    ...(givenName(d.hosts) !== undefined ? ['name'] : []),
+    ...(d.fixed.length === 1 ? ['fixed address'] : d.fixed.length > 1 ? [`${String(d.fixed.length)} fixed addresses`] : []),
     ...(hasLimit ? ['speed limit'] : []),
+    // its section goes with the rest (kept, it would keep the device on the list): it can get an address again
+    ...(d.hosts.some((h) => str(h, 'ip') === 'ignore') ? ['LuCI’s block on giving it an address'] : []),
   ];
   return parts.length === 0 ? undefined : `its ${listText(parts)}`;
 }
@@ -257,20 +191,25 @@ export function speedError(v: string): string | undefined {
 }
 
 /**
- * The sheet's checks for the device `mac` against the router's other
- * devices and network. A speed limit is checked once it's changed from
- * what the router has (one set by hand may not fit the boxes' tenths).
+ * The sheet's checks for the device against the router's networks, host
+ * sections and other devices: its name, each fixed address (lineStates'
+ * errors, on its line's box) and its speed limit. A speed limit is checked
+ * once it's changed from what the router has (one set by hand may not fit
+ * the boxes' tenths).
  */
 export function deviceFormSchema(
-  mac: string,
-  data: DeviceFormData,
+  device: Pick<Device, 'mac' | 'now' | 'online'>,
+  data: ReserveContext,
   saved?: Pick<DeviceForm, 'downMbit' | 'upMbit'>,
 ): z.ZodType<DeviceForm, DeviceForm> {
   return deviceFields.superRefine((f, ctx) => {
     const name = nameError(f.name);
     if (name !== undefined) ctx.addIssue({ code: 'custom', path: ['name'], message: name });
-    const ip = f.reserve ? reserveError(f.ip, mac, data) : undefined;
-    if (ip !== undefined) ctx.addIssue({ code: 'custom', path: ['ip'], message: ip });
+    if (f.reserve) {
+      lineStates(device.mac, f.lines, data, device).forEach((s, i) => {
+        if (s.error !== undefined) ctx.addIssue({ code: 'custom', path: ['lines', i, 'ip'], message: s.error });
+      });
+    }
     for (const way of ['downMbit', 'upMbit'] as const) {
       const e = f[way] === saved?.[way] ? undefined : speedError(f[way]);
       if (e !== undefined) ctx.addIssue({ code: 'custom', path: [way], message: e });
@@ -280,8 +219,12 @@ export function deviceFormSchema(
 
 const deviceFields = z.object({
   name: z.string(),
+  /** it has fixed addresses: `lines` */
   reserve: z.boolean(),
-  ip: z.string(),
+  /** its fixed addresses, a line each (kept while the switch is off, so turning it back on finds them) */
+  lines: z.array(
+    z.object({ key: z.string(), section: z.union([z.string(), z.undefined()]), network: z.string(), ip: z.string() }),
+  ) satisfies z.ZodType<AddressLine[], AddressLine[]>,
   /** its speed limits, Mbit/s; '' is none that way */
   downMbit: z.string(),
   upMbit: z.string(),

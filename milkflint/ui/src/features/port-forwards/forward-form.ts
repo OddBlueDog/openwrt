@@ -4,7 +4,8 @@
 // UCI changes it saves. The sheet that edits it is forward-sheet.tsx.
 import { z } from 'zod';
 import type { Change } from '@/lib/api/uci';
-import { type FirewallData, unreservedDevice, zoneForIp } from '../firewall/api';
+import { keepAddressChanges } from '../clients/reservations';
+import { type FirewallData, forwardTargets, homeNetworksOf, reservedOther, unreservedDevice, zoneForIp } from '../firewall/api';
 import { splitList } from '../firewall/forms';
 import {
   editSection,
@@ -147,7 +148,7 @@ export function formOf(r: Redirect | undefined, data: FirewallData): ForwardForm
     proto: toProto(r.proto),
     extPort: r.srcDport ?? '',
     ip,
-    manual: ip !== ROUTER && !data.devices.some((d) => d.ip === ip),
+    manual: ip !== ROUTER && !forwardTargets(data).some((d) => d.ip === ip),
     intPort: r.destPort ?? r.srcDport ?? '',
     srcIp: r.srcIp.join(' '),
     reflection: r.reflection,
@@ -176,23 +177,11 @@ export function forwardChanges(f: ForwardForm, original: Redirect | undefined, d
     reflection: f.reflection ? undefined : '0',
   });
   const device = toRouter ? undefined : unreservedDevice(data, f.ip);
-  if (f.reserve && device !== undefined) {
-    // as the Clients page reserves an address
-    changes.push(
-      device.host === undefined
-        ? {
-            op: 'add',
-            config: 'dhcp',
-            type: 'host',
-            values: {
-              mac: device.mac,
-              ip: f.ip,
-              dns: '1',
-              ...(device.name === undefined || !isLocalName(device.name) ? {} : { name: device.name }),
-            },
-          }
-        : { op: 'set', config: 'dhcp', section: device.host, values: { ip: f.ip } },
-    );
+  // never a second section with an address something else has reserved: dnsmasq wouldn't start
+  if (f.reserve && device !== undefined && reservedOther(data, f.ip, device.mac) === undefined) {
+    // as All devices fixes an address: its fixed address on that network, or a new one there
+    const name = device.name === undefined || !isLocalName(device.name) ? undefined : device.name;
+    changes.push(...keepAddressChanges(device.mac, device.hosts, f.ip, homeNetworksOf(data), name));
   }
   return changes;
 }

@@ -4,7 +4,7 @@ import type { ComponentType, LazyExoticComponent } from 'react';
 import type { FeatureId } from './ids';
 
 /** Menu groups, by task. A group with no pages is hidden. */
-export type GroupId = 'devices' | 'wifi' | 'speed' | 'network' | 'security' | 'vpn' | 'system' | 'advanced';
+export type GroupId = 'devices' | 'wifi' | 'speed' | 'network' | 'security' | 'blocking' | 'vpn' | 'system' | 'advanced';
 
 /** The menu's three bands: everyday tasks, things set up once, the router itself. */
 export type Band = 'everyday' | 'setup' | 'router';

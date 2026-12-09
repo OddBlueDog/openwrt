@@ -6,6 +6,15 @@ import { z } from 'zod';
 import { ipToInt, isIpv6 } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import type { Change, Section } from '@/lib/api/uci';
+import {
+  addressListError,
+  ipv4Error,
+  isIpv4,
+  leadingZerosError,
+  looksLikeIpv4,
+  withoutLeadingZeros,
+  writeWithoutZeros,
+} from '@/lib/schemas';
 import { type DeviceDns, deviceDnsChanges, validateDeviceDns } from './device-dns';
 import { addBlockDot, addIntercept, BLOCK_DOT, type InterceptZone, interceptSection } from './intercept';
 import { isProviderId, protoOf, type ProviderId } from './providers';
@@ -150,12 +159,37 @@ export function decodeServer(v: string): ServerPick | undefined {
 export const backupUseOf = (pair: Pair): BackupUse => (pair === 'fallback' ? 'fallback' : 'parallel');
 
 export const splitList = (v: string): string[] => v.split(/[\s,]+/).filter((s) => s !== '');
-/** An encrypted DNS address with something after its scheme (dnsproxy won't start on a bare "https://"). */
+/**
+ * An encrypted DNS address with something after its scheme (dnsproxy won't
+ * start on a bare "https://"); a host written as an IPv4 address has no
+ * leading zeros, as dnsproxy would look 192.0.2.053 up as a name.
+ */
 export const isEncryptedUrl = (v: string): boolean => {
   const t = v.trim();
-  return protoOf(t) !== undefined && /^[a-z0-9]+:\/\/[^\s/?#]+/i.test(t) && !/\s/.test(t);
+  if (protoOf(t) === undefined || !/^[a-z0-9]+:\/\/[^\s/?#]+/i.test(t) || /\s/.test(t)) return false;
+  const host = urlAddress(t);
+  return host === undefined || !looksLikeIpv4(host) || isIpv4(host);
 };
-export const isAddress = (v: string): boolean => ipToInt(v) !== undefined || isIpv6(v);
+/** A plain DNS server's address as dnsmasq takes it. */
+export const isAddress = (v: string): boolean => isIpv4(v) || isIpv6(v);
+
+/** A server typed with leading zeros (192.0.2.053, tls://192.0.2.053): how to write it; undefined for anything else. */
+export function serverZerosError(mode: Mode, v: string): string | undefined {
+  const t = v.trim();
+  if (mode !== 'encrypted') return leadingZerosError(t);
+  const host = urlAddress(t);
+  const plain = host === undefined ? undefined : withoutLeadingZeros(host);
+  if (host === undefined || plain === undefined) return undefined;
+  const fixed = t.replace(host, plain);
+  return isEncryptedUrl(fixed) ? writeWithoutZeros(fixed) : undefined;
+}
+
+/** A custom server's problem as typed: plain, a list of addresses; encrypted, one address. */
+function customError(mode: 'static' | 'encrypted', v: string): string | undefined {
+  if (mode === 'encrypted') return isEncryptedUrl(v) ? undefined : (serverZerosError(mode, v) ?? ENCRYPTED_URL);
+  const ips = splitList(v);
+  return ips.length === 0 ? ADDRESS_LIST : addressListError(ips, isAddress, ADDRESS_LIST);
+}
 
 /** A private address: on your own network (RFC 1918, link-local, unique-local IPv6). */
 function isPrivate(ip: string): boolean {
@@ -193,10 +227,6 @@ export function localServers(f: DnsForm): string[] {
 
 /** Whether devices' own DNS over TLS and QUIC is blocked: switched on, and no DNS server of the network's own would be caught too. */
 export const blockDotOn = (f: DnsForm): boolean => f.blockDot && !f.devices.own && localServers(f).length === 0;
-const isAddressList = (v: string): boolean => {
-  const ips = splitList(v);
-  return ips.length > 0 && ips.every(isAddress);
-};
 
 /** What dnsmasq forwards to (plain: the servers; encrypted: dnsproxy), and what dnsproxy uses. */
 export function plan(f: DnsForm): { dnsmasq: string[]; proxy: ProxyServers | undefined } {
@@ -222,9 +252,9 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
     if (own.ipv4 !== undefined) issue(['devices', 'ipv4'], own.ipv4);
     if (own.ipv6 !== undefined) issue(['devices', 'ipv6'], own.ipv6);
     if (f.mode !== 'auto') {
-      const ok = f.mode === 'static' ? isAddressList : isEncryptedUrl;
-      const message = f.mode === 'static' ? ADDRESS_LIST : ENCRYPTED_URL;
-      if (f.provider === 'custom' && !ok(f.custom)) issue(['custom'], message);
+      const mode = f.mode;
+      const custom = f.provider === 'custom' ? customError(mode, f.custom) : undefined;
+      if (custom !== undefined) issue(['custom'], custom);
       if (f.pair !== 'one') {
         if (f.others.length + 1 > MAX_SERVERS) issue(['others'], `Up to ${String(MAX_SERVERS)} servers.`);
         // each provider once, each custom address once
@@ -233,7 +263,8 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
         f.others.forEach((o, i) => {
           if (o.provider === 'custom') {
             const same = splitList(o.custom).join(',');
-            if (!ok(o.custom)) issue(['others', i], message);
+            const bad = customError(mode, o.custom);
+            if (bad !== undefined) issue(['others', i], bad);
             else if (customsSeen.includes(same)) issue(['others', i], 'This server is in the list already.');
             customsSeen.push(same);
           } else {
@@ -254,7 +285,10 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
     }
     f.records.forEach((r, i) => {
       if (!NAME.test(r.name)) issue(['records', i], 'Enter a host name, e.g. nas or printer.home.');
-      else if (ipToInt(r.ip) === undefined) issue(['records', i], 'Enter an IPv4 address.');
+      else {
+        const bad = ipv4Error(r.ip, 'Enter an IPv4 address.');
+        if (bad !== undefined) issue(['records', i], bad);
+      }
     });
   });
 }

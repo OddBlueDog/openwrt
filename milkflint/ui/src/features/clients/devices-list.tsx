@@ -17,7 +17,7 @@ import { RowButton } from '../firewall/table-parts';
 import { DeviceAddresses } from './addresses';
 import type { Device } from './api';
 import { type DeviceLimit, limitText } from './limits';
-import { connectionText, deviceLabel, type HiddenMatch, reservedIp } from './model';
+import { connectionText, deviceLabel, type HiddenMatch } from './model';
 
 function KindIcon({ d }: { d: Device }): ReactElement {
   const Icon = d.wifi !== undefined ? WifiIcon : d.online ? CableIcon : MonitorSmartphoneIcon;
@@ -31,8 +31,12 @@ function Name({ d, limit, off }: { d: Device; limit: DeviceLimit | undefined; of
       <span className={cn('truncate font-medium', d.name === undefined && 'font-normal text-muted-foreground')}>
         {deviceLabel(d.name)}
       </span>
-      {reservedIp(d.reservation) !== undefined && (
-        <Badge variant="secondary" className="h-5 gap-1 px-2 font-normal">
+      {d.fixed.length > 0 && (
+        <Badge
+          variant="secondary"
+          className="h-5 gap-1 px-2 font-normal"
+          title={`${d.fixed.length === 1 ? 'Fixed address' : 'Fixed addresses'}: ${d.fixed.join(', ')}`}
+        >
           <PinIcon /> Reserved
         </Badge>
       )}

@@ -146,6 +146,18 @@ for (const i of answers('system.info')) {
   root['avail'] = OVERLAY_KB - root['used'];
 }
 
+// --- USB storage: the VM's pretend drive is QEMU's disk; on the router it's
+// a USB stick
+for (const a of answers('milkflint.storage.status')) {
+  const drives = isObject(a) ? a['drives'] : undefined;
+  if (!Array.isArray(drives)) continue;
+  for (const d of drives) {
+    if (!isObject(d)) continue;
+    d['vendor'] = 'USB';
+    d['model'] = 'Flash Drive';
+  }
+}
+
 // --- the VM's own helpers (the boot flag that starts its pretend devices,
 // their scripts, processes and log lines, the bridge table that keeps their
 // DHCP in): not on a router, so not in the demo
@@ -190,6 +202,8 @@ const ADDRESSES: [RegExp, string][] = [
 let text = JSON.stringify(recording);
 for (const [from, to] of ADDRESSES) text = text.replace(from, to);
 for (const [from, to] of Object.entries(RADIO_PATHS)) text = text.replaceAll(from, to);
+// the kernel's line for the pretend USB drive, as the stick above
+text = text.replaceAll('QEMU     QEMU HARDDISK    2.5+', 'USB      Flash Drive      1.00');
 
 // still a recording the demo can read
 recordingSchema.parse(JSON.parse(text));

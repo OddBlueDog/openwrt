@@ -8,7 +8,7 @@ export const feature = {
   title: 'AdGuard Home',
   description: 'Ad and tracker blocking for every device, set up in its own web interface.',
   icon: ShieldBanIcon,
-  group: 'security',
+  group: 'blocking',
   order: 40,
   routerOnly: true,
   page: lazyPage(

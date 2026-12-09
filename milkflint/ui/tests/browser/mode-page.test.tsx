@@ -57,6 +57,10 @@ test('a fixed address: checked as it’s typed, the switch off until it’s righ
 
   await screen.getByRole('textbox', { name: 'IP address' }).fill('192.168.0.1');
   await expect.element(screen.getByText('That’s the address you picked for MilkFlint.')).toBeVisible();
+  // leading zeros: the router wouldn't take it, so it says how to write it
+  await screen.getByRole('textbox', { name: 'IP address' }).fill('192.168.0.02');
+  await expect.element(screen.getByText('Write it without leading zeros: 192.168.0.2.')).toBeVisible();
+  await expect.element(go).toBeDisabled();
   await screen.getByRole('textbox', { name: 'IP address' }).fill('192.168.0.2');
   await expect.element(go).toBeEnabled();
   await go.click();

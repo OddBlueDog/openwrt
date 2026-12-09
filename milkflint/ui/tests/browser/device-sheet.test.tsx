@@ -5,6 +5,7 @@
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { DeviceSheet } from '@/features/clients/device-sheet';
@@ -30,17 +31,21 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 const MAC = 'aa:00:00:00:01:20';
-const data: ClientsData = { devices: [], networks: [{ name: 'lan', ip: '192.168.1.1', prefix: 24 }] };
+const MAIN = { name: 'lan', ip: '192.168.1.1', prefix: 24, label: 'Main network' };
+const data: ClientsData = { devices: [], networks: [MAIN], unserved: [], hosts: [] };
 const wired: Device = {
   mac: MAC,
   name: 'nas',
   ip: '192.168.1.50',
+  now: '192.168.1.50',
+  leases: ['192.168.1.50'],
   ipv6: [],
   duids: [],
   wifi: undefined,
   online: true,
   leaseExpires: undefined,
-  reservation: undefined,
+  hosts: [],
+  fixed: [],
 };
 const phone: Device = {
   ...wired,
@@ -60,7 +65,7 @@ afterEach(async () => {
   await cleanup();
 });
 
-const sec = (type: string, name: string, values: Record<string, string> = {}): Section => ({
+const sec = (type: string, name: string, values: Record<string, string | string[]> = {}): Section => ({
   '.type': type,
   '.name': name,
   ...values,
@@ -83,13 +88,19 @@ const WED_OFF: Change[] = [{ op: 'unset', config: 'milkflint', section: 'wifi', 
 async function open(
   device: Device,
   links: boolean,
-  opts: { limits?: LimitsData | null; wed?: boolean; wedKnown?: boolean; onSave?: (c: Change[]) => void } = {},
+  opts: {
+    limits?: LimitsData | null;
+    wed?: boolean;
+    wedKnown?: boolean;
+    onSave?: (c: Change[]) => void;
+    data?: ClientsData;
+  } = {},
 ): Promise<Awaited<ReturnType<typeof renderWithProviders>>> {
   return renderWithProviders(
     <TooltipProvider>
       <DeviceSheet
         device={device}
-        data={data}
+        data={opts.data ?? data}
         links={links}
         limits={'limits' in opts ? opts.limits : limitsOf()}
         wed={{ on: opts.wed === true, known: opts.wedKnown !== false, offChanges: () => WED_OFF }}
@@ -167,7 +178,7 @@ test('a speed limit typed and saved: its section added, nothing else', async () 
 test('a limit the router has fills the boxes; emptied, its section goes', async () => {
   const saved: Change[][] = [];
   const limits = limitsOf({ limits: new Map([[MAC, { section: 'sl_aa0000000120', down: 20000, up: 0 }]]) });
-  const screen = await open({ ...wired, reservation: sec('host', 'h1', { mac: MAC, name: 'nas' }) }, true, {
+  const screen = await open({ ...wired, hosts: [sec('host', 'h1', { mac: MAC, name: 'nas' })] }, true, {
     limits,
     onSave: (c) => saved.push(c),
   });
@@ -226,4 +237,227 @@ test('until WED’s setting is read, no boxes: a limit saved then couldn’t tur
   const screen = await open(wired, true, { wedKnown: false });
   await expect.element(screen.getByText('Reading its speed limit…')).toBeVisible();
   expect(document.querySelector('#dev-limit-down')).toBeNull();
+});
+
+// ---- its fixed addresses: one on each network ----
+
+const GUEST = { name: 'guest', ip: '192.168.9.1', prefix: 24, label: 'Visitors' };
+const CAMS = { name: 'net1', ip: '10.20.0.1', prefix: 16, label: 'Cameras' };
+const ONE_ADDRESS = sec('host', 'h1', { mac: MAC, name: 'nas', dns: '1', ip: '192.168.1.20' });
+const ON_GUEST = sec('host', 'h2', { mac: MAC, name: 'nas', dns: '1', ip: '192.168.9.48' });
+const LAPTOP = '02:00:00:00:00:31';
+
+/** The router with the main network, a guest network and a subnet; the device's sections among `hosts`. */
+function networksData(hosts: Section[], devices: ClientsData['devices'] = []): ClientsData {
+  return { devices, networks: [MAIN, GUEST, CAMS], unserved: [], hosts };
+}
+
+const withHosts = (hosts: Section[]): Device => ({
+  ...wired,
+  hosts: hosts.filter((h) => h['mac'] === MAC),
+  fixed: hosts.flatMap((h) => (h['mac'] === MAC && typeof h['ip'] === 'string' ? [h['ip']] : [])),
+});
+
+test('with only the main network, one box as the sheet always had: no network names, nothing to add', async () => {
+  const saved: Change[][] = [];
+  const screen = await open(wired, true, { onSave: (c) => saved.push(c) });
+  await screen.getByRole('switch', { name: 'Always give it the same address' }).click();
+  // it starts at the address it has now
+  await expect.element(screen.getByRole('textbox', { name: 'IP address' })).toHaveValue('192.168.1.50');
+  await expect.element(screen.getByText(/^Handy for port forwards and printers\./)).toBeVisible();
+  expect(screen.getByText(/One address on each network/).elements()).toHaveLength(0);
+  expect(screen.getByText('Main network').elements()).toHaveLength(0);
+  expect(screen.getByText(/Add an address/).elements()).toHaveLength(0);
+  await screen.getByRole('textbox', { name: 'IP address' }).fill('10.0.0.5');
+  await expect.element(screen.getByText('Use an address in your network (192.168.1.0/24).')).toBeVisible();
+  await screen.getByRole('textbox', { name: 'IP address' }).fill('192.168.1.60');
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([
+    { op: 'add', config: 'dhcp', type: 'host', values: { mac: MAC, name: 'nas', dns: '1', ip: '192.168.1.60' } },
+  ]);
+});
+
+test('an address on another network: lines named with their ranges; the one added starts at the same host number and takes the focus', async () => {
+  const saved: Change[][] = [];
+  const screen = await open(withHosts([ONE_ADDRESS]), true, {
+    data: networksData([ONE_ADDRESS]),
+    onSave: (c) => saved.push(c),
+  });
+  await expect.element(screen.getByRole('textbox', { name: 'Main network' })).toHaveValue('192.168.1.20');
+  await expect.element(screen.getByText('192.168.1.0/24')).toBeVisible();
+  // the only line can't be removed: the switch turns it off
+  expect(screen.getByRole('button', { name: /^Remove the address/ }).elements()).toHaveLength(0);
+  await screen.getByRole('combobox', { name: 'Add an address on another network' }).click();
+  // the networks it has none on, with their ranges
+  await expect.element(screen.getByRole('option', { name: 'Cameras 10.20.0.0/16' })).toBeVisible();
+  expect(screen.getByRole('option', { name: /Main network/ }).elements()).toHaveLength(0);
+  await screen.getByRole('option', { name: /Visitors/ }).click();
+  const visitors = screen.getByRole('textbox', { name: 'Visitors' });
+  await expect.element(visitors).toHaveValue('192.168.9.20');
+  await expect.element(visitors).toHaveFocus();
+  await expect.element(screen.getByText('192.168.9.0/24')).toBeVisible();
+  // one network left: a button for it
+  await expect.element(screen.getByRole('button', { name: 'Add an address on Cameras' })).toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Remove the address on Visitors' })).toBeVisible();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([
+    {
+      op: 'add',
+      config: 'dhcp',
+      type: 'host',
+      values: { mac: MAC, name: 'nas', dns: '1', ip: '192.168.9.20', hostid: '20' },
+    },
+    { op: 'set', config: 'dhcp', section: 'h1', values: { hostid: '20' } },
+  ]);
+});
+
+test('adding one by keyboard: the list opens, a network is picked, and typing goes over its address', async () => {
+  const screen = await open(withHosts([ONE_ADDRESS]), true, { data: networksData([ONE_ADDRESS]) });
+  screen.getByRole('combobox', { name: 'Add an address on another network' }).element().focus();
+  await userEvent.keyboard('{Enter}');
+  await expect.element(screen.getByRole('option', { name: /Visitors/ })).toBeVisible();
+  await userEvent.keyboard('{Enter}');
+  const visitors = screen.getByRole('textbox', { name: 'Visitors' });
+  await expect.element(visitors).toHaveFocus();
+  // the address it starts with is selected: what's typed replaces it
+  await userEvent.keyboard('192.168.9.7');
+  await expect.element(visitors).toHaveValue('192.168.9.7');
+});
+
+test('removing a line: only its section goes, the focus moves to the next line, the name stays on the other', async () => {
+  const saved: Change[][] = [];
+  const hosts = [ONE_ADDRESS, ON_GUEST];
+  const screen = await open(withHosts(hosts), true, { data: networksData(hosts), onSave: (c) => saved.push(c) });
+  await screen.getByRole('button', { name: 'Remove the address on Main network' }).click();
+  await expect.element(screen.getByRole('textbox', { name: 'Visitors' })).toHaveFocus();
+  expect(screen.getByRole('textbox', { name: 'Main network' }).elements()).toHaveLength(0);
+  // the network is free again
+  await expect.element(screen.getByRole('combobox', { name: 'Add an address on another network' })).toBeVisible();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([{ op: 'delete', config: 'dhcp', section: 'h1' }]);
+});
+
+test('renamed: every section; switched off: every address goes, the name stays', async () => {
+  const saved: Change[][] = [];
+  const hosts = [ONE_ADDRESS, ON_GUEST];
+  const screen = await open(withHosts(hosts), true, { data: networksData(hosts), onSave: (c) => saved.push(c) });
+  await screen.getByRole('textbox', { name: 'Name' }).fill('backup-nas');
+  await screen.getByRole('switch', { name: 'Always give it the same address' }).click();
+  expect(screen.getByRole('textbox', { name: 'Main network' }).elements()).toHaveLength(0);
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([
+    { op: 'set', config: 'dhcp', section: 'h1', values: { name: 'backup-nas' } },
+    { op: 'unset', config: 'dhcp', section: 'h1', options: ['ip'] },
+    { op: 'delete', config: 'dhcp', section: 'h2' },
+  ]);
+});
+
+test('each line says what’s wrong with it; another device using an address is a warning that doesn’t stop a save', async () => {
+  const hosts = [ONE_ADDRESS, ON_GUEST, sec('host', 'h3', { mac: LAPTOP, name: 'laptop', ip: '10.20.0.30' })];
+  const devices = [{ ...wired, mac: LAPTOP, name: 'laptop', now: '192.168.9.77', leases: ['192.168.9.77'], online: true }];
+  const screen = await open(withHosts(hosts), true, { data: networksData(hosts, devices) });
+  const visitors = screen.getByRole('textbox', { name: 'Visitors' });
+  await visitors.fill('192.168.1.48');
+  await expect
+    .element(screen.getByText('That’s an address on Main network: this one is for Visitors (192.168.9.0/24).'))
+    .toBeVisible();
+  await expect.element(visitors).toHaveAttribute('aria-invalid', 'true');
+  await expect.element(screen.getByRole('button', { name: 'Save & apply' })).toBeDisabled();
+  await visitors.fill('192.168.9.77');
+  await expect
+    .element(screen.getByText('laptop is using this address now: this device gets it once laptop lets it go.'))
+    .toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Save & apply' })).toBeEnabled();
+  // the range and the error describe the box, for a screen reader
+  await screen.getByRole('button', { name: 'Add an address on Cameras' }).click();
+  const cams = screen.getByRole('textbox', { name: 'Cameras' });
+  await cams.fill('10.20.0.30');
+  await expect.element(screen.getByText('Already reserved for laptop.')).toBeVisible();
+  const described = cams.element().getAttribute('aria-describedby') ?? '';
+  expect(described.split(' ').map((id) => document.getElementById(id)?.textContent)).toEqual([
+    '10.20.0.0/16',
+    'Already reserved for laptop.',
+  ]);
+});
+
+test('an address on no network now is shown with what to do, and doesn’t stop a rename', async () => {
+  const saved: Change[][] = [];
+  const stale = sec('host', 'h2', { mac: MAC, name: 'nas', ip: '172.16.0.9' });
+  const hosts = [ONE_ADDRESS, stale];
+  const screen = await open(withHosts(hosts), true, { data: networksData(hosts), onSave: (c) => saved.push(c) });
+  await expect.element(screen.getByText('Not on any network now')).toBeVisible();
+  await expect
+    .element(screen.getByText('None of your networks has this address any more, so this does nothing: change it, or remove it.'))
+    .toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Remove 172.16.0.9' })).toBeVisible();
+  await screen.getByRole('textbox', { name: 'Name' }).fill('nas2');
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([
+    { op: 'set', config: 'dhcp', section: 'h1', values: { name: 'nas2', hostid: '20' } },
+    { op: 'set', config: 'dhcp', section: 'h2', values: { name: 'nas2', hostid: '20' } },
+  ]);
+});
+
+test('its only address, on no network now, can be removed there: the switch goes off, the name stays', async () => {
+  const saved: Change[][] = [];
+  const stale = sec('host', 'h2', { mac: MAC, name: 'nas', ip: '172.16.0.9' });
+  const screen = await open(withHosts([stale]), true, { data: networksData([stale]), onSave: (c) => saved.push(c) });
+  await screen.getByRole('button', { name: 'Remove 172.16.0.9' }).click();
+  const toggle = screen.getByRole('switch', { name: 'Always give it the same address' });
+  await expect.element(toggle).not.toBeChecked();
+  await expect.element(toggle).toHaveFocus();
+  expect(screen.getByText('Not on any network now').elements()).toHaveLength(0);
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]).toEqual([{ op: 'unset', config: 'dhcp', section: 'h2', options: ['ip'] }]);
+});
+
+test('online on another network: its line says when the address applies', async () => {
+  const hosts = [ONE_ADDRESS, ON_GUEST];
+  const screen = await open({ ...withHosts(hosts), now: '192.168.9.130', ip: '192.168.9.130' }, true, {
+    data: networksData(hosts),
+  });
+  await expect.element(screen.getByText('It’s on Visitors now: it gets this address once it joins Main network.')).toBeVisible();
+});
+
+test('a section shared with another MAC says so', async () => {
+  const shared = sec('host', 'h1', { mac: [LAPTOP, MAC], name: 'nas', ip: '192.168.1.20' });
+  const device: Device = { ...wired, hosts: [shared], fixed: ['192.168.1.20'] };
+  const devices = [{ ...wired, mac: LAPTOP, name: 'dock', online: false }];
+  const screen = await open(device, true, { data: networksData([shared], devices) });
+  await expect.element(screen.getByText(/^Shared with dock, as LuCI set it up/)).toBeVisible();
+});
+
+test('a save without a rename leaves every section’s name: one LuCI shared keeps the other device’s', async () => {
+  const saved: Change[][] = [];
+  // its own on the main network, and one LuCI made for it and the dock on the guest network, named for the dock
+  const own = sec('host', 'h1', { mac: MAC, name: 'laptop', ip: '192.168.1.20' });
+  const shared = sec('host', 'h2', { mac: [MAC, LAPTOP], name: 'dock', ip: '192.168.9.50' });
+  const device: Device = { ...wired, name: 'laptop', hosts: [own, shared], fixed: ['192.168.1.20', '192.168.9.50'] };
+  const screen = await open(device, true, { data: networksData([own, shared]), onSave: (c) => saved.push(c) });
+  await screen.getByLabelText('Download').fill('25');
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect((saved[0] ?? []).filter((c) => c.config === 'dhcp')).toEqual([]);
+  // a rename is written, the shared one too (the line says so)
+  await cleanup();
+  const again = await open(device, true, { data: networksData([own, shared]), onSave: (c) => saved.push(c) });
+  await again.getByRole('textbox', { name: 'Name' }).fill('work-laptop');
+  await again.getByRole('button', { name: 'Save & apply' }).click();
+  expect((saved[1] ?? []).filter((c) => c.config === 'dhcp')).toEqual([
+    { op: 'set', config: 'dhcp', section: 'h1', values: { name: 'work-laptop' } },
+    { op: 'set', config: 'dhcp', section: 'h2', values: { name: 'work-laptop' } },
+  ]);
+});
+
+test('on a phone: the lines, their buttons and the add control fit the sheet, a long network name too', async () => {
+  await page.viewport(360, 740);
+  const hosts = [ONE_ADDRESS, ON_GUEST];
+  const long = { ...networksData(hosts), networks: [MAIN, GUEST, { ...CAMS, label: 'Attic workshop and garden office' }] };
+  const screen = await open(withHosts(hosts), true, { data: long });
+  await expect.element(screen.getByRole('textbox', { name: 'Visitors' })).toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Add an address on Attic workshop and garden office' })).toBeVisible();
+  const sheet = screen.getByRole('dialog').element().getBoundingClientRect();
+  for (const el of screen.getByRole('dialog').element().querySelectorAll('input, button, [role="combobox"]')) {
+    expect(el.getBoundingClientRect().right, el.getAttribute('aria-label') ?? el.id).toBeLessThanOrEqual(sheet.right);
+  }
+  await page.viewport(1280, 800);
 });

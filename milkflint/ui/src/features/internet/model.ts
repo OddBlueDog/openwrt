@@ -2,8 +2,8 @@
 // interface, the provider's VLAN as an 802.1q device, wan6 under PPPoE, and
 // Smart Queue's queue, which goes where PPPoE's packets can be read.
 import { z } from 'zod';
-import { ipToInt } from '@/lib/api/network';
 import { type Change, type Section, str } from '@/lib/api/uci';
+import { addressListError, ipv4Error, isIpv4 } from '@/lib/schemas';
 import { isPppoeDevice, pppoeDevice, queueMove } from '../sqm/model';
 import { fromStored, toStored } from './client-id';
 
@@ -54,20 +54,17 @@ export function clientIdForm(raw: string): Pick<InternetForm, 'clientIdMode' | '
   return { clientIdMode: mode, clientId: value };
 }
 
-const isIp = (v: string): boolean => ipToInt(v) !== undefined;
-
 /** The form's checks: what each connection type needs, the VLAN ID and the client ID. */
 export const internetFormSchema = internetFields.superRefine((f, ctx) => {
-  const e: Partial<Record<keyof InternetForm, string>> = {};
+  const e: Partial<Record<keyof InternetForm, string | undefined>> = {};
   if (f.proto === 'pppoe' && f.username === '') e.username = 'Your provider gives you this.';
   if (f.proto === 'static') {
-    if (!isIp(f.ipaddr)) e.ipaddr = 'Enter an IPv4 address, e.g. 203.0.113.10.';
-    if (!isIp(f.netmask)) e.netmask = 'Enter a netmask, e.g. 255.255.255.0.';
-    if (!isIp(f.gateway)) e.gateway = 'Enter the gateway your provider gave you.';
-  }
-  if (f.proto === 'static') {
+    e.ipaddr = ipv4Error(f.ipaddr, 'Enter an IPv4 address, e.g. 203.0.113.10.');
+    e.netmask = ipv4Error(f.netmask, 'Enter a netmask, e.g. 255.255.255.0.');
+    e.gateway = ipv4Error(f.gateway, 'Enter the gateway your provider gave you.');
     const servers = f.staticDns.split(/[\s,]+/).filter((s) => s !== '');
-    if (servers.length === 0 || !servers.every(isIp)) e.staticDns = 'Enter one or more IPv4 addresses, separated by commas.';
+    const dnsMessage = 'Enter one or more IPv4 addresses, separated by commas.';
+    e.staticDns = servers.length === 0 ? dnsMessage : addressListError(servers, isIpv4, dnsMessage);
   }
   if (f.vlan !== '' && !(/^\d{1,4}$/.test(f.vlan) && Number(f.vlan) >= 1 && Number(f.vlan) <= 4094)) {
     e.vlan = 'A number from 1 to 4094.';
@@ -75,7 +72,8 @@ export const internetFormSchema = internetFields.superRefine((f, ctx) => {
   if (f.proto === 'dhcp' && toStored(f.clientIdMode, f.clientId) === undefined) {
     e.clientId = f.clientIdMode === 'hex' ? 'Pairs of hex digits, e.g. 61:62:63 or 616263.' : 'Too long: 255 bytes at most.';
   }
-  for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });
+  for (const [path, message] of Object.entries(e))
+    if (message !== undefined) ctx.addIssue({ code: 'custom', path: [path], message });
 });
 
 export function toChanges(f: InternetForm, before: InternetForm): Change[] {

@@ -1208,7 +1208,7 @@ test('turned off: the marks are off; the sets and the list stay', () => {
   assert.deepEqual(get(w, 'wg_out_direct').values['domain'], ['bbc.co.uk']);
 });
 
-test('the list’s checks: host names as the field cleans them, at most 64; none where dnsmasq can’t', () => {
+test('the list’s checks: host names as the field cleans them, at most MAX_DIRECT; none where dnsmasq can’t', () => {
   const error = (direct: string[], d: Parameters<typeof directSchema>[0] = { nftset: true }): string | undefined => {
     const r = directSchema(d).safeParse({ direct });
     return r.success ? undefined : r.error.issues[0]?.message;
@@ -1218,7 +1218,7 @@ test('the list’s checks: host names as the field cleans them, at most 64; none
     assert.match(error(bad) ?? '', /Not a site’s name as this list takes it/, bad[0]);
   const many = Array.from({ length: MAX_DIRECT + 1 }, (_, i) => `s${String(i)}.example`);
   assert.equal(error(many.slice(0, MAX_DIRECT)), undefined);
-  assert.match(error(many) ?? '', /At most 64 sites/);
+  assert.equal(error(many), `At most ${String(MAX_DIRECT)} sites.`);
   // an older image's dnsmasq: the list isn't written, so it isn't checked
   assert.equal(error(['bad_name!'], { nftset: false }), undefined);
   assert.equal(error(['bad_name!'], { nftset: undefined }), undefined);
@@ -2459,4 +2459,14 @@ test('an OpenVPN tunnel’s sheet warns when Smart Queue’s upload memory is Lo
   const lowOff = withQueue(on, wanQueue({ enabled: '0', eqdisc_opts: 'memlimit 1225000' }));
   assert.ok(!describeTunnel(t, on, [], lowOff).some((l) => l.text.includes('set to Low')));
   assert.ok(!describeTunnel(wg(), [wg()], [], low).some((l) => l.text.includes('set to Low')));
+});
+
+test('a tunnel’s server, address or DNS server written with leading zeros says how to write it', () => {
+  const errors = (over: Partial<TunnelForm>): Record<string, string | undefined> =>
+    tunnelErrors(wg('wg_out', 1, over), data(), []);
+  assert.equal(errors({ endpointHost: '203.0.113.010' })['host'], 'Write it without leading zeros: 203.0.113.10.');
+  assert.equal(errors({ endpointHost: '203.0.113.10' })['host'], undefined);
+  assert.equal(errors({ addresses: ['10.64.12.07/32'] })['addresses'], 'Write it without leading zeros: 10.64.12.7/32.');
+  assert.equal(errors({ dns: ['10.64.0.01'] })['dns'], 'Write it without leading zeros: 10.64.0.1.');
+  assert.equal(errors({ dns: ['10.64.0.1', 'fd00::1'] })['dns'], undefined);
 });

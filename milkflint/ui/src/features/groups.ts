@@ -1,4 +1,5 @@
 import {
+  BanIcon,
   GaugeIcon,
   GlobeLockIcon,
   MonitorSmartphoneIcon,
@@ -19,6 +20,8 @@ export const groups: readonly Group[] = [
   { id: 'speed', title: 'Speed & latency', icon: GaugeIcon, order: 40, band: 'everyday' },
   { id: 'network', title: 'Network', icon: NetworkIcon, order: 50, band: 'setup' },
   { id: 'security', title: 'Security', icon: ShieldIcon, order: 60, band: 'setup' },
+  // what blocks names (Filtered Milk, AdGuard Home) and addresses (banIP)
+  { id: 'blocking', title: 'Blocking', icon: BanIcon, order: 65, band: 'setup' },
   { id: 'vpn', title: 'VPN', icon: GlobeLockIcon, order: 70, band: 'setup' },
   { id: 'system', title: 'System', icon: SettingsIcon, order: 80, band: 'router' },
   { id: 'advanced', title: 'Advanced', icon: SlidersHorizontalIcon, order: 90, band: 'router' },

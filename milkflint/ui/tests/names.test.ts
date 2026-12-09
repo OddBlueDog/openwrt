@@ -1,8 +1,9 @@
 // The shared names module: MAC -> name, and address -> device, plus the one DHCP lease call's mapping.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addressNamesFrom, leasedNames, namesFrom } from '../src/lib/api/names.ts';
+import { addressNamesFrom, givenNames, leasedNames, namesFrom, namesFromRouter } from '../src/lib/api/names.ts';
 import { leasesFrom, type Lease, type Lease6, type Neighbor } from '../src/lib/api/network.ts';
+import type { Section } from '../src/lib/api/uci.ts';
 
 test('namesFrom: a dhcp host name wins over a lease, which wins over a hint (domain cut)', () => {
   const names = namesFrom(
@@ -19,6 +20,35 @@ test('namesFrom: a dhcp host name wins over a lease, which wins over a hint (dom
   assert.equal(names.get('aa:bb:cc:00:00:01'), 'Given');
   assert.equal(names.get('aa:bb:cc:00:00:02'), 'Leased2');
   assert.equal(names.get('aa:bb:cc:00:00:03'), 'Hinted3');
+});
+
+test('givenNames: a device with a section on each network keeps its name; one without a name never erases it', () => {
+  const host = (name: string, values: Record<string, string | string[]>): Section => ({
+    '.type': 'host',
+    '.name': name,
+    ...values,
+  });
+  const given = givenNames([
+    host('h1', { mac: '02:00:00:00:00:01', name: 'nas', ip: '192.168.1.20' }),
+    // its address on a guest network, made in LuCI without a name
+    host('h2', { mac: '02:00:00:00:00:01', ip: '192.168.9.20' }),
+    host('h3', { mac: ['02:00:00:00:00:02', '02:00:00:00:00:03'], name: 'laptop' }),
+    host('h4', { mac: '02:00:00:00:00:02', name: 'other-name' }),
+    { '.type': 'domain', '.name': 'd1', name: 'printer', ip: '192.168.1.9' },
+  ]);
+  assert.deepEqual(
+    [...given],
+    [
+      ['02:00:00:00:00:01', 'nas'],
+      ['02:00:00:00:00:02', 'laptop'],
+      ['02:00:00:00:00:03', 'laptop'],
+    ],
+  );
+  const names = namesFromRouter({ v4: [], v6: [] }, {}, [
+    host('h2', { mac: '02:00:00:00:00:01', ip: '192.168.9.20' }),
+    host('h1', { mac: '02:00:00:00:00:01', name: 'nas' }),
+  ]);
+  assert.equal(names.get('02:00:00:00:00:01'), 'nas');
 });
 
 test('namesFrom: MACs match case-insensitively', () => {

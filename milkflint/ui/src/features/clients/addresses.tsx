@@ -1,9 +1,17 @@
 // A device's addresses under its name, each with its copy button: its IPv4
 // address and MAC on one line (All devices, Data usage), and what a search
-// found that the line doesn't show (an IPv6 address or a DUID) under it.
+// found that the line doesn't show (an IPv6 address, a DUID, or a fixed
+// address on another network) under it.
 import type { ReactElement } from 'react';
 import { CopyButton } from '@/components/copy-button';
 import { deviceLabel, type HiddenMatch } from './model';
+
+/** What a search found, as its line says it and its copy button names it. */
+const FOUND: Readonly<Record<HiddenMatch['label'], { shown: string; copy: string }>> = {
+  IPv6: { shown: 'IPv6', copy: 'IPv6 address' },
+  DUID: { shown: 'DUID', copy: 'DUID' },
+  Fixed: { shown: 'Fixed address', copy: 'fixed address' },
+};
 
 function Copyable({ value, label }: { value: string; label: string }): ReactElement {
   return (
@@ -42,8 +50,8 @@ export function DeviceAddresses({
       </span>
       {found !== undefined && (
         <span className="flex flex-wrap items-center gap-x-1.5">
-          <span>{found.label}</span>
-          <Copyable value={found.value} label={`${label} ${found.label === 'IPv6' ? 'IPv6 address' : 'DUID'}`} />
+          <span>{FOUND[found.label].shown}</span>
+          <Copyable value={found.value} label={`${label} ${FOUND[found.label].copy}`} />
         </span>
       )}
     </span>

@@ -275,3 +275,10 @@ test('neighbour states decode Linux NUD bitmasks and enrich/filter entries clean
   assert.equal(filterNeighbours(rows, 'all', 'br-lan', 'laptop').length, 1);
   assert.equal(filterNeighbours(rows, 'all', '', 'failed').length, 1);
 });
+
+test('validateHost: four numbers are an address, and one with leading zeros says how to write it', () => {
+  assert.equal(validateHost('192.168.1.010'), 'Write it without leading zeros: 192.168.1.10.');
+  assert.equal(validateHost('192.168.1.256'), 'Enter a valid IPv4 address.');
+  assert.equal(validateHost('192.168.1.10'), undefined);
+  assert.equal(validateHost('010.example.com'), undefined);
+});

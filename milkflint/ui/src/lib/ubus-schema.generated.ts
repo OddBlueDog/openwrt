@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 16, total: 136 } as const;
+export const milkflintSchemaCoverage = { typed: 16, total: 156 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {

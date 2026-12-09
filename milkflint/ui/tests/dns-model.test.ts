@@ -8,6 +8,8 @@ import {
   decodeServer,
   type DnsData,
   dnsErrors,
+  isAddress,
+  serverZerosError,
   type DnsForm,
   encodeServer,
   isEncryptedUrl,
@@ -560,4 +562,21 @@ test('addresses that would stop dnsmasq or dnsproxy are refused', () => {
     ).others['a'],
     undefined,
   );
+});
+
+test('a server or a host record written with leading zeros says how to write it', () => {
+  const errors = (f: DnsForm): ReturnType<typeof validate> => validate(f, data(f));
+  const plain = (custom: string): string | undefined => errors(form({ mode: 'static', provider: 'custom', custom })).form.custom;
+  assert.equal(plain('9.9.9.9, 149.112.112.112'), undefined);
+  assert.equal(plain('9.9.9.9, 149.112.112.012'), 'Write it without leading zeros: 149.112.112.12.');
+  const encrypted = (custom: string): string | undefined =>
+    errors(form({ mode: 'encrypted', provider: 'custom', custom })).form.custom;
+  assert.equal(encrypted('tls://192.0.2.53'), undefined);
+  assert.equal(encrypted('tls://192.0.2.053'), 'Write it without leading zeros: tls://192.0.2.53.');
+  assert.equal(encrypted('https://dns.example/dns-query'), undefined);
+  assert.equal(serverZerosError('static', '192.0.2.053'), 'Write it without leading zeros: 192.0.2.53.');
+  assert.equal(serverZerosError('encrypted', 'tls://dns.example'), undefined);
+  assert.ok(!isAddress('192.0.2.053') && isAddress('192.0.2.53') && isAddress('2620:fe::fe'));
+  const record = errors(form({ records: [{ key: 'r1', section: undefined, name: 'nas', ip: '192.168.1.020' }] })).records;
+  assert.deepEqual(Object.values(record), ['Write it without leading zeros: 192.168.1.20.']);
 });

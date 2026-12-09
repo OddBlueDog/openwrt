@@ -28,6 +28,7 @@ import { bool, type Change, type Section, str } from '@/lib/api/uci';
 import type { Imported } from '@/lib/api/openvpn';
 import { isKey, joinEndpoint, parseConf, type Tunnel, type WgConf } from '@/lib/api/wireguard';
 import { validHost } from '@/lib/hostnames';
+import { addressListError, ipv4Error, isIpv4, leadingZerosError, looksLikeIpv4 } from '@/lib/schemas';
 import { isMac } from '../firewall/model';
 import { cakeRttMs, optValue, withOpts } from '../sqm/gso';
 import { internetQueue, uploadMemoryOf, vpnMemlimit } from '../sqm/model';
@@ -70,7 +71,7 @@ export const DEFAULT_KEEPALIVE = '25';
 /** The tunnel's rates start this far under the internet port's: its own headers (60–80 bytes a packet) have to fit. */
 export const TUNNEL_SHARE = 0.92;
 /** Sites that go direct, at most. */
-export const MAX_DIRECT = 64;
+export const MAX_DIRECT = 500;
 /** A tunnel's name on the page, at most. */
 export const MAX_LABEL = 32;
 
@@ -283,6 +284,7 @@ export const kindName = (k: TunnelKind): string => (k === 'openvpn' ? 'OpenVPN' 
 
 const isIpv6Address = (s: string): boolean => /^[0-9a-f:]+$/i.test(s) && s.includes(':') && s.split('::').length <= 2;
 
+/** An address rather than a search domain, as a .conf's DNS line has both (one with leading zeros too, to be shown with its error). */
 export function isDnsAddress(s: string): boolean {
   return ipToInt(s) !== undefined || isIpv6Address(s);
 }
@@ -443,12 +445,20 @@ function wireguardChecks(t: TunnelForm, d: ClientData, e: Errors): void {
   if (t.presharedKey !== '' && !isKey(t.presharedKey)) e['psk'] = 'A WireGuard key, or empty.';
   const host = t.endpointHost.trim();
   if (host === '') e['host'] = 'The server’s address ([Peer] Endpoint).';
-  else if (ipToInt(host) === undefined && !host.includes(':') && !HOSTNAME.test(host)) e['host'] = 'A hostname or an address.';
+  // four numbers are an address, never a name: 203.0.113.010 would be read as octal or not at all
+  else if (looksLikeIpv4(host)) {
+    const bad = ipv4Error(host, 'A hostname or an address.');
+    if (bad !== undefined) e['host'] = bad;
+  } else if (!host.includes(':') && !HOSTNAME.test(host)) e['host'] = 'A hostname or an address.';
   if (!portOk(t.endpointPort, 1)) e['port'] = 'A port from 1 to 65535.';
   const v4 = addressesOf(t)
     .map(v4Of)
     .filter((a) => a !== undefined);
-  if (v4.length === 0) e['addresses'] = 'At least one IPv4 address ([Interface] Address), like 10.64.12.7/32.';
+  const zeros = addressesOf(t)
+    .map(leadingZerosError)
+    .find((z) => z !== undefined);
+  if (zeros !== undefined) e['addresses'] = zeros;
+  else if (v4.length === 0) e['addresses'] = 'At least one IPv4 address ([Interface] Address), like 10.64.12.7/32.';
   else {
     // a provider can give every config the same host address (a /32): two of its
     // tunnels then share it, each in its own table; a wider one would put a
@@ -494,8 +504,13 @@ function checks(t: TunnelForm, d: ClientData, others: readonly TunnelForm[]): Er
   else if (label !== '' && others.some((o) => o.name !== t.name && labelOf(o).toLowerCase() === label.toLowerCase()))
     e['label'] = 'Another tunnel has this name.';
   const dns = dnsOf(t);
-  if (dns.some((a) => !isDnsAddress(a))) {
-    e['dns'] = 'One or more IP addresses, separated by commas (like 10.64.0.1).';
+  const dnsError = addressListError(
+    dns,
+    (a) => isIpv4(a) || isIpv6Address(a),
+    'One or more IP addresses, separated by commas (like 10.64.0.1).',
+  );
+  if (dnsError !== undefined) {
+    e['dns'] = dnsError;
   } else if (t.useVpnDns && t.kind === 'wireguard') {
     if (dns.length === 0) e['dns'] = 'Enter the VPN’s DNS server ([Interface] DNS), or turn off “Use VPN’s DNS”.';
     else if (!hasIpv6(t) && !dns.some((a) => ipToInt(a) !== undefined))

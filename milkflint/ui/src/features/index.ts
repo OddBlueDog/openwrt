@@ -7,6 +7,7 @@ import { feature as banip } from './banip/feature';
 import { feature as clients } from './clients/feature';
 import { feature as dashboard } from './dashboard/feature';
 import { feature as dataStatistics } from './data-statistics/feature';
+import { feature as dnsfilter } from './dnsfilter/feature';
 import { feature as ddns } from './ddns/feature';
 import { feature as deviceControl } from './device-control/feature';
 import { feature as diagnostics } from './diagnostics/feature';
@@ -80,6 +81,7 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   'wifi-driver': wifiDriver,
   firewall,
   'port-forwards': portForwards,
+  dnsfilter,
   adguardhome,
   banip,
   upnp,

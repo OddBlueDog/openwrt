@@ -48,4 +48,6 @@ export interface JoinCode {
   /** The security and password, as OpenWrt has them (for wifiQrText). */
   encryption: string;
   password: string;
+  /** Its name isn't in scans: the code tells the phone to join it anyway. */
+  hidden: boolean;
 }

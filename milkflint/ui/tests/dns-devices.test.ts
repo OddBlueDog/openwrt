@@ -109,3 +109,8 @@ test('a loop: the router’s plain DNS server is the devices’ server', () => {
   assert.ok(!loops(own('192.168.1.53'), ['9.9.9.9']));
   assert.ok(!loops(router, ['192.168.1.53']));
 });
+
+test('a DNS server of the network’s own written with leading zeros says how to write it', () => {
+  assert.equal(validateDeviceDns(own('192.168.1.053'), '192.168.1.1', 24).ipv4, 'Write it without leading zeros: 192.168.1.53.');
+  assert.equal(validateDeviceDns(own('192.168.1.53, nas'), '192.168.1.1', 24).ipv4, 'IPv4 addresses, separated by commas.');
+});

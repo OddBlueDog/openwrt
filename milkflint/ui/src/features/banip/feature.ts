@@ -8,7 +8,7 @@ export const feature = {
   title: 'banIP',
   description: 'Blocks addresses known for attacks, and any you choose, at the router.',
   icon: ShieldXIcon,
-  group: 'security',
+  group: 'blocking',
   order: 50,
   routerOnly: true,
   page: lazyPage(

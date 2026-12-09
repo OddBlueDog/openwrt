@@ -1,9 +1,10 @@
 // A device's side sheet, opened from its row: how it's connected now and its
 // addresses (IPv4, IPv6, MAC and DHCPv6 DUID, each with a copy button), its
-// name and reserved address (a DHCP host section, on any network the router
-// hands addresses out on), its speed limit (router mode: ./limits.ts), its
-// Device control state (paused, off until…) with the way there, and its
-// data usage. An offline one can be removed from the list.
+// name and fixed addresses (a DHCP host section each, one on each network
+// the router hands addresses out on: ./fixed-addresses.tsx), its speed
+// limit (router mode: ./limits.ts), its Device control state (paused, off
+// until…) with the way there, and its data usage. An offline one can be
+// removed from the list.
 import { Trash2Icon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo, useState } from 'react';
@@ -23,8 +24,10 @@ import { pageLink } from '@/lib/router';
 import { SwitchRow } from '../firewall/parts';
 import { GoLink } from '@/components/page-kit';
 import type { ClientsData, Device, LimitsData } from './api';
+import { FixedAddresses } from './fixed-addresses';
 import { hwOffloadOffChanges, limitChanges, limitSection, mbitText, subnetLimitOf } from './limits';
-import { connectionText, deviceFormSchema, deviceLabel, editChanges, removable, reservedIp, reserveNote } from './model';
+import { connectionText, deviceFormSchema, deviceLabel, removable } from './model';
+import { addressLines, editChanges, firstLine, givenName } from './reservations';
 import { clientsQueries } from './queries';
 import { DeviceSpeedLimit } from './speed-limit';
 
@@ -84,23 +87,26 @@ export function DeviceSheet({
   onRemove: () => void;
 }): ReactElement {
   // what the sheet opened with: the list refreshing under it doesn't change what's being typed
-  const [opened] = useState(() => ({
-    name: device.name ?? '',
-    reserve: reservedIp(device.reservation) !== undefined,
-    ip: reservedIp(device.reservation) ?? device.ip ?? '',
-  }));
+  // (with no fixed address, a line ready for when the switch goes on: the network it's on, the address it has there)
+  const [opened] = useState(() => {
+    const lines = addressLines(device.hosts, data.networks);
+    return { name: device.name ?? '', reserve: lines.length > 0, lines: lines.length > 0 ? lines : [firstLine(device, data)] };
+  });
   // its speed limit as the router has it (read once, and again after a save: what's typed stays)
   const limit = limits?.limits.get(device.mac);
   const saved = useMemo(
     () => ({ ...opened, downMbit: mbitText(limit?.down ?? 0), upMbit: mbitText(limit?.up ?? 0) }),
     [opened, limit?.down, limit?.up],
   );
-  const schema = useMemo(() => deviceFormSchema(device.mac, data, saved), [device.mac, data, saved]);
+  const schema = useMemo(() => deviceFormSchema(device, data, saved), [device, data, saved]);
   const settings = useSettingsForm({
     schema,
     saved,
     onSave: (f) => {
-      const changes = editChanges(device.reservation?.['.name'], device.mac, f.name, f.reserve, f.ip);
+      // only a rename is written to its sections: an unchanged name leaves each as it is (one LuCI shared
+      // with another MAC keeps that device's name)
+      const renamed = f.name !== opened.name || givenName(device.hosts) === undefined;
+      const changes = editChanges(device.mac, device.hosts, { ...f, name: renamed ? f.name : undefined });
       if (
         links &&
         wed.known &&
@@ -203,32 +209,20 @@ export function DeviceSheet({
             form.setFieldValue('reserve', v);
           }}
           title="Always give it the same address"
-          hint="Handy for port forwards and printers."
+          hint={
+            data.networks.length > 1
+              ? 'Handy for port forwards and printers. One address on each network it joins.'
+              : 'Handy for port forwards and printers.'
+          }
           why={
             <>
               A DHCP reservation: a host section in <code className="font-mono">/etc/config/dhcp</code> with its MAC address and{' '}
-              <code className="font-mono">ip</code>. The device moves to it when it next renews its address; reconnecting it moves
-              it at once.
+              <code className="font-mono">ip</code>, one for each network. The router gives it the address on the network it
+              joins. It moves to it when it next renews its address; reconnecting it moves it at once.
             </>
           }
         />
-        {values.reserve && (
-          <form.Field name="ip">
-            {(field) => (
-              <TextField
-                field={field}
-                id="dev-ip"
-                label="IP address"
-                layout="stacked"
-                className="font-mono"
-                inputMode="decimal"
-                autoComplete="off"
-                hint={errors['ip'] === undefined ? reserveNote(values.ip, device, data.networks) : undefined}
-                trim
-              />
-            )}
-          </form.Field>
-        )}
+        {values.reserve && <FixedAddresses form={form} lines={values.lines} device={device} data={data} />}
         {!links ? (
           <p className="text-sm text-muted-foreground">
             Speed limits work in router mode. As an access point, the main router does the routing: set them there.

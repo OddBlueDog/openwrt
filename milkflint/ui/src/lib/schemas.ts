@@ -2,11 +2,74 @@
 // caller, since pages word the same rule their own way; a rule only one
 // form has stays in that feature's model.ts.
 import { z } from 'zod';
-import { ipToInt } from '@/lib/api/network';
 
-/** A dotted IPv4 address (as ipToInt reads it). */
+// ---- IPv4 addresses ----
+// The router's software takes an address in one form only: musl's inet_pton
+// (netifd, dnsmasq, odhcpd, nft, the WireGuard tools) refuses a part written
+// with a leading zero, and what reads one with inet_aton or strtol takes it
+// as octal (010 is 8). So an address typed into a form is plain dotted
+// decimal, and one whose only fault is a leading zero says how to write it.
+// Reading is another matter: ipToInt (lib/api/network.ts) still reads a
+// saved 192.168.1.020 as 192.168.1.20, so a page shows it with this error.
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+/** An IPv4 address as the router takes it: four parts of 0–255, no leading zeros (192.168.1.20, never 192.168.1.020). */
+export function isIpv4(v: string): boolean {
+  return IPV4.test(v);
+}
+
+/** Four numbers with dots between, however written: an address to the router, never a name. */
+export function looksLikeIpv4(v: string): boolean {
+  return /^\d+(\.\d+){3}$/.test(v);
+}
+
+/**
+ * An address, or one with its prefix length, without its leading zeros
+ * ("192.168.1.020" -> "192.168.1.20", "10.0.0.01/24" -> "10.0.0.1/24"),
+ * when they're all that's wrong with it; undefined otherwise.
+ */
+export function withoutLeadingZeros(v: string): string | undefined {
+  const m = /^(\d+(?:\.\d+){3})(?:\/(\d+))?$/.exec(v);
+  if (m === null) return undefined;
+  const parts = (m[1] ?? '').split('.').map(Number);
+  if (parts.some((p) => p > 255) || (m[2] !== undefined && Number(m[2]) > 32)) return undefined;
+  const plain = `${parts.join('.')}${m[2] === undefined ? '' : `/${String(Number(m[2]))}`}`;
+  return plain === v ? undefined : plain;
+}
+
+/** The message for something typed with leading zeros, given it written without them. */
+export function writeWithoutZeros(plain: string): string {
+  return `Write it without leading zeros: ${plain}.`;
+}
+
+/** "Write it without leading zeros: 192.168.1.20." for an address whose only fault is that; undefined for any other. */
+export function leadingZerosError(v: string): string | undefined {
+  const plain = withoutLeadingZeros(v);
+  return plain === undefined ? undefined : writeWithoutZeros(plain);
+}
+
+/** A typed IPv4 address's problem: none (undefined), its leading zeros, or anything else (`message`). */
+export function ipv4Error(v: string, message: string): string | undefined {
+  return isIpv4(v) ? undefined : (leadingZerosError(v) ?? message);
+}
+
+/**
+ * A typed list's problem, given what `ok` takes: none (undefined), `message`
+ * when an entry isn't one at all, else the first one's leading zeros.
+ */
+export function addressListError(list: readonly string[], ok: (v: string) => boolean, message: string): string | undefined {
+  const hints = list.filter((v) => !ok(v)).map(leadingZerosError);
+  if (hints.length === 0) return undefined;
+  return hints.every((h) => h !== undefined) ? hints[0] : message;
+}
+
+/** A dotted IPv4 address as the router takes it; one with leading zeros is told how to write it. */
 export function ipv4(message: string): z.ZodString {
-  return z.string().refine((v) => ipToInt(v) !== undefined, message);
+  return z.string().superRefine((v, ctx) => {
+    const error = ipv4Error(v, message);
+    if (error !== undefined) ctx.addIssue({ code: 'custom', message: error });
+  });
 }
 
 /** An IPv4 address (as a number) in 10/8, 172.16/12 or 192.168/16. */

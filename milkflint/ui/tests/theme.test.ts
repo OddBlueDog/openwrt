@@ -122,7 +122,13 @@ test('themes: the generated CSS scopes each theme and scheme, with the reduced-m
   const css = themeCss(themes);
   const first = themes[0];
   assert.ok(first !== undefined);
-  assert.match(css, new RegExp(`:root,\\n\\[data-theme='${first.id}'\\] \\{`));
+  // the answer for a page with no theme weighs nothing, so a theme that is set outweighs it in any order
+  assert.ok(css.includes(`:where(:root),\n[data-theme='${first.id}'] {`));
+  assert.ok(css.includes(`:where(:root[data-darkmode='true']),\n[data-theme='${first.id}'][data-darkmode='true'] {`));
+  assert.ok(
+    !css.includes(":root,\n[data-theme='") && !css.includes(":root[data-darkmode='true'],"),
+    'no bare :root beside a theme',
+  );
   for (const t of themes) {
     assert.ok(css.includes(`[data-theme='${t.id}'][data-darkmode='true']`), t.id);
   }

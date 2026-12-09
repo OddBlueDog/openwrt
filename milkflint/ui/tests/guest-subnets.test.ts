@@ -455,6 +455,44 @@ test('the QR codes to join: one when the bands share a name, one per band when n
   assert.deepEqual(joinCodesOf({ wifi: { ...g.wifi, creds: { ...g.wifi.creds, encryption: 'wpa2' } } }, d.ctx.radios), []);
 });
 
+test('a hidden name: on each access point once chosen, read back, in the QR code, a restart; left alone by other saves', () => {
+  const src = flint({ guest: true });
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const g = guestOf(form);
+  assert.equal(g.wifi.hidden, false);
+  assert.deepEqual(
+    joinCodesOf(g, d.ctx.radios).map((c) => c.hidden),
+    [false],
+  );
+  const hidden = { ...g, wifi: { ...g.wifi, hidden: true } };
+  assert.match(wifiChange(hidden, g, d.ctx.radios) ?? '', /Wi-Fi restarts where it changes/);
+  const next = after(src, saveChanges(withNet(form, hidden), form, d));
+  for (const r of ['radio0', 'radio1']) assert.equal(sectionOf(next.wireless, `guest_${r}`)?.['hidden'], '1', r);
+  const d2 = vlanDataOf(next);
+  settled(d2);
+  const form2 = toForm(d2);
+  const g2 = guestOf(form2);
+  assert.equal(g2.wifi.hidden, true);
+  assert.deepEqual(
+    joinCodesOf(g2, d2.ctx.radios).map((c) => c.hidden),
+    [true],
+  );
+  // shown again: the option goes, as on an access point that never had it
+  const shown = after(next, saveChanges(withNet(form2, { ...g2, wifi: { ...g2.wifi, hidden: false } }), form2, d2));
+  for (const r of ['radio0', 'radio1']) assert.equal(sectionOf(shown.wireless, `guest_${r}`)?.['hidden'], undefined, r);
+  settled(vlanDataOf(shown));
+  // one band hidden in LuCI: a save of something else keeps each band as it is
+  const mixed = after(next, [{ op: 'set', config: 'wireless', section: 'guest_radio1', values: { hidden: '0' } }]);
+  const d3 = vlanDataOf(mixed);
+  const form3 = toForm(d3);
+  const kept = after(mixed, saveChanges(withNet(form3, { ...guestOf(form3), label: 'Visitors' }), form3, d3));
+  assert.deepEqual(
+    ['radio0', 'radio1'].map((r) => sectionOf(kept.wireless, `guest_${r}`)?.['hidden']),
+    ['1', '0'],
+  );
+});
+
 // From the review (2026-12-04): each case that went wrong before its fix.
 
 /** The guest network's Wi-Fi switch flipped, as Guest Wi-Fi's list does, and what that save writes. */
@@ -684,4 +722,24 @@ test('a band that lets only newer devices join (require_mode) can’t carry an o
     wifiChange({ ...g, wifi: { ...g.wifi, standard: 'n' } }, g, d.ctx.radios) ?? '',
     /Wi-Fi restarts where it changes/,
   );
+});
+
+test('a subnet’s address, DHCP range or DNS server written with leading zeros says how to write it, as saved too', () => {
+  const src = flint({ guest: true });
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const g = guestOf(form);
+  const errs = (f: VnetForm): string[] =>
+    Object.values(formErrors(vlanFormSchema(d), withNet(form, f))).filter((m) => m !== undefined);
+  assert.deepEqual(errs(g), []);
+  assert.deepEqual(errs({ ...g, ipaddr: '192.168.09.1' }), ['Write it without leading zeros: 192.168.9.1.']);
+  assert.deepEqual(errs({ ...g, dhcpFrom: '192.168.9.010' }), ['Write it without leading zeros: 192.168.9.10.']);
+  assert.deepEqual(errs({ ...g, dhcpTo: '192.168.9.0200' }), ['Write it without leading zeros: 192.168.9.200.']);
+  assert.deepEqual(errs({ ...g, dns: '9.9.9.09' }), ['Write it without leading zeros: 9.9.9.9.']);
+  // one LuCI saved that way is caught without a change here: netifd wouldn't bring the network up
+  const saved = flint({ guest: true });
+  const iface = saved.network.find((s) => s['.name'] === 'guest');
+  if (iface !== undefined) iface['ipaddr'] = ['192.168.09.1/24'];
+  const ds = vlanDataOf(saved);
+  assert.deepEqual(Object.values(formErrors(vlanFormSchema(ds), toForm(ds))), ['Write it without leading zeros: 192.168.9.1.']);
 });
