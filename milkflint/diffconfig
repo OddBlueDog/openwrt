@@ -19,7 +19,7 @@ CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_glinet_gl-mt6000=y
 CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="MilkFlint"
-CONFIG_VERSION_NUMBER="1.0.0b3"
+CONFIG_VERSION_NUMBER="1.0.0b4"
 CONFIG_VERSION_CODE_FILENAMES=y
 CONFIG_VERSION_MANUFACTURER="MilkFlint"
 CONFIG_VERSION_MANUFACTURER_URL="https://github.com/OddBlueDog/openwrt"
@@ -80,6 +80,8 @@ CONFIG_DROPBEAR_ECDSA=y
 # "Advanced". Smart Queue needs SQM with CAKE.
 CONFIG_PACKAGE_milkflint-ui=y
 CONFIG_PACKAGE_milkflint-daemon=y
+# MilkFlint's DNS filter: off until it's turned on on its page.
+CONFIG_PACKAGE_milkflint-dns=y
 CONFIG_PACKAGE_sqm-scripts=y
 CONFIG_PACKAGE_luci-app-sqm=y
 # Pages that need extra packages: DNS (encrypted DNS through AdGuard's
@@ -165,6 +167,15 @@ CONFIG_SAMBA4_SERVER_WSDD2=y
 CONFIG_PACKAGE_wsdd2=y
 CONFIG_PACKAGE_minidlna=y
 CONFIG_PACKAGE_libffmpeg-mini=y
+# Transparent-proxy tools one installs oneself (sing-box and the like): the
+# nftables tproxy statement with the helpers under it, the socket list they
+# read (inet_diag, what ss uses) and TUN devices. In the image because kernel
+# modules can only come from MilkFlint's own feed, which a network that needs
+# such a tool may not reach. Idle until a ruleset or a program uses them.
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nf-tproxy=y
+CONFIG_PACKAGE_kmod-inet-diag=y
+CONFIG_PACKAGE_kmod-tun=y
 
 # On an arm64 build host, OpenWrt's Go (for dnsproxy) can't
 # build its own bootstrap: point it at the host's Go instead, e.g.
