@@ -56,6 +56,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_network::ddns::objects,
     },
     Feature {
+        name: "dnsfilter",
+        objects: milkflint_security::dnsfilter::objects,
+    },
+    Feature {
         name: "device-control",
         objects: milkflint_security::device_control::objects,
     },

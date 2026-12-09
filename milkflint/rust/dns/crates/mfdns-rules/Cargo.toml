@@ -1,0 +1,17 @@
+[package]
+name = "mfdns-rules"
+description = "List lines for MilkFlint's DNS filter: one line in, the rules it holds or the reason it is skipped out, for every syntax the common lists use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# None, and the workspace's arrows test keeps it so.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

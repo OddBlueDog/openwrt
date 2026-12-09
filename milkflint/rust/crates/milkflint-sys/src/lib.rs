@@ -13,8 +13,9 @@
 //! - [`udp`]: a UDP socket that can only leave one way (a mark, a device)
 //! - [`kept`]: what's kept after a restart, on the router's storage or in RAM
 //!
-//! The crate's `unsafe` is in [`sched`] alone, one system call per block,
-//! each with its reason.
+//! The crate's `unsafe` is in [`sched`], one system call per block, and in
+//! [`signal`]'s wait for a process to end (tokio's registration of its
+//! pidfd), each with its reason.
 
 #![deny(unsafe_code)]
 
@@ -22,6 +23,7 @@ mod clock;
 pub mod conntrack;
 pub mod dns_path;
 pub mod kept;
+pub mod memory;
 pub mod netlink;
 pub mod nl80211;
 pub mod pkgdb;
@@ -29,6 +31,7 @@ mod process;
 pub mod resolv;
 mod root;
 pub mod sched;
+pub mod schedule;
 pub mod signal;
 pub mod sock;
 pub mod tz;

@@ -1,0 +1,23 @@
+[package]
+name = "mfdns-front"
+description = "The front of MilkFlint's DNS filter as a state machine: events in, packets out, with no socket and no clock of its own"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mfdns-ctl.workspace = true
+mfdns-policy.workspace = true
+mfdns-stats.workspace = true
+mfdns-wire.workspace = true
+
+[dev-dependencies]
+mfdns-build.workspace = true
+mfdns-index.workspace = true
+mfdns-rules.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

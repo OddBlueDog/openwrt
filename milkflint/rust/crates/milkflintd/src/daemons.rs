@@ -30,6 +30,14 @@ pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
             0
         })
     }),
+    // the DNS filter's redirect, only while its front answers; taken away
+    // when stopped
+    ("dnsfilter-monitor", |name, _| {
+        block_on_bus_until(name, |bus, stop| async move {
+            milkflint_security::dnsfilter::daemon::run(&bus, stop).await;
+            0
+        })
+    }),
     // it gives every device back the kernel's defaults when stopped
     ("airtime", |name, _| {
         block_on_bus_until(name, |bus, stop| async move {

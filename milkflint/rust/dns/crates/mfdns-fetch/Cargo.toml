@@ -1,0 +1,17 @@
+[package]
+name = "mfdns-fetch"
+description = "Fetching a list for MilkFlint's DNS filter: uclient-fetch as a child, its output read through limits on time, size and compression, gunzipped"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+miniz_oxide.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

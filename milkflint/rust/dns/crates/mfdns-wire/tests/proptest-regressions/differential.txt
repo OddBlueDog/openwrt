@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d19476b0c20d0a53ae7be07119fcd03342103a3a78ca3057a7869ca93dee097d # shrinks to packet = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 65, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0], reply = Reply { rcode: Rcode(0), answer: Empty, authority: Empty, ttl: Ttl(0), extended_error: None }
+cc 1235fe870864b3bb9da2b20720c008f6380ef5bebb8e650f5afa631c312d7292 # shrinks to packet = [221, 226, 1, 59, 0, 1, 0, 0, 0, 0, 0, 0, 10, 102, 100, 56, 53, 74, 90, 52, 45, 45, 50, 10, 104, 56, 48, 89, 75, 56, 103, 73, 67, 89, 8, 75, 48, 51, 95, 68, 84, 45, 85, 5, 45, 56, 95, 48, 70, 0, 0, 65, 128, 1]

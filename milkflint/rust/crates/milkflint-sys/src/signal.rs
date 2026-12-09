@@ -69,6 +69,15 @@ impl ProcessHandle {
     pub fn signal(&self, signal: Signal) -> io::Result<()> {
         imp::send(&self.inner, signal)
     }
+
+    /// Waits for it to end (its pidfd turns readable then); at once if it
+    /// has. It need not be a child of this process.
+    ///
+    /// # Errors
+    /// The pidfd can't be watched (outside a tokio runtime, or not Linux).
+    pub async fn exited(self) -> io::Result<()> {
+        imp::exited(self.inner).await
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -97,6 +106,21 @@ mod imp {
         };
         Ok(pidfd_send_signal(&h.0, sig)?)
     }
+
+    #[allow(
+        unsafe_code,
+        reason = "tokio's registration of a descriptor is unsafe since 1.54 (its I/O safety)"
+    )]
+    pub(super) async fn exited(h: Handle) -> io::Result<()> {
+        // SAFETY: the registration owns the pidfd (an `OwnedFd` moved into
+        // it), so it stays open, and is no other resource, for as long as
+        // it is registered: closed only when the registration is dropped.
+        let fd = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(h.0, tokio::io::Interest::READABLE)
+        }?;
+        drop(fd.readable().await?);
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -114,6 +138,14 @@ mod imp {
     }
 
     pub(super) fn send(_: &Handle, _: super::Signal) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pidfds are Linux's",
+        ))
+    }
+
+    #[expect(clippy::unused_async, reason = "the Linux one waits")]
+    pub(super) async fn exited(_: Handle) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "pidfds are Linux's",

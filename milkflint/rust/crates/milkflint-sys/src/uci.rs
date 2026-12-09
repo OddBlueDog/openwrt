@@ -78,6 +78,16 @@ pub fn as_list(v: Option<&UciValue>) -> Vec<String> {
     v.map_or_else(Vec::new, UciValue::as_words)
 }
 
+/// An option's values as they are written: a list's items, or its one
+/// value (none for an empty one), never split into words.
+pub fn values(v: Option<&UciValue>) -> Vec<String> {
+    match v {
+        Some(UciValue::List(l)) => l.clone(),
+        Some(UciValue::Single(s)) if !s.is_empty() => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// A section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {

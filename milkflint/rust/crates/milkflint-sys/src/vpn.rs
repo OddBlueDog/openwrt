@@ -712,6 +712,70 @@ pub fn direct_domains(
     out
 }
 
+// ---- the tunnels' DNS forwarders ---------------------------------------------
+
+/// A forwarder's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwarderMode {
+    /// Asks the VPN's DNS.
+    Normal,
+    /// Answers only the direct sites (the tunnel down, the kill switch on).
+    Refuse,
+}
+
+/// `forwarder_mode`, per tunnel: refuse while the tunnel is down with the
+/// kill switch on.
+///
+/// That is: the tunnel is wanted, its kill switch on and its watcher's
+/// state file (`state`, its text) says down; else normal. So a tunnel
+/// turned off on its page while down never leaves a refusing forwarder
+/// behind, whatever the state file still says. An OpenVPN tunnel that
+/// takes its DNS servers from its server and hasn't connected yet (since
+/// boot: its runtime file is new) refuses too: the watcher hasn't said
+/// down yet, and without this the router's own DNS would answer meanwhile.
+pub fn forwarder_mode(cfg: &Configs, t: &Tunnel, state: Option<&str>) -> ForwarderMode {
+    if !cfg.wanted(t) || !cfg.killswitch(t) {
+        return ForwarderMode::Normal;
+    }
+    let st = milkflint_core::ucjson::parse(state.unwrap_or("null")).unwrap_or(Value::Null);
+    let down = st.as_object().is_some_and(|o| uc::loose_false(o.get("up")));
+    let connected = || uc::truthy(cfg.runtime(t).as_ref().and_then(|r| r.get("up")));
+    let waiting = t.kind == Kind::OpenVpn
+        && cfg.use_vpn_dns(t)
+        && cfg.vpn_dns_servers(t).is_none()
+        && !connected();
+    if down || waiting {
+        ForwarderMode::Refuse
+    } else {
+        ForwarderMode::Normal
+    }
+}
+
+/// Whether a tunnel's forwarder runs in `mode`: refuse mode, or "Use
+/// VPN's DNS" on with servers.
+pub fn forwarder_wanted(cfg: &Configs, t: &Tunnel, mode: ForwarderMode) -> bool {
+    match mode {
+        ForwarderMode::Refuse => cfg.wanted(t),
+        ForwarderMode::Normal => cfg.vpn_dns_servers(t).is_some(),
+    }
+}
+
+/// `/^[A-Za-z0-9.-]+$/`.
+/// The tunnels whose forwarder runs, each with its mode (`state` gives a
+/// tunnel's watcher's state file text), in priority order.
+pub fn forwarders(
+    cfg: &Configs,
+    state: impl Fn(&Tunnel) -> Option<String>,
+) -> Vec<(Tunnel, ForwarderMode)> {
+    cfg.wanted_tunnels()
+        .into_iter()
+        .filter_map(|t| {
+            let mode = forwarder_mode(cfg, &t, state(&t).as_deref());
+            forwarder_wanted(cfg, &t, mode).then_some((t, mode))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Runs a program built for the router's target (aarch64-unknown-linux-musl)
+# in a throwaway Linux container. check.sh makes it cargo's runner for that
+# target, so the tests of what only Linux has (the front's sockets, epoll,
+# signalfd, the index's mapping, the front itself) run on a Mac too:
+#
+#   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=dev/linux-run \
+#     cargo test --target aarch64-unknown-linux-musl -p mfdns-sys
+#
+# The programs are static, so alpine:3 runs them as they are; the image is
+# never pulled. The container has no network but a loopback of its own,
+# which gets the addresses the tests of packet information need on top of
+# 127.0.0.0/8: two global IPv6 addresses (fd53::1, fd53::2) and two
+# link-local ones (fe80::1, fe80::2). The workspace is mounted at its own
+# path, so the paths compiled into the tests hold inside.
+set -euo pipefail
+dns="$(cd "$(dirname "$0")/.." && pwd)"
+addresses='for address in fd53::1/128 fd53::2/128 fe80::1/64 fe80::2/64; do
+  ip -6 address add "$address" dev lo
+done'
+exec docker run --rm --pull never --network none --cap-add NET_ADMIN \
+  --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
+  --volume "$dns:$dns" --workdir "$PWD" \
+  --env RUST_BACKTRACE --env RUST_TEST_THREADS --env PROPTEST_CASES --env IDLE_SECONDS \
+  alpine:3 sh -c "$addresses"' && exec "$@"' linux-run "$@"

@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Seed corpora for the fuzz targets (fuzz/seeds/<target>/): messages as
+devices and resolvers really send them, which libFuzzer then grows from.
+Run with `python3 -I fuzz/make-seeds` after changing it; the seeds are kept
+in git.
+"""
+import pathlib
+import gzip
+import struct
+import subprocess
+import tempfile
+
+here = pathlib.Path(__file__).resolve().parent
+
+QR, RD, RA, CD = 0x8000, 0x0100, 0x0080, 0x0010
+A, CNAME, SOA, TXT, AAAA, OPT, HTTPS, ANY = 1, 5, 6, 16, 28, 41, 65, 255
+
+
+def name(text):
+    out = b""
+    for label in filter(None, text.split(".")):
+        out += bytes([len(label)]) + label.encode()
+    return out + b"\0"
+
+
+def header(id_, flags, counts):
+    return struct.pack(">HH4H", id_, flags, *counts)
+
+
+def question(text, kind, klass=1):
+    return name(text) + struct.pack(">HH", kind, klass)
+
+
+def record(owner, kind, klass, ttl, data):
+    return owner + struct.pack(">HHIH", kind, klass, ttl, len(data)) + data
+
+
+def pointer(offset):
+    return struct.pack(">H", 0xC000 | offset)
+
+
+def opt(flags=0, data=b""):
+    return record(b"\0", OPT, 1232, flags, data)
+
+
+def wire_query():
+    yield header(0x1234, RD, (1, 0, 0, 0)) + question("www.example.com", A)
+    yield header(7, RD | CD, (1, 0, 0, 1)) + question("Ads.Example.NET", AAAA) + opt(0x8000)
+    # a cookie and padding, as browsers and stub resolvers send them
+    cookie = struct.pack(">HH", 10, 8) + bytes(range(8))
+    padding = struct.pack(">HH", 12, 6) + bytes(6)
+    yield header(9, RD, (1, 0, 0, 1)) + question("_dns.resolver.arpa", 64) + opt(0, cookie + padding)
+    yield header(1, 0, (1, 0, 0, 0)) + question("", ANY)
+    yield header(2, RD, (1, 0, 0, 0)) + question("a." * 126 + "a", TXT)
+    yield header(3, RD, (1, 0, 0, 0)) + question("x" * 63 + ".example", HTTPS, 3)
+    # what the filter turns away: an update, two questions, a response
+    yield header(4, 0x2800, (1, 0, 1, 0)) + question("example.com", SOA)
+    yield header(5, RD, (2, 0, 0, 0)) + question("a.example", A) + question("b.example", A)
+    yield header(6, QR | RD | RA, (1, 0, 0, 0)) + question("a.example", A)
+    yield header(8, RD, (1, 0, 0, 2)) + question("a.example", A) + opt() + opt()
+
+
+def wire_response():
+    asked = question("www.example.com", A)
+    first = 12 + len(asked) + 12
+    target = name("cdn.example.net")
+    second = first + len(target) + 12
+    yield (
+        header(0x4242, QR | RD | RA, (1, 3, 0, 0))
+        + asked
+        + record(pointer(12), CNAME, 1, 300, target)
+        + record(pointer(first), CNAME, 1, 60, b"\x04edge" + pointer(first))
+        + record(pointer(second), A, 1, 60, bytes([192, 0, 2, 7]))
+    )
+    soa = name("ns.example") + name("mail.example") + struct.pack(">5I", 1, 3600, 600, 86400, 60)
+    yield (
+        header(5, QR | RD | RA | 3, (1, 0, 1, 1))
+        + question("gone.example", AAAA)
+        + record(pointer(17), SOA, 1, 60, soa)
+        + opt(0, struct.pack(">HHH", 15, 2, 15))
+    )
+    yield header(6, QR | RD | RA | 0x0200, (1, 0, 0, 0)) + question("big.example", TXT)
+    yield (
+        header(7, QR | RA, (1, 2, 0, 0))
+        + question("a.example", A)
+        + record(pointer(12), A, 1, 1, bytes(4))
+        + record(pointer(12), CNAME, 3, 1, name("chaos.example"))
+    )
+    yield header(8, QR | 2, (1, 0, 0, 0)) + question("", ANY)
+
+
+def rules_line():
+    """A line of each syntax; the first octet says how the list is read."""
+    lines = [
+        "||ads.example.com^",
+        "@@||cdn.example.com^$important",
+        "||ads.example.com^$badfilter",
+        "||zip^$denyallow=fine.zip|also.fine.zip",
+        "||ads*.example.com^$third-party,dnsrewrite=192.0.2.1",
+        "0.0.0.0 a.example b.example # two names",
+        "127.0.0.1 localhost",
+        "*.example.com",
+        "example.com",
+        "address=/a.example/b.example/#",
+        'local-zone: "example.com." always_null',
+        'local-data: "example.com. 3600 IN A 0.0.0.0"',
+        "*.example.com 300 IN CNAME rpz-passthru.",
+        "@ SOA localhost. root.localhost. 1 3600 600 86400 300",
+        "/ads[0-9]+/$important",
+        "example.com##.ad-banner",
+        "! a comment",
+        "||adfractal.com^$dnsrewrite=ad-block.dns.adguard.com",
+    ]
+    for index, line in enumerate(lines):
+        yield bytes([index % 4]) + line.encode()
+
+
+def rules_stream():
+    """Whole lists; the first octet says how each is read and cut."""
+    adblock = "[Adblock Plus]\n! Title: a list\n||ads.example.com^\n||tracker.net^$important\n"
+    adblock += "@@||cdn.tracker.net^\n||tracker.net^$badfilter\n||printer.lan^\n"
+    hosts = "# a hosts file\r\n127.0.0.1 localhost\r\n0.0.0.0 a.example b.example\r\n"
+    tlds = "||zip^$denyallow=fine.zip|also.fine.zip\n||mov^\n"
+    mixed = "example.com\n*.example.org\naddress=/example.net/#\n"
+    mixed += 'local-zone: "example.info." always_null\nexample.biz CNAME .\n' + "x" * 5000
+    yield bytes([0]) + adblock.encode()
+    yield bytes([0x29]) + hosts.encode()
+    yield bytes([0x13]) + tlds.encode()
+    yield bytes([0x0C]) + adblock.encode()
+    yield bytes([0x7A]) + mixed.encode()
+    yield b"\x10\xef\xbb\xbf||bom.example^"
+    # gzipped, as a download comes (the octet's high bit): whole, in pieces
+    # of two, and cut short
+    packed = gzip.compress(adblock.encode(), mtime=0)
+    yield bytes([0x80]) + packed
+    yield bytes([0x88]) + packed
+    yield bytes([0x80]) + packed[:-5]
+
+
+def index_lookup():
+    """Indexes the builder wrote: `milkflint-dns build` on small lists.
+
+    A build draws a fresh key, so these are not the same bytes twice:
+    they are made only when the folder has none.
+    """
+    folder = here / "seeds" / "index_lookup"
+    if any(folder.glob("seed-*")):
+        return
+    ads = "||ads.example.com^\n||tracker.net^\n@@||cdn.tracker.net^\n0.0.0.0 host.example.org\n"
+    malware = "||tracker.net^\n||evil.example^$important\n@@||evil.example^\n"
+    tlds = "||zip^$denyallow=fine.zip\n||mov^\n"
+    many = "".join(f"||n{n}.d{n % 7}.example^\n" for n in range(400))
+    builds = (
+        [("block", "ads", ads)],
+        [("block", "ads", ads), ("block", "malware", malware), ("allow", "mine", "partner.net\n")],
+        [("block,tlds", "tlds", tlds), ("block", "ads", ads)],
+        [("block", "many", many), ("block,subtree", "names", "plain.example\n")],
+        [],
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        for build in builds:
+            arguments = []
+            for how, name, text in build:
+                path = pathlib.Path(scratch) / f"{name}.txt"
+                path.write_text(text)
+                arguments.append(f"{how}:{name}={path}")
+            out = pathlib.Path(scratch) / "index"
+            command = ["cargo", "run", "-q", "-p", "milkflint-dns", "--", "build", str(out)]
+            subprocess.run(command + arguments, cwd=here.parent, check=True, stdout=subprocess.DEVNULL)
+            yield out.read_bytes()
+
+
+def ctl_message():
+    """Control messages as they follow a frame's length: the version, the
+    kind, then the kind's fields, integers low octet first."""
+    version = b"\x03"
+    text = lambda value: struct.pack("<H", len(value)) + value
+    yield version + b"\x01"  # ping
+    yield version + b"\x02" + struct.pack("<Q", 0x0123456789ABCDEF)  # load
+    yield version + b"\x03"  # read the settings again
+    yield version + b"\x04" + struct.pack("<I", 600)  # pause
+    yield version + b"\x05"  # the hours
+    yield version + b"\x0a"  # the five minutes
+    yield version + b"\x06\x01"  # a top list
+    yield version + b"\x07" + struct.pack("<I", 500)  # the last lookups
+    yield version + b"\x08"  # clear
+    yield version + b"\x09" + text(b"x.tracker.net") + struct.pack("<H", A)  # check a name
+    # the settings file: mode, answer, TTL, five switches, names, listeners
+    yield (version + b"\x40\x01\x01" + struct.pack("<I", 10) + b"\x01" * 5
+           + struct.pack("<H", 2) + text(b"lan") + text(b"router.example")
+           + struct.pack("<H", 2) + struct.pack("<4H", 5470, 53, 5471, 5455))
+    yield version + b"\x82"  # done
+    # the five minutes: now, how long each, the first's number, and each one's two counts
+    yield (version + b"\x88" + struct.pack("<QIQ", 650, 300, 0) + struct.pack("<H", 3)
+           + struct.pack("<6I", 2, 1, 1, 0, 0, 0))
+    yield version + b"\x83\x01"  # refused
+    # the status: uptime, the index, entries, lists, asked, blocked, pause,
+    # in flight, the index set aside, and the five counts of what was dropped
+    yield (version + b"\x81" + struct.pack("<Q", 70) + b"\x01" + struct.pack("<QIB", 9, 4, 2)
+           + struct.pack("<QQIH", 3, 2, 0, 1) + b"\x01" + struct.pack("<Q", 8)
+           + struct.pack("<5Q", 1, 2, 3, 4, 5))
+
+
+def front_events():
+    """Events as `front_events` reads them: after one octet for the mode,
+    each event is its number (modulo 10) and a few octets of its own."""
+    ask = lambda device, name: bytes([0, device, name])
+    answer = lambda which, targets: bytes([1, which, targets])
+    wait = lambda amount, minutes=False: bytes([135 if minutes else 5, amount])
+    raw = lambda event, data: bytes([event, len(data)]) + data
+    a_query = header(9, RD, (1, 0, 0, 0)) + question("x.tracker.net", A)
+    # a blocked name, one passed on and answered, one never answered
+    yield b"\0" + ask(1, 0) + ask(1, 3) + answer(0, 0) + ask(2, 6) + wait(200)
+    # answers with CNAME targets, in the other order, and twice
+    yield b"\0" + ask(1, 3) + ask(2, 6) + answer(1, 5) + answer(0, 2) + answer(0, 2)
+    # observing, with a pause asked for from the router's side
+    yield b"\3" + ask(1, 0) + answer(0, 1) + raw(9, b"\x03\x04\x0a\0\0\0") + ask(1, 1) + wait(250)
+    # one device asking for more than its share, then an hour passing
+    yield b"\0" + ask(1, 6) * 70 + wait(90, minutes=True) + ask(1, 6)
+    # bytes that are no query, and no answer
+    yield b"\0" + raw(3, a_query) + raw(3, a_query[:9]) + raw(4, a_query) + b"\0" + raw(2, b"") + b"\0\0"
+    # TCP: opened, two queries and their answers, a query in two pieces,
+    # bytes from the resolver that are no answer, closed, and one left to time out
+    tcp = struct.pack(">H", len(a_query)) + a_query
+    opened = bytes([6, 3, 1])
+    asked = bytes([7, 3, 0]) + bytes([7, 3, 3])
+    pieces = raw(8, tcp[:7])[:1] + bytes([3]) + raw(8, tcp[:7])[1:] + bytes([8, 3]) + raw(8, tcp[7:])[1:]
+    from_resolver = bytes([18, 3]) + raw(18, b"\0\x0c\0\x09\x81")[1:]
+    closed = bytes([28, 3, 0])
+    yield b"\0" + opened + asked + pieces + from_resolver + closed + bytes([6, 4, 1]) + wait(100)
+    # the lists the router's side asks for
+    yield b"\0" + ask(1, 0) + raw(9, b"\x03\x05") + raw(9, b"\x03\x0a") + raw(9, b"\x03\x06\x00") + raw(9, b"\x03\x07\0\0\0\0") + raw(9, b"\x03\x08")
+    # the system refusing what is sent for a while (event 35 starts and
+    # stops it): a blocked name, one passed on, TCP, then all taken again
+    refuse = bytes([35, 0])
+    yield b"\0" + refuse + ask(1, 0) + ask(1, 3) + opened + asked + refuse + ask(2, 3) + answer(0, 0) + wait(200)
+
+
+TARGETS = (
+    ("ctl_message", ctl_message()),
+    ("front_events", front_events()),
+    ("wire_query", wire_query()),
+    ("wire_response", wire_response()),
+    ("rules_line", rules_line()),
+    ("rules_stream", rules_stream()),
+    ("index_lookup", index_lookup()),
+)
+for target, seeds in TARGETS:
+    folder = here / "seeds" / target
+    folder.mkdir(parents=True, exist_ok=True)
+    for index, seed in enumerate(seeds):
+        (folder / f"seed-{index:02}").write_bytes(seed)

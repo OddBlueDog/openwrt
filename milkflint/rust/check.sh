@@ -2,6 +2,8 @@
 # Every gate milkflintd's code passes before a commit (as ui's `pnpm check`):
 #   rust/check.sh           all of them
 #   DEEP=1 rust/check.sh    ... and coverage, miri, the binary's size and fuzzing
+# The DNS filter (rust/dns, a workspace of its own) is checked by dns/check.sh,
+# run from here as the last step; DEEP is passed on to it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -50,4 +52,7 @@ if [[ "${DEEP:-}" == 1 ]]; then
       grep -E '^(Done|stat::number_of_executed_units)|SUMMARY|panicked'
   done
 fi
+echo "==> the DNS filter's workspace (dns/check.sh, with its own gates)"
+dns/check.sh
+
 echo "==> all checks passed"

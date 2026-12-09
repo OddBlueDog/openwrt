@@ -1,0 +1,17 @@
+[package]
+name = "mfdns-stats"
+description = "The statistics of MilkFlint's DNS filter: totals, hourly buckets, five-minute counts, top lists and recent lookups, each of a fixed size, all in RAM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# None, and the workspace's arrows test keeps it so.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+[Adblock Plus]
+! Title: a list
+||ads.example.com^
+||tracker.net^$important
+@@||cdn.tracker.net^
+||tracker.net^$badfilter
+||printer.lan^

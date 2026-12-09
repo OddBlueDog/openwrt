@@ -1,0 +1,4 @@
+# The fuzz targets are harnesses, not part of the filter: libFuzzer's own
+# macro writes the inputs it finds to files. This file stands in for
+# ../clippy.toml, whose list of what only mfdns-sys may touch is for the
+# crates that ship.

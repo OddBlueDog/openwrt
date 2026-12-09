@@ -1,0 +1,32 @@
+[package]
+name = "milkflint-dns"
+description = "MilkFlint's DNS filter: the one binary. Argument parsing and wiring, no logic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The workspace's own crates and nothing else: the arrows test holds it to that.
+[dependencies]
+mfdns-build.workspace = true
+mfdns-fetch.workspace = true
+mfdns-index.workspace = true
+mfdns-policy.workspace = true
+mfdns-rules.workspace = true
+mfdns-sys.workspace = true
+mfdns-wire.workspace = true
+
+# the front's role: Linux alone, as the system calls under it are
+[target.'cfg(target_os = "linux")'.dependencies]
+mfdns-ctl.workspace = true
+mfdns-front.workspace = true
+mfdns-stats.workspace = true
+
+[dev-dependencies]
+# the reference DNS library the front's end-to-end tests make and read
+# their packets with: not the front's own code checking itself
+simple-dns.workspace = true
+
+[lints]
+workspace = true

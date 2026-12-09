@@ -472,8 +472,7 @@ impl<R: Runner> Env<R> {
 
     /// netifd's interfaces.
     pub async fn interfaces(bus: &Bus) -> Vec<Value> {
-        let dump: Option<Value> = bus.call("network.interface", "dump", &json!({})).await.ok();
-        model::dump_interfaces(dump.as_ref())
+        crate::redirect::interfaces(bus).await
     }
 }
 
@@ -689,6 +688,10 @@ impl<R: Runner + 'static> Plugin<R> {
         }
         if on && model::router_mode(env.uci("milkflint").as_ref()) == "ap" {
             return json!({ "error": "access_point" });
+        }
+        // one or the other owns the devices' lookups
+        if on && crate::dnsfilter::model::enabled(env.uci("milkflint").as_ref()) {
+            return json!({ "error": "dns_filter_on" });
         }
         env.set_enabled(on).await;
         json!({ "ok": true })

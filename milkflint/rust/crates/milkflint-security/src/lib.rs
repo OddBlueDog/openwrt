@@ -6,7 +6,9 @@ pub mod adguardhome;
 pub mod banip;
 pub mod device_control;
 pub mod dns;
+pub mod dnsfilter;
 pub mod https;
+pub mod redirect;
 
 #[cfg(test)]
 use tempfile as _;

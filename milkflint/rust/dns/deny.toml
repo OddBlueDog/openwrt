@@ -1,0 +1,35 @@
+# cargo-deny: what may come into milkflint-dns from crates.io.
+
+[graph]
+targets = ["aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
+
+[advisories]
+# RustSec advisories, yanked crates and unmaintained ones in the workspace's
+# own dependencies all fail the check
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[bans]
+# one version of everything: a second copy of a crate is a second thing to
+# audit and to carry on flash
+multiple-versions = "deny"
+wildcards = "deny"
+# the workspace's own crates (path dependencies, never published)
+allow-wildcard-paths = true
+deny = [
+  { name = "openssl", reason = "pure-Rust crypto keeps the binary small and static" },
+  { name = "openssl-sys", reason = "no C OpenSSL in a static musl binary" },
+  { name = "serde", reason = "the data plane reads one small file of its own format: no serde, no JSON" },
+  { name = "serde_json", reason = "the data plane reads one small file of its own format: no serde, no JSON" },
+  { name = "regex", reason = "no regular expressions on untrusted input" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

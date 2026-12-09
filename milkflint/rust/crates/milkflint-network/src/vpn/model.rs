@@ -29,6 +29,7 @@
 use std::fmt::Write as _;
 
 use milkflint_core::uc::{self, Num, plus};
+pub use milkflint_core::uc::{loose_false, num_truthy};
 use serde_json::{Map, Value};
 
 pub use milkflint_sys::vpn::{
@@ -61,31 +62,9 @@ pub const PROBE_SERVERS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
 
 // ---- ucode's values ----------------------------------------------------------
 
-/// A number's truth (`n || x`): neither 0 nor NaN.
-pub const fn num_truthy(n: Num) -> bool {
-    match n {
-        Num::Int(i) => i != 0,
-        Num::UInt(u) => u != 0,
-        Num::Double(f) => f.is_normal() || f.is_subnormal(),
-        Num::NaN => false,
-    }
-}
-
 /// A number as JSON (NaN, which JSON can't hold, as `null`).
 pub fn num_json(n: Num) -> Value {
     n.to_json().unwrap_or(Value::Null)
-}
-
-/// `v == false` as ucode compares (`0`, `""` and `"0"` too; never `null`).
-pub fn loose_false(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::Bool(b)) => !*b,
-        Some(Value::Number(_) | Value::String(_)) => {
-            let n = plus(v);
-            !matches!(n, Num::NaN) && !num_truthy(n)
-        }
-        _ => false,
-    }
 }
 
 /// `v == true` as ucode compares (`1` and `"1"` too).

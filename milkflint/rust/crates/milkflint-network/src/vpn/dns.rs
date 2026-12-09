@@ -23,62 +23,21 @@ pub use milkflint_sys::vpn::split_macs;
 use milkflint_sys::vpn::{DNSMASQ_LOCAL, IFACE, Tunnel, as_list};
 use serde_json::Value;
 
-use super::model::loose_false;
-
-pub use milkflint_sys::vpn::Configs;
+pub use milkflint_sys::vpn::{
+    Configs, ForwarderMode as Mode, forwarder_mode, forwarder_wanted, forwarders,
+};
 
 /// The forwarders' table.
 pub const TABLE: &str = "milkflint_vpn_dns";
 /// Where its table goes for `nft -f`.
 pub const NFT_FILE: &str = "/var/run/milkflint/vpn-dns.nft";
-
-/// A forwarder's mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Asks the VPN's DNS.
-    Normal,
-    /// Answers only the direct sites (the tunnel down, the kill switch on).
-    Refuse,
-}
-
-/// `forwarder_mode`, per tunnel: refuse while the tunnel is down with the
-/// kill switch on.
+/// The sites that go direct as every forwarder reads them.
 ///
-/// That is: the tunnel is wanted, its kill switch on and its watcher's
-/// state file (`state`, its text) says down; else normal. So a tunnel
-/// turned off on its page while down never leaves a refusing forwarder
-/// behind, whatever the state file still says. An OpenVPN tunnel that
-/// takes its DNS servers from its server and hasn't connected yet (since
-/// boot: its runtime file is new) refuses too: the watcher hasn't said
-/// down yet, and without this the router's own DNS would answer meanwhile.
-pub fn forwarder_mode(cfg: &Configs, t: &Tunnel, state: Option<&str>) -> Mode {
-    if !cfg.wanted(t) || !cfg.killswitch(t) {
-        return Mode::Normal;
-    }
-    let st = milkflint_core::ucjson::parse(state.unwrap_or("null")).unwrap_or(Value::Null);
-    let down = st.as_object().is_some_and(|o| loose_false(o.get("up")));
-    let connected = || truthy(cfg.runtime(t).as_ref().and_then(|r| r.get("up")));
-    let waiting = t.kind == milkflint_sys::vpn::Kind::OpenVpn
-        && cfg.use_vpn_dns(t)
-        && cfg.vpn_dns_servers(t).is_none()
-        && !connected();
-    if down || waiting {
-        Mode::Refuse
-    } else {
-        Mode::Normal
-    }
-}
+/// Its text is [`direct_servers_text`], kept by `vpn-direct`, which the
+/// VPN's service runs before it starts them. The service names it as each
+/// forwarder's file, so procd starts them again when the list changed.
+pub const DIRECT_SERVERS: &str = "/var/run/milkflint/vpn-direct.servers";
 
-/// Whether a tunnel's forwarder runs in `mode`: refuse mode, or "Use
-/// VPN's DNS" on with servers.
-pub fn forwarder_wanted(cfg: &Configs, t: &Tunnel, mode: Mode) -> bool {
-    match mode {
-        Mode::Refuse => cfg.wanted(t),
-        Mode::Normal => cfg.vpn_dns_servers(t).is_some(),
-    }
-}
-
-/// `/^[A-Za-z0-9.-]+$/`.
 fn name_ok(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -123,12 +82,25 @@ fn base_args(cfg: &Configs, t: &Tunnel) -> Vec<String> {
     ]
 }
 
-/// One `--server=/<name>/127.0.0.1#53` per direct site: answered by the
-/// router's own dnsmasq (which fills fw4's sets), in both modes.
-fn direct_servers(cfg: &Configs) -> impl Iterator<Item = String> {
-    cfg.direct(None)
-        .into_iter()
-        .map(|d| format!("--server=/{d}/{DNSMASQ_LOCAL}"))
+/// The forwarders' servers file's text: one `server=/<name>/127.0.0.1#53`
+/// a line per direct site, answered by the router's own dnsmasq (which
+/// fills fw4's sets).
+pub fn direct_servers_text(names: &[String]) -> String {
+    let mut t = String::new();
+    for d in names {
+        writeln!(t, "server=/{d}/{DNSMASQ_LOCAL}").unwrap_or(());
+    }
+    t
+}
+
+/// `--servers-file=` [`DIRECT_SERVERS`] with a site that goes direct, in
+/// both modes.
+///
+/// The sites are in a file, not an argument each: procd hands ubus every
+/// forwarder's command line as one argument (128 KB at most), which a long
+/// list times the tunnels would pass.
+fn direct_servers(cfg: &Configs) -> Option<String> {
+    (!cfg.direct(None).is_empty()).then(|| format!("--servers-file={DIRECT_SERVERS}"))
 }
 
 /// A tunnel's forwarder's dnsmasq arguments for `mode`.
@@ -320,18 +292,6 @@ pub fn has_user(passwd: &str, user: &str) -> bool {
     passwd
         .split('\n')
         .any(|l| l.strip_prefix(user).is_some_and(|r| r.starts_with(':')))
-}
-
-/// The tunnels whose forwarder runs, each with its mode (`state` gives a
-/// tunnel's watcher's state file text), in priority order.
-pub fn forwarders(cfg: &Configs, state: impl Fn(&Tunnel) -> Option<String>) -> Vec<(Tunnel, Mode)> {
-    cfg.wanted_tunnels()
-        .into_iter()
-        .filter_map(|t| {
-            let mode = forwarder_mode(cfg, &t, state(&t).as_deref());
-            forwarder_wanted(cfg, &t, mode).then_some((t, mode))
-        })
-        .collect()
 }
 
 fn nft_set(t: &mut String, name: &str, elems: &[Value]) {

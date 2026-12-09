@@ -1,0 +1,17 @@
+[package]
+name = "mfdns-ctl"
+description = "The control protocol of MilkFlint's DNS filter: versioned, length-prefixed messages between the router's side and the front, and their codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# None, and the workspace's arrows test keeps it so.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

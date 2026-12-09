@@ -129,6 +129,28 @@ pub fn plus(v: Option<&Value>) -> Num {
     }
 }
 
+/// A number's truth (`n || x`): neither 0 nor NaN.
+pub const fn num_truthy(n: Num) -> bool {
+    match n {
+        Num::Int(i) => i != 0,
+        Num::UInt(u) => u != 0,
+        Num::Double(f) => f.is_normal() || f.is_subnormal(),
+        Num::NaN => false,
+    }
+}
+
+/// `v == false` as ucode compares (`0`, `""` and `"0"` too; never `null`).
+pub fn loose_false(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Number(_) | Value::String(_)) => {
+            let n = plus(v);
+            !matches!(n, Num::NaN) && !num_truthy(n)
+        }
+        _ => false,
+    }
+}
+
 /// A JSON value as a double to compare or add, as the collectors' and the
 /// dashboard's ports read one.
 ///

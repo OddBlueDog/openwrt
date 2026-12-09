@@ -16,7 +16,7 @@ libfuzzer-sys = "0.4.13"
 milkflint-core = { path = "../crates/milkflint-core" }
 milkflint-ubus = { path = "../crates/milkflint-ubus" }
 # as the workspace has it: objects keep their keys' order
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [[bin]]
 name = "ubus_message"

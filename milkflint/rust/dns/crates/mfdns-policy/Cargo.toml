@@ -1,0 +1,20 @@
+[package]
+name = "mfdns-policy"
+description = "What MilkFlint's DNS filter does with a lookup: precedence, special names, the answers it makes itself, and the check of CNAME targets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mfdns-index.workspace = true
+mfdns-wire.workspace = true
+
+[dev-dependencies]
+mfdns-build.workspace = true
+mfdns-rules.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

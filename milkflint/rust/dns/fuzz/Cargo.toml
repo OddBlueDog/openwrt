@@ -1,0 +1,91 @@
+# Fuzzing (cargo-fuzz, libFuzzer) of everything in the DNS filter that reads
+# bytes it does not control: packets from devices, answers from the resolver,
+# list lines, index files and control messages.
+# A workspace of its own, built with nightly Rust, so the router build and
+# dns/check.sh's everyday gates don't see it. README.md: how to run.
+[package]
+name = "mfdns-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# used by the front's test helpers, which front_events takes in by path:
+# cargo-machete does not follow that
+[package.metadata.cargo-machete]
+ignored = ["mfdns-stats"]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+mfdns-build = { path = "../crates/mfdns-build" }
+mfdns-ctl = { path = "../crates/mfdns-ctl" }
+mfdns-fetch = { path = "../crates/mfdns-fetch" }
+mfdns-front = { path = "../crates/mfdns-front" }
+mfdns-index = { path = "../crates/mfdns-index" }
+mfdns-policy = { path = "../crates/mfdns-policy" }
+mfdns-rules = { path = "../crates/mfdns-rules" }
+mfdns-stats = { path = "../crates/mfdns-stats" }
+mfdns-wire = { path = "../crates/mfdns-wire" }
+
+[[bin]]
+name = "wire_query"
+path = "fuzz_targets/wire_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_response"
+path = "fuzz_targets/wire_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules_line"
+path = "fuzz_targets/rules_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules_stream"
+path = "fuzz_targets/rules_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_lookup"
+path = "fuzz_targets/index_lookup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ctl_message"
+path = "fuzz_targets/ctl_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "front_events"
+path = "fuzz_targets/front_events.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+# the workspace's lint groups (its no-panic rules don't apply: a fuzz
+# target's assertions are how it reports what it finds)
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+# front_events shares the helpers of the front's own tests, which are
+# written for a module below the crate's root
+redundant_pub_crate = "allow"

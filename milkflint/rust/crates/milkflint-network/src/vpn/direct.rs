@@ -19,6 +19,10 @@
 //!   sets empty: the SIGHUP alone;
 //! - a name added needs nothing.
 //!
+//! Every run also keeps the tunnels' forwarders' servers file
+//! ([`DIRECT_SERVERS`]) as the list is: the init script names it as each
+//! forwarder's file, so procd starts them again when it changed.
+//!
 //! The copy is written last, so a run cut short is done again at the next.
 //! A signal only goes to a dnsmasq that has its handler: the router's
 //! answers on its port first, each forwarder's `SigCgt` says so.
@@ -32,7 +36,7 @@ use milkflint_sys::{Cmd, Root, Runner};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
 
-use super::dns::Configs;
+use super::dns::{Configs, DIRECT_SERVERS, direct_servers_text};
 use super::service::{self, Env};
 
 /// The copy of the list.
@@ -116,6 +120,8 @@ pub struct Options {
     pub conf: Option<Root>,
     /// The copy.
     pub list: String,
+    /// The forwarders' servers file.
+    pub servers: String,
     /// The sets' table (`family name`).
     pub table: String,
     /// The router's DNS's procd service.
@@ -134,6 +140,7 @@ impl Default for Options {
         Self {
             conf: None,
             list: LIST.to_owned(),
+            servers: DIRECT_SERVERS.to_owned(),
             table: "inet fw4".to_owned(),
             dnsmasq: "dnsmasq".to_owned(),
             init: "/etc/init.d/dnsmasq".to_owned(),
@@ -217,6 +224,12 @@ async fn catches_hup(root: &Root, pid: &Value) -> bool {
     false
 }
 
+/// A file's folder.
+fn dir_of(path: &str) -> &str {
+    path.rfind('/')
+        .map_or("", |i| path.get(..i).unwrap_or_default())
+}
+
 /// One run, as the init script makes it.
 pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
     let cfg = o.conf.as_ref().map_or_else(|| env.configs(), Configs::load);
@@ -234,6 +247,14 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         set_empty(env, &o.table, SETS[0]).await && set_empty(env, &o.table, SETS[1]).await
     })
     .await;
+
+    // the forwarders' servers file, before any signal has them read it
+    // again (none is made for a list that never had a name)
+    let servers = direct_servers_text(&now);
+    if env.read(&o.servers).unwrap_or_default() != servers {
+        env.mkdir(dir_of(&o.servers), 0o755);
+        drop(env.root.write_atomic(&o.servers, servers.as_bytes(), 0o644));
+    }
 
     let talk = a.reload || a.hup;
     let dns_runs = talk
@@ -299,11 +320,7 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
             ))
             .await;
         }
-        let dir = o
-            .list
-            .rfind('/')
-            .map_or("", |i| o.list.get(..i).unwrap_or_default());
-        env.mkdir(dir, 0o755);
+        env.mkdir(dir_of(&o.list), 0o755);
         drop(env.root.write_atomic(&o.list, text.as_bytes(), 0o644));
     }
     Done {

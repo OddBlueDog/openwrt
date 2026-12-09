@@ -429,6 +429,20 @@ fn adguardhome_on(root: &Root) -> bool {
         .is_some_and(|v| v.get("state").and_then(Value::as_str) == Some("active"))
 }
 
+/// The DNS filter's front has the redirect (its monitor's state): the
+/// lookups devices send the router go through it, on this port.
+pub fn dnsfilter_port(root: &Root) -> Option<i64> {
+    let state = root
+        .read("/var/run/milkflint/dnsfilter.json")
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+    if state.get("redirect").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    state.get("port").and_then(Value::as_i64)
+}
+
 /// `as_list()`: a list option's items, a single one's value when it isn't
 /// empty.
 fn as_list(v: Option<&UciValue>) -> Vec<String> {
@@ -830,6 +844,13 @@ impl DnsPath {
                 addr: Some("127.0.0.1#3053".to_owned()),
             });
         }
+        if let Some(port) = dnsfilter_port(root) {
+            out.push(Target {
+                key: "dnsfilter".to_owned(),
+                host: "dnsfilter".to_owned(),
+                addr: Some(format!("127.0.0.1#{port}")),
+            });
+        }
         out
     }
 }
@@ -1122,6 +1143,32 @@ mod tests {
             targets(&p, None),
             json!([{"key": "192.0.2.53", "host": "192.0.2.53", "addr": "192.0.2.53"}, {"key": "adguardhome", "host": "adguardhome", "addr": "127.0.0.1#3053"}])
         );
+
+        // the DNS filter's front, while it has the redirect
+        let state = |redirect: bool| {
+            format!("{{\"state\":\"filtering\",\"redirect\":{redirect},\"port\":5470}}")
+        };
+        for (redirect, filtered) in [(true, true), (false, false)] {
+            let state = state(redirect);
+            let p = pretend(
+                &[
+                    ("/var/etc/dnsmasq.conf.cfg01411c", &generated(AUTO)),
+                    ("/tmp/resolv.conf.d/resolv.conf.auto", RESOLV),
+                    ("/var/run/milkflint/dnsfilter.json", &state),
+                ],
+                &[("0.0.0.0", 5470, 301, "milkflint-dns", false)],
+                None,
+            );
+            assert_eq!(DnsPath::default().lookups(&p.root).outside, None);
+            let mut want =
+                vec![json!({"key": "192.0.2.53", "host": "192.0.2.53", "addr": "192.0.2.53"})];
+            if filtered {
+                want.push(
+                    json!({"key": "dnsfilter", "host": "dnsfilter", "addr": "127.0.0.1#5470"}),
+                );
+            }
+            assert_eq!(targets(&p, None), Value::Array(want));
+        }
 
         let p = pretend(
             &[

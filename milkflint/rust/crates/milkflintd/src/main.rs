@@ -187,6 +187,14 @@ const TOOLS: &[(&str, Tool)] = &[
             .is_some_and(|a| a == "vpn-args")
             .then(|| milkflint_security::adguardhome::vpn_args::main(&mut io::stdout().lock()))
     }),
+    // the DNS filter's init and schedule: `dnsfilter prepare`, `dnsfilter
+    // update <scheduled|retry|now>`
+    ("dnsfilter", |args| {
+        Some(milkflint_security::dnsfilter::main(
+            args,
+            &mut io::stderr().lock(),
+        ))
+    }),
     // `banip-sync [all|networks|custom]` and `banip-install <msmtp|conntrack>`
     ("banip-sync", |args| {
         Some(milkflint_security::banip::service::sync::main(args))

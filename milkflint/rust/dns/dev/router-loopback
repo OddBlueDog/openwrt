@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Times the front on the router's own loopback. No gate runs it: it logs in
+# to the router, which needs the owner's go-ahead each time.
+#
+#   rust/dns/dev/router-loopback [root@192.168.1.1]
+#
+# Builds the release program and the release build of its loopback tests
+# for the router, copies both to /tmp/mfdns-loopback (tmpfs: nothing goes
+# to flash), runs the `loopback_latency` measurement once and removes both.
+# The measurement starts its own front on 127.0.0.1:15390 with a resolver
+# of its own on another loopback port, and sends 40,000 lookups, one at a
+# time, down each of three paths: blocked, passed on through the front, and
+# straight to that resolver (some seconds of two cores, one lookup in
+# flight at any moment). It prints what the round trips took. Nothing of
+# the router's own DNS, firewall or settings is touched, and no device of
+# the household's is involved.
+#
+# It passes when a blocked name's round
+# trip is at most 50 µs at the median and 150 µs at the 99th percentile,
+# and the front adds at most 80 µs at the median to a lookup it passes on.
+# A round trip includes the asking program's own send, receive and
+# wake-up, so it is more than the time inside the router, never
+# less. The report stays out of tracked files.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+router="${1:-root@192.168.1.1}"
+target=aarch64-unknown-linux-musl
+remote=/tmp/mfdns-loopback
+
+cargo build --release --target "$target" -q -p milkflint-dns
+program="target/$target/release/milkflint-dns"
+tests=$(cargo test --release --target "$target" -q -p milkflint-dns --test front --no-run \
+  --message-format=json | python3 -I -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") == "compiler-artifact" and message["target"]["name"] == "front" \
+            and message.get("executable"):
+        print(message["executable"])
+')
+[[ -x "$tests" ]] || { echo "error: no test program for the router was built" >&2; exit 1; }
+
+ssh "$router" "rm -rf $remote && mkdir -p $remote"
+ssh "$router" "cat > $remote/milkflint-dns && chmod 755 $remote/milkflint-dns" < "$program"
+ssh "$router" "cat > $remote/front-tests && chmod 755 $remote/front-tests" < "$tests"
+ssh "$router" "cd $remote && MILKFLINT_DNS=$remote/milkflint-dns ./front-tests \
+  --ignored --exact loopback_latency --nocapture --test-threads=1; status=\$?; \
+  rm -rf $remote; exit \$status"

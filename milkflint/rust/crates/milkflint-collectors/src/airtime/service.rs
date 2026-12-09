@@ -1269,7 +1269,9 @@ fn to_next_second(clock: &impl Clock) -> Duration {
     Duration::from_millis(1020_u64.saturating_sub(ms))
 }
 
-/// MAC -> name: dnsmasq's leases, then the reservations.
+/// MAC -> name: dnsmasq's leases, then the reservations. A device with a
+/// fixed address on several networks has a host section on each: its first
+/// with a name names it, as All devices does.
 fn names(root: &Root) -> Map<String, Value> {
     let mut out = Map::new();
     for line in root.read_or_empty(LEASES).split('\n') {
@@ -1280,6 +1282,7 @@ fn names(root: &Root) -> Map<String, Value> {
             drop(out.insert(mac.to_ascii_lowercase(), Value::String((*name).to_owned())));
         }
     }
+    let mut given: Vec<String> = Vec::new();
     if let Ok(Some(dhcp)) = Uci::new(root.clone()).load("dhcp") {
         for (_, h) in dhcp.of_type("host") {
             let name = match h.get("name") {
@@ -1293,7 +1296,12 @@ fn names(root: &Root) -> Map<String, Value> {
                 None => vec![""],
             };
             for mac in macs {
-                drop(out.insert(mac.to_ascii_lowercase(), name.clone()));
+                let mac = mac.to_ascii_lowercase();
+                if given.contains(&mac) {
+                    continue;
+                }
+                drop(out.insert(mac.clone(), name.clone()));
+                given.push(mac);
             }
         }
     }
@@ -2553,6 +2561,25 @@ mod tests {
         let ((), ()) = tokio::join!(run(&r.root, &clock, &r.bus, &mut drv, stop), stopper);
         assert_eq!(state(&r.root)["idle"], true);
         assert!(drv.asked >= 1);
+    }
+
+    #[test]
+    fn a_device_with_a_section_on_each_network_keeps_its_first_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        write(
+            &root,
+            "/tmp/dhcp.leases",
+            "1796021727 02:00:00:00:00:05 192.168.9.130 nas-lease 01:aa\n",
+        );
+        write(
+            &root,
+            "/etc/config/dhcp",
+            "config host\n\toption name 'nas'\n\tlist mac '02:00:00:00:00:05'\n\toption ip '192.168.1.20'\n\
+             config host\n\tlist mac '02:00:00:00:00:05'\n\toption ip '192.168.9.20'\n\
+             config host\n\toption name 'other'\n\tlist mac '02:00:00:00:00:05'\n\toption ip '10.20.0.20'\n",
+        );
+        assert_eq!(names(&root).get("02:00:00:00:00:05"), Some(&json!("nas")));
     }
 
     #[tokio::test]

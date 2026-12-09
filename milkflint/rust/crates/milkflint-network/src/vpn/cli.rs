@@ -150,6 +150,7 @@ fn direct_options() -> Options {
     Options {
         conf: var("VPN_DIRECT_CONF").map(Root::at),
         list: var("VPN_DIRECT_LIST").unwrap_or(d.list),
+        servers: var("VPN_DIRECT_SERVERS").unwrap_or(d.servers),
         table: var("VPN_DIRECT_TABLE").unwrap_or(d.table),
         dnsmasq: var("VPN_DIRECT_DNSMASQ").unwrap_or(d.dnsmasq),
         init: var("VPN_DIRECT_INIT").unwrap_or(d.init),

@@ -1,0 +1,19 @@
+[package]
+name = "mfdns-bench"
+description = "Timings of the DNS filter's blocks on real lists, on this computer or on the router's CPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mfdns-build.workspace = true
+mfdns-index.workspace = true
+mfdns-policy.workspace = true
+mfdns-rules.workspace = true
+mfdns-sys.workspace = true
+mfdns-wire.workspace = true
+
+[lints]
+workspace = true

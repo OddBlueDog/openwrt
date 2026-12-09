@@ -274,6 +274,11 @@ async fn a_name_taken_off_reloads_flushes_then_hups() {
     );
     assert_eq!(*b.signals.lock().unwrap(), ["hup-main", "hup-dns"]);
     assert_eq!(b.env.read(LIST).unwrap(), "b.example\nc.example\n");
+    // the forwarders' file: the list as it is now, a server a line
+    assert_eq!(
+        b.env.read(DIRECT_SERVERS).unwrap(),
+        "server=/b.example/127.0.0.1#53\nserver=/c.example/127.0.0.1#53\n"
+    );
 }
 
 #[tokio::test]
@@ -381,6 +386,11 @@ async fn a_dnsmasq_not_running_isnt_reloaded() {
         .answer("/usr/sbin/nft flush set", Output::ok(""))
         .answer("/usr/bin/logger", Output::ok(""));
     let b = bench(false, "", MARK, Some("a.example\n"), runner.clone()).await;
+    std::fs::write(
+        b.env.root.path(DIRECT_SERVERS),
+        "server=/a.example/127.0.0.1#53\n",
+    )
+    .unwrap();
     let done = sync(&b.env, &b.bus, &b.opts).await;
     assert_eq!(
         done.plan,
@@ -398,4 +408,48 @@ async fn a_dnsmasq_not_running_isnt_reloaded() {
         "the forwarder still told"
     );
     assert_eq!(b.env.read(LIST).unwrap(), "");
+    assert_eq!(
+        b.env.read(DIRECT_SERVERS).unwrap(),
+        "",
+        "the forwarders' file emptied with the list"
+    );
+}
+
+#[tokio::test]
+async fn the_forwarders_file_holds_a_long_list_and_none_is_made_for_no_list() {
+    // no list, no copy: nothing run, nothing written but the empty copy
+    let runner = FakeRunner::new();
+    let b = bench(true, "", "", None, runner.clone()).await;
+    let done = sync(&b.env, &b.bus, &b.opts).await;
+    assert_eq!(done.plan, DirectPlan::default());
+    assert_eq!(ran(&runner), Vec::<String>::new());
+    assert_eq!(b.env.read(DIRECT_SERVERS), None);
+
+    // 500 names, the most the page takes: all in the file, the same list
+    // again leaves it as it is
+    let names: Vec<String> = (0..500).map(|i| format!("cdn{i}.example")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let copy = copy_text(&names, &[]);
+    let b = bench(true, &list(&refs), "", Some(&copy), FakeRunner::new()).await;
+    let done = sync(&b.env, &b.bus, &b.opts).await;
+    assert_eq!(done.plan, DirectPlan::default());
+    let text = b.env.read(DIRECT_SERVERS).unwrap();
+    assert_eq!(text.lines().count(), 500);
+    assert_eq!(
+        text.lines().next(),
+        Some("server=/cdn0.example/127.0.0.1#53")
+    );
+    assert_eq!(
+        text.lines().last(),
+        Some("server=/cdn499.example/127.0.0.1#53")
+    );
+    // a write is a new file put in its place: the same one is still there
+    let file = || {
+        std::os::unix::fs::MetadataExt::ino(
+            &std::fs::metadata(b.env.root.path(DIRECT_SERVERS)).unwrap(),
+        )
+    };
+    let made = file();
+    let _again = sync(&b.env, &b.bus, &b.opts).await;
+    assert_eq!(made, file());
 }

@@ -1,0 +1,46 @@
+# Names that are words in these docs, not code.
+doc-valid-idents = ["OpenWrt", "MilkFlint", "AdGuard", "HaGeZi", "SipHash", "IPv4", "IPv6", "DoT", "DoH", ".."]
+# Tests may unwrap, index and panic: a failing assertion is their job. The
+# zero-panic rules hold for everything that ships.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+
+# What only mfdns-sys may touch (files too, as that crate is the only one
+# that talks to the system). Everything
+# else is handed the time, the key and its settings as values, which is what
+# lets it be tested without a clock or a socket. crates/milkflint-dns's
+# arrows test fails if any other crate expects one of these lints away.
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "the clock is read in mfdns-sys and passed in as a value" },
+  { path = "std::time::SystemTime::now", reason = "the clock is read in mfdns-sys and passed in as a value" },
+  { path = "std::env::var", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::env::var_os", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::env::vars", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::env::vars_os", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::env::set_var", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::env::remove_var", reason = "settings arrive as a validated file, not through the environment" },
+  { path = "std::thread::spawn", reason = "one thread: no locks or atomics on the query path" },
+  { path = "std::thread::scope", reason = "one thread: no locks or atomics on the query path" },
+  { path = "std::thread::sleep", reason = "the loop sleeps in mfdns-sys, on its readiness call" },
+  { path = "std::thread::Builder::spawn", reason = "one thread: no locks or atomics on the query path" },
+  { path = "std::fs::read", reason = "files are read in mfdns-sys, within a limit, and their bytes handed on" },
+  { path = "std::fs::read_to_string", reason = "files are read in mfdns-sys, within a limit, and their bytes handed on" },
+  { path = "std::fs::read_dir", reason = "files are read in mfdns-sys, within a limit, and their bytes handed on" },
+  { path = "std::fs::write", reason = "files are written in mfdns-sys, whole or not at all" },
+  { path = "std::fs::rename", reason = "files are written in mfdns-sys, whole or not at all" },
+  { path = "std::fs::remove_file", reason = "files are written in mfdns-sys, whole or not at all" },
+  { path = "std::fs::File::open", reason = "files are read in mfdns-sys, within a limit, and their bytes handed on" },
+  { path = "std::fs::File::create", reason = "files are written in mfdns-sys, whole or not at all" },
+  { path = "std::fs::OpenOptions::open", reason = "files are opened in mfdns-sys" },
+  { path = "getrandom::fill", reason = "randomness is drawn in mfdns-sys and passed in as a value", allow-invalid = true },
+  { path = "getrandom::fill_uninit", reason = "randomness is drawn in mfdns-sys and passed in as a value", allow-invalid = true },
+  { path = "getrandom::u32", reason = "randomness is drawn in mfdns-sys and passed in as a value", allow-invalid = true },
+  { path = "getrandom::u64", reason = "randomness is drawn in mfdns-sys and passed in as a value", allow-invalid = true },
+]
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "its default hasher draws randomness and its order is not stable: BTreeMap, or a table keyed in the open" },
+  { path = "std::collections::HashSet", reason = "its default hasher draws randomness and its order is not stable: BTreeSet, or a sorted list" },
+  { path = "std::hash::RandomState", reason = "randomness is drawn in mfdns-sys and passed in as a value" },
+]

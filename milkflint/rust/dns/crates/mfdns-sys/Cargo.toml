@@ -1,0 +1,25 @@
+[package]
+name = "mfdns-sys"
+description = "The one crate of MilkFlint's DNS filter that talks to the operating system: files, the clock, the random source, and on Linux the front's sockets, readiness loop, signals and the index's mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mmap"]
+# the index is mapped from its file (the project's one `unsafe` module);
+# without it the file is read into the heap instead: the kill-switch build
+mmap = []
+
+[dependencies]
+getrandom.workspace = true
+thiserror.workspace = true
+
+# the front runs on Linux alone: epoll, signalfd and sendmmsg are Linux's
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[lints]
+workspace = true

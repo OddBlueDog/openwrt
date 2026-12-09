@@ -1,0 +1,19 @@
+[package]
+name = "mfdns-build"
+description = "The builder of MilkFlint's DNS filter: list lines in, index bytes out, in memory that is known before it starts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mfdns-index.workspace = true
+mfdns-rules.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "mfdns-wire"
+description = "DNS names and messages for MilkFlint's DNS filter: validated views over borrowed bytes, replies written into a caller's buffer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# None, and the workspace's arrows test keeps it so.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+simple-dns.workspace = true
+
+[lints]
+workspace = true

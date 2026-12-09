@@ -1,4 +1,4 @@
-# milkflintd: MilkFlint's router side in Rust (docs/rust-rewrite-plan.md).
+# milkflintd: MilkFlint's router side in Rust.
 #
 # One static aarch64 musl binary, run as one process per feature (procd
 # instances), so one feature failing never takes another page with it: see
@@ -6,8 +6,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# fuzz/ is a workspace of its own (cargo-fuzz, nightly)
-exclude = ["fuzz"]
+# fuzz/ is a workspace of its own (cargo-fuzz, nightly), and so is dns/ (the
+# DNS filter: its own lockfile, profile and size gate)
+exclude = ["fuzz", "dns"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,6 +27,14 @@ milkflint-network = { path = "crates/milkflint-network" }
 milkflint-security = { path = "crates/milkflint-security" }
 milkflint-wireless = { path = "crates/milkflint-wireless" }
 milkflint-bench = { path = "crates/milkflint-bench" }
+# the DNS filter's control protocol (dns/, a workspace of its own): one
+# codec, the front's, for the router's side that speaks to it
+mfdns-ctl = { path = "dns/crates/mfdns-ctl" }
+# and its own-rules reader, the front's, so the page's rules are read as the
+# front reads them
+mfdns-build = { path = "dns/crates/mfdns-build" }
+# and the statistics' bounds of an answer's time
+mfdns-stats = { path = "dns/crates/mfdns-stats" }
 
 bcrypt = { version = "0.19.3", default-features = false, features = ["std", "zeroize"] }
 getrandom = "0.4.3"
@@ -35,8 +44,8 @@ memchr = "2.8.3"
 nix = { version = "0.32.0", default-features = false, features = ["socket", "uio", "net"] }
 rustix = { version = "1.1.6", features = ["process", "time", "net"] }
 schemars = { version = "1.2.3", default-features = false, features = ["derive", "std", "preserve_order"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = { version = "0.11.2", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "process", "signal", "sync", "macros", "io-util"] }

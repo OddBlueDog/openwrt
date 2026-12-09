@@ -1,6 +1,6 @@
 # milkflintd
 
-MilkFlint's router side in Rust: the work of `docs/rust-rewrite-plan.md`.
+MilkFlint's router side in Rust.
 One static `aarch64-unknown-linux-musl` binary (the router and the QEMU VM
 both run it), installed by the `milkflint-daemon` package
 (`package/milkflint/milkflint-daemon`).
@@ -46,7 +46,7 @@ crates/
 ```
 
 Feature crates (`milkflint-collectors`, `-security`, `-network`,
-`-wireless`, `-bench`, more of `-system`) follow the plan's layout, each
+`-wireless`, `-bench`, more of `-system`) follow one layout, each
 feature split into `model.rs` (pure logic), `wire.rs` (its ubus arguments
 and replies), `service.rs` (input and output through `milkflint-sys`).
 

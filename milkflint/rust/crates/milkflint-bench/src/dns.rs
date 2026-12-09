@@ -64,16 +64,23 @@ pub const TIMEOUT_MS: f64 = 3000.0;
 /// AdGuard Home's monitor's state (feature "adguardhome").
 const ADGUARD_STATE: &str = "/var/run/milkflint/adguardhome.json";
 
-/// Where lookups go in: dnsmasq, or AdGuard Home in front of it while it
-/// answers the devices (its monitor says `active`), so they take the path
-/// the devices' take.
+/// Where lookups go in, so they take the path the devices' take.
+///
+/// dnsmasq, or the DNS filter's front while it has the redirect, or
+/// AdGuard Home in front of it while it answers the devices (its monitor
+/// says `active`).
 pub fn router_dns(root: &Root) -> (Server, &'static str) {
     let state = os::load_json(root, ADGUARD_STATE);
-    if uv::is(uv::get(&state, "state"), "active") {
-        (Server::local(3053), "adguardhome")
-    } else {
-        (Server::local(53), "dnsmasq")
-    }
+    milkflint_sys::dns_path::dnsfilter_port(root).map_or_else(
+        || {
+            if uv::is(uv::get(&state, "state"), "active") {
+                (Server::local(3053), "adguardhome")
+            } else {
+                (Server::local(53), "dnsmasq")
+            }
+        },
+        |port| (Server::local(port), "dnsfilter"),
+    )
 }
 
 /// A DNS server: its address as text and its port.
@@ -426,6 +433,15 @@ mod tests {
         std::fs::write(root.path(ADGUARD_STATE), "{\"state\":\"stopped\"}").unwrap();
         assert_eq!(router_dns(&root).0.port, 53);
         std::fs::write(root.path(ADGUARD_STATE), "not json").unwrap();
+        assert_eq!(router_dns(&root).1, "dnsmasq");
+        // the DNS filter's front, while it has the redirect
+        let filter = "/var/run/milkflint/dnsfilter.json";
+        std::fs::write(root.path(filter), "{\"redirect\":true,\"port\":5470}").unwrap();
+        assert_eq!(
+            (router_dns(&root).0.port, router_dns(&root).1),
+            (5470, "dnsfilter")
+        );
+        std::fs::write(root.path(filter), "{\"redirect\":false,\"port\":5470}").unwrap();
         assert_eq!(router_dns(&root).1, "dnsmasq");
     }
 

@@ -2,6 +2,7 @@
 //! apk's database, `/proc`), and what a selection of lists costs in memory.
 
 use milkflint_core::uc::{self, Num};
+use milkflint_sys::memory::{self, Reserve};
 use serde_json::{Map, Value, json};
 
 use super::uc::{field, get, idiv, num, plus};
@@ -169,30 +170,7 @@ pub fn entries(rt: Option<&Value>) -> i64 {
     uc::to_number(&digits).as_i64().unwrap_or(0)
 }
 
-/// `/proc/meminfo`'s `MemTotal` and `MemAvailable`, in kB.
-pub fn meminfo(text: &str) -> (i64, i64) {
-    let kb = |key: &str| -> i64 {
-        // the first line "<key>:[ \t]+<digits>"
-        for line in super::uc::c_str(text).split('\n') {
-            let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
-                continue;
-            };
-            let value = rest.trim_start_matches([' ', '\t']);
-            if value.len() == rest.len() {
-                continue;
-            }
-            let digits = value.bytes().take_while(u8::is_ascii_digit).count();
-            if digits == 0 {
-                continue;
-            }
-            return uc::to_number(value.get(..digits).unwrap_or_default())
-                .as_i64()
-                .unwrap_or(0);
-        }
-        0
-    };
-    (kb("MemTotal"), kb("MemAvailable"))
-}
+pub use milkflint_sys::memory::meminfo;
 
 /// `{ total_kb, available_kb }`.
 pub fn memory_json(text: &str) -> Value {
@@ -385,36 +363,32 @@ pub fn estimate(meta: &Value, ncpu: i64, sel: &Selection, known: &Map<String, Va
     }
 }
 
+/// What stays free while banIP loads: 15 % of memory, 96 MB at least.
+const RESERVE: Reserve = Reserve {
+    percent: 15,
+    floor_kb: 98_304,
+};
+
 /// `memory_check(est, now_entries, now_per)`: what stays free while banIP
-/// loads a selection (the lists loaded now dropped first), against a
-/// reserve of 15 % of memory, 96 MB at least.
+/// loads a selection (the lists loaded now dropped first), against
+/// banIP's reserve.
 pub fn memory_check(
     meminfo_text: &str,
     est: &Estimate,
     now_entries: i64,
     now_per: i64,
 ) -> Map<String, Value> {
-    let (total, available) = meminfo(meminfo_text);
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "kB of memory"
-    )]
-    let reserve = ((total as f64) * 0.15).trunc() as i64;
-    let reserve = reserve.max(98304);
     let freed = idiv(now_entries.saturating_mul(now_per), 1024);
-    let left = available
-        .saturating_add(freed)
-        .saturating_sub(est.kept_kb)
-        .saturating_sub(est.load_kb);
+    let needed = est.kept_kb.saturating_add(est.load_kb);
+    let a = memory::admit(meminfo_text, needed, freed, RESERVE);
     let mut m = Map::new();
     for (k, v) in [
-        ("total_kb", json!(total)),
-        ("available_kb", json!(available)),
-        ("reserve_kb", json!(reserve)),
-        ("freed_kb", json!(freed)),
-        ("left_kb", json!(left)),
-        ("ok", json!(left >= reserve)),
+        ("total_kb", json!(a.total_kb)),
+        ("available_kb", json!(a.available_kb)),
+        ("reserve_kb", json!(a.reserve_kb)),
+        ("freed_kb", json!(a.freed_kb)),
+        ("left_kb", json!(a.left_kb)),
+        ("ok", json!(a.ok)),
     ] {
         drop(m.insert(k.to_owned(), v));
     }

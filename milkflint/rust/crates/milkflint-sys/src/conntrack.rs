@@ -144,4 +144,21 @@ mod tests {
         let got = addresses_of_with_neighbors(&root, &["aa:bb:cc:dd:ee:01".to_owned()], &neighs);
         assert_eq!(got, vec!["192.168.1.50", "192.168.1.51", "fe80::1"]);
     }
+
+    #[test]
+    fn a_fixed_address_on_each_network_is_each_cut() {
+        let dir = tempdir().unwrap();
+        let root = Root::at(dir.path());
+        fs::create_dir_all(root.path("/etc/config")).unwrap();
+        fs::write(
+            root.path("/etc/config/dhcp"),
+            "config host\n\tlist mac '02:00:00:00:00:05'\n\toption ip '192.168.1.20'\n\
+             config host\n\tlist mac '02:00:00:00:00:05'\n\toption ip '192.168.9.20'\n\
+             config host\n\toption mac '02:00:00:00:00:06 02:00:00:00:00:05'\n\toption ip '10.20.0.20'\n\
+             config host\n\tlist mac '02:00:00:00:00:05'\n\toption ip 'ignore'\n",
+        )
+        .unwrap();
+        let got = addresses_of_with_neighbors(&root, &["02:00:00:00:00:05".to_owned()], &[]);
+        assert_eq!(got, vec!["10.20.0.20", "192.168.1.20", "192.168.9.20"]);
+    }
 }

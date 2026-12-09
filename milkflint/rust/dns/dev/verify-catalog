@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Checks the DNS filter's catalog of lists against the lists themselves:
+every URL of every entry is fetched and built with the real builder.
+
+  rust/dns/dev/verify-catalog [--update] [--first] [ID...]
+
+It fails, naming each fault, when
+  - an entry is malformed, an id is used twice, or first_boot (the lists
+    a new router has on) names a list that is not there;
+  - a URL does not answer, or what it serves builds to no rules;
+  - more than a fifth of a list's names are not taken (the mark of a list
+    in a syntax the builder does not read, or of a page that is no list);
+  - a mirror's count is not within 2% of the main URL's;
+  - a list's count is more than 20% away from the one recorded, where one is.
+
+With --update it writes this run's counts into the catalog instead of
+comparing with them, for each list whose main URL built rules: one with
+more than a fifth of its names not taken is written too, and still named
+as a fault (a round takes such a list as it is when that is its normal).
+With --first only each entry's first URL is fetched (a survey, not a
+check of the mirrors).
+With ids, only those entries are checked. Each list's line says why most
+of the names not taken were not, so a list in a syntax the builder does
+not read shows which.
+
+It is a tool for a release, not one of check.sh's gates: it needs curl,
+cargo and the network, and downloads a few hundred megabytes. The catalog
+is AdGuard Home's set of lists (less one, as its own note says), taken on
+trust: an entry whose count is null has not been through here. Run with
+`python3 -I`.
+"""
+import concurrent.futures
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+DNS = pathlib.Path(__file__).resolve().parent.parent
+ROOT = DNS.parent.parent
+CATALOG = ROOT.parent / "package/milkflint/milkflint-ui/files/features/dnsfilter/lists.json"
+BINARY = DNS / "target/release/milkflint-dns"
+
+FIELDS = {"id", "name", "description", "home", "group", "role", "urls", "plain", "tlds", "rules", "index_bytes"}
+OPTIONAL = {"licence", "language", "caution"}
+GROUPS = {"general", "other", "regional", "security"}
+# the most a count may move between releases before someone looks at why
+DRIFT = 0.20
+# mirrors copy the same file, a few hours apart at most
+MIRROR_DRIFT = 0.02
+# a list with more than this share of its names not taken is suspect
+NOT_TAKEN = 0.20
+
+
+def malformed(catalog):
+    """Faults in the catalog itself, before anything is fetched."""
+    faults = []
+    ids = [entry.get("id") for entry in catalog["lists"]]
+    for entry in catalog["lists"]:
+        where = entry.get("id", "an entry without an id")
+        missing = FIELDS - entry.keys()
+        extra = entry.keys() - FIELDS - OPTIONAL
+        if missing or extra:
+            faults.append(f"{where}: missing {sorted(missing)}, unknown {sorted(extra)}")
+            continue
+        # the id is the list's name in the index: 1 to 255 bytes, and plain enough for a file name
+        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", entry["id"]) or len(entry["id"]) > 64:
+            faults.append(f"{where}: an id is lower-case letters, digits and single hyphens")
+        if ids.count(entry["id"]) > 1:
+            faults.append(f"{where}: the id is used more than once")
+        if not entry["urls"] or any(not url.startswith("https://") for url in entry["urls"]):
+            faults.append(f"{where}: a list has at least one URL, and every one is https")
+        if len(set(entry["urls"])) != len(entry["urls"]):
+            faults.append(f"{where}: the same URL twice")
+        if entry["plain"] not in ("host", "subtree") or not isinstance(entry["tlds"], bool):
+            faults.append(f"{where}: plain is host or subtree, tlds is true or false")
+        if entry["group"] not in GROUPS or entry["role"] not in ("block", "allow"):
+            faults.append(f"{where}: group is one of {sorted(GROUPS)}, role is block or allow")
+        if any(not isinstance(entry[count], (int, type(None))) for count in ("rules", "index_bytes")):
+            faults.append(f"{where}: rules and index_bytes are numbers, or null where not measured")
+        # a link for the page to show: the router never fetches it
+        if not entry["home"].startswith(("https://", "http://")):
+            faults.append(f"{where}: the home page is a web address")
+    if not catalog.get("first_boot"):
+        faults.append("first_boot: a new router has at least one list on")
+    for member in catalog.get("first_boot", []):
+        if member not in ids:
+            faults.append(f"first_boot: {member} is not in the catalog")
+    return faults
+
+
+def fetch(url, to):
+    """Downloads `url` to the file `to`. Returns what went wrong, or None."""
+    command = [
+        "curl", "--silent", "--show-error", "--fail", "--location", "--compressed",
+        "--proto", "=https", "--proto-redir", "=https", "--max-time", "300", "--retry", "2",
+        "--output", str(to), "--", url,
+    ]
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode != 0:
+        return done.stderr.strip() or f"curl exited with {done.returncode}"
+    return None
+
+
+def build(entry, file, scratch):
+    """Builds one downloaded file as the entry says it is to be read.
+    Returns (rules, not taken, index bytes, the reason most of those not
+    taken were not), or the reason it did not build."""
+    how = entry["role"] + (",subtree" if entry["plain"] == "subtree" else "") + (",tlds" if entry["tlds"] else "")
+    index = scratch / (file.name + ".index")
+    done = subprocess.run(
+        [str(BINARY), "build", str(index), f"{how}:{entry['id']}={file}"], capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        return done.stderr.strip()
+    listed, index, skipped = {}, {}, {}
+    for line in done.stdout.splitlines():
+        kind, *pairs = line.split(" ")
+        pairs = dict(pair.split("=", 1) for pair in pairs)
+        if kind == "list":
+            listed = pairs
+        elif kind == "index":
+            index = pairs
+        elif kind == "skipped":
+            skipped[pairs["reason"]] = skipped.get(pairs["reason"], 0) + int(pairs["count"])
+    # names under the ones no list may block are refused, not misread
+    if int(listed["protected"]):
+        skipped["protected"] = int(listed["protected"])
+    top = max(skipped, key=skipped.get) if skipped else "-"
+    # the list's own count (an allowlist's names are its rules, though the
+    # index counts blocks alone), and the index's size
+    return int(listed["rules"]), int(listed["not-taken"]), int(index["bytes"]), top
+
+
+def check(entry, scratch, update, first):
+    """Fetches and builds every URL of one entry, or its first alone.
+    Returns its faults, what its main URL built to (rules, not taken, index
+    bytes, the top reason), whether that built rules, and cleanly, and how
+    many of its URLs answered."""
+    faults, main, counted, clean, answered = [], None, False, False, 0
+    for number, url in enumerate(entry["urls"][:1] if first else entry["urls"]):
+        file = scratch / f"{entry['id']}.{number}"
+        failed = fetch(url, file)
+        if failed:
+            faults.append(f"{entry['id']}: {url}: {failed}")
+            continue
+        answered += 1
+        built = build(entry, file, scratch)
+        file.unlink()
+        if isinstance(built, str):
+            faults.append(f"{entry['id']}: {url}: does not build: {built}")
+            continue
+        rules, not_taken, _, top = built
+        if number == 0:
+            main = built
+        if rules == 0:
+            faults.append(f"{entry['id']}: {url}: no rules in what it serves ({not_taken} not taken, most for {top})")
+            continue
+        if number == 0:
+            counted = True
+        if not_taken > NOT_TAKEN * (rules + not_taken):
+            faults.append(f"{entry['id']}: {url}: {not_taken} names not taken beside {rules} rules, most for {top}")
+        elif number == 0:
+            clean = True
+        elif clean and abs(rules - main[0]) > MIRROR_DRIFT * main[0]:
+            faults.append(f"{entry['id']}: {url}: {rules} rules, the main URL has {main[0]}")
+    recorded = entry["rules"]
+    if clean and not update and recorded is not None and abs(main[0] - recorded) > DRIFT * recorded:
+        faults.append(f"{entry['id']}: {main[0]} rules now, {entry['rules']} recorded")
+    return faults, main, counted, clean, answered
+
+
+def main():
+    arguments = sys.argv[1:]
+    update = "--update" in arguments
+    first = "--first" in arguments
+    wanted = [argument for argument in arguments if argument not in ("--update", "--first")]
+    catalog = json.loads(CATALOG.read_text())
+    faults = malformed(catalog)
+    if faults:
+        sys.exit("\n".join(["the catalog is malformed:"] + faults))
+    entries = [entry for entry in catalog["lists"] if not wanted or entry["id"] in wanted]
+    unknown = set(wanted) - {entry["id"] for entry in entries}
+    if unknown:
+        sys.exit(f"not in the catalog: {sorted(unknown)}")
+
+    subprocess.run(["cargo", "build", "--release", "--quiet", "-p", "milkflint-dns"], cwd=DNS, check=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = pathlib.Path(scratch)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda entry: check(entry, scratch, update, first), entries))
+
+    print(f"{'list':28} {'rules':>9} {'index':>9} {'not taken':>9}  {'most for':14} URLs")
+    for entry, (found, main, counted, clean, answered) in zip(entries, results):
+        rules, not_taken, index_bytes, top = main or ("-", "-", "-", "-")
+        tried = 1 if first else len(entry["urls"])
+        print(f"{entry['id']:28} {rules:>9} {index_bytes:>9} {not_taken:>9}  {top:14} {answered}/{tried}")
+        faults.extend(found)
+        if update and counted:
+            entry["rules"], entry["index_bytes"] = rules, index_bytes
+    if update:
+        CATALOG.write_text(json.dumps(catalog, indent="\t", ensure_ascii=False) + "\n")
+        print(f"\ncounts written to {CATALOG.relative_to(ROOT)}")
+    if faults:
+        sys.exit("\n".join(["", f"{len(faults)} faults:"] + faults))
+    print(f"\n{len(entries)} lists, every URL answered and every list built")
+
+
+main()

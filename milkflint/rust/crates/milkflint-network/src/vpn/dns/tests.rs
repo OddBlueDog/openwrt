@@ -40,6 +40,16 @@ fn wg(c: &Configs) -> Tunnel {
     c.tunnel("wg_out").unwrap()
 }
 
+/// The forwarders' argument for the sites that go direct.
+const DIRECT_FILE: &str = "--servers-file=/var/run/milkflint/vpn-direct.servers";
+
+fn files_of(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .filter(|a| a.starts_with("--servers-file="))
+        .map(String::as_str)
+        .collect()
+}
+
 fn servers_of(args: &[String]) -> Vec<&str> {
     args.iter()
         .filter(|a| a.starts_with("--server="))
@@ -57,17 +67,19 @@ fn refuse_mode() {
     );
     let args = dnsmasq_args(&c, &wg(&c), Mode::Refuse).unwrap();
     assert!(args.iter().any(|a| a == "--no-resolv"));
+    // the sites in their file, however many: no server of its own
+    assert_eq!(servers_of(&args), Vec::<&str>::new());
+    assert_eq!(files_of(&args), [DIRECT_FILE]);
     assert_eq!(
-        servers_of(&args),
-        [
-            "--server=/bank.example/127.0.0.1#53",
-            "--server=/tv.example/127.0.0.1#53"
-        ]
+        direct_servers_text(&c.direct(None)),
+        "server=/bank.example/127.0.0.1#53\nserver=/tv.example/127.0.0.1#53\n"
     );
+    assert_eq!(direct_servers_text(&[]), "");
     assert!(!args.iter().any(|a| a.contains("rebind")));
     let plain = conf("", "", "", None, None);
     let none = dnsmasq_args(&plain, &wg(&plain), Mode::Refuse).unwrap();
     assert_eq!(servers_of(&none), Vec::<&str>::new());
+    assert_eq!(files_of(&none), Vec::<&str>::new());
     assert_eq!(
         none,
         [
@@ -89,20 +101,8 @@ fn normal_mode() {
     let on = Some("\toption use_vpn_dns '1'\n\toption dns '9.9.9.9'\n");
     let vc = conf(DIRECT, "", "", None, on);
     let args = dnsmasq_args(&vc, &wg(&vc), Mode::Normal).unwrap();
-    let direct: Vec<&str> = args
-        .iter()
-        .filter(|a| {
-            a.starts_with("--server=/bank.example/") || a.starts_with("--server=/tv.example/")
-        })
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        direct,
-        [
-            "--server=/bank.example/127.0.0.1#53",
-            "--server=/tv.example/127.0.0.1#53"
-        ]
-    );
+    assert_eq!(files_of(&args), [DIRECT_FILE]);
+    assert!(!args.iter().any(|a| a.contains("example")));
     assert!(!args.iter().any(|a| a.contains("bad")));
     let pc = conf("", "", "", None, on);
     let plain = dnsmasq_args(&pc, &wg(&pc), Mode::Normal).unwrap();
@@ -307,10 +307,7 @@ fn a_second_tunnels_forwarder() {
         [&"--server=10.8.0.1@ovpn_out"],
         "the pushed servers, bound to its device; no IPv6 without an IPv6 address"
     );
-    assert!(
-        args.iter()
-            .any(|a| a == "--server=/bank.example/127.0.0.1#53")
-    );
+    assert_eq!(files_of(&args), [DIRECT_FILE]);
     // the domains its server pushed: the VPN's own names may have private addresses; no one else's
     assert!(!args.iter().any(|a| a.contains("corp.example")));
     let named = two_tunnels(
@@ -379,13 +376,8 @@ fn a_second_tunnels_forwarder() {
     );
     let refuse = dnsmasq_args(&c, &o, Mode::Refuse).unwrap();
     assert!(refuse.iter().any(|a| a == "--port=5456"));
-    assert_eq!(
-        servers_of(&refuse),
-        [
-            "--server=/bank.example/127.0.0.1#53",
-            "--server=/tv.example/127.0.0.1#53"
-        ]
-    );
+    assert_eq!(servers_of(&refuse), Vec::<&str>::new());
+    assert_eq!(files_of(&refuse), [DIRECT_FILE]);
     // wg_out's own mode isn't touched by ovpn_out's state
     assert_eq!(forwarder_mode(&c, &wg(&c), Some(&down)), Mode::Normal);
     // not connected yet since boot, its watcher with no word yet: its kill switch refuses already,
