@@ -682,6 +682,62 @@ export function enabledChange(section: string, on: boolean): Change {
     : { op: 'set', config: 'firewall', section, values: { enabled: '0' } };
 }
 
+/** fw4's parse_bool: these are false, the rest of what it takes true; unset is on. */
+export function fw4Off(s: Section): boolean {
+  return ['0', 'off', 'false', 'no'].includes(str(s, 'enabled') ?? '');
+}
+
+/**
+ * Each section's name in fw4's warnings, in the order given (file order), as
+ * fw4's `section_id` makes it: its name, or @type[n] for an anonymous one, n
+ * counting that type's sections before it.
+ */
+export function fw4Ids(sections: readonly Section[]): string[] {
+  const seen = new Map<string, number>();
+  return sections.map((s) => {
+    const n = seen.get(s['.type']) ?? 0;
+    seen.set(s['.type'], n + 1);
+    return s['.anonymous'] === true ? `@${s['.type']}[${String(n)}]` : s['.name'];
+  });
+}
+
+/**
+ * fw4's check's warnings less those about sections that are turned off:
+ * fw4 reads a section's options before it looks at `enabled`, so a
+ * forwarding or rule into a zone that is itself off ("Section wg_out_lan
+ * option 'dest' specifies invalid value 'wg_out'", from a VPN tunnel that's
+ * off) is "skipped due to invalid options" though it would be skipped
+ * anyway.
+ */
+export function liveWarnings(warnings: readonly string[], sections: readonly Section[]): string[] {
+  const ids = fw4Ids(sections);
+  const off = new Set(sections.flatMap((s, i) => (fw4Off(s) ? [ids[i] ?? ''] : [])));
+  return warnings.filter((w) => {
+    const id = /^Section (\S+)/.exec(w)?.[1];
+    return id === undefined || !off.has(id);
+  });
+}
+
+/**
+ * What the Firewall page shows of `fw4 check`'s output (`sections`: the
+ * firewall config it checked): its warnings, less its note on includes, the
+ * sections that are just turned off and what it says of their options; and
+ * nft's error when the ruleset fails its check (`code` not 0).
+ */
+export function fw4Warnings(output: string, code: number, sections: readonly Section[]): string[] {
+  const lines = output.split('\n').map((l) => l.trim());
+  const warnings = liveWarnings(
+    lines
+      .filter(
+        (l) => l.startsWith('[!]') && !l.includes('Automatically including') && !l.endsWith('is disabled, ignoring section'),
+      )
+      .map((l) => l.replace(/^\[!\]\s*/, '')),
+    sections,
+  );
+  if (code !== 0) warnings.push(`The ruleset fails nftables’ check: ${lines.filter((l) => l !== '').at(-1) ?? 'no details'}`);
+  return warnings;
+}
+
 /** What still names a zone, which fw4 skips once the zone is gone (the user is told before deleting). */
 export function zoneUsers(cfg: FirewallConfig, name: string): string[] {
   return [

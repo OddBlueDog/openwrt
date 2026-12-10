@@ -66,10 +66,11 @@ export interface DnsLine {
 }
 
 /**
- * A line per DNS server over `points` (samples or history buckets, oldest
- * first): the servers asked now (`order`), then ones asked earlier in the
- * span; points from before the probe asked each server (no per-server
- * values) make a last line of their own, "DNS (earlier)".
+ * A line per DNS server asked now (`order`, the main one first) over
+ * `points` (samples or history buckets, oldest first). A server taken off
+ * the DNS page has no line, even where the span has its times; points from
+ * before the probe asked each server (no per-server values) make a last
+ * line of their own, "DNS (earlier)".
  */
 export function dnsLines<P>(
   points: readonly P[],
@@ -77,17 +78,12 @@ export function dnsLines<P>(
   single: (p: P) => number | null | undefined,
   order: readonly string[],
 ): DnsLine[] {
-  const keys = [...order];
-  for (const p of points) for (const k of Object.keys(servers(p) ?? {})) if (!keys.includes(k)) keys.push(k);
-  const seen = (k: string): boolean => points.some((p) => servers(p)?.[k] !== undefined);
-  const lines: DnsLine[] = keys
-    .filter((k) => order.includes(k) || seen(k))
-    .map((k) => ({
-      key: k,
-      label: providerName(k) ?? k,
-      current: order.includes(k),
-      values: points.map((p) => servers(p)?.[k] ?? undefined),
-    }));
+  const lines: DnsLine[] = [...new Set(order)].map((k) => ({
+    key: k,
+    label: providerName(k) ?? k,
+    current: true,
+    values: points.map((p) => servers(p)?.[k] ?? undefined),
+  }));
   if (points.some((p) => servers(p) === undefined && single(p) !== null && single(p) !== undefined)) {
     lines.push({
       key: '',

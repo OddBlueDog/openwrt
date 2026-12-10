@@ -56,6 +56,20 @@ export function applied(
   return out;
 }
 
+/** A config as uci export writes it (named sections, options and lists, single-quoted), for a router to read. */
+export function uciText(config: string, sections: readonly Section[]): string {
+  const q = (v: string): string => `'${v.replaceAll("'", "'\\''")}'`;
+  const body = sections.map((s) => {
+    const lines = Object.entries(s)
+      .filter(([o]) => !o.startsWith('.'))
+      .flatMap(([o, v]) =>
+        typeof v === 'string' ? [`\toption ${o} ${q(v)}`] : Array.isArray(v) ? v.map((x: string) => `\tlist ${o} ${q(x)}`) : [],
+      );
+    return [`config ${s['.type']} ${q(s['.name'])}`, ...lines].join('\n');
+  });
+  return `package ${config}\n\n${body.join('\n\n')}\n`;
+}
+
 /** A change's section name, whichever kind it is. */
 export function nameOf(c: Change): string | undefined {
   if (c.op === 'add') return c.name;

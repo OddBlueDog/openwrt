@@ -1,21 +1,30 @@
 // Several pages on one router: Subnets & VLANs, Send through a VPN, Remote
 // access, DNS and Device control each save with their own loader and model
 // onto one config (a pretend Flint 2, tests/fake-router.ts), the way a
-// household sets a router up over an evening. After every save two things
+// household sets a router up over an evening. After every save three things
 // hold: the config is sound (nothing names a zone, network or device that
-// isn't there), and every page is settled (loading it again finds nothing of
-// its own to put back, so no page undoes or disturbs another's). Then the
-// sequences people do: a subnet given to a tunnel and removed, its name
-// taken again; the DNS intercept on while subnets come and go; the main
-// network moved to another address; and everything removed again, which
-// leaves the router as it started.
+// isn't there); the Firewall page has no warning to show, from what fw4
+// would say of it (tests/fw4-mirror.ts); and every page is settled (loading
+// it again finds nothing of its own to put back, so no page undoes or
+// disturbs another's). Then the sequences people do: a subnet given to a
+// tunnel and removed, its name taken again; the DNS intercept on while
+// subnets come and go; the main network moved to another address; several
+// tunnels, WireGuard and OpenVPN, turned off and on; and everything removed
+// again, which leaves the router as it started.
+//
+// With FW4_STATES=<dir>, each firewall config checked is also written there
+// (<n>.firewall, as uci export writes it), for a router test to put
+// through the real fw4.
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { parsePeople, type PersonForm, personRules, PRESETS } from '../src/features/device-control/model.ts';
 import { loadDns } from '../src/features/dns/api.ts';
 import { INTERCEPT_SECTIONS } from '../src/features/dns/intercept.ts';
 import { toChanges as dnsChanges } from '../src/features/dns/model.ts';
 import { loadFirewall } from '../src/features/firewall/api.ts';
+import { fw4Warnings } from '../src/features/firewall/model.ts';
 import { loadLan, loadTaken } from '../src/features/lan/api.ts';
 import { lanSchema, toChanges as lanChanges } from '../src/features/lan/model.ts';
 import { EXTRA_IDS } from '../src/features/networks.ts';
@@ -31,8 +40,9 @@ import { reconcile } from '../src/lib/api/owned.ts';
 import { list, type Section, str } from '../src/lib/api/uci.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
 import { type FakeRouter, fakeRouter } from './fake-router.ts';
+import { fw4Check } from './fw4-mirror.ts';
 import { pages, type Phone, type Provider, serverOn } from './pages.ts';
-import { applied, section } from './uci-fixture.ts';
+import { applied, section, uciText } from './uci-fixture.ts';
 
 const KEY = `${'a'.repeat(42)}A=`;
 const OTHER = `${'b'.repeat(42)}E=`;
@@ -84,6 +94,8 @@ function flint(): Record<string, Section[]> {
     ],
     milkflint: [],
     sqm: [],
+    // the image has OpenVPN: its config, with no instance yet
+    openvpn: [],
   };
 }
 
@@ -218,8 +230,24 @@ async function settled(r: FakeRouter, after: string): Promise<void> {
   }
 }
 
+/** The Firewall page's warnings, from what fw4 would say of the firewall config: none. */
+function quiet(r: FakeRouter, after: string): void {
+  const firewall = r.configs['firewall'] ?? [];
+  assert.deepEqual(fw4Warnings(fw4Check(firewall), 0, firewall), [], `after ${after}: the Firewall page would warn`);
+}
+
+const statesDir = process.env['FW4_STATES'];
+if (statesDir !== undefined) mkdirSync(statesDir, { recursive: true });
+let states = 0;
+
 async function check(r: FakeRouter, after: string): Promise<void> {
+  if (statesDir !== undefined) {
+    states += 1;
+    const file = join(statesDir, `${String(states).padStart(3, '0')}.firewall`);
+    writeFileSync(file, `# after ${after.replaceAll('\n', ' ')}\n${uciText('firewall', r.configs['firewall'] ?? [])}`);
+  }
   sound(r, after);
+  quiet(r, after);
   await settled(r, after);
 }
 
@@ -401,6 +429,39 @@ test('the main network moved to another address: its subnets, tunnel and people 
   assert.deepEqual(formErrors(lanSchema(before, taken), moved), {});
   r.apply(lanChanges(moved, before));
   await check(r, 'the main network moved to 10.0.0.1');
+});
+
+test('five tunnels, three WireGuard and two OpenVPN, for different devices: each off in turn, then on again', async () => {
+  // as a person with several providers' configs leaves them: some for a device or two, one for the guests
+  const r = await start();
+  const p = pages(r.apply);
+  const guest = await p.addSubnet('visitors', '9');
+  await p.remoteAccess(serverOn([guest], [PHONE], KEY));
+  await p.portForward('Game', '25565', '192.168.1.50');
+  await check(r, 'a guest network, Remote access and a port forward');
+  const tunnels = [
+    await p.addTunnel(PROVIDER, { who: 'only', macs: [IPAD], killSwitch: true }),
+    await p.addTunnel({ ...PROVIDER, address: '10.64.12.8/32' }, { who: 'only', macs: ['aa:00:00:00:00:02'] }),
+    await p.addTunnel({ ...PROVIDER, address: '10.64.12.9/32' }, { who: 'none', guests: [guest] }),
+    await p.addOvpnTunnel('ny.example.com 1194 (UDP)', { who: 'only', macs: ['aa:00:00:00:00:03'], killSwitch: true }),
+    await p.addOvpnTunnel('fr.example.com 443 (TCP)', { who: 'only', macs: ['aa:00:00:00:00:04'] }),
+  ];
+  assert.deepEqual(tunnels, ['wg_out', 'wg_out2', 'wg_out3', 'ovpn_out', 'ovpn_out2']);
+  await check(r, 'five tunnels on');
+  for (const t of tunnels) {
+    await p.tunnelOn(t, false);
+    await check(r, `${t} off`);
+  }
+  await p.remoteAccess((f) => ({ ...f, enabled: false }));
+  await check(r, 'every tunnel and Remote access off');
+  for (const t of tunnels) {
+    await p.tunnelOn(t, true);
+    await check(r, `${t} on again`);
+  }
+  for (const t of tunnels) {
+    await p.removeTunnel(t);
+    await check(r, `${t} removed`);
+  }
 });
 
 test('everything removed again leaves the router as it started', async () => {

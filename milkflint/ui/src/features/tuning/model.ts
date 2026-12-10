@@ -87,7 +87,7 @@ const tuningFields = knobFields.extend({
   followQueue: z.boolean(),
   gro: z.custom<Gro>(),
   udpFwd: z.custom<UdpFwd>(),
-  /** the largest plain GRO packet in bytes, "" for the kernel's 64 KB */
+  /** the largest GRO packet or fraglist group in bytes, "" for the kernel's 64 KB */
   groMax: z.string(),
   whole: z.custom<Whole>(),
   /** software flow offloading */
@@ -144,7 +144,7 @@ export const groLabels: Record<Gro, string> = {
   plain: 'Plain GRO',
   off: 'Off',
 };
-// the largest plain GRO packet: automatic, the kernel's 64 KB and three smaller ones
+// the largest GRO packet or fraglist group: automatic, the kernel's 64 KB and three smaller ones
 export const groSizes = ['', '65536', '32768', '16384', '8192'];
 
 export function sizeLabel(bytes: string | number): string {
@@ -493,7 +493,8 @@ export function groNow(port: GroPort): string {
   const kind = list === null ? 'GRO' : list ? 'Fraglist GRO' : 'Plain GRO';
   const parts = [kind];
   if (udp !== null) parts.push(`UDP forwarding ${udp ? 'on' : 'off'}`);
-  if (list === false && max !== null) parts.push(`up to ${sizeLabel(max)}`);
+  // plain or fraglist: no group is bigger (source/patches/0141)
+  if (max !== null) parts.push(`up to ${sizeLabel(max)}`);
   return parts.join(', ');
 }
 

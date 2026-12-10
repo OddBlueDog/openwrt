@@ -303,15 +303,14 @@ export function GroCard({
 }): ReactElement {
   const dev = port?.dev ?? 'the internet port';
   const q = data.sqm;
-  const plain = form.gro === 'plain' || (form.gro === 'auto' && port?.auto === 'plain');
   const groHint: Record<Gro, string> = {
     auto: `Plain GRO, up to 16 KB a group, when Smart Queue keeps grouped packets whole; fraglist GRO otherwise.${
       port === undefined ? '' : ` Now ${port.auto === 'plain' ? 'plain' : 'fraglist'}: ${groReason(port)}.`
     }`,
     fraglist:
-      'OpenWrt’s default: a group keeps its packets, so the Wi-Fi port only has to unchain them again, and groups up to 64 KB. Taken whole, a group that size holds Smart Queue’s queue longer, and a ping waits behind it.',
+      'OpenWrt’s default: a group keeps its packets, so the Wi-Fi port only has to unchain them again, and groups up to 64 KB (or the largest GRO packet below). Taken whole, a group that size holds Smart Queue’s queue longer, and a ping waits behind it.',
     plain:
-      'The packets are merged into one, in groups no bigger than the largest GRO packet below. Smaller groups let pings and games through Smart Queue sooner. With flow offloading on, UDP costs more CPU (the Wi-Fi port copies and checksums it apart), so UDP GRO forwarding stays off.',
+      'The packets are merged into one, in groups no bigger than the largest GRO packet below. Smaller groups let pings and games through Smart Queue sooner. Forwarded UDP (QUIC) is grouped too, so a ping waits less behind a QUIC download; for a Wi-Fi client it costs some CPU, as the Wi-Fi port copies and checksums each group apart.',
     off: 'Every packet goes through Smart Queue and the firewall on its own: far more CPU. For troubleshooting.',
   };
   return (
@@ -343,7 +342,7 @@ export function GroCard({
           id="udpFwd"
           label="UDP GRO forwarding"
           {...explain(
-            'Lets plain GRO group forwarded UDP too (QUIC, games, VPNs); fraglist GRO groups it anyway. With flow offloading on it costs a Wi-Fi client more than it saves.',
+            'Lets plain GRO group forwarded UDP too (QUIC, games, VPNs); fraglist GRO groups it anyway. A ping then waits less behind a QUIC download; a Wi-Fi client’s traffic costs some CPU, as the Wi-Fi port copies and checksums each group apart.',
             [mf('gro', 'udp_fwd')],
           )}
         >
@@ -357,7 +356,7 @@ export function GroCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">Automatic: on with plain GRO while flow offloading is off (default)</SelectItem>
+              <SelectItem value="auto">Automatic: on with plain GRO (default)</SelectItem>
               <SelectItem value="on">On</SelectItem>
               <SelectItem value="off">Off</SelectItem>
             </SelectContent>
@@ -397,7 +396,7 @@ export function GroCard({
           id="groMax"
           label="Largest GRO packet"
           {...explain(
-            `Plain GRO only: fraglist GRO always groups up to 64 KB.${plain ? '' : ' Not in use now.'} Smaller groups hold a Smart Queue queue for less time when it takes them whole, for a little more CPU.`,
+            `Plain or fraglist, no group is bigger than this.${form.gro === 'off' ? ' Not in use now.' : ''} Smaller groups hold a Smart Queue queue for less time when it takes them whole, for a little more CPU.`,
             [mf('gro', 'max_size')],
           )}
         >

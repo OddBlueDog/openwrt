@@ -33,7 +33,8 @@ mkdirSync(ethParams);
 mkdirSync(ifbParams, { recursive: true });
 mkdirSync(radio, { recursive: true });
 mkdirSync(join(root, 'bin'));
-// uci -q get <option>: from the environment, failing if unset, as uci does;
+// uci -q get <option>: from the environment (UCI_ and the option, with . @ [ ]
+// as _), failing if unset, as uci does;
 // uci -q show <config>.<section>: every option of it that's set
 writeFileSync(
   join(root, 'bin', 'uci'),
@@ -45,7 +46,7 @@ if [ "$2" = show ]; then
 	done
 	exit 0
 fi
-n=$(echo "$3" | tr . _)
+n=$(echo "$3" | tr '.@[]' '____')
 eval "[ -n \\"\\\${UCI_$n+x}\\" ]" || exit 1
 eval "printf '%s\\n' \\"\\$UCI_$n\\""
 `,
@@ -825,8 +826,8 @@ test('muru hotplug: the radio from DEVPATH when there is no DEVICENAME', () => {
   );
 });
 
-/** gro show, against a pretend /etc/config/sqm (each section a queue) and a wan on eth1 */
-function groShow(queues: Record<string, Record<string, string>>): string {
+/** gro show, against a pretend /etc/config/sqm (each section a queue), a wan on eth1 and uci options (UCI_ names) */
+function groShow(queues: Record<string, Record<string, string>>, uci: Record<string, string> = {}): string {
   const r = join(root, 'gro');
   rmSync(r, { recursive: true, force: true });
   for (const d of [
@@ -848,7 +849,7 @@ function groShow(queues: Record<string, Record<string, string>>): string {
     .replaceAll('/var/run/milkflint-tuning', join(r, 'var/run'));
   writeFileSync(join(r, 'gro'), text);
   return execFileSync('dash', [join(r, 'gro'), 'show'], {
-    env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin` },
+    env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin`, ...uci },
     encoding: 'utf8',
   }).trim();
 }
@@ -863,6 +864,17 @@ test('gro: the internet queue’s download options decide, whatever comes before
   assert.equal(groShow({}), NO_QUEUE);
   assert.equal(groShow({ wan: wanQueue }), WHOLE);
   assert.equal(groShow({ guest: guestQueue, vpn: vpnQueue, wan: wanQueue }), WHOLE);
+});
+
+test('gro: plain GRO groups forwarded UDP with flow offloading on too, unless set', () => {
+  const offload = { UCI_firewall__defaults_0__flow_offloading: '1' };
+  assert.equal(groShow({ wan: wanQueue }, offload), WHOLE.replace('offload=0', 'offload=1'));
+  assert.equal(
+    groShow({ wan: wanQueue }, { ...offload, UCI_milkflint_gro_udp_fwd: '0' }),
+    'dev=eth1 mode=plain auto=plain udp=0 max=16384 whole=1 offload=1',
+  );
+  // fraglist GRO groups UDP anyway: forwarding stays off
+  assert.equal(groShow({}, offload), NO_QUEUE.replace('offload=0', 'offload=1'));
 });
 
 test('gro: with the internet queue off, a guest network’s or the VPN’s options don’t count', () => {

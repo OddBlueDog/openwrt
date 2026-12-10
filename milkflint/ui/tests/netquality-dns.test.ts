@@ -83,19 +83,27 @@ test('points from before the probe asked each server make a last line, "DNS (ear
   );
 });
 
-test('a server no longer asked keeps its line while its values are shown', () => {
+test('a server taken off the DNS page has no line, even where the span has its times', () => {
   const got = lines(
     [
-      { dns: 5, dns_servers: { '9.9.9.9': 5 } },
+      { dns: 5, dns_servers: { '9.9.9.9': 5, 'dns.google': 7 } },
       { dns: 6, dns_servers: { 'dns.google': 6 } },
     ],
     ['dns.google'],
   );
   assert.deepEqual(
-    got.map((l) => [l.label, l.current]),
+    got.map((l) => [l.label, l.current, l.values]),
+    [['Google', true, [7, 6]]],
+  );
+});
+
+test('a server asked now has its line before it has any times', () => {
+  const got = lines([{ dns: 5, dns_servers: { '9.9.9.9': 5 } }], ['9.9.9.9', 'dns.google']);
+  assert.deepEqual(
+    got.map((l) => [l.label, l.values]),
     [
-      ['Google', true],
-      ['Quad9', false],
+      ['Quad9', [5]],
+      ['Google', [undefined]],
     ],
   );
 });

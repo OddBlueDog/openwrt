@@ -9,6 +9,7 @@ import {
   isAddress,
   isDmz,
   isMac,
+  liveWarnings,
   moveTo,
   normalizeDay,
   parseFirewall,
@@ -18,6 +19,7 @@ import {
   scheduleText,
   WEEKDAYS,
 } from '../src/features/firewall/model.ts';
+import type { Section } from '../src/lib/api/uci.ts';
 import { applied, section } from './uci-fixture.ts';
 
 test('an edit touches only what it’s given: options set in LuCI stay', () => {
@@ -205,4 +207,34 @@ test('a port forward reads as what fw4 does with it', () => {
   assert.equal(web.reflection, true, 'fw4’s default');
   assert.ok(!isDmz(web));
   assert.ok(isDmz(dmz));
+});
+
+/** a section as rpcd gives an anonymous one */
+function anon(s: Section): Section {
+  return Object.assign(s, { '.anonymous': true });
+}
+
+test('fw4 check: what it says of sections that are off is left out (a VPN tunnel that is off)', () => {
+  const sections: Section[] = [
+    section('zone', 'lan', { name: 'lan' }),
+    section('zone', 'wg_out', { name: 'wg_out', enabled: '0' }),
+    section('forwarding', 'wg_out_lan', { src: 'lan', dest: 'wg_out', enabled: '0' }),
+    anon(section('rule', 'cfg01', { name: 'Allow-Ping' })),
+    anon(section('rule', 'cfg02', { name: 'Old', dest: 'gone', enabled: 'off' })),
+    anon(section('rule', 'cfg03', { name: 'Typo', dest: 'gone' })),
+    section('forwarding', 'wg_out2_lan', { src: 'lan', dest: 'wg_out2' }),
+  ];
+  const warnings = [
+    "Section wg_out_lan option 'dest' specifies invalid value 'wg_out'",
+    'Section wg_out_lan skipped due to invalid options',
+    "Section @rule[1] (Old) option 'dest' specifies invalid value 'gone'",
+    "Section @rule[2] (Typo) option 'dest' specifies invalid value 'gone'",
+    "Section wg_out2_lan option 'dest' specifies invalid value 'wg_out2'",
+    'ubus rule (x) skipped due to invalid options',
+  ];
+  assert.deepEqual(liveWarnings(warnings, sections), [
+    "Section @rule[2] (Typo) option 'dest' specifies invalid value 'gone'",
+    "Section wg_out2_lan option 'dest' specifies invalid value 'wg_out2'",
+    'ubus rule (x) skipped due to invalid options',
+  ]);
 });

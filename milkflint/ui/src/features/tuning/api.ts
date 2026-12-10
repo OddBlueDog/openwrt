@@ -10,7 +10,7 @@ const groPortSchema = z.object({
   /** what the settings resolve to, and what Automatic picks */
   mode: z.enum(['fraglist', 'plain', 'off']),
   auto: z.enum(['fraglist', 'plain']),
-  /** UDP GRO forwarding, and the largest plain GRO packet (bytes), as set */
+  /** UDP GRO forwarding, and the largest GRO packet or fraglist group (bytes), as set */
   udp: z.boolean(),
   max: z.number(),
   /** Smart Queue's download CAKE takes GRO packets whole (no-split-gso) */

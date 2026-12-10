@@ -29,8 +29,7 @@ import { summarize } from './score';
 
 const routeColors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)'];
 // the DNS servers asked now: the theme's series 2, 4, 5 and 6 (the probe
-// asks four at most); servers asked earlier in the span, and the line from
-// before the probe asked each, muted
+// asks four at most); the line from before the probe asked each, muted
 const dnsColors = ['var(--chart-2)', 'var(--chart-4)', 'var(--chart-5)', 'var(--chart-6)'];
 const dnsColor = (l: DnsLine, order: readonly string[]): string =>
   l.current ? (dnsColors[order.indexOf(l.key)] ?? 'var(--chart-2)') : 'var(--muted-foreground)';

@@ -8,6 +8,7 @@ import { personChanges, type PersonForm } from '../src/features/device-control/m
 import { loadDns } from '../src/features/dns/api.ts';
 import { toChanges as dnsChanges } from '../src/features/dns/model.ts';
 import { loadFirewall } from '../src/features/firewall/api.ts';
+import { formOf, forwardChanges, forwardFormSchema } from '../src/features/port-forwards/forward-form.ts';
 import type { ExtraId } from '../src/features/networks.ts';
 import { loadServer } from '../src/features/remote-access/api.ts';
 import {
@@ -93,10 +94,13 @@ export interface Pages {
   editSubnet: (id: ExtraId, patch: Partial<VnetForm>) => Promise<void>;
   removeSubnet: (id: ExtraId) => Promise<void>;
   addTunnel: (provider: Provider, who: Partial<TunnelForm>) => Promise<string>;
+  addOvpnTunnel: (server: string, who: Partial<TunnelForm>) => Promise<string>;
+  tunnelOn: (name: string, on: boolean) => Promise<void>;
   removeTunnel: (name: string) => Promise<void>;
   remoteAccess: (edit: (f: ServerForm, d: ServerData) => ServerForm) => Promise<void>;
   dnsIntercept: (on: boolean) => Promise<void>;
   person: (id: string, form: PersonForm | undefined) => Promise<void>;
+  portForward: (name: string, port: string, ip: string) => Promise<void>;
 }
 
 export function pages(apply: Apply): Pages {
@@ -167,6 +171,38 @@ export function pages(apply: Apply): Pages {
     return name;
   }
 
+  /** An OpenVPN tunnel to `server`, its provider's .ovpn imported, for `who`; its name. */
+  async function addOvpnTunnel(server: string, who: Partial<TunnelForm>): Promise<string> {
+    const d = await loadClient();
+    const name = newTunnelName('openvpn', new Set(presentTunnels(d.present.network)));
+    const t: TunnelForm = {
+      ...blankTunnel('openvpn', name, freeSlot(d.tunnels.map((x) => x.slot)), d),
+      ovpnConfig: `/etc/openvpn/milkflint/${name}.ovpn`,
+      ovpnServer: server,
+      shaper: false,
+      ...who,
+    };
+    assert.deepEqual(tunnelErrors(t, d, d.tunnels), {});
+    await apply(vpnChanges([...d.tunnels, t], d.direct, d));
+    return name;
+  }
+
+  /** A tunnel's switch on Send through a VPN. */
+  async function tunnelOn(name: string, on: boolean): Promise<void> {
+    const d = await loadClient();
+    assert.ok(
+      d.tunnels.some((t) => t.name === name),
+      `no tunnel ${name}`,
+    );
+    await apply(
+      vpnChanges(
+        d.tunnels.map((t) => (t.name === name ? { ...t, enabled: on } : t)),
+        d.direct,
+        d,
+      ),
+    );
+  }
+
   async function removeTunnel(name: string): Promise<void> {
     const d = await loadClient();
     const rest = d.tunnels.filter((t) => t.name !== name);
@@ -195,5 +231,26 @@ export function pages(apply: Apply): Pages {
     );
   }
 
-  return { subnets, addSubnet, editSubnet, removeSubnet, addTunnel, removeTunnel, remoteAccess, dnsIntercept, person };
+  /** A port forward from the internet to a device, as the Port forwards page adds one. */
+  async function portForward(name: string, port: string, ip: string): Promise<void> {
+    const data = await loadFirewall();
+    const f = { ...formOf(undefined, data), name, extPort: port, ip, manual: true, reserve: false };
+    assert.deepEqual(formErrors(forwardFormSchema(undefined, data), f), {});
+    await apply(forwardChanges(f, undefined, data));
+  }
+
+  return {
+    subnets,
+    addSubnet,
+    editSubnet,
+    removeSubnet,
+    addTunnel,
+    addOvpnTunnel,
+    tunnelOn,
+    removeTunnel,
+    remoteAccess,
+    dnsIntercept,
+    person,
+    portForward,
+  };
 }

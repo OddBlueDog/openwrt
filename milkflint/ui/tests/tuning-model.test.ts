@@ -3,7 +3,8 @@
 // they hold.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { changedSettings, defaults, toChanges, tuningData } from '../src/features/tuning/model.ts';
+import type { GroPort } from '../src/features/tuning/api.ts';
+import { changedSettings, defaults, groNow, toChanges, tuningData } from '../src/features/tuning/model.ts';
 import { section } from './uci-fixture.ts';
 
 const firewall = { firewall: { section: 'cfg01', hardware: false } };
@@ -20,6 +21,27 @@ test('each change is named in its tier', () => {
     { tier: 'expert', label: 'GRO' },
     { tier: 'expert', label: 'Sends per frame' },
   ]);
+});
+
+test('what the port does now: the largest group is named for fraglist GRO too', () => {
+  const port: GroPort = {
+    dev: 'eth1',
+    mode: 'fraglist',
+    auto: 'fraglist',
+    udp: false,
+    max: 16384,
+    whole: false,
+    offload: true,
+    now: { gro: true, list: true, udp: false, max: 16384 },
+  };
+  assert.equal(groNow(port), 'Fraglist GRO, UDP forwarding off, up to 16 KB');
+  assert.equal(
+    groNow({ ...port, now: { gro: true, list: false, udp: true, max: 65536 } }),
+    'Plain GRO, UDP forwarding on, up to 64 KB',
+  );
+  // ethtool or ip didn't say
+  assert.equal(groNow({ ...port, now: { gro: true, list: null, udp: null, max: null } }), 'GRO');
+  assert.equal(groNow({ ...port, now: { gro: false, list: true, udp: false, max: 16384 } }), 'GRO off');
 });
 
 test('software offloading counts only where the firewall has a defaults section', () => {

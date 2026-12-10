@@ -17,7 +17,7 @@ import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import type { Network as HomeNetwork } from '../clients/api';
 import { fixedAddresses, fixedOnNetworkOf, givenName, networkOf, reservedBy } from '../clients/reservations';
-import { type FirewallConfig, isInternetZone, type Names, parseFirewall } from './model';
+import { type FirewallConfig, fw4Warnings, isInternetZone, type Names, parseFirewall } from './model';
 
 export interface Device {
   /** lower case */
@@ -300,16 +300,14 @@ export async function getCounters(): Promise<Counters> {
 /**
  * What fw4 says about the config (`fw4 check`, which changes nothing): the
  * sections it skips and why, as "@nat[0] (Name) option 'src_ip' must not be a
- * list". Sections that are just turned off aren't news.
+ * list" (see fw4Warnings).
  */
 export async function getWarnings(): Promise<string[]> {
-  const res = await call('file', 'exec', { command: '/sbin/fw4', params: ['check'] }, execResult);
-  const lines = `${res.stderr ?? ''}\n${res.stdout ?? ''}`.split('\n').map((l) => l.trim());
-  const warnings = lines
-    .filter((l) => l.startsWith('[!]') && !l.includes('Automatically including') && !l.endsWith('is disabled, ignoring section'))
-    .map((l) => l.replace(/^\[!\]\s*/, ''));
-  if (res.code !== 0) warnings.push(`The ruleset fails nftables’ check: ${lines.filter((l) => l !== '').at(-1) ?? 'no details'}`);
-  return warnings;
+  const [res, sections] = await Promise.all([
+    call('file', 'exec', { command: '/sbin/fw4', params: ['check'] }, execResult),
+    getConfig('firewall').catch((): Section[] => []),
+  ]);
+  return fw4Warnings(`${res.stderr ?? ''}\n${res.stdout ?? ''}`, res.code, sections);
 }
 
 const mappingSchema = z.object({
