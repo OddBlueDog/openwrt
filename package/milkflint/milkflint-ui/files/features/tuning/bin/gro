@@ -4,7 +4,7 @@
 #
 #   milkflint.gro.mode      fraglist | plain | off
 #   milkflint.gro.udp_fwd   1 | 0     UDP GRO forwarding (rx-udp-gro-forwarding)
-#   milkflint.gro.max_size  bytes     the largest plain GRO packet (gro_max_size)
+#   milkflint.gro.max_size  bytes     the largest GRO packet or fraglist group (gro_max_size)
 #
 # Automatic is plain GRO when the download CAKE takes GRO packets whole
 # (no-split-gso in sqm's iqdisc_opts), up to 16 KB a packet, and OpenWrt's
@@ -13,11 +13,14 @@
 # of it (fraglist GRO's members keep their own headers), and smaller GRO
 # packets hold up whatever waits behind them for less time. Packets wait
 # less under load that way, on the Wi-Fi too, for about the same CPU.
-# UDP GRO forwarding is on with plain GRO only while software flow
-# offloading is off, unless set: with offloading on, the Wi-Fi port copies
-# and checksums plain UDP GRO packets apart where it only unchains fraglist
-# ones. Fraglist GRO groups forwarded UDP (QUIC) anyway.
-# max_size only applies to plain GRO: fraglist GRO always groups up to 64 KB.
+# UDP GRO forwarding is on with plain GRO, unless set, flow offloading on
+# or off: forwarded UDP (QUIC) is then grouped as TCP is, and a ping waits
+# less behind a QUIC download than when each of its packets goes through
+# Smart Queue on its own. It costs CPU for a Wi-Fi client, whose port has
+# no scatter-gather or checksum offload and so copies and checksums each
+# group apart. Fraglist GRO groups forwarded UDP (QUIC) anyway.
+# max_size bounds fraglist groups too (source/patches/0141); automatic leaves
+# them at 64 KB.
 #
 # The port is the one Smart Queue shapes for the internet (not a subnet's
 # or the VPN's), or the wan interface's device without Smart
@@ -104,7 +107,7 @@ resolve() {
 	mode=$(uci -q get milkflint.gro.mode)
 	case "$mode" in fraglist | plain | off) ;; *) mode=$auto ;; esac
 	udp=$(uci -q get milkflint.gro.udp_fwd)
-	case "$udp" in 0 | 1) ;; *) [ "$mode" = plain ] && [ "$offload" = 0 ] && udp=1 || udp=0 ;; esac
+	case "$udp" in 0 | 1) ;; *) [ "$mode" = plain ] && udp=1 || udp=0 ;; esac
 	max=$(uci -q get milkflint.gro.max_size)
 	[ "$mode" = plain ] && [ "$whole" = 1 ] && dflt=$AUTO_MAX || dflt=$MAX
 	case "$max" in

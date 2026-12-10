@@ -35,4 +35,13 @@ if [ "$(uci -q get network.wg_out)" = interface ] && [ -z "$(uci -q get network.
 		;;
 	esac
 fi
+
+# A saved profile from before there were several tunnels held its own sites
+# that go direct. There's one list for every tunnel now (dhcp.wg_out_direct)
+# and nothing reads a profile's, so it would only sit there looking current.
+gone=
+for p in $(uci -q show milkflint | sed -n 's/^milkflint\.\(vpnp_[A-Za-z0-9_]*\)\.direct=.*/\1/p'); do
+	uci -q delete "milkflint.$p.direct" && gone=1
+done
+[ -z "$gone" ] || uci -q commit milkflint
 exit 0
