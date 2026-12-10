@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: frames in front of a disconnect frame don't wait
+ for a dozing station
+
+A deauth or disassoc to a dozing station goes to the hardware at once,
+on BE, past the hold of one frame per AC: waiting, it would be looked at
+again after hostapd has disassociated the station, and take the PS queue
+(ALTX), which a dozing station misses. That only held for a disconnect
+frame at the head of the wcid's pending list. Behind a held frame (a
+bufferable management frame, or hostapd's own inactivity poll, whose
+silence is why it disconnects the station) it waited with it, and went
+out on the PS queue after all.
+
+A frame with a disconnect frame behind it is no longer held: they go to
+the hardware in their order, each on its queue, and the hardware holds
+them for the station. What comes after the disconnect frame still waits.
+
+A stopped BE ring still makes it wait, for as long as the ring is
+stopped.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ tests/tx-test.c | 96 +++++++++++++++++++++++++++++++++++++++++++------
+ tx.c            | 85 +++++++++++++++++++++++++++++++------------
+ 2 files changed, 148 insertions(+), 33 deletions(-)
+
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index 40a49deb..5c6f2f74 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -685,9 +685,8 @@ static struct sk_buff *mt76_tx_test_null(struct mt76_tx_test *t,
+  * A PS response, a station interface's null frame (its PM signalling) and
+  * one for a wcid with no station still take the PS queue. A deauth to the
+  * station of an AP interface goes on the BE queue (its queue mapping too),
+- * where the firmware holds it behind the station's best effort data; only
+- * one that waited over a second behind a dozing station's frame in flight
+- * goes on the PS queue (the mt76_tx_test_disconnect_*() tests).
++ * where the firmware holds it behind the station's best effort data (the
++ * mt76_tx_test_disconnect_*() tests).
+  */
+ static void mt76_tx_test_schedule_poll_null(struct kunit *test)
+ {
+@@ -2225,9 +2224,13 @@ static void mt76_tx_test_disconnect_held(struct kunit *test)
+ }
+ 
+ /*
+- * Frames keep their order: a deauth queued behind a held bufferable
+- * management frame (one that waits like data) waits with it, and goes
+- * right after it when the station's frame in flight is done.
++ * Frames keep their order, and a deauth behind a held bufferable management
++ * frame (one that waits like data) doesn't wait there with it: both go to
++ * the hardware at once, the frame in front first, on its own queue.
++ * Waiting, the deauth would be looked at again only after hostapd
++ * disassociated the station, and take the PS queue, which a dozing station
++ * misses. With no deauth behind it the frame is held, and so is what comes
++ * after the deauth.
+  */
+ static void mt76_tx_test_disconnect_held_order(struct kunit *test)
+ {
+@@ -2235,7 +2238,7 @@ static void mt76_tx_test_disconnect_held_order(struct kunit *test)
+ 						   &mt76_tx_test_drv_mt7915);
+ 	struct mt76_dev *dev = t->dev;
+ 	struct mt76_phy *phy = &dev->phy;
+-	struct sk_buff *action, *deauth;
++	struct sk_buff *action, *deauth, *more;
+ 	struct ieee80211_vif *ap;
+ 	struct mt76_wcid *wcid;
+ 
+@@ -2248,22 +2251,92 @@ static void mt76_tx_test_disconnect_held_order(struct kunit *test)
+ 	action = mt76_tx_test_frame(t, MT76_TX_TEST_MGMT(ACTION),
+ 				    IEEE80211_AC_VO);
+ 	IEEE80211_SKB_CB(action)->control.vif = ap;
+-	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
+-					 mt76_tx_test_sta_addr);
+ 	mt76_tx_test_pend(phy, wcid, action, &wcid->tx_pending);
+-	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
+ 
++	/* on its own it is held */
+ 	mt76_txq_schedule_pending(phy);
+ 	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
+ 	KUNIT_EXPECT_PTR_EQ(test, skb_peek(&wcid->tx_pending), action);
+ 
+-	atomic_set(&wcid->non_aql_packets, 0);
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	more = mt76_tx_test_data(t, IEEE80211_AC_BE);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, more, &wcid->tx_pending);
++
+ 	mt76_txq_schedule_pending(phy);
+ 	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, action);
+ 	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_VO);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, deauth);
+ 	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(deauth), IEEE80211_AC_BE);
++	/* the data behind the deauth still waits for the station */
++	KUNIT_EXPECT_PTR_EQ(test, skb_peek(&wcid->tx_pending), more);
++
++	/* hostapd disassociates it: the deauth already went, on BE */
++	skb_unlink(more, &wcid->tx_pending);
++	dev_kfree_skb(more);
++	wcid->tx_info &= ~MT_WCID_TX_INFO_SET;
++	wcid->sta = 0;
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++}
++
++/*
++ * hostapd gives up on a station that doesn't answer: its inactivity poll (a
++ * null frame) is still held behind the dozing station's frame in flight
++ * when the disassoc comes, and the deauth after it. The poll no longer
++ * waits, and the disassoc and the deauth go on BE in the order they were
++ * sent, before hostapd's change of the station's state could send them to
++ * the PS queue.
++ */
++static void mt76_tx_test_disconnect_held_poll(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_phy *phy = &dev->phy;
++	struct sk_buff *poll, *disassoc, *deauth;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	mt76_sta_ps_transition(dev, wcid, true);
++
++	atomic_set(&wcid->non_aql_packets, 1);
++	poll = mt76_tx_test_null(t, ap, true);
++	mt76_tx_test_pend(phy, wcid, poll, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
++
++	disassoc = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap,
++					   mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, disassoc, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, poll);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_VO);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, disassoc);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 3);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[2].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[2].qid, MT_TXQ_BE);
++
++	/* the station's state changes: nothing left to take the PS queue */
++	wcid->tx_info &= ~MT_WCID_TX_INFO_SET;
++	wcid->sta = 0;
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 3);
++	KUNIT_EXPECT_TRUE(test, skb_queue_empty(&wcid->tx_pending));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
+ }
+ 
+@@ -3065,6 +3138,7 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_disconnect_awake),
+ 	KUNIT_CASE(mt76_tx_test_disconnect_held),
+ 	KUNIT_CASE(mt76_tx_test_disconnect_held_order),
++	KUNIT_CASE(mt76_tx_test_disconnect_held_poll),
+ 	KUNIT_CASE(mt76_tx_test_disconnect_held_idle),
+ 	KUNIT_CASE(mt76_tx_test_disconnect_psd),
+ 	KUNIT_CASE(mt76_tx_test_disconnect_sw_ps),
+diff --git a/tx.c b/tx.c
+index 11f00ff5..ce70506c 100644
+--- a/tx.c
++++ b/tx.c
+@@ -1543,6 +1543,58 @@ mt76_tx_disconnect_qid(struct sk_buff *skb)
+ 	return MT_TXQ_BE;
+ }
+ 
++/*
++ * The hardware queue for a frame on one of a wcid's pending lists: its own
++ * AC's, the PS queue (ALTX) for a management frame the hardware shouldn't
++ * hold for a dozing station, or best effort for a disconnect frame
++ * (mt76_tx_disconnect_qid(), which also remaps the frame; *@disconnect).
++ */
++static int
++mt76_tx_pending_qid(struct mt76_dev *dev, struct mt76_wcid *wcid,
++		    struct sk_buff_head *head, struct sk_buff *skb,
++		    bool *disconnect)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	*disconnect = false;
++	if (!(dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) ||
++	    (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
++	    ieee80211_is_data_present(hdr->frame_control))
++		return skb_get_queue_mapping(skb);
++
++	if (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
++	    !mt76_tx_ps_bufferable(dev, wcid, skb) ||
++	    head == &wcid->tx_offchannel)
++		return MT_TXQ_PSD;
++
++	if (mt76_tx_disconnect_bufferable(dev, wcid, skb)) {
++		*disconnect = true;
++		return mt76_tx_disconnect_qid(skb);
++	}
++
++	if (ieee80211_is_deauth(hdr->frame_control))
++		return MT_TXQ_PSD;
++
++	return skb_get_queue_mapping(skb);
++}
++
++/* whether a disconnect frame waits behind @skb on a wcid's pending list */
++static bool
++mt76_tx_pending_disconnect(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			   struct sk_buff_head *head, struct sk_buff *skb)
++{
++	bool disconnect;
++
++	while ((skb = skb_peek_next(skb, head)) != NULL) {
++		mt76_tx_pending_qid(dev, wcid, head, skb, &disconnect);
++		if (disconnect)
++			return true;
++	}
++
++	return false;
++}
++
+ static int
+ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 			       struct sk_buff_head *head)
+@@ -1555,27 +1607,10 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 
+ 	spin_lock(&head->lock);
+ 	while ((skb = skb_peek(head)) != NULL) {
+-		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+-		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+-		int qid = skb_get_queue_mapping(skb);
+-		bool disconnect = false;
+-
+-		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+-		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+-		    !ieee80211_is_data_present(hdr->frame_control)) {
+-			if (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
+-			    !mt76_tx_ps_bufferable(dev, wcid, skb) ||
+-			    head == &wcid->tx_offchannel) {
+-				qid = MT_TXQ_PSD;
+-			} else if (mt76_tx_disconnect_bufferable(dev, wcid,
+-								 skb)) {
+-				qid = mt76_tx_disconnect_qid(skb);
+-				disconnect = true;
+-			} else if (ieee80211_is_deauth(hdr->frame_control)) {
+-				qid = MT_TXQ_PSD;
+-			}
+-		}
++		bool disconnect;
++		int qid;
+ 
++		qid = mt76_tx_pending_qid(dev, wcid, head, skb, &disconnect);
+ 		q = phy->q_tx[qid];
+ 		if (mt76_txq_stopped(q) || test_bit(MT76_RESET, &phy->state)) {
+ 			ret = -1;
+@@ -1586,13 +1621,19 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 		 * Held, a frame that stays in its AC queue (a poll, a
+ 		 * bufferable management frame) waits like data: the rest of
+ 		 * this list goes once the station's frame in flight is done.
+-		 * A disconnect frame doesn't wait (mt76_tx_disconnect_qid()).
++		 * A disconnect frame doesn't wait (mt76_tx_disconnect_qid()),
++		 * and neither does what is in front of one: held there, the
++		 * disconnect frame behind it would be looked at again only
++		 * after hostapd has disassociated the station, and take the
++		 * PS queue after all. The frames go to the hardware in their
++		 * order, which holds them for the station.
+ 		 */
+ 		sta = wcid_to_sta(wcid);
+ 		if (qid < MT_TXQ_PSD && sta && !disconnect &&
+ 		    (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
+ 		    test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
+-		    mt76_tx_ps_busy(phy, wcid, mt76_sta_ac_txq(sta, qid)))
++		    mt76_tx_ps_busy(phy, wcid, mt76_sta_ac_txq(sta, qid)) &&
++		    !mt76_tx_pending_disconnect(dev, wcid, head, skb))
+ 			break;
+ 
+ 		__skb_unlink(skb, head);

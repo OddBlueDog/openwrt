@@ -1,0 +1,1689 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:01:24 +0000
+Subject: [PATCH] wifi: mt76: mt7915: tests: the upstream-pending fixes
+
+Tests for the mt7915 ports on upstream-pending-2026-12-10:
+- the IGTK goes to the firmware alone, whatever the group cipher, for a
+  mesh peer too, and after each rekey (set_bip_key is updated to it);
+- an association takes the other AP entries of its address out of the RX
+  search on both bands, its departure or removal puts back exactly those,
+  and the authorization's drop of the old entry clears their owner;
+- the TWT frame limit of WA: set and cleared by the PS sync events (v2
+  only), cleared on the station's own entry by an accepted STA_REC (the
+  4-address WED move included) and by an L1 recovery, counted off by
+  tx-free events; the fork's own hold is unchanged;
+- a step back of the firmware TX time adds nothing, on MT7986 and MT7915,
+  and a channel switch read takes it as a new baseline;
+- frames WM forwards on the MCU ring are marked, and mt76's PN check takes
+  one once after the band ring passed its PN (end to end);
+- the RX channel comes from CH_FREQ where the radio has it; the rx fuzzer
+  also checks the channel and the marking.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt7915/tests/mac-test.c  | 349 ++++++++++++++++-
+ mt7915/tests/main-test.c | 814 ++++++++++++++++++++++++++++++++++++++-
+ mt7915/tests/mcu2-test.c | 307 +++++++++++++++
+ 3 files changed, 1448 insertions(+), 22 deletions(-)
+
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index ee520976..ba9e2998 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -681,25 +681,31 @@ static struct sk_buff *mt7915_test_rx_skb(struct kunit *test,
+ 	return skb;
+ }
+ 
+-/* mt7915_mac_fill_rx() in the context NAPI calls it from, @info being the
+- * DMA descriptor's info word
++/* mt7915_mac_fill_rx() for a frame of rx ring @q, in the context NAPI calls
++ * it from, @info being the DMA descriptor's info word
+  */
+-static int mt7915_test_fill_rx_info(struct mt7915_dev *dev,
+-				    struct sk_buff *skb, u32 csum_status,
+-				    u32 info)
++static int mt7915_test_fill_rx_q(struct mt7915_dev *dev, struct sk_buff *skb,
++				 enum mt76_rxq_id q, u32 csum_status, u32 info)
+ {
+ 	int ret;
+ 
+ 	*(u32 *)skb->cb = csum_status;
+ 	local_bh_disable();
+ 	rcu_read_lock();
+-	ret = mt7915_mac_fill_rx(dev, skb, MT_RXQ_MAIN, &info);
++	ret = mt7915_mac_fill_rx(dev, skb, q, &info);
+ 	rcu_read_unlock();
+ 	local_bh_enable();
+ 
+ 	return ret;
+ }
+ 
++static int mt7915_test_fill_rx_info(struct mt7915_dev *dev,
++				    struct sk_buff *skb, u32 csum_status,
++				    u32 info)
++{
++	return mt7915_test_fill_rx_q(dev, skb, MT_RXQ_MAIN, csum_status, info);
++}
++
+ static int mt7915_test_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
+ 			       u32 csum_status)
+ {
+@@ -1772,6 +1778,222 @@ static void mt7915_test_rx_band1(struct kunit *test)
+ 	kfree_skb(skb);
+ }
+ 
++/* A protected Action frame (SA Query) as the hardware leaves it decrypted:
++ * no CCMP header, no MIC.
++ */
++struct mt7915_test_action {
++	struct ieee80211_hdr_3addr hdr;
++	u8 body[4];
++} __packed;
++
++static void mt7915_test_action_frame(struct mt7915_test_action *f)
++{
++	int i;
++
++	memset(f, 0, sizeof(*f));
++	f->hdr.frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					   IEEE80211_STYPE_ACTION |
++					   IEEE80211_FCTL_PROTECTED);
++	for (i = 0; i < ETH_ALEN; i++) {
++		f->hdr.addr1[i] = 0x10 + i;
++		f->hdr.addr2[i] = 0x20 + i;
++		f->hdr.addr3[i] = 0x10 + i;
++	}
++	f->body[0] = WLAN_CATEGORY_SA_QUERY;
++}
++
++/* WM forwards a frame whose first two body bytes look like a beamforming
++ * report (an Action frame whose PN starts 0x15 0x00 or 0x1e 0x00: the
++ * hardware doesn't skip the CCMP header) on the MCU ring, which isn't
++ * ordered with the band rings. A decrypted one from there is marked, for
++ * mt76's PN check to take it out of order. A band ring's frame, the WA's
++ * ring's, one without the report bit, or one the hardware didn't decrypt
++ * (no cipher, a cipher mismatch, BIP) isn't. The frame is otherwise
++ * handled as any other.
++ */
++static void mt7915_test_rx_misrouted(struct kunit *test)
++{
++	static const struct {
++		enum mt76_rxq_id q;
++		bool bf;
++		u8 cipher;
++		u32 rxd1;
++		bool misrouted;
++	} c[] = {
++		{ MT_RXQ_MCU, true, MT_CIPHER_AES_CCMP, 0, true },
++		{ MT_RXQ_MCU, true, MT_CIPHER_GCMP_256, 0, true },
++		{ MT_RXQ_MCU, true, MT_CIPHER_CCMP_256, MT_RXD1_NORMAL_BAND_IDX,
++		  true },
++		{ MT_RXQ_MCU, false, MT_CIPHER_AES_CCMP, 0, false },
++		{ MT_RXQ_MCU, true, MT_CIPHER_NONE, 0, false },
++		{ MT_RXQ_MCU, true, MT_CIPHER_AES_CCMP, MT_RXD1_NORMAL_CM,
++		  false },
++		{ MT_RXQ_MCU, true, MT_CIPHER_AES_CCMP, MT_RXD1_NORMAL_CLM,
++		  false },
++		{ MT_RXQ_MCU, true, MT_CIPHER_BIP_CMAC_128, 0, false },
++		{ MT_RXQ_MAIN, true, MT_CIPHER_AES_CCMP, 0, false },
++		{ MT_RXQ_BAND1, true, MT_CIPHER_AES_CCMP,
++		  MT_RXD1_NORMAL_BAND_IDX, false },
++		{ MT_RXQ_MCU_WA, true, MT_CIPHER_AES_CCMP, 0, false },
++	};
++	/* PN 0x010204030015: on air it starts 0x15 0x00, as a VHT
++	 * beamforming report does
++	 */
++	static const u8 pn[6] = { 0x01, 0x02, 0x04, 0x03, 0x00, 0x15 };
++	struct mt7915_test_env *env = mt7915_test_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct mt7915_test_action f;
++	struct mt7915_test_rxd d;
++	struct mt76_rx_status *s;
++	struct mt7915_sta *msta;
++	struct sk_buff *skb;
++	int i;
++
++	mt7915_test_band1(test, env);
++	msta = mt7915_test_sta(test, dev, 5, NULL);
++	mt7915_test_action_frame(&f);
++
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		mt7915_test_rxd_init(&d, 5, MT_RXD1_NORMAL_GROUP_1, true);
++		d.rxd[1] |= FIELD_PREP(MT_RXD1_NORMAL_SEC_MODE, c[i].cipher) |
++			    c[i].rxd1;
++		if (c[i].bf)
++			d.rxd[2] |= MT_RXD2_NORMAL_BF_REPORT;
++		d.g1[0] = 0x04030015;
++		d.g1[1] = 0x0102;
++		skb = mt7915_test_rx_skb(test, &d, &f, sizeof(f));
++		KUNIT_ASSERT_EQ_MSG(test, mt7915_test_fill_rx_q(dev, skb,
++				    c[i].q, 0, 0), 0, "case %d", i);
++		s = (struct mt76_rx_status *)skb->cb;
++		KUNIT_EXPECT_EQ_MSG(test, (int)s->misrouted, c[i].misrouted,
++				    "case %d", i);
++		if (c[i].misrouted) {
++			KUNIT_EXPECT_TRUE(test, s->flag & RX_FLAG_DECRYPTED);
++			KUNIT_EXPECT_TRUE(test, s->flag & RX_FLAG_IV_STRIPPED);
++			KUNIT_EXPECT_EQ(test, memcmp(s->iv, pn, 6), 0);
++		}
++		KUNIT_EXPECT_PTR_EQ(test, s->wcid, &msta->wcid);
++		KUNIT_EXPECT_EQ(test, (int)s->phy_idx,
++				!!(c[i].rxd1 & MT_RXD1_NORMAL_BAND_IDX));
++		KUNIT_ASSERT_EQ(test, skb->len, sizeof(f));
++		KUNIT_EXPECT_EQ(test, memcmp(skb->data, &f, sizeof(f)), 0);
++		kfree_skb(skb);
++	}
++}
++
++/* @n channels of @band at @freqs, for a radio's band */
++static struct ieee80211_channel *
++mt7915_test_chans(struct kunit *test, enum nl80211_band band,
++		  const u16 *freqs, int n)
++{
++	struct ieee80211_channel *chan;
++	int i;
++
++	chan = kunit_kcalloc(test, n, sizeof(*chan), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, chan);
++	for (i = 0; i < n; i++) {
++		chan[i].band = band;
++		chan[i].center_freq = freqs[i];
++		chan[i].hw_value = ieee80211_frequency_to_channel(freqs[i]);
++	}
++	return chan;
++}
++
++/* The channel a frame was received on: the descriptor's (CH_FREQ) where
++ * that differs from the radio's current channel and is one of the radio's.
++ * mt76 moves the chandef before the firmware switches channel, and frames
++ * of the old one can come after. CH_FREQ 0, the current channel's own
++ * number, or a channel the radio doesn't have (another band's number
++ * among them) give the current channel. The rate is looked up in the band
++ * the frame came in on.
++ */
++static void mt7915_test_rx_chan_freq(struct kunit *test)
++{
++	static const u16 freqs_2g[] = { 2412, 2437, 2462 };
++	static const u16 freqs_5g[] = { 5180, 5220, 5500 };
++	static const struct {
++		bool band1;
++		u8 chfreq;
++		u16 freq;
++	} c[] = {
++		/* band 0, 2.4 GHz only, on channel 6 */
++		{ false, 0, 2437 }, { false, 6, 2437 }, { false, 1, 2412 },
++		{ false, 11, 2462 }, { false, 13, 2437 }, { false, 14, 2437 },
++		{ false, 36, 2437 }, { false, 181, 2437 },
++		/* band 1, 5 GHz only, on channel 36 */
++		{ true, 0, 5180 }, { true, 36, 5180 }, { true, 44, 5220 },
++		{ true, 100, 5500 }, { true, 149, 5180 }, { true, 6, 5180 },
++		{ true, 1, 5180 }, { true, 185, 5180 },
++	};
++	struct mt7915_test_env *env = mt7915_test_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct ieee80211_channel *ch2, *ch5;
++	struct mt7915_test_frame f;
++	struct mt7915_test_rxd d;
++	struct mt76_rx_status *s;
++	struct mt7915_phy *phy1;
++	struct sk_buff *skb;
++	int i;
++
++	phy1 = mt7915_test_band1(test, env);
++	ch2 = mt7915_test_chans(test, NL80211_BAND_2GHZ, freqs_2g,
++				ARRAY_SIZE(freqs_2g));
++	ch5 = mt7915_test_chans(test, NL80211_BAND_5GHZ, freqs_5g,
++				ARRAY_SIZE(freqs_5g));
++	dev->mphy.sband_2g.sband.channels = ch2;
++	dev->mphy.sband_2g.sband.n_channels = ARRAY_SIZE(freqs_2g);
++	dev->mphy.sband_5g.sband.channels = NULL;
++	dev->mphy.sband_5g.sband.n_channels = 0;
++	dev->mphy.chandef.chan = &ch2[1];
++	phy1->mt76->sband_5g.sband.channels = ch5;
++	phy1->mt76->sband_5g.sband.n_channels = ARRAY_SIZE(freqs_5g);
++	phy1->mt76->chandef.chan = &ch5[0];
++	mt7915_test_qos_frame(&f, 0, 1, 0);
++
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		mt7915_test_rxd_init(&d, 0, 0, true);
++		d.rxd[3] |= FIELD_PREP(MT_RXD3_NORMAL_CH_FREQ, c[i].chfreq);
++		if (c[i].band1)
++			d.rxd[1] |= MT_RXD1_NORMAL_BAND_IDX;
++		skb = mt7915_test_rx_skb(test, &d, &f, sizeof(f));
++		KUNIT_ASSERT_EQ_MSG(test, mt7915_test_fill_rx(dev, skb, 0), 0,
++				    "band %d CH_FREQ %u", c[i].band1,
++				    c[i].chfreq);
++		s = (struct mt76_rx_status *)skb->cb;
++		KUNIT_EXPECT_EQ_MSG(test, s->freq, c[i].freq,
++				    "band %d CH_FREQ %u", c[i].band1,
++				    c[i].chfreq);
++		KUNIT_EXPECT_EQ_MSG(test, (int)s->band,
++				    c[i].band1 ? NL80211_BAND_5GHZ :
++						 NL80211_BAND_2GHZ,
++				    "band %d CH_FREQ %u", c[i].band1,
++				    c[i].chfreq);
++		KUNIT_EXPECT_EQ(test, (int)s->phy_idx, c[i].band1);
++		kfree_skb(skb);
++	}
++
++	/* a radio with both bands, on 5180 MHz, and OFDM 24M (rate 9) on
++	 * 2412 MHz: entry 8 of the 2.4 GHz table, after the four CCK rates,
++	 * where the 5 GHz table has it at 4
++	 */
++	dev->mphy.sband_5g.sband.channels = ch5;
++	dev->mphy.sband_5g.sband.n_channels = ARRAY_SIZE(freqs_5g);
++	dev->mphy.chandef.chan = &ch5[0];
++	for (i = 0; i < 2; i++) {
++		mt7915_test_rxd_init(&d, 0, MT_RXD1_NORMAL_GROUP_3, true);
++		d.rxd[3] |= FIELD_PREP(MT_RXD3_NORMAL_CH_FREQ, i ? 0 : 1);
++		d.g3[0] = mt7915_test_prxv0(MT_PHY_TYPE_OFDM, 9, 0, 0, 0);
++		skb = mt7915_test_rx_skb(test, &d, &f, sizeof(f));
++		KUNIT_ASSERT_EQ(test, mt7915_test_fill_rx(dev, skb, 0), 0);
++		s = (struct mt76_rx_status *)skb->cb;
++		KUNIT_EXPECT_EQ(test, (int)s->band,
++				i ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ);
++		KUNIT_EXPECT_EQ(test, s->freq, i ? 5180 : 2412);
++		KUNIT_EXPECT_EQ(test, s->rate_idx, i ? 4 : 8);
++		kfree_skb(skb);
++	}
++}
++
+ static void mt7915_test_vfree_buf(void *p)
+ {
+ 	vfree(p);
+@@ -2922,6 +3144,48 @@ static void mt7915_test_tx_free(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ewma_avg_signal_read(&msta->avg_ack_signal), 57);
+ }
+ 
++/* A station held at WA's limit of frames in flight (a TWT station; the
++ * driver counts them, MT_DRV_TX_INFLIGHT_LIMIT): each frame of it that a
++ * tx-free event completes comes off its count, whatever else the event
++ * holds.
++ */
++static void mt7915_test_tx_free_inflight(struct kunit *test)
++{
++	struct mt7915_test_env *env = mt7915_test_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct mt7915_vif *mvif = mt7915_test_vif(test, dev, 1);
++	struct mt7915_sta *msta = mt7915_test_sta(test, dev, 9, mvif);
++	struct mt7915_sta *other = mt7915_test_sta(test, dev, 10, mvif);
++	struct sk_buff *skb[3];
++	int id[3], i;
++	u32 info[5];
++	__le32 *ev;
++
++	for (i = 0; i < 2; i++)
++		id[i] = mt7915_test_token(test, dev, 9, &skb[i]);
++	id[2] = mt7915_test_token(test, dev, 10, &skb[2]);
++	atomic_set(&msta->wcid.tx_inflight, 2);
++	msta->wcid.tx_inflight_limit = 2;
++	atomic_set(&other->wcid.tx_inflight, 5);
++
++	info[0] = MT_TX_FREE_PAIR | FIELD_PREP(MT_TX_FREE_WLAN_ID, 9);
++	info[1] = FIELD_PREP(MT_TX_FREE_MSDU_ID, id[0]);
++	info[2] = FIELD_PREP(MT_TX_FREE_MSDU_ID, id[1]);
++	info[3] = MT_TX_FREE_PAIR | FIELD_PREP(MT_TX_FREE_WLAN_ID, 10);
++	info[4] = FIELD_PREP(MT_TX_FREE_MSDU_ID, id[2]);
++	ev = mt7915_test_event(test, PKT_TYPE_TXRX_NOTIFY, 3, 0, info, 5);
++	KUNIT_EXPECT_FALSE(test, mt7915_test_rx_check(dev, ev, 7 * 4));
++
++	KUNIT_EXPECT_EQ(test, atomic_read(&msta->wcid.tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&other->wcid.tx_inflight), 4);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 2);
++	for (i = 0; i < 3; i++) {
++		KUNIT_EXPECT_TRUE(test, mt7915_test_skb_freed(skb[i]));
++		kfree_skb(skb[i]);
++	}
++	msta->wcid.tx_inflight_limit = 0;
++}
++
+ /* A tx-free event longer than one rx buffer reaches mt7915_queue_rx_skb()
+  * as page fragments (mt76_add_fragment()); the MSDU words in the later
+  * buffer free their tokens too, and debugfs counts the event.
+@@ -6654,6 +6918,32 @@ static void mt7915_test_ps_release_clears_dozing(struct kunit *test)
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
+ }
+ 
++/* An L1 recovery starts WA over: no station stays held at a limit of
++ * frames in flight, associated or not.
++ */
++static void mt7915_test_ps_release_tx_limit(struct kunit *test)
++{
++	struct mt7915_test_env *env = mt7915_test_hw_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct mt7915_sta *a = mt7915_test_sta(test, dev, 9, NULL);
++	struct mt7915_sta *b = mt7915_test_sta(test, dev, 10, NULL);
++
++	b->wcid.sta = 0;
++	a->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT;
++	b->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT_MANY;
++
++	mt7915_test_rings(test, dev);
++	cancel_delayed_work_sync(&dev->mphy.mac_work);
++	dev->recovery.state = MT_MCU_CMD_STOP_DMA | MT_MCU_CMD_RESET_DONE |
++			      MT_MCU_CMD_RECOVERY_DONE |
++			      MT_MCU_CMD_NORMAL_STATE;
++	mt7915_mac_reset_work(&dev->reset_work);
++
++	KUNIT_EXPECT_EQ(test, a->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, b->wcid.tx_inflight_limit, 0);
++	cancel_delayed_work_sync(&dev->mphy.mac_work);
++}
++
+ /* A dozing station's rate update waits for its wake: the firmware's
+  * STA_REC_RA would let the frames it holds for the station go out unheard.
+  * The wake sends it once; so does an agreement beginning; a station still
+@@ -7248,6 +7538,7 @@ struct mt7915_fuzz_rx_ctx {
+ 	u8 *copy[2];
+ 	int step;
+ 	u32 seed;
++	enum mt76_rxq_id q;	/* the ring the step's frame came from */
+ };
+ 
+ #define MT7915_FUZZ_FAIL(c, fmt, ...)					\
+@@ -7302,10 +7593,33 @@ static bool mt7915_fuzz_rx_valid(struct mt7915_fuzz_rx_ctx *c,
+ 	struct mt76_phy *mphy = s->phy_idx ? dev->mt76.phys[MT_BAND1] :
+ 					     &dev->mphy;
+ 	struct ieee80211_supported_band *sband;
+-	int off = 0;
++	int off = 0, i;
++
++	if (s->band == NL80211_BAND_2GHZ)
++		sband = &mphy->sband_2g.sband;
++	else if (s->band == NL80211_BAND_6GHZ)
++		sband = &mphy->sband_6g.sband;
++	else
++		sband = &mphy->sband_5g.sband;
++
++	/* received on a channel of the radio, of the band it names */
++	for (i = 0; i < sband->n_channels; i++)
++		if (sband->channels[i].center_freq == s->freq)
++			break;
++	if (i == sband->n_channels) {
++		MT7915_FUZZ_FAIL(c, "%u MHz, not a channel of band %u of radio %u",
++				 s->freq, s->band, s->phy_idx);
++		return false;
++	}
++
++	/* marked as WM's forward: decrypted, from the MCU ring */
++	if (s->misrouted &&
++	    (c->q != MT_RXQ_MCU || !(s->flag & RX_FLAG_DECRYPTED))) {
++		MT7915_FUZZ_FAIL(c, "marked as forwarded by WM, from ring %d",
++				 c->q);
++		return false;
++	}
+ 
+-	sband = s->band == NL80211_BAND_2GHZ ? &mphy->sband_2g.sband :
+-					       &mphy->sband_5g.sband;
+ 	switch (s->encoding) {
+ 	case RX_ENC_LEGACY:
+ 		if (s->rate_idx >= sband->n_bitrates) {
+@@ -7391,9 +7705,10 @@ mt7915_fuzz_rx_ctx(struct kunit *test)
+ /* Seeded property fuzzer over mt7915_mac_fill_rx(), the parser of every rx
+  * descriptor and the start of every frame received: random descriptor
+  * words and groups, padding, frames of every type, cut short anywhere or
+- * continued in a fragment. Each input runs twice, with different bytes
+- * past its end, and must come out the same; a frame passed on must be one
+- * mac80211 can take.
++ * continued in a fragment, from a band ring or (one in four) the MCU ring.
++ * Each input runs twice, with different bytes past its end, and must come
++ * out the same; a frame passed on must be one mac80211 can take, on a
++ * channel of the radio's.
+  */
+ static void mt7915_test_rx_property_fuzz(struct kunit *test)
+ {
+@@ -7416,11 +7731,13 @@ static void mt7915_test_rx_property_fuzz(struct kunit *test)
+ 		mt7915_fuzz_rx_gen(in, dev, &seed);
+ 		dev->mphy.chandef.chan = in->chan_2g ? &c->env->chan_2g :
+ 						       &c->env->chan_5g;
++		/* one in four from the MCU ring (frames WM forwards) */
++		c->q = c->seed & 3 ? MT_RXQ_MAIN : MT_RXQ_MCU;
+ 
+ 		a = mt7915_fuzz_rx_skb(test, in, 0x00);
+ 		b = mt7915_fuzz_rx_skb(test, in, 0xff);
+-		ra = mt7915_test_fill_rx_info(dev, a, in->csum, in->info);
+-		rb = mt7915_test_fill_rx_info(dev, b, in->csum, in->info);
++		ra = mt7915_test_fill_rx_q(dev, a, c->q, in->csum, in->info);
++		rb = mt7915_test_fill_rx_q(dev, b, c->q, in->csum, in->info);
+ 		ok = mt7915_fuzz_rx_same(c, a, b, ra, rb) &&
+ 		     (ra || mt7915_fuzz_rx_valid(c, a));
+ 		if (!ra)
+@@ -7573,6 +7890,8 @@ static struct kunit_case mt7915_mac_rx_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_rx_he_radiotap),
+ 	KUNIT_CASE(mt7915_test_rx_group_addressed),
+ 	KUNIT_CASE(mt7915_test_rx_band1),
++	KUNIT_CASE(mt7915_test_rx_misrouted),
++	KUNIT_CASE(mt7915_test_rx_chan_freq),
+ 	KUNIT_CASE(mt7915_test_rx_wed_ppe),
+ 	KUNIT_CASE(mt7915_test_queue_rx_normal),
+ 	KUNIT_CASE(mt7915_test_queue_rx_dropped),
+@@ -7612,6 +7931,7 @@ static struct kunit_case mt7915_mac_tx_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_tx_prepare_refused),
+ 	KUNIT_CASE(mt7915_test_write_txwi_band1),
+ 	KUNIT_CASE(mt7915_test_tx_free),
++	KUNIT_CASE(mt7915_test_tx_free_inflight),
+ 	KUNIT_CASE(mt7915_test_tx_free_frags),
+ 	KUNIT_CASE(mt7915_test_tx_free_v3),
+ 	KUNIT_CASE(mt7915_test_tx_free_v3_header_alone),
+@@ -7720,6 +8040,7 @@ static struct kunit_case mt7915_mac_hw_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_full_reset),
+ 	KUNIT_CASE(mt7915_test_full_reset_wa),
+ 	KUNIT_CASE(mt7915_test_ps_release_clears_dozing),
++	KUNIT_CASE(mt7915_test_ps_release_tx_limit),
+ 	KUNIT_CASE(mt7915_test_sta_rc_work_dozing),
+ 	KUNIT_CASE(mt7915_test_full_reset_clears_spr),
+ 	{}
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index edfeb2f0..649bbee0 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -2226,8 +2226,36 @@ static void mt7915_main_test_set_group_key(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
+ }
+ 
++/* the STA_REC_KEY_V2 of @msg holds one key, @key as an IGTK (BIP-CMAC-128:
++ * its key id and bytes), and nothing in the second entry
++ */
++static void mt7915_main_test_check_igtk(struct kunit *test,
++					const struct mt76_test_msg *msg,
++					const struct ieee80211_key_conf *key)
++{
++	static const struct sec_key none = {};
++	struct sta_rec_sec *sec;
++
++	KUNIT_ASSERT_NOT_NULL(test, msg);
++	KUNIT_EXPECT_EQ(test, msg->cmd, MCU_EXT_CMD(STA_REC_UPDATE));
++	sec = mt7915_main_test_tlv(msg, STA_REC_KEY_V2);
++	KUNIT_ASSERT_NOT_NULL(test, sec);
++	KUNIT_EXPECT_EQ(test, sec->add, SET_KEY);
++	KUNIT_EXPECT_EQ(test, sec->n_cipher, 1);
++	KUNIT_EXPECT_EQ(test, le16_to_cpu(sec->len),
++			sizeof(*sec) - sizeof(sec->key[0]));
++	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_id, MCU_CIPHER_BIP_CMAC_128);
++	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_len, sizeof(sec->key[0]));
++	KUNIT_EXPECT_EQ(test, sec->key[0].key_id, key->keyidx);
++	KUNIT_EXPECT_EQ(test, sec->key[0].key_len, 16);
++	KUNIT_EXPECT_MEMEQ(test, sec->key[0].key, key->key, 16);
++	/* no CCMP-128 entry ahead of it or behind it */
++	KUNIT_EXPECT_MEMEQ(test, &sec->key[1], &none, sizeof(none));
++}
++
+ /* BIP (AES-CMAC) keys use the second key slot and the hardware adds the
+- * MMIE; the firmware gets the last CCMP key with it.
++ * MMIE. The firmware gets the IGTK alone: one BIP entry, no copy of the
++ * CCMP group key with it. The GTK's PN check stays on.
+  */
+ static void mt7915_main_test_set_bip_key(struct kunit *test)
+ {
+@@ -2237,7 +2265,6 @@ static void mt7915_main_test_set_bip_key(struct kunit *test)
+ 	struct ieee80211_key_conf *key;
+ 	struct ieee80211_vif *vif;
+ 	struct mt7915_vif *mvif;
+-	struct sta_rec_sec *sec;
+ 
+ 	vif = mt7915_main_test_ap(test, hw, 1);
+ 	mvif = mt7915_main_test_mvif(vif);
+@@ -2250,17 +2277,116 @@ static void mt7915_main_test_set_bip_key(struct kunit *test)
+ 	KUNIT_EXPECT_NE(test, key->flags & IEEE80211_KEY_FLAG_GENERATE_MMIE, 0);
+ 	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx2, 4);
+ 	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx, 1);
+-	sec = mt7915_main_test_tlv(mt76_test_msg(fake, 0), STA_REC_KEY_V2);
+-	KUNIT_ASSERT_NOT_NULL(test, sec);
+-	KUNIT_EXPECT_EQ(test, sec->n_cipher, 2);
+-	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_id, MCU_CIPHER_AES_CCMP);
+-	KUNIT_EXPECT_EQ(test, sec->key[0].key_id, 1);
+-	KUNIT_EXPECT_EQ(test, sec->key[1].cipher_id, MCU_CIPHER_BIP_CMAC_128);
++	KUNIT_EXPECT_TRUE(test, mvif->sta.wcid.rx_check_pn);
++	KUNIT_ASSERT_EQ(test, fake->n_msgs, 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_msg(fake, 0)->data[1],
++			mvif->sta.wcid.idx);
++	mt7915_main_test_check_igtk(test, mt76_test_msg(fake, 0), key);
+ 
++	/* removing it only forgets its index: nothing is sent */
++	mt7915_main_test_clear(fake);
+ 	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, DISABLE_KEY, vif, NULL, key),
+ 			0);
+ 	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx2, 0xff);
+ 	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx, 1);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++}
++
++/* With a group key of another cipher (GCMP-256, CCMP-256, TKIP, GCMP),
++ * the IGTK still goes alone: a CCMP-128 entry with it would install a zero
++ * CCMP-128 key with key id 0 as the group key, and the stations would drop
++ * the group traffic. Each rekey after that (a new GTK, then a new IGTK)
++ * sends the new IGTK alone again.
++ */
++static void mt7915_main_test_set_bip_key_group_ciphers(struct kunit *test)
++{
++	static const struct {
++		u32 cipher;
++		u8 len;
++	} gtk[] = {
++		{ WLAN_CIPHER_SUITE_GCMP_256, 32 },
++		{ WLAN_CIPHER_SUITE_CCMP_256, 32 },
++		{ WLAN_CIPHER_SUITE_TKIP, 32 },
++		{ WLAN_CIPHER_SUITE_GCMP, 16 },
++	};
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_key_conf *key, *igtk;
++	struct ieee80211_vif *vif;
++	struct mt7915_vif *mvif;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(gtk); i++) {
++		vif = mt7915_main_test_ap(test, hw, i + 1);
++		mvif = mt7915_main_test_mvif(vif);
++		key = mt7915_main_test_key(test, gtk[i].cipher, 1, gtk[i].len);
++		KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL,
++						     key), 0);
++		mt7915_main_test_clear(fake);
++
++		igtk = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_AES_CMAC,
++					    4, 16);
++		KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL,
++						     igtk), 0);
++		KUNIT_ASSERT_EQ_MSG(test, fake->n_msgs, 1, "cipher %#x",
++				    gtk[i].cipher);
++		KUNIT_EXPECT_EQ(test, mt76_test_msg(fake, 0)->data[1],
++				mvif->sta.wcid.idx);
++		mt7915_main_test_check_igtk(test, mt76_test_msg(fake, 0), igtk);
++		/* the group key stays where it was */
++		KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx, 1);
++		KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx2, 4);
++	}
++
++	/* a GTK rekey (CCMP-128 this time), then the IGTK rekey */
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 2, 16);
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL, key), 0);
++	mt7915_main_test_clear(fake);
++	igtk = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_AES_CMAC, 5, 16);
++	igtk->key[0] = 0xa5;
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL, igtk), 0);
++	KUNIT_ASSERT_EQ(test, fake->n_msgs, 1);
++	mt7915_main_test_check_igtk(test, mt76_test_msg(fake, 0), igtk);
++	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx, 2);
++	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.hw_key_idx2, 5);
++}
++
++/* A mesh peer's IGTK goes on the peer's own entry, which also holds its
++ * pairwise key (GCMP-256 here, key id 0). Sent alone it leaves that key in
++ * place; a CCMP-128 entry with it would replace it with a zero CCMP-128
++ * key of key id 0.
++ */
++static void mt7915_main_test_set_bip_key_mesh_peer(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_key_conf *ptk, *igtk;
++	struct ieee80211_vif *mesh;
++	struct ieee80211_sta *peer;
++	struct mt7915_sta *msta;
++
++	mesh = mt7915_main_test_vif(test, NL80211_IFTYPE_MESH_POINT, 2);
++	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, mesh), 0);
++	peer = mt7915_main_test_add_sta(test, hw, mesh, 3);
++	msta = mt7915_main_test_msta(peer);
++	msta->wcid.sta = 1;
++
++	ptk = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_GCMP_256, 0, 32);
++	ptk->flags |= IEEE80211_KEY_FLAG_PAIRWISE;
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, mesh, peer, ptk), 0);
++	mt7915_main_test_clear(fake);
++
++	igtk = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_AES_CMAC, 4, 16);
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, mesh, peer, igtk), 0);
++	KUNIT_ASSERT_EQ(test, fake->n_msgs, 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_msg(fake, 0)->data[1], msta->wcid.idx);
++	mt7915_main_test_check_igtk(test, mt76_test_msg(fake, 0), igtk);
++	KUNIT_EXPECT_EQ(test, msta->wcid.hw_key_idx, 0);
++	KUNIT_EXPECT_EQ(test, msta->wcid.hw_key_idx2, 4);
++	/* the pairwise key's PN check stays */
++	KUNIT_EXPECT_TRUE(test, msta->wcid.rx_check_pn);
+ }
+ 
+ /* Keys the hardware can't do fall back to software (-EOPNOTSUPP), without
+@@ -3818,7 +3944,10 @@ static void mt7915_main_test_sta_remove_polled(struct kunit *test)
+ 	msta = mt7915_main_test_msta(sta);
+ 	mt7915_main_test_add_poll(dev, &msta->wcid);
+ 
++	/* under the device mutex, as mt76_sta_remove() calls it */
++	mutex_lock(&dev->mt76.mutex);
+ 	mt7915_mac_sta_remove(&dev->mt76, vif, sta);
++	mutex_unlock(&dev->mt76.mutex);
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&msta->wcid.poll_list));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&dev->mt76.sta_poll_list));
+ }
+@@ -5620,6 +5749,661 @@ static void mt7915_main_test_radar_background(struct kunit *test)
+ 	radar->flags &= ~IEEE80211_CHAN_RADAR;
+ }
+ 
++/* --- the RX search, WA's frame limit, frames WM forwards ----------------- */
++
++/* the @i-th message (0: the first) with command @cmd, or NULL */
++static struct mt76_test_msg *mt7915_main_test_nth(int cmd, int i)
++{
++	struct mt76_test_msg *msg;
++
++	list_for_each_entry(msg, &mt76_test_fake->msgs, list)
++		if (msg->cmd == cmd && !i--)
++			return msg;
++	return NULL;
++}
++
++/* @msg sets the RX bits of WTBL entry @idx (a WTBL_UPDATE with one WTBL_RX
++ * TLV, under the driver mutex): RCA2 on, RV (in the RX search) as @rv
++ */
++static void mt7915_main_test_check_wtbl_rx(struct kunit *test,
++					   const struct mt76_test_msg *msg,
++					   u16 idx, bool rv)
++{
++	const struct wtbl_req_hdr *hdr;
++	const struct wtbl_rx *rx;
++
++	KUNIT_ASSERT_NOT_NULL(test, msg);
++	KUNIT_EXPECT_EQ(test, msg->cmd, MCU_EXT_CMD(WTBL_UPDATE));
++	KUNIT_ASSERT_EQ(test, msg->len, sizeof(*hdr) + sizeof(*rx));
++	hdr = (const void *)msg->data;
++	rx = (const void *)(msg->data + sizeof(*hdr));
++	KUNIT_EXPECT_EQ_MSG(test, hdr->wlan_idx_lo, to_wcid_lo(idx),
++			    "entry %u", idx);
++	KUNIT_EXPECT_EQ_MSG(test, hdr->wlan_idx_hi, to_wcid_hi(idx),
++			    "entry %u", idx);
++	KUNIT_EXPECT_EQ(test, hdr->operation, WTBL_SET);
++	KUNIT_EXPECT_EQ(test, le16_to_cpu(hdr->tlv_num), 1);
++	KUNIT_EXPECT_EQ(test, le16_to_cpu(rx->tag), WTBL_RX);
++	KUNIT_EXPECT_EQ(test, le16_to_cpu(rx->len), sizeof(*rx));
++	KUNIT_EXPECT_EQ(test, rx->rca2, 1);
++	KUNIT_EXPECT_EQ_MSG(test, rx->rv, rv, "entry %u", idx);
++	KUNIT_EXPECT_EQ(test, rx->rca1, 0);
++	KUNIT_EXPECT_EQ(test, rx->rcid, 0);
++	KUNIT_EXPECT_TRUE(test, msg->locked);
++}
++
++/* a station added on @hw and taken as associated earlier (its own
++ * association would take the others out of the RX search)
++ */
++static struct mt7915_sta *
++mt7915_main_test_assoc_sta(struct kunit *test, struct ieee80211_hw *hw,
++			   struct ieee80211_vif *vif, u8 id)
++{
++	struct mt7915_sta *msta;
++
++	msta = mt7915_main_test_msta(mt7915_main_test_add_sta(test, hw, vif,
++							      id));
++	msta->wcid.sta = 1;
++	msta->wcid.sta_disabled = 0;
++	msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
++	return msta;
++}
++
++/* A client moving to another AP interface of the device has an entry on
++ * each until the old one goes at the new one's authorization, and the RX
++ * search takes the lower wlan index: its EAPOL 2/4 could reach the old
++ * interface. The new entry's association takes each other associated AP
++ * entry of its address out of the search (WTBL_RX, RV off), on either
++ * band, and is recorded as what took it out. Another client's entry, a
++ * mesh peer's, one not associated, one not re-added since a full reset
++ * are left alone. Leaving before its authorization, it puts exactly those
++ * back; its removal after that sends nothing.
++ */
++static void mt7915_main_test_rx_off_other_sta(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct mt7915_sta *old0, *old1, *stranger, *peer, *unassoc, *reset;
++	struct ieee80211_vif *ap1, *ap2, *ap3, *ap4, *ap5, *mesh;
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	u32 mask[8];
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	ap3 = mt7915_main_test_ap(test, hw, 3);
++	ap4 = mt7915_main_test_ap(test, hw2, 4);
++	ap5 = mt7915_main_test_ap(test, hw, 5);
++	mesh = mt7915_main_test_vif(test, NL80211_IFTYPE_MESH_POINT, 6);
++	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, mesh), 0);
++
++	/* the client's entries where it was: on band 0, and on band 1 past
++	 * wlan index 255 (both bytes of the index go to the firmware)
++	 */
++	old0 = mt7915_main_test_assoc_sta(test, hw, ap1, 7);
++	memcpy(mask, dev->mt76.wcid_mask, sizeof(mask));
++	memset(dev->mt76.wcid_mask, 0xff, sizeof(mask));
++	old1 = mt7915_main_test_assoc_sta(test, hw2, ap2, 7);
++	memcpy(dev->mt76.wcid_mask, mask, sizeof(mask));
++	KUNIT_ASSERT_GE(test, old1->wcid.idx, 256);
++	stranger = mt7915_main_test_assoc_sta(test, hw, ap1, 8);
++	peer = mt7915_main_test_assoc_sta(test, hw, mesh, 7);
++	unassoc = mt7915_main_test_msta(mt7915_main_test_add_sta(test, hw2,
++								 ap4, 7));
++	reset = mt7915_main_test_assoc_sta(test, hw, ap5, 7);
++	set_bit(MT_WCID_FLAG_RESET, &reset->wcid.flags);
++
++	sta = mt7915_main_test_add_sta(test, hw, ap3, 7);
++	msta = mt7915_main_test_msta(sta);
++	mt7915_main_test_clear(fake);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_EXPECT_EQ(test, (int)msta->wcid.sta, 1);
++	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 2);
++	/* after the association's own commands, by wlan index */
++	mt7915_main_test_check_wtbl_rx(test, mt76_test_msg(fake,
++				       fake->n_msgs - 2), old0->wcid.idx, false);
++	mt7915_main_test_check_wtbl_rx(test, mt76_test_msg(fake,
++				       fake->n_msgs - 1), old1->wcid.idx, false);
++	KUNIT_EXPECT_PTR_EQ(test, old0->rx_off_owner, msta);
++	KUNIT_EXPECT_PTR_EQ(test, old1->rx_off_owner, msta);
++	KUNIT_EXPECT_NULL(test, stranger->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, peer->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, unassoc->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, reset->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, msta->rx_off_owner);
++
++	/* it leaves before it is authorized: the two go back */
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTH), 0);
++	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 2);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 0), old0->wcid.idx, true);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 1), old1->wcid.idx, true);
++	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, old1->rx_off_owner);
++
++	/* and goes: nothing left to give back */
++	mt7915_main_test_clear(fake);
++	mt76_sta_pre_rcu_remove(hw, ap3, sta);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_AUTH,
++					     IEEE80211_STA_NONE), 0);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_NONE,
++					     IEEE80211_STA_NOTEXIST), 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 0);
++	clear_bit(MT_WCID_FLAG_RESET, &reset->wcid.flags);
++}
++
++/* Two clients moving at once, between the same two interfaces: the
++ * departure of one's new entry gives back only what that entry took out.
++ */
++static void mt7915_main_test_rx_off_two_clients(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct mt7915_sta *x_old, *y_old, *x_new, *y_new;
++	struct ieee80211_sta *x_sta, *y_sta;
++	struct ieee80211_vif *ap1, *ap2;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	x_old = mt7915_main_test_assoc_sta(test, hw, ap1, 7);
++	y_old = mt7915_main_test_assoc_sta(test, hw, ap1, 8);
++	x_sta = mt7915_main_test_add_sta(test, hw2, ap2, 7);
++	y_sta = mt7915_main_test_add_sta(test, hw2, ap2, 8);
++	x_new = mt7915_main_test_msta(x_sta);
++	y_new = mt7915_main_test_msta(y_sta);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, y_sta,
++					     IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, x_sta,
++					     IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_EXPECT_PTR_EQ(test, x_old->rx_off_owner, x_new);
++	KUNIT_EXPECT_PTR_EQ(test, y_old->rx_off_owner, y_new);
++
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, x_sta,
++					     IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTH), 0);
++	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 1);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 0), x_old->wcid.idx, true);
++	KUNIT_EXPECT_NULL(test, x_old->rx_off_owner);
++	KUNIT_EXPECT_PTR_EQ(test, y_old->rx_off_owner, y_new);
++}
++
++static u16 mt7915_main_test_refused_idx;
++
++/* the firmware refuses a WTBL_UPDATE of mt7915_main_test_refused_idx */
++static int mt7915_main_test_refuse_wtbl(struct mt76_test_fake *fake,
++					const struct mt76_test_msg *msg)
++{
++	const struct wtbl_req_hdr *hdr = (const void *)msg->data;
++
++	if (msg->cmd != MCU_EXT_CMD(WTBL_UPDATE) || msg->len < sizeof(*hdr))
++		return 0;
++	if ((hdr->wlan_idx_lo | hdr->wlan_idx_hi << 8) !=
++	    mt7915_main_test_refused_idx)
++		return 0;
++	return -EIO;
++}
++
++/* An entry whose WTBL_UPDATE the firmware refused is not recorded as taken
++ * out, so nothing puts it back later; the association goes on. The new
++ * entry's removal gives back whatever it still took out (here it goes
++ * without a disassociation first), but sends no command for an entry not
++ * re-added since a full reset, whose WTBL slot may be someone else's.
++ */
++static void mt7915_main_test_rx_off_refused_remove(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *ap1, *ap2, *ap3, *ap4;
++	struct mt7915_sta *old0, *old1, *old2, *msta;
++	struct ieee80211_sta *sta;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	ap3 = mt7915_main_test_ap(test, hw, 3);
++	ap4 = mt7915_main_test_ap(test, hw2, 4);
++	old0 = mt7915_main_test_assoc_sta(test, hw, ap1, 7);
++	old1 = mt7915_main_test_assoc_sta(test, hw2, ap2, 7);
++	old2 = mt7915_main_test_assoc_sta(test, hw2, ap4, 7);
++	sta = mt7915_main_test_add_sta(test, hw, ap3, 7);
++	msta = mt7915_main_test_msta(sta);
++	mt7915_main_test_refused_idx = old0->wcid.idx;
++	fake->mcu_hook = mt7915_main_test_refuse_wtbl;
++	mt7915_main_test_clear(fake);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_EXPECT_EQ(test, (int)msta->wcid.sta, 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 3);
++	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
++	KUNIT_EXPECT_PTR_EQ(test, old1->rx_off_owner, msta);
++	KUNIT_EXPECT_PTR_EQ(test, old2->rx_off_owner, msta);
++
++	/* a full reset since, old2 not added again yet */
++	set_bit(MT_WCID_FLAG_RESET, &old2->wcid.flags);
++	fake->mcu_hook = NULL;
++	mt7915_main_test_clear(fake);
++	mt76_sta_pre_rcu_remove(hw, ap3, sta);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_NONE,
++					     IEEE80211_STA_NOTEXIST), 0);
++	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 1);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 0), old1->wcid.idx, true);
++	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, old1->rx_off_owner);
++	KUNIT_EXPECT_NULL(test, old2->rx_off_owner);
++	clear_bit(MT_WCID_FLAG_RESET, &old2->wcid.flags);
++}
++
++/* A mesh peer's association takes nothing out of the RX search, not even an
++ * entry of its address on an AP interface. A station added, or added again
++ * after a full reset with its driver state as it was, has taken nothing
++ * out.
++ */
++static void mt7915_main_test_rx_off_non_ap(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_vif *ap1, *mesh;
++	struct ieee80211_sta *peer, *sta;
++	struct mt7915_sta *old, *msta;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	mesh = mt7915_main_test_vif(test, NL80211_IFTYPE_MESH_POINT, 2);
++	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, mesh), 0);
++	old = mt7915_main_test_assoc_sta(test, hw, ap1, 7);
++	peer = mt7915_main_test_add_sta(test, hw, mesh, 7);
++	mt7915_main_test_clear(fake);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, mesh, peer, IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 0);
++	KUNIT_EXPECT_NULL(test, old->rx_off_owner);
++
++	sta = mt7915_main_test_sta(test, ap1, 9);
++	msta = mt7915_main_test_msta(sta);
++	msta->rx_off_owner = old;
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta,
++					     IEEE80211_STA_NOTEXIST,
++					     IEEE80211_STA_NONE), 0);
++	KUNIT_EXPECT_NULL(test, msta->rx_off_owner);
++}
++
++#ifdef MT7915_MAIN_TEST_SDATA
++/* The new entry's authorization drops the one the client left
++ * (mt7915_drop_other_sta()), which is then no one's to give back: the
++ * client leaving the new interface too sends nothing for it.
++ */
++static void mt7915_main_test_rx_off_authorize(struct kunit *test)
++{
++	static const u8 addr[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x66 };
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *vif, *vif2;
++	struct sta_rec_basic *basic;
++	struct mt7915_sta *old, *msta;
++	struct mt76_test_msg *msg;
++	struct sta_info *si, *si2;
++
++	vif = mt7915_main_test_sdata_ap(test, hw, 1);
++	vif2 = mt7915_main_test_sdata_ap(test, hw2, 2);
++	mt7915_main_test_sdata_up(test, vif);
++	mt7915_main_test_sdata_up(test, vif2);
++	si = mt7915_main_test_mac80211_sta(test, hw, vif, addr);
++	si2 = mt7915_main_test_mac80211_sta(test, hw2, vif2, addr);
++	old = (struct mt7915_sta *)si->sta.drv_priv;
++	msta = (struct mt7915_sta *)si2->sta.drv_priv;
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, &si->sta,
++					     IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	mt7915_main_test_clear(fake);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, vif2, &si2->sta,
++					     IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 1);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 0), old->wcid.idx, false);
++	KUNIT_EXPECT_PTR_EQ(test, old->rx_off_owner, msta);
++
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, vif2, &si2->sta,
++					     IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTHORIZED), 0);
++	msg = mt76_test_msg(fake, 0);
++	KUNIT_ASSERT_NOT_NULL(test, msg);
++	KUNIT_EXPECT_EQ(test, msg->data[1], (u8)old->wcid.idx);
++	basic = mt7915_main_test_tlv(msg, STA_REC_BASIC);
++	KUNIT_ASSERT_NOT_NULL(test, basic);
++	KUNIT_EXPECT_EQ(test, basic->conn_state, CONN_STATE_DISCONNECT);
++	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 0);
++	KUNIT_EXPECT_NULL(test, old->rx_off_owner);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 0);
++
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, vif2, &si2->sta,
++					     IEEE80211_STA_AUTHORIZED,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, vif2, &si2->sta,
++					     IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTH), 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(WTBL_UPDATE)), 0);
++}
++#endif
++
++/* stands in for __ieee80211_schedule_txq() (static stub): the txqs mt76
++ * hands back to mac80211's scheduler
++ */
++static struct {
++	int n;
++	struct ieee80211_txq *txq[2 * (IEEE80211_NUM_TIDS + 1)];
++} mt7915_main_test_resched;
++
++static void mt7915_main_test_resched_txq(struct ieee80211_hw *hw,
++					 struct ieee80211_txq *txq,
++					 bool force)
++{
++	if (mt7915_main_test_resched.n <
++	    ARRAY_SIZE(mt7915_main_test_resched.txq))
++		mt7915_main_test_resched.txq[mt7915_main_test_resched.n] = txq;
++	mt7915_main_test_resched.n++;
++}
++
++/* each txq handed back is one of @sta's; returns how many */
++static int mt7915_main_test_resched_of(struct kunit *test,
++				       struct ieee80211_sta *sta)
++{
++	int n = min_t(int, mt7915_main_test_resched.n,
++		      ARRAY_SIZE(mt7915_main_test_resched.txq));
++	int i, j, found = 0;
++
++	for (i = 0; i < n; i++) {
++		struct ieee80211_txq *txq = mt7915_main_test_resched.txq[i];
++		bool its = false;
++
++		for (j = 0; j < ARRAY_SIZE(sta->txq); j++)
++			its |= txq && txq == sta->txq[j];
++		KUNIT_EXPECT_TRUE_MSG(test, its, "txq %px is not the station's",
++				      txq);
++		found += its;
++	}
++	return found;
++}
++
++/* WA holds a TWT station at a limit of frames in flight until it clears
++ * its state for the station, which an accepted STA_REC_BASIC does: the
++ * driver's limit goes too, on the station's own entry (the interface's
++ * own, for a record without a station), and the station's txqs are
++ * scheduled again. Other stations keep theirs. A refused record leaves
++ * both as they were; with no limit, nothing is scheduled.
++ */
++static void mt7915_main_test_sta_rec_tx_limit(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_sta *sta, *other;
++	struct mt7915_sta *msta, *omsta;
++	struct ieee80211_vif *vif;
++	struct mt7915_vif *mvif;
++
++	memset(&mt7915_main_test_resched, 0, sizeof(mt7915_main_test_resched));
++	kunit_activate_static_stub(test, __ieee80211_schedule_txq,
++				   mt7915_main_test_resched_txq);
++	vif = mt7915_main_test_ap(test, hw, 1);
++	mvif = mt7915_main_test_mvif(vif);
++	sta = mt7915_main_test_add_sta(test, hw, vif, 1);
++	other = mt7915_main_test_add_sta(test, hw, vif, 2);
++	msta = mt7915_main_test_msta(sta);
++	omsta = mt7915_main_test_msta(other);
++	msta->wcid.sta = 1;
++	omsta->wcid.sta = 1;
++	msta->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT;
++	omsta->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT_MANY;
++	mt7915_main_test_clear(fake);
++
++	fake->mcu_ret = -EIO;
++	KUNIT_EXPECT_EQ(test, mt7915_mac_sta_event(&dev->mt76, vif, sta,
++			MT76_STA_EVENT_AUTHORIZE), -EIO);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched.n, 0);
++
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt7915_mac_sta_event(&dev->mt76, vif, sta,
++			MT76_STA_EVENT_AUTHORIZE), 0);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, omsta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT_MANY);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched_of(test, sta),
++			IEEE80211_NUM_TIDS);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched.n, IEEE80211_NUM_TIDS);
++
++	/* a disconnecting record clears it too */
++	memset(&mt7915_main_test_resched, 0, sizeof(mt7915_main_test_resched));
++	KUNIT_ASSERT_EQ(test, mt7915_mac_sta_event(&dev->mt76, vif, other,
++			MT76_STA_EVENT_DISASSOC), 0);
++	KUNIT_EXPECT_EQ(test, omsta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched_of(test, other),
++			IEEE80211_NUM_TIDS);
++
++	/* none left to clear */
++	memset(&mt7915_main_test_resched, 0, sizeof(mt7915_main_test_resched));
++	KUNIT_ASSERT_EQ(test, mt7915_mac_sta_event(&dev->mt76, vif, sta,
++			MT76_STA_EVENT_AUTHORIZE), 0);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched.n, 0);
++
++	/* the interface's own entry, by a record without a station */
++	mvif->sta.wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT;
++	msta->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT_MANY;
++	mutex_lock(&dev->mt76.mutex);
++	KUNIT_EXPECT_EQ(test, mt7915_mcu_add_sta(dev, vif, NULL,
++			CONN_STATE_PORT_SECURE, false), 0);
++	mutex_unlock(&dev->mt76.mutex);
++	KUNIT_EXPECT_EQ(test, mvif->sta.wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT_MANY);
++	msta->wcid.tx_inflight_limit = 0;
++}
++
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++/* The MT7915 with a WED moves a four-address station to a WDS wcid
++ * (mt7915_sta_wed_set_4addr()): its records go out for the new wlan index
++ * and then the old one, by a copy of the station's wcid on the stack. Each
++ * accepted record clears the limit of frames in flight on the station's
++ * own entry, and what is scheduled again is the station's own txqs, once
++ * (a limit cleared on the copy would leave the station's, and schedule
++ * whatever lies on the stack where the copy's station would be).
++ */
++static void mt7915_main_test_wed_4addr_tx_limit(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *vif;
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	u32 rev = dev->mt76.rev;
++	u16 old;
++
++	memset(&mt7915_main_test_resched, 0, sizeof(mt7915_main_test_resched));
++	/* without it mac80211 would be handed what lies on the stack */
++	kunit_activate_static_stub(test, __ieee80211_schedule_txq,
++				   mt7915_main_test_resched_txq);
++	vif = mt7915_main_test_ap(test, hw2, 1);
++	sta = mt7915_main_test_add_sta(test, hw2, vif, 1);
++	msta = mt7915_main_test_msta(sta);
++	msta->wcid.sta = 1;
++	msta->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT;
++	old = msta->wcid.idx;
++	mt76_test_wed_init(test, &dev->mt76.mmio.wed);
++	dev->mt76.rev = 0x79150000;
++	mt7915_main_test_clear(mt76_test_fake);
++
++	MT7915_MAIN_TEST_OP(sta_set_4addr)(hw2, vif, sta, true);
++	KUNIT_EXPECT_NE(test, msta->wcid.idx, old);
++	/* the new index's record, the old one's */
++	KUNIT_EXPECT_GE(test, mt76_test_count_msgs(mt76_test_fake,
++			MCU_EXT_CMD(STA_REC_UPDATE)), 2);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched_of(test, sta),
++			IEEE80211_NUM_TIDS);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resched.n, IEEE80211_NUM_TIDS);
++	dev->mt76.rev = rev;
++	msta->wcid.tx_inflight_limit = 0;
++}
++#endif
++
++#ifdef MT7915_MAIN_TEST_SDATA
++static void mt7915_main_test_unquiesce(void *data)
++{
++	hw_to_local(data)->quiescing = false;
++}
++
++static void mt7915_main_test_band0_stop(void *data)
++{
++	struct mt7915_dev *dev = data;
++
++	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
++}
++
++/* A protected Action frame from @sta to @vif with PN @pn, its CCMP header
++ * and MIC removed by the hardware, as rx ring @q hands it over (@bf: the
++ * descriptor's beamforming report bit): through the driver's rx path, then
++ * mt76's, PN check included, to mac80211, which drops it (quiescing).
++ */
++static void mt7915_main_test_rx_action(struct kunit *test,
++				       struct mt7915_dev *dev,
++				       struct ieee80211_vif *vif,
++				       struct ieee80211_sta *sta,
++				       enum mt76_rxq_id q, bool bf, u64 pn)
++{
++	struct mt7915_sta *msta = mt7915_main_test_msta(sta);
++	struct ieee80211_mgmt *mgmt;
++	struct sk_buff *skb;
++	__le32 *rxd;
++	u32 info = 0;
++
++	skb = alloc_skb(256, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, skb);
++	/* the base words and group 1 */
++	rxd = skb_put_zero(skb, 10 * sizeof(*rxd));
++	rxd[0] = cpu_to_le32(FIELD_PREP(MT_RXD0_PKT_TYPE, PKT_TYPE_NORMAL));
++	rxd[1] = cpu_to_le32(FIELD_PREP(MT_RXD1_NORMAL_WLAN_IDX,
++					msta->wcid.idx) |
++			     FIELD_PREP(MT_RXD1_NORMAL_SEC_MODE,
++					MT_CIPHER_AES_CCMP) |
++			     MT_RXD1_NORMAL_GROUP_1);
++	rxd[2] = cpu_to_le32(MT_RXD2_NORMAL_NON_AMPDU |
++			     (bf ? MT_RXD2_NORMAL_BF_REPORT : 0));
++	rxd[3] = cpu_to_le32(FIELD_PREP(MT_RXD3_NORMAL_ADDR_TYPE,
++					MT_RXD3_NORMAL_U2M));
++	/* the PN, least significant byte first */
++	rxd[6] = cpu_to_le32(lower_32_bits(pn));
++	rxd[7] = cpu_to_le32(upper_32_bits(pn) & 0xffff);
++
++	mgmt = skb_put_zero(skb, 24 + 4);
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  IEEE80211_STYPE_ACTION |
++					  IEEE80211_FCTL_PROTECTED);
++	memcpy(mgmt->da, vif->addr, ETH_ALEN);
++	memcpy(mgmt->sa, sta->addr, ETH_ALEN);
++	memcpy(mgmt->bssid, vif->addr, ETH_ALEN);
++	mgmt->u.action.category = WLAN_CATEGORY_SA_QUERY;
++
++	/* as NAPI's mt76_dma_rx_poll() calls them */
++	local_bh_disable();
++	rcu_read_lock();
++	mt7915_queue_rx_skb(&dev->mt76, q, skb, &info);
++	mt76_rx_poll_complete(&dev->mt76, q, NULL);
++	rcu_read_unlock();
++	local_bh_enable();
++}
++
++/* A station's protected Action frames through the driver and mt76's PN
++ * check: one that WM forwarded on the MCU ring (decrypted, beamforming
++ * report bit) after the band ring's next frame had passed its PN is taken
++ * once, and a replay of it dropped. The same PN on the band ring, whose
++ * frames come in order, is a replay.
++ */
++static void mt7915_main_test_rx_misrouted_pn(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_supported_band *sband;
++	struct ieee80211_key_conf *key;
++	struct ieee80211_vif *vif;
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	u64 replay;
++
++	vif = mt7915_main_test_ap(test, hw, 1);
++	sta = mt7915_main_test_add_sta(test, hw, vif, 1);
++	msta = mt7915_main_test_msta(sta);
++	msta->wcid.sta = 1;
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 0, 16);
++	key->flags |= IEEE80211_KEY_FLAG_PAIRWISE;
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, sta, key), 0);
++	KUNIT_ASSERT_TRUE(test, msta->wcid.rx_check_pn);
++
++	sband = hw->wiphy->bands[NL80211_BAND_2GHZ];
++	KUNIT_ASSERT_NOT_NULL(test, sband);
++	dev->mphy.chandef.chan = &sband->channels[0];
++	set_bit(MT76_STATE_RUNNING, &dev->mphy.state);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_main_test_band0_stop, dev), 0);
++	hw_to_local(hw)->quiescing = true;
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_main_test_unquiesce, hw), 0);
++	replay = dev->mphy.rx_drop.replay;
++
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MAIN, false, 4);
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MAIN, false, 6);
++	KUNIT_EXPECT_EQ(test, dev->mphy.rx_drop.replay, replay);
++	/* the band ring's frames come in order */
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MAIN, true, 5);
++	KUNIT_EXPECT_EQ(test, dev->mphy.rx_drop.replay, replay + 1);
++	/* WM's, which the frame of PN 6 overtook */
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MCU, true, 5);
++	KUNIT_EXPECT_EQ(test, dev->mphy.rx_drop.replay, replay + 1);
++	/* once */
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MCU, true, 5);
++	KUNIT_EXPECT_EQ(test, dev->mphy.rx_drop.replay, replay + 2);
++	/* the band ring goes on from 6 */
++	mt7915_main_test_rx_action(test, dev, vif, sta, MT_RXQ_MAIN, false, 7);
++	KUNIT_EXPECT_EQ(test, dev->mphy.rx_drop.replay, replay + 2);
++	KUNIT_EXPECT_TRUE(test, skb_queue_empty(&dev->mt76.rx_skb[MT_RXQ_MAIN]));
++	KUNIT_EXPECT_TRUE(test, skb_queue_empty(&dev->mt76.rx_skb[MT_RXQ_MCU]));
++}
++#endif
++
+ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_start_stop),
+ 	KUNIT_CASE(mt7915_main_test_start_before_init),
+@@ -5661,6 +6445,8 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_conf_tx),
+ 	KUNIT_CASE(mt7915_main_test_set_group_key),
+ 	KUNIT_CASE(mt7915_main_test_set_bip_key),
++	KUNIT_CASE(mt7915_main_test_set_bip_key_group_ciphers),
++	KUNIT_CASE(mt7915_main_test_set_bip_key_mesh_peer),
+ 	KUNIT_CASE(mt7915_main_test_set_key_unsupported),
+ 	KUNIT_CASE(mt7915_main_test_set_sta_key),
+ 	KUNIT_CASE(mt7915_main_test_bss_assoc),
+@@ -5739,6 +6525,18 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_ethtool),
+ 	KUNIT_CASE(mt7915_main_test_ethtool_worker),
+ 	KUNIT_CASE(mt7915_main_test_radar_background),
++	KUNIT_CASE(mt7915_main_test_rx_off_other_sta),
++	KUNIT_CASE(mt7915_main_test_rx_off_two_clients),
++	KUNIT_CASE(mt7915_main_test_rx_off_refused_remove),
++	KUNIT_CASE(mt7915_main_test_rx_off_non_ap),
++#ifdef MT7915_MAIN_TEST_SDATA
++	KUNIT_CASE(mt7915_main_test_rx_off_authorize),
++	KUNIT_CASE(mt7915_main_test_rx_misrouted_pn),
++#endif
++	KUNIT_CASE(mt7915_main_test_sta_rec_tx_limit),
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++	KUNIT_CASE(mt7915_main_test_wed_4addr_tx_limit),
++#endif
+ 	{}
+ };
+ 
+diff --git a/mt7915/tests/mcu2-test.c b/mt7915/tests/mcu2-test.c
+index 10c6e1b8..231300ef 100644
+--- a/mt7915/tests/mcu2-test.c
++++ b/mt7915/tests/mcu2-test.c
+@@ -1807,6 +1807,163 @@ static void mt7915_mcu2_events_ps_record(struct kunit *test)
+ 	KUNIT_EXPECT_LT(test, st.dozing_ms, 1700);
+ }
+ 
++/* a PS sync event with a limit of frames in flight: the 2026-05 firmware's
++ * layout (@v2, a 16-bit limit), or the older one, whose limit is a byte
++ */
++static void mt7915_mcu2_ps_event_limit(struct kunit *test,
++				       struct mt7915_dev *dev, u16 wcid,
++				       bool ps, u16 limit, bool v2)
++{
++	struct mt7915_mcu_ps_notify_v2 ev2 = {
++		.wtbl_lower = wcid & 0xff,
++		.wtbl_higher = wcid >> 8,
++		.limit = cpu_to_le16(limit),
++		.ps_bit = ps,
++	};
++	struct mt7915_mcu_ps_notify ev = {
++		.wtbl_lower = wcid & 0xff,
++		.wtbl_higher = wcid >> 8,
++		.ps_bit = ps ? 0x80 : 0,
++		.limit = limit,
++	};
++
++	if (v2)
++		mt7915_mcu2_rx_event(test, dev, mt7915_mcu2_event(test,
++				MCU_EVENT_EXT, MCU_EXT_EVENT_PS_SYNC, 0,
++				&ev2, sizeof(ev2)));
++	else
++		mt7915_mcu2_rx_event(test, dev, mt7915_mcu2_event(test,
++				MCU_EVENT_EXT, MCU_EXT_EVENT_PS_SYNC, 0,
++				&ev, sizeof(ev)));
++}
++
++/* At a TWT agreement add WM sends a PS sync event with a limit of frames
++ * in flight (0x80, or 0x08), and WA drops each frame of the station above
++ * it until a PS leave: the driver holds the station at that limit while
++ * the event says it dozes, and lets go when one says it is awake. Another
++ * event keeps the limit while the station dozes and clears it when it
++ * wakes. The older, short event has no such field: a value there sets
++ * nothing. Other stations keep theirs; an entry that isn't a station gets
++ * none.
++ */
++static void mt7915_mcu2_events_ps_sync_tx_limit(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct ieee80211_vif *vif = mt7915_mcu2_vif(test, dev);
++	struct mt7915_sta *msta, *other, *notsta;
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_mcu2_ps_sync_default, NULL), 0);
++	ps_sync = true;
++	msta = (void *)mt7915_mcu2_sta(test, vif, 0x123)->drv_priv;
++	other = (void *)mt7915_mcu2_sta(test, vif, 0x23)->drv_priv;
++	notsta = (void *)mt7915_mcu2_sta(test, vif, 0x40)->drv_priv;
++	notsta->wcid.sta = 0;
++	rcu_assign_pointer(dev->mt76.wcid[0x123], &msta->wcid);
++	rcu_assign_pointer(dev->mt76.wcid[0x23], &other->wcid);
++	rcu_assign_pointer(dev->mt76.wcid[0x40], &notsta->wcid);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_mcu2_drop_wcids, dev), 0);
++	other->wcid.tx_inflight_limit = MT7915_PS_LIMIT_TWT;
++
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT_MANY, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT_MANY);
++	/* the same limit, the station awake: WA let go */
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, false,
++				   MT7915_PS_LIMIT_TWT_MANY, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++
++	/* other values: kept while it dozes, cleared once it wakes */
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true, 0, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true, 1, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, false, 1, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, false, 0, false);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++
++	/* the short event: its byte 3 is no limit */
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT, false);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_TRUE(test, msta->ps.dozing);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x123, true,
++				   MT7915_PS_LIMIT_TWT_MANY, false);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++
++	KUNIT_EXPECT_EQ(test, other->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	other->wcid.tx_inflight_limit = 0;
++
++	mt7915_mcu2_ps_event_limit(test, dev, 0x40, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	KUNIT_EXPECT_EQ(test, notsta->wcid.tx_inflight_limit, 0);
++}
++
++/* The limit leaves the driver's own hold as it was: a station with a TWT
++ * agreement isn't held (its frames go to the firmware for its wake
++ * periods), one without is while it dozes, and with ps_sync off nobody
++ * is. Each of them gets WA's limit.
++ */
++static void mt7915_mcu2_events_ps_sync_tx_limit_hold(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct ieee80211_vif *vif = mt7915_mcu2_vif(test, dev);
++	struct mt7915_sta *msta;
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_mcu2_ps_sync_default, NULL), 0);
++	ps_sync = true;
++	msta = (void *)mt7915_mcu2_sta(test, vif, 0x23)->drv_priv;
++	rcu_assign_pointer(dev->mt76.wcid[0x23], &msta->wcid);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_mcu2_drop_wcids, dev), 0);
++
++	msta->twt.flowid_mask = BIT(0);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x23, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags));
++	KUNIT_EXPECT_TRUE(test, msta->ps.dozing);
++	mt7915_mcu2_ps_event_limit(test, dev, 0x23, false,
++				   MT7915_PS_LIMIT_TWT, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags));
++
++	/* no agreement (yet) as far as the driver knows: held */
++	msta->twt.flowid_mask = 0;
++	mt7915_mcu2_ps_event_limit(test, dev, 0x23, true,
++				   MT7915_PS_LIMIT_TWT_MANY, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT_MANY);
++	KUNIT_EXPECT_TRUE(test, test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags));
++	mt7915_mcu2_ps_event_limit(test, dev, 0x23, false, 0, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit, 0);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags));
++
++	ps_sync = false;
++	mt7915_mcu2_ps_event_limit(test, dev, 0x23, true,
++				   MT7915_PS_LIMIT_TWT, true);
++	KUNIT_EXPECT_EQ(test, msta->wcid.tx_inflight_limit,
++			MT7915_PS_LIMIT_TWT);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags));
++	msta->wcid.tx_inflight_limit = 0;
++}
++
+ static void mt7915_mcu2_log_event(struct kunit *test, struct mt7915_dev *dev,
+ 				  u8 s2d, const void *data, int len)
+ {
+@@ -1991,6 +2148,8 @@ static struct kunit_case mt7915_mcu2_event_cases[] = {
+ 	KUNIT_CASE(mt7915_mcu2_events_ps_sync_off),
+ 	KUNIT_CASE(mt7915_mcu2_events_ps_sync_v2),
+ 	KUNIT_CASE(mt7915_mcu2_events_ps_record),
++	KUNIT_CASE(mt7915_mcu2_events_ps_sync_tx_limit),
++	KUNIT_CASE(mt7915_mcu2_events_ps_sync_tx_limit_hold),
+ 	KUNIT_CASE(mt7915_mcu2_events_log),
+ 	KUNIT_CASE(mt7915_mcu2_events_csa_bcc),
+ 	KUNIT_CASE(mt7915_mcu2_events_short),
+@@ -2449,6 +2608,151 @@ static void mt7915_mcu2_chan_mib_mt7915(struct kunit *test)
+ 	dev->mt76.rev = 0x79860000;
+ }
+ 
++/* the 64-bit TX time sum, @t us on, after a step back of @d us that the
++ * firmware's 32-bit subtraction turned into a step forward of 2^32 - d
++ */
++#define MT7915_MCU2_TX_WRAP(t, d)	((t) + BIT_ULL(32) - (d))
++
++/* The firmware subtracts the spatial reuse TX time from each read of the
++ * TX time in 32 bits and adds the result to its 64-bit sum unsigned: a
++ * step back of d reaches the sum as a step forward of 2^32 - d. That adds
++ * nothing to the TX time nor to the busy time (the other counters add
++ * what they grew); later reads add nothing until they are past it, then
++ * their growth less d. The survey times never go down.
++ */
++static void mt7915_mcu2_chan_mib_tx_wrap(struct kunit *test)
++{
++	static const u64 first[] = { 100, 200, 300, 400 };
++	static const u64 wrap[] = { 150, MT7915_MCU2_TX_WRAP(200, 50), 390, 480 };
++	static const u64 short_of[] = { 160, MT7915_MCU2_TX_WRAP(230, 50), 400, 500 };
++	static const u64 past[] = { 170, MT7915_MCU2_TX_WRAP(280, 50), 410, 520 };
++	static const u64 next[] = { 180, MT7915_MCU2_TX_WRAP(300, 50), 420, 540 };
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct mt76_channel_state *state;
++
++	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, state);
++	dev->mphy.chan_state = state;
++
++	mt7915_mcu2_mib_reply(test, 0, first, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 200);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1000);
++
++	mt7915_mcu2_mib_reply(test, 0, wrap, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 200);
++	KUNIT_EXPECT_EQ(test, state->cc_bss_rx, 390);
++	KUNIT_EXPECT_EQ(test, state->cc_rx, 870);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1000 + 50 + 170);
++	KUNIT_EXPECT_EQ(test, dev->phy.state_ts.cc_tx, 200);
++
++	/* 30 us on: still short of the 50 */
++	mt7915_mcu2_mib_reply(test, 0, short_of, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 200);
++	KUNIT_EXPECT_EQ(test, state->cc_rx, 900);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1220 + 10 + 30);
++
++	/* 80 us on: 30 past them */
++	mt7915_mcu2_mib_reply(test, 0, past, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 230);
++	KUNIT_EXPECT_EQ(test, state->cc_rx, 930);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1260 + 10 + 30 + 30);
++
++	/* and from there as it grows */
++	mt7915_mcu2_mib_reply(test, 0, next, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 250);
++	KUNIT_EXPECT_EQ(test, state->cc_bss_rx, 420);
++	KUNIT_EXPECT_EQ(test, state->cc_rx, 960);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1330 + 10 + 20 + 30);
++}
++
++/* A channel switch read only takes a new baseline, whatever the TX time
++ * did: a step of 2^32 - d there is the new channel's starting point, and
++ * the next read adds what grew since, d not held back.
++ */
++static void mt7915_mcu2_chan_mib_tx_wrap_switch(struct kunit *test)
++{
++	static const u64 first[] = { 100, 200, 300, 400 };
++	static const u64 sw[] = { 150, MT7915_MCU2_TX_WRAP(200, 50), 390, 480 };
++	static const u64 next[] = { 160, MT7915_MCU2_TX_WRAP(230, 50), 400, 500 };
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct mt76_channel_state *state;
++
++	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, state);
++	dev->mphy.chan_state = state;
++
++	mt7915_mcu2_mib_reply(test, 0, first, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	mt7915_mcu2_mib_reply(test, 0, sw, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, true),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 200);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1000);
++	KUNIT_EXPECT_EQ(test, dev->phy.state_ts.cc_tx,
++			MT7915_MCU2_TX_WRAP(200, 50));
++
++	mt7915_mcu2_mib_reply(test, 0, next, 4);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 230);
++	KUNIT_EXPECT_EQ(test, state->cc_rx, 730);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 1000 + 10 + 30 + 30);
++}
++
++/* The same step on the MT7915, whose TX time is read less the backoff (79
++ * us per TXOP start): it adds nothing, and once past it the reads add
++ * their growth less the step.
++ */
++static void mt7915_mcu2_chan_mib_tx_wrap_mt7915(struct kunit *test)
++{
++	static const u64 first[] = { 100, 10000, 300, 400, 0x10002 };
++	static const u64 wrap[] = {
++		150, MT7915_MCU2_TX_WRAP(10000, 500), 390, 480, 0x10002,
++	};
++	static const u64 past[] = {
++		160, MT7915_MCU2_TX_WRAP(10800, 500), 400, 500, 0x10002,
++	};
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct mt76_channel_state *state;
++
++	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, state);
++	dev->mphy.chan_state = state;
++	dev->mt76.rev = 0x79150000;
++
++	mt7915_mcu2_mib_reply(test, 20, first, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10000 - 2 * 79);
++	KUNIT_EXPECT_EQ(test, state->cc_busy, 100 + 10000 - 2 * 79 + 700);
++
++	mt7915_mcu2_mib_reply(test, 20, wrap, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10000 - 2 * 79);
++	KUNIT_EXPECT_EQ(test, state->cc_busy,
++			100 + 10000 - 2 * 79 + 700 + 50 + 170);
++
++	mt7915_mcu2_mib_reply(test, 20, past, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10000 - 2 * 79 + 300);
++	KUNIT_EXPECT_EQ(test, state->cc_busy,
++			100 + 10000 - 2 * 79 + 700 + 50 + 170 + 10 + 300 + 30);
++	dev->mt76.rev = 0x79860000;
++}
++
+ /* A channel's DPD slot: 20 MHz channels by frequency (6 GHz first), 2.4 GHz
+  * by thirds after them, wider ones by the channel above, else below center.
+  */
+@@ -3030,6 +3334,9 @@ static struct kunit_case mt7915_mcu2_chan_cases[] = {
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_backwards),
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_errors),
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_mt7915),
++	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap),
++	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap_switch),
++	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap_mt7915),
+ 	KUNIT_CASE(mt7915_mcu2_dpd_idx),
+ 	KUNIT_CASE(mt7915_mcu2_dpd_idx_160),
+ 	KUNIT_CASE(mt7915_mcu2_tx_dpd_5g),

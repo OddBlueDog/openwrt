@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:42:29 +0000
+Subject: [PATCH] wifi: mt76: connac: tests: BIP without the key, RX channel,
+ IGTK alone, patch semaphore
+
+- BIP: decided by the interface's own entry, a robust group frame and
+  not a mesh's group privacy action, whatever the key's cipher; a frame
+  queued for a station keeps its pairwise protection; a freed key is
+  only checked for presence (the debug kernel's KASAN reports a read).
+- RX channel: the CH_FREQ decode at the 2.4/5/6 GHz boundaries, and
+  mt76_connac_get_rx_freq_info() taking the descriptor's channel where
+  the phy has it and the chandef otherwise.
+- IGTK: without a key copy, BIP-CMAC goes as the only entry.
+- Patch semaphore: a request whose answer is lost is released.
+
+Each fails with its fix undone (the IGTK one by a NULL dereference).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/connac-mac-test.c | 238 +++++++++++++++++++++++++++++++++++++---
+ tests/connac-mcu-test.c |  54 ++++++++-
+ 2 files changed, 271 insertions(+), 21 deletions(-)
+
+diff --git a/tests/connac-mac-test.c b/tests/connac-mac-test.c
+index 905e221f..aac41cbb 100644
+--- a/tests/connac-mac-test.c
++++ b/tests/connac-mac-test.c
+@@ -919,46 +919,131 @@ static void mt76_connac_test_txwi_mcast(struct kunit *test)
+ 			mt76_connac_test_rate(MT_PHY_TYPE_OFDM, 11, 0));
+ }
+ 
+-/* Group-addressed robust management frames protected with BIP: the
+- * hardware adds the MIC, so the frame itself isn't marked protected.
++/* Group-addressed robust management frames that an interface sends with
++ * its IGTK are protected with BIP: the hardware adds the MIC, so the frame
++ * itself isn't marked protected. Decided without reading the key, which a
++ * frame that waited (off channel, on the pending list) can outlive: the
++ * interface's own entry (no station), a robust frame, group addressed, and
++ * not a mesh's group privacy action, which mac80211 protects with the GTK.
+  */
+ static void mt76_connac_test_txwi_bip(struct kunit *test)
+ {
+ 	struct mt76_dev *dev = mt76_connac_test_dev(test);
+ 	struct ieee80211_sta *sta = mt76_connac_test_sta(test, 1);
+-	struct mt76_wcid *wcid = mt76_connac_test_wcid(sta);
++	struct mt76_wcid *sta_wcid = mt76_connac_test_wcid(sta);
+ 	struct ieee80211_key_conf cmac = {
+ 		.cipher = WLAN_CIPHER_SUITE_AES_CMAC,
+ 	};
+ 	struct ieee80211_key_conf ccmp = { .cipher = WLAN_CIPHER_SUITE_CCMP };
++	struct ieee80211_mgmt *mgmt;
++	struct mt76_wcid *own;
+ 	struct sk_buff *skb;
+ 	__le32 txwi[16];
+ 
++	/* the interface's own entry, as mt7915_tx() picks for a group frame */
++	own = kunit_kzalloc(test, sizeof(*own), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, own);
++	mt76_wcid_init(own, 0);
++	own->idx = 3;
++
++#define BIP(_skb, _wcid, _key)						\
++	({								\
++		mt76_connac2_mac_write_txwi(dev, txwi, _skb, _wcid, _key, \
++					    MT_PACKET_ID_NO_ACK,	\
++					    MT_TXQ_BE, 0);		\
++		!!(mt76_connac_test_dw(txwi, 2) & MT_TXD2_BIP);		\
++	})
++#define PROTECTED() \
++	(!!(mt76_connac_test_dw(txwi, 3) & MT_TXD3_PROTECT_FRAME))
++
+ 	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
+ 				     IEEE80211_STYPE_DEAUTH,
+ 				     mt76_connac_test_bcast, 26);
+-	mt76_connac2_mac_write_txwi(dev, txwi, skb, wcid, &cmac,
+-				    MT_PACKET_ID_NO_ACK, MT_TXQ_BE, 0);
+-	KUNIT_EXPECT_TRUE(test, mt76_connac_test_dw(txwi, 2) & MT_TXD2_BIP);
+-	KUNIT_EXPECT_FALSE(test, mt76_connac_test_dw(txwi, 3) &
+-			   MT_TXD3_PROTECT_FRAME);
++	KUNIT_EXPECT_TRUE(test, BIP(skb, own, &cmac));
++	KUNIT_EXPECT_FALSE(test, PROTECTED());
+ 
+-	/* another cipher: protected as usual */
+-	mt76_connac2_mac_write_txwi(dev, txwi, skb, wcid, &ccmp,
+-				    MT_PACKET_ID_NO_ACK, MT_TXQ_BE, 0);
+-	KUNIT_EXPECT_FALSE(test, mt76_connac_test_dw(txwi, 2) & MT_TXD2_BIP);
+-	KUNIT_EXPECT_TRUE(test, mt76_connac_test_dw(txwi, 3) &
+-			  MT_TXD3_PROTECT_FRAME);
++	/* the cipher isn't looked at: only the IGTK goes with such a frame */
++	KUNIT_EXPECT_TRUE(test, BIP(skb, own, &ccmp));
++	KUNIT_EXPECT_FALSE(test, PROTECTED());
++
++	/* a frame queued for a station carries its pairwise key, also a
++	 * group-addressed one on a 4-address AP VLAN: protected as usual
++	 */
++	KUNIT_EXPECT_FALSE(test, BIP(skb, sta_wcid, &cmac));
++	KUNIT_EXPECT_TRUE(test, PROTECTED());
++
++	/* no key: neither */
++	KUNIT_EXPECT_FALSE(test, BIP(skb, own, NULL));
++	KUNIT_EXPECT_FALSE(test, PROTECTED());
++
++	/* a group disassociation too */
++	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
++				     IEEE80211_STYPE_DISASSOC,
++				     mt76_connac_test_bcast, 26);
++	KUNIT_EXPECT_TRUE(test, BIP(skb, own, &cmac));
+ 
+ 	/* unicast deauth: no BIP */
+ 	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
+ 				     IEEE80211_STYPE_DEAUTH,
+ 				     mt76_connac_test_peer, 26);
+-	mt76_connac2_mac_write_txwi(dev, txwi, skb, wcid, &cmac,
++	KUNIT_EXPECT_FALSE(test, BIP(skb, own, &cmac));
++	KUNIT_EXPECT_TRUE(test, PROTECTED());
++
++	/* a beacon isn't a robust frame */
++	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
++				     IEEE80211_STYPE_BEACON,
++				     mt76_connac_test_bcast, 40);
++	KUNIT_EXPECT_FALSE(test, BIP(skb, own, &cmac));
++
++	/* a robust group action (spectrum management) is; a mesh action,
++	 * a group privacy action, isn't BIP's
++	 */
++	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
++				     IEEE80211_STYPE_ACTION,
++				     mt76_connac_test_bcast, 30);
++	mgmt = (struct ieee80211_mgmt *)skb->data;
++	mgmt->u.action.category = WLAN_CATEGORY_SPECTRUM_MGMT;
++	KUNIT_EXPECT_TRUE(test, BIP(skb, own, &cmac));
++	mgmt->u.action.category = WLAN_CATEGORY_MESH_ACTION;
++	KUNIT_EXPECT_FALSE(test, BIP(skb, own, &cmac));
++	KUNIT_EXPECT_TRUE(test, PROTECTED());
++	mgmt->u.action.category = WLAN_CATEGORY_MULTIHOP_ACTION;
++	KUNIT_EXPECT_FALSE(test, BIP(skb, own, &cmac));
++
++#undef PROTECTED
++#undef BIP
++}
++
++/* The key of a frame that waited can be freed by the time its descriptor
++ * is written (mac80211 removed it): only whether there is one counts. The
++ * debug kernel's KASAN reports any read of it.
++ */
++static void mt76_connac_test_txwi_freed_key(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_connac_test_dev(test);
++	struct ieee80211_key_conf *key;
++	struct mt76_wcid *own;
++	struct sk_buff *skb;
++	__le32 txwi[16];
++
++	own = kunit_kzalloc(test, sizeof(*own), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, own);
++	mt76_wcid_init(own, 0);
++	own->idx = 3;
++
++	key = kzalloc(sizeof(*key), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, key);
++	key->cipher = WLAN_CIPHER_SUITE_AES_CMAC;
++	kfree(key);
++
++	skb = mt76_connac_test_frame(test, IEEE80211_FTYPE_MGMT |
++				     IEEE80211_STYPE_DEAUTH,
++				     mt76_connac_test_bcast, 26);
++	mt76_connac2_mac_write_txwi(dev, txwi, skb, own, key,
+ 				    MT_PACKET_ID_NO_ACK, MT_TXQ_BE, 0);
+-	KUNIT_EXPECT_FALSE(test, mt76_connac_test_dw(txwi, 2) & MT_TXD2_BIP);
+-	KUNIT_EXPECT_TRUE(test, mt76_connac_test_dw(txwi, 3) &
+-			  MT_TXD3_PROTECT_FRAME);
++	KUNIT_EXPECT_TRUE(test, mt76_connac_test_dw(txwi, 2) & MT_TXD2_BIP);
++	KUNIT_EXPECT_FALSE(test, mt76_connac_test_dw(txwi, 3) &
++			   MT_TXD3_PROTECT_FRAME);
+ }
+ 
+ /* ADDBA requests and BARs are sent on the TID they're about, and an ADDBA
+@@ -2276,6 +2361,120 @@ static void mt76_connac_test_rx_rate_connac2(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, status.rate_idx, 3);
+ }
+ 
++/* --- RX channel ---------------------------------------------------------- */
++
++static struct ieee80211_channel mt76_connac_test_rx_chans_2g[] = {
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6 },
++	{ .band = NL80211_BAND_2GHZ, .center_freq = 2484, .hw_value = 14 },
++};
++
++static struct ieee80211_channel mt76_connac_test_rx_chans_5g[] = {
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5200, .hw_value = 40 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5580, .hw_value = 116 },
++	{ .band = NL80211_BAND_5GHZ, .center_freq = 5825, .hw_value = 165 },
++};
++
++static struct ieee80211_channel mt76_connac_test_rx_chans_6g[] = {
++	{ .band = NL80211_BAND_6GHZ, .center_freq = 5955, .hw_value = 1 },
++	{ .band = NL80211_BAND_6GHZ, .center_freq = 5975, .hw_value = 5 },
++	{ .band = NL80211_BAND_6GHZ, .center_freq = 7115, .hw_value = 233 },
++};
++
++#define MT76_CONNAC_TEST_RX_CHANS(_phy, _band, _chans)			\
++	do {								\
++		(_phy)->sband_##_band.sband.channels = _chans;		\
++		(_phy)->sband_##_band.sband.n_channels =		\
++			ARRAY_SIZE(_chans);				\
++	} while (0)
++
++/* The descriptor's CH_FREQ byte: a channel number, 6 GHz ones as 181 and
++ * up (channel 1 + 4 per step), told apart from 2.4 GHz by being past 14.
++ */
++static void mt76_connac_test_rx_status_freq(struct kunit *test)
++{
++	struct mt76_rx_status status = {};
++
++	mt76_connac_get_status_freq_info(&status, 1);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_2GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 2412);
++	mt76_connac_get_status_freq_info(&status, 14);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_2GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 2484);
++	mt76_connac_get_status_freq_info(&status, 36);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_5GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 5180);
++	mt76_connac_get_status_freq_info(&status, 177);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_5GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 5885);
++	mt76_connac_get_status_freq_info(&status, 181);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_6GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 5955);
++	mt76_connac_get_status_freq_info(&status, 182);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_6GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 5975);
++	mt76_connac_get_status_freq_info(&status, 239);
++	KUNIT_EXPECT_EQ(test, (int)status.band, NL80211_BAND_6GHZ);
++	KUNIT_EXPECT_EQ(test, status.freq, 7115);
++}
++
++/* A frame is reported on the channel it was received on, which the
++ * descriptor says, where that differs from the phy's chandef: mt76 sets the
++ * chandef before the firmware switches, so frames still in the ring from
++ * the old channel arrive after it. Where the descriptor says nothing (0),
++ * says the chandef's own channel, or names a channel this phy doesn't have
++ * (another band's, one the phy doesn't list), the chandef's is kept.
++ */
++static void mt76_connac_test_rx_freq_info(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_connac_test_dev(test);
++	struct mt76_phy *band0 = &dev->phy, *band1;
++	struct mt76_rx_status status;
++
++#define RX_FREQ(_phy, _chfreq, _band, _freq)				\
++	do {								\
++		memset(&status, 0x5a, sizeof(status));			\
++		mt76_connac_get_rx_freq_info(_phy, &status, _chfreq);	\
++		KUNIT_EXPECT_EQ(test, (int)status.band, _band);		\
++		KUNIT_EXPECT_EQ(test, status.freq, _freq);		\
++	} while (0)
++
++	/* the MT7986's 5 GHz band on channel 36 */
++	MT76_CONNAC_TEST_RX_CHANS(band0, 5g, mt76_connac_test_rx_chans_5g);
++	RX_FREQ(band0, 0, NL80211_BAND_5GHZ, 5180);
++	RX_FREQ(band0, 36, NL80211_BAND_5GHZ, 5180);
++	RX_FREQ(band0, 40, NL80211_BAND_5GHZ, 5200);
++	RX_FREQ(band0, 116, NL80211_BAND_5GHZ, 5580);
++	RX_FREQ(band0, 165, NL80211_BAND_5GHZ, 5825);
++	/* not in its list, another band's, a 6 GHz one it has no band for */
++	RX_FREQ(band0, 64, NL80211_BAND_5GHZ, 5180);
++	RX_FREQ(band0, 6, NL80211_BAND_5GHZ, 5180);
++	RX_FREQ(band0, 181, NL80211_BAND_5GHZ, 5180);
++
++	/* its 2.4 GHz band on channel 6 */
++	band1 = mt76_connac_test_band1(test, dev, &mt76_connac_test_chan_2g);
++	MT76_CONNAC_TEST_RX_CHANS(band1, 2g, mt76_connac_test_rx_chans_2g);
++	RX_FREQ(band1, 0, NL80211_BAND_2GHZ, 2437);
++	RX_FREQ(band1, 1, NL80211_BAND_2GHZ, 2412);
++	RX_FREQ(band1, 14, NL80211_BAND_2GHZ, 2484);
++	RX_FREQ(band1, 11, NL80211_BAND_2GHZ, 2437);
++	RX_FREQ(band1, 36, NL80211_BAND_2GHZ, 2437);
++
++	/* a 6 GHz phy (other chips): 181 and up, channel 1 + 4 per step */
++	band1->chandef.chan = &mt76_connac_test_chan_6g;
++	MT76_CONNAC_TEST_RX_CHANS(band1, 6g, mt76_connac_test_rx_chans_6g);
++	RX_FREQ(band1, 181, NL80211_BAND_6GHZ, 5955);
++	RX_FREQ(band1, 182, NL80211_BAND_6GHZ, 5975);
++	RX_FREQ(band1, 239, NL80211_BAND_6GHZ, 7115);
++	RX_FREQ(band1, 183, NL80211_BAND_6GHZ, 5955);
++	/* the 2.4 GHz band is still its own */
++	RX_FREQ(band1, 1, NL80211_BAND_2GHZ, 2412);
++
++#undef RX_FREQ
++}
++
++
+ /* With STBC, mac80211 wants the number of STBC streams in enc_flags
+  * (RX_ENC_FLAG_STBC_SHIFT), not RX_ENC_FLAG_STBC_MASK * stbc: that is 3
+  * for one, and for two it spills into RX_ENC_FLAG_LDPC.
+@@ -2851,6 +3050,7 @@ static struct kunit_case mt76_connac_mac_test_cases[] = {
+ 	KUNIT_CASE(mt76_connac_test_txwi_beacon),
+ 	KUNIT_CASE(mt76_connac_test_txwi_mcast),
+ 	KUNIT_CASE(mt76_connac_test_txwi_bip),
++	KUNIT_CASE(mt76_connac_test_txwi_freed_key),
+ 	KUNIT_CASE(mt76_connac_test_txwi_ba),
+ 	KUNIT_CASE(mt76_connac_test_txwi_frag),
+ 	KUNIT_CASE(mt76_connac_test_txwi_injected),
+@@ -2878,6 +3078,8 @@ static struct kunit_case mt76_connac_mac_test_cases[] = {
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_mt7915),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_prxv_only),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_connac2),
++	KUNIT_CASE(mt76_connac_test_rx_status_freq),
++	KUNIT_CASE(mt76_connac_test_rx_freq_info),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_stbc_flags),
+ 	KUNIT_CASE(mt76_connac_test_he_radiotap_common),
+ 	KUNIT_CASE(mt76_connac_test_he_radiotap_tb),
+diff --git a/tests/connac-mcu-test.c b/tests/connac-mcu-test.c
+index d20322ae..1d86f3a3 100644
+--- a/tests/connac-mcu-test.c
++++ b/tests/connac-mcu-test.c
+@@ -1933,6 +1933,39 @@ static void mt76_connac_mcu_test_add_key_bip(struct kunit *test)
+ 	KUNIT_EXPECT_MEMEQ(test, sec->key[1].key, key->key, 16);
+ }
+ 
++/* Without a key copy (mt7915's firmware installs each entry on its own),
++ * BIP-CMAC goes alone: no CCMP entry with some other or no key in it, which
++ * the firmware would install as a key of its own (a zero CCMP-128 key at
++ * index 0 over a GCMP group key). A CCMP key then keeps nothing.
++ */
++static void mt76_connac_mcu_test_add_key_bip_alone(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_connac_mcu_test_dev(test);
++	struct ieee80211_key_conf *key;
++	struct sta_rec_sec *sec;
++
++	key = mt76_connac_mcu_test_key(test, WLAN_CIPHER_SUITE_CCMP, 1, 16);
++	sec = mt76_connac_mcu_test_add_key(test, dev, NULL, key, SET_KEY);
++	KUNIT_EXPECT_EQ(test, sec->n_cipher, 1);
++	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_id, MCU_CIPHER_AES_CCMP);
++	KUNIT_EXPECT_EQ(test, sec->key[0].key_id, 1);
++
++	mt76_test_fake->n_msgs = 0;
++	INIT_LIST_HEAD(&mt76_test_fake->msgs);
++	key = mt76_connac_mcu_test_key(test, WLAN_CIPHER_SUITE_AES_CMAC, 4,
++				       16);
++	sec = mt76_connac_mcu_test_add_key(test, dev, NULL, key, SET_KEY);
++	KUNIT_EXPECT_EQ(test, sec->n_cipher, 1);
++	KUNIT_EXPECT_EQ(test, le16_to_cpu(sec->len),
++			sizeof(*sec) - sizeof(struct sec_key));
++	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_id, MCU_CIPHER_BIP_CMAC_128);
++	KUNIT_EXPECT_EQ(test, sec->key[0].cipher_len, sizeof(struct sec_key));
++	KUNIT_EXPECT_EQ(test, sec->key[0].key_id, 4);
++	KUNIT_EXPECT_EQ(test, sec->key[0].key_len, 16);
++	KUNIT_EXPECT_MEMEQ(test, sec->key[0].key, key->key, 16);
++	KUNIT_EXPECT_EQ(test, mt76_test_fake->n_msgs, 1);
++}
++
+ /* Removing a key carries no key material. */
+ static void mt76_connac_mcu_test_add_key_remove(struct kunit *test)
+ {
+@@ -2256,11 +2289,14 @@ static void mt76_connac_mcu_test_load_patch_encrypted(struct kunit *test)
+ }
+ 
+ /* A patch the ROM already has isn't downloaded again; a semaphore that
+- * can't be had is an error, with nothing sent but the request.
++ * can't be had is an error, with nothing sent but the request. A request
++ * whose answer is lost may still have been granted: the semaphore is
++ * released, or every later try would find it taken.
+  */
+ static void mt76_connac_mcu_test_load_patch_sem(struct kunit *test)
+ {
+ 	struct mt76_dev *dev = mt76_connac_mcu_test_dev(test);
++	struct mt76_test_msg *last;
+ 
+ 	mt76_connac_mcu_test_fw.sem_get = PATCH_IS_DL;
+ 	KUNIT_EXPECT_EQ(test, mt76_connac2_load_patch(dev,
+@@ -2271,12 +2307,23 @@ static void mt76_connac_mcu_test_load_patch_sem(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt76_connac2_load_patch(dev,
+ 			MT76_CONNAC_MCU_TEST_NONE), -EAGAIN);
+ 	KUNIT_EXPECT_EQ(test, mt76_test_fake->n_msgs, 2);
++	last = list_last_entry(&mt76_test_fake->msgs, struct mt76_test_msg,
++			       list);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(last->data), PATCH_SEM_GET);
+ 
+-	/* the firmware doesn't answer */
++	/* the firmware doesn't answer: the request, then the release */
+ 	mt76_test_fake->mcu_silent = true;
+ 	KUNIT_EXPECT_EQ(test, mt76_connac2_load_patch(dev,
+ 			MT76_CONNAC_MCU_TEST_NONE), -EAGAIN);
+-	KUNIT_EXPECT_EQ(test, mt76_test_fake->n_msgs, 3);
++	KUNIT_EXPECT_EQ(test, mt76_test_fake->n_msgs, 4);
++	last = list_last_entry(&mt76_test_fake->msgs, struct mt76_test_msg,
++			       list);
++	KUNIT_EXPECT_EQ(test, last->cmd, MCU_CMD(PATCH_SEM_CONTROL));
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(last->data),
++			PATCH_SEM_RELEASE);
++	last = list_prev_entry(last, list);
++	KUNIT_EXPECT_EQ(test, last->cmd, MCU_CMD(PATCH_SEM_CONTROL));
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(last->data), PATCH_SEM_GET);
+ }
+ 
+ /* Whatever goes wrong once the semaphore is held, it's released, and the
+@@ -2806,6 +2853,7 @@ static struct kunit_case mt76_connac_mcu_test_cases[] = {
+ 	KUNIT_CASE(mt76_connac_mcu_test_add_key_ccmp),
+ 	KUNIT_CASE(mt76_connac_mcu_test_add_key_tkip),
+ 	KUNIT_CASE(mt76_connac_mcu_test_add_key_bip),
++	KUNIT_CASE(mt76_connac_mcu_test_add_key_bip_alone),
+ 	KUNIT_CASE(mt76_connac_mcu_test_add_key_remove),
+ 	KUNIT_CASE(mt76_connac_mcu_test_add_key_errors),
+ 	KUNIT_CASE(mt76_connac_mcu_test_alloc_fails),

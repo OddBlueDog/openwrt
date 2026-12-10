@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:36:55 +0000
+Subject: [PATCH] wifi: mt76: connac: an HE rate past MCS 11 is dropped
+
+An HE frame's MCS is the rate's low four bits, so the P-RXV can give
+12 to 15, which HE doesn't have. mac80211 warns and drops such a frame;
+drop it here as a VHT rate past 11 is. Found by the rx property fuzzer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt76_connac_mac.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
+index 81ff0413..96c494ce 100644
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1172,6 +1172,8 @@ int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
+ 		status->nss = nss;
+ 		status->encoding = RX_ENC_HE;
+ 		i &= GENMASK(3, 0);
++		if (i > 11)
++			return -EINVAL;
+ 
+ 		if (gi <= NL80211_RATE_INFO_HE_GI_3_2)
+ 			status->he_gi = gi;

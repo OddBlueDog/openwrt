@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: clear the TX status fields of frames freed with
+ their wcid
+
+mt76_wcid_cleanup() frees the frames still on a wcid's pending lists,
+never sent, with their control data where mac80211 reads a status: for
+a station probe it reports the ACK signal from there.
+
+Clear the fields first, as where a frame is dropped before it was sent.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ mac80211.c        |  4 ++++
+ tests/core-test.c | 50 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/mac80211.c b/mac80211.c
+index 9c542f71..9210ef07 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -2235,6 +2235,10 @@ void mt76_wcid_cleanup(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ 
+ 	while ((skb = __skb_dequeue(&list)) != NULL) {
+ 		hw = mt76_tx_status_get_hw(dev, skb);
++		/* never sent: no status of the control data for mac80211 to
++		 * read (the ACK signal of a station probe it reports)
++		 */
++		mt76_tx_status_clear(skb);
+ 		ieee80211_free_txskb(hw, skb);
+ 	}
+ }
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 5516f1af..59492de2 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -4162,6 +4162,55 @@ static void mt76_test_wcid_cleanup(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, idr_is_empty(&wcid->pktid));
+ }
+ 
++static u8 mt76_test_freed_flags;
++static s32 mt76_test_freed_ack_signal;
++static u16 mt76_test_freed_tx_time;
++
++/* what mac80211 would read as the status of a frame being freed */
++static void mt76_test_free_status(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	mt76_test_freed_flags = info->status.flags;
++	mt76_test_freed_ack_signal = info->status.ack_signal;
++	mt76_test_freed_tx_time = info->status.tx_time;
++	atomic_inc(&mt76_test_nfreed);
++}
++
++/* A frame still queued when its wcid is cleaned up was never sent: it is
++ * freed with none of its control data left where mac80211 reads a status
++ * (the ACK signal it reports for a station probe, the airtime).
++ */
++static void mt76_test_wcid_cleanup_status(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++	struct ieee80211_tx_info *info;
++	struct mt76_wcid *wcid;
++	struct sk_buff *skb;
++
++	wcid = kunit_kzalloc(test, sizeof(*wcid), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, wcid);
++	mt76_wcid_init(wcid, MT_BAND0);
++	wcid->sta = 1;
++	skb = mt76_test_skb(test, 32);
++	skb->destructor = mt76_test_free_status;
++	/* the control data, as the status's fields see it */
++	info = IEEE80211_SKB_CB(skb);
++	info->status.ack_signal = -1;
++	info->status.tx_time = 0xffff;
++	info->status.flags = 0xff;
++	skb_queue_tail(&wcid->tx_pending, skb);
++	mt76_test_freed_flags = 0xff;
++	mt76_test_freed_ack_signal = -1;
++	mt76_test_freed_tx_time = 0xffff;
++
++	mt76_wcid_cleanup(dev, wcid);
++	KUNIT_ASSERT_EQ(test, atomic_read(&mt76_test_nfreed), 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_freed_flags, 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_freed_ack_signal, 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_freed_tx_time, 0);
++}
++
+ /* Only stations are polled, once each, and not while the MCU restarts. */
+ static void mt76_test_wcid_add_poll(struct kunit *test)
+ {
+@@ -4934,6 +4983,7 @@ static struct kunit_case mt76_core_sta_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_sta_events),
+ 	KUNIT_CASE(mt76_test_sta_state_no_phy),
+ 	KUNIT_CASE(mt76_test_wcid_cleanup),
++	KUNIT_CASE(mt76_test_wcid_cleanup_status),
+ 	KUNIT_CASE(mt76_test_wcid_add_poll),
+ 	KUNIT_CASE(mt76_test_wcid_add_poll_in_poll),
+ 	KUNIT_CASE(mt76_test_reset_device),

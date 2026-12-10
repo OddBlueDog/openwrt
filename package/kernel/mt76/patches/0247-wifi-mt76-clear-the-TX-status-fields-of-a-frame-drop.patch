@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:03:03 +0000
+Subject: [PATCH] wifi: mt76: clear the TX status fields of a frame dropped
+ before it was sent
+
+"clear the TX status fields left over from the control data" clears them
+on the paths that report a frame's TX status, but not where
+mt76_dma_tx_queue_skb() drops a frame the hardware never got (a reset,
+no txwi, a full ring, a failed mapping or tx_prepare_skb) and reports it
+through ieee80211_tx_status_ext(). mac80211 then reads the control data
+as status flags, ACK signal and airtime, and can charge a station
+airtime it never used.
+
+Clear them there too; the helper moves to mt76.h for dma.c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dma.c            |  2 ++
+ mt76.h           | 15 +++++++++
+ tests/dma-test.c | 79 ++++++++++++++++++++++++++++++++++++++++++++++++
+ tx.c             | 13 --------
+ 4 files changed, 96 insertions(+), 13 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index 392aa201..7dabcf35 100644
+--- a/dma.c
++++ b/dma.c
+@@ -842,6 +842,8 @@ free:
+ 	mt76_put_txwi(dev, t);
+ 
+ free_skb:
++	/* reported without having been sent: no status of the control data */
++	mt76_tx_status_clear(tx_info.skb);
+ 	status.skb = tx_info.skb;
+ 	hw = mt76_tx_status_get_hw(dev, tx_info.skb);
+ 	spin_lock_bh(&dev->rx_lock);
+diff --git a/mt76.h b/mt76.h
+index 334fb7a5..d3256f67 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1749,6 +1749,21 @@ mt76_wcid_key_link_setup(struct mt76_wcid *wcid,
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key);
+ 
++/* The status part of a frame's tx info shares its union with the control
++ * part: clear what mac80211 reads as status flags, ACK signal and airtime
++ * before a frame is reported. Keep status.rates, which overlays the
++ * control.rates that TX status handlers read, and status_driver_data,
++ * which holds struct mt76_tx_cb.
++ */
++static inline void mt76_tx_status_clear(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	size_t start = offsetofend(typeof(info->status), rates);
++	size_t end = offsetof(typeof(info->status), status_driver_data);
++
++	memset((u8 *)&info->status + start, 0, end - start);
++}
++
+ void mt76_tx_status_lock(struct mt76_dev *dev, struct sk_buff_head *list)
+ 			 __acquires(&dev->status_lock);
+ void mt76_tx_status_unlock(struct mt76_dev *dev, struct sk_buff_head *list)
+diff --git a/tests/dma-test.c b/tests/dma-test.c
+index 546c2b62..7808554b 100644
+--- a/tests/dma-test.c
++++ b/tests/dma-test.c
+@@ -9,6 +9,7 @@
+  * window, so a test plays the hardware by moving dma_idx, setting DMA_DONE
+  * on descriptors and writing frames into rx buffers.
+  */
++#include <kunit/static_stub.h>
+ #include <kunit/test.h>
+ #include <linux/dma-direct.h>
+ #include "fake.h"
+@@ -1014,6 +1015,83 @@ static void mt76_dma_test_tx_queue_skb_full(struct kunit *test)
+ 	q->queued = 1;
+ }
+ 
++static struct ieee80211_tx_info mt76_dma_test_status_info;
++static int mt76_dma_test_n_status;
++
++static void mt76_dma_test_tx_status_ext(struct ieee80211_hw *hw,
++					struct ieee80211_tx_status *status)
++{
++	mt76_dma_test_status_info = *IEEE80211_SKB_CB(status->skb);
++	mt76_dma_test_n_status++;
++	dev_kfree_skb_any(status->skb);
++}
++
++/* the control data a frame carries until it's sent (mac80211 sets it) */
++static void mt76_dma_test_control_data(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	memset(&info->control, 0x5a, sizeof(info->control));
++	info->status.rates[0].idx = 3;
++	info->status.rates[0].count = 2;
++}
++
++/* nothing of the control data is read as status: flags, ACK signal,
++ * airtime; the rates are kept
++ */
++static void mt76_dma_test_expect_status_clear(struct kunit *test,
++					      const char *what)
++{
++	struct ieee80211_tx_info *info = &mt76_dma_test_status_info;
++	size_t start = offsetofend(typeof(info->status), rates);
++	size_t end = offsetof(typeof(info->status), status_driver_data);
++
++	KUNIT_EXPECT_EQ_MSG(test, info->status.ack_signal, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.tx_time, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.flags, 0, "%s", what);
++	KUNIT_EXPECT_NULL_MSG(test, memchr_inv((u8 *)&info->status + start, 0,
++					       end - start), "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.rates[0].idx, 3, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, (int)info->status.rates[0].count, 2, "%s",
++			    what);
++}
++
++/* A frame dropped before the hardware got it (the ring full, a reset) is
++ * reported with its status fields cleared of the control data, which
++ * mac80211 would otherwise read as status flags, ACK signal and airtime.
++ */
++static void mt76_dma_test_tx_drop_status_clear(struct kunit *test)
++{
++	struct mt76_dma_test *t = mt76_dma_test_init(test, NULL);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_queue *q;
++	struct sk_buff *skb;
++
++	mt76_dma_test_n_status = 0;
++	kunit_activate_static_stub(test, ieee80211_tx_status_ext,
++				   mt76_dma_test_tx_status_ext);
++	q = mt76_dma_test_tx_queue(t, 0, 8);
++
++	q->queued = 6;
++	skb = mt76_dma_test_skb(t, 100, 0x01);
++	mt76_dma_test_control_data(skb);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_tx(&dev->phy, q,
++			MT_TXQ_BE, skb, NULL, NULL), -ENOMEM);
++	KUNIT_ASSERT_EQ(test, mt76_dma_test_n_status, 1);
++	mt76_dma_test_expect_status_clear(test, "ring full");
++
++	q->queued = 0;
++	set_bit(MT76_RESET, &dev->phy.state);
++	skb = mt76_dma_test_skb(t, 100, 0x02);
++	mt76_dma_test_control_data(skb);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_tx(&dev->phy, q,
++			MT_TXQ_BE, skb, NULL, NULL), -ENOMEM);
++	clear_bit(MT76_RESET, &dev->phy.state);
++	KUNIT_ASSERT_EQ(test, mt76_dma_test_n_status, 2);
++	mt76_dma_test_expect_status_clear(test, "reset");
++	KUNIT_EXPECT_EQ(test, t->n_freed, 2);
++}
++
+ /* During a reset, frames are dropped before anything is allocated. */
+ static void mt76_dma_test_tx_queue_skb_reset(struct kunit *test)
+ {
+@@ -2824,6 +2902,7 @@ static struct kunit_case mt76_dma_test_cases[] = {
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_frags),
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_max_frags),
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_full),
++	KUNIT_CASE(mt76_dma_test_tx_drop_status_clear),
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_reset),
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_prepare_error),
+ 	KUNIT_CASE(mt76_dma_test_tx_queue_skb_pad),
+diff --git a/tx.c b/tx.c
+index cd6a6ec9..11f00ff5 100644
+--- a/tx.c
++++ b/tx.c
+@@ -117,19 +117,6 @@ mt76_tx_status_unlock(struct mt76_dev *dev, struct sk_buff_head *list)
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_status_unlock);
+ 
+-/* Keep status.rates, which overlays the control.rates that TX status
+- * handlers read, and status_driver_data, which holds struct mt76_tx_cb.
+- */
+-static void
+-mt76_tx_status_clear(struct sk_buff *skb)
+-{
+-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+-	size_t start = offsetofend(typeof(info->status), rates);
+-	size_t end = offsetof(typeof(info->status), status_driver_data);
+-
+-	memset((u8 *)&info->status + start, 0, end - start);
+-}
+-
+ static void
+ __mt76_tx_status_skb_done(struct mt76_dev *dev, struct sk_buff *skb, u8 flags,
+ 			  struct sk_buff_head *list)

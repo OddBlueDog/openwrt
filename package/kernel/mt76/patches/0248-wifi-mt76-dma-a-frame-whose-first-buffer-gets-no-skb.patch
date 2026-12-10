@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: dma: a frame whose first buffer gets no skb is
+ dropped whole
+
+"a buffer dropped from a frame takes the whole frame along" sends every
+buffer a frame can't be delivered with through the same exit, which also
+skips the rest of the frame's buffers. One case still put only its own
+buffer back: no skb for the first buffer of a frame (napi_build_skb()
+failing). The frame's next buffer was then taken for the start of a
+frame.
+
+It takes the same exit now. The skb is built in a function of its own
+that a test can have fail.
+
+Tests: the frame's other buffers aren't delivered or shown to rx_check,
+and the frames after it arrive; the rest of a frame dropped in one poll
+is still dropped in the next, and a reset of the ring forgets it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dma.c            |  19 +++++++-
+ tests/dma-test.c | 116 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 133 insertions(+), 2 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index 7dabcf35..e494b3a3 100644
+--- a/dma.c
++++ b/dma.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
+  */
+ 
++#include <kunit/static_stub.h>
+ #include <linux/dma-mapping.h>
+ #include "mt76.h"
+ #include "dma.h"
+@@ -1082,6 +1083,17 @@ mt76_add_fragment(struct mt76_dev *dev, struct mt76_queue *q, void *data,
+ 		dev_kfree_skb(skb);
+ }
+ 
++/* The skb around a frame's first rx buffer; a function of its own so that
++ * the tests can have it fail, as it does when memory is short.
++ */
++static struct sk_buff *
++mt76_dma_rx_build_skb(void *data, unsigned int size)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_dma_rx_build_skb, data, size);
++
++	return napi_build_skb(data, size);
++}
++
+ static int
+ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
+ {
+@@ -1169,9 +1181,12 @@ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
+ 			goto free_frag;
+ 		}
+ 
+-		skb = napi_build_skb(data, q->buf_size);
++		/* no skb for the first buffer: the frame's other buffers go
++		 * with it, as for any buffer a frame can't be delivered with
++		 */
++		skb = mt76_dma_rx_build_skb(data, q->buf_size);
+ 		if (!skb)
+-			goto free_frag;
++			goto free_frame;
+ 
+ 		skb_reserve(skb, q->buf_offset);
+ 		skb_mark_for_recycle(skb);
+diff --git a/tests/dma-test.c b/tests/dma-test.c
+index 7808554b..489dad3c 100644
+--- a/tests/dma-test.c
++++ b/tests/dma-test.c
+@@ -2018,6 +2018,120 @@ static void mt76_dma_test_rx_process_frag_overflow(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, q->tail, 2 * n + 1);
+ }
+ 
++static int mt76_dma_test_no_skb;
++
++/* no skb for the next mt76_dma_test_no_skb frames' first buffers */
++static struct sk_buff *mt76_dma_test_build_skb(void *data, unsigned int size)
++{
++	if (mt76_dma_test_no_skb > 0) {
++		mt76_dma_test_no_skb--;
++		return NULL;
++	}
++
++	return napi_build_skb(data, size);
++}
++
++/* No skb for a frame's first buffer, as when memory is short: the frame's
++ * other buffers go with it, none of them delivered as a frame of its own or
++ * shown to rx_check. The frames after it arrive, and so does the one after
++ * a single-buffer frame that got no skb.
++ */
++static void mt76_dma_test_rx_process_no_skb(struct kunit *test)
++{
++	struct mt76_dma_test *t = mt76_dma_test_init(test, NULL);
++	u32 last = MT_DMA_CTL_LAST_SEC0;
++	struct mt76_queue *q;
++
++	mt76_dma_test_no_skb = 1;
++	kunit_activate_static_stub(test, mt76_dma_rx_build_skb,
++				   mt76_dma_test_build_skb);
++	q = mt76_dma_test_rx_queue(t, MT_RXQ_MAIN, 16, 0);
++	mt76_dma_rx_fill(t->dev, q, false);
++	/* a frame of three buffers, of one, and of two */
++	mt76_dma_test_rx_desc(t, q, 0, 1000, 0xaa, 0, 0);
++	mt76_dma_test_rx_desc(t, q, 1, 1000, 0xbb, 0, 0);
++	mt76_dma_test_rx_desc(t, q, 2, 300, 0xcc, last, 0);
++	mt76_dma_test_rx_frame(t, q, 3, 60, 0xdd);
++	mt76_dma_test_rx_desc(t, q, 4, 1000, 0xee, 0, 0);
++	mt76_dma_test_rx_desc(t, q, 5, 200, 0xff, last, 0);
++
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 2);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_no_skb, 0);
++	KUNIT_ASSERT_EQ(test, skb_queue_len(&t->rx), 2);
++	KUNIT_EXPECT_TRUE(test, mt76_dma_test_skb_filled(skb_peek(&t->rx),
++							 0, 60, 0xdd));
++	KUNIT_EXPECT_EQ(test, skb_peek_tail(&t->rx)->len, 1200);
++	KUNIT_EXPECT_TRUE(test, mt76_dma_test_skb_filled(skb_peek_tail(&t->rx),
++							 0, 1000, 0xee));
++	/* rx_check saw the frame of one buffer, not the dropped frame's last */
++	KUNIT_EXPECT_EQ(test, t->n_rx_check, 1);
++	KUNIT_EXPECT_EQ(test, t->rx_check_len, 60);
++	KUNIT_EXPECT_NULL(test, q->rx_head);
++	KUNIT_EXPECT_FALSE(test, q->rx_drop_rest);
++	KUNIT_EXPECT_EQ(test, q->tail, 6);
++
++	/* a frame of one buffer without an skb leaves nothing to drop after it */
++	mt76_dma_test_no_skb = 1;
++	mt76_dma_test_rx_frame(t, q, 6, 70, 0x11);
++	mt76_dma_test_rx_frame(t, q, 7, 80, 0x22);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 1);
++	KUNIT_ASSERT_EQ(test, skb_queue_len(&t->rx), 3);
++	KUNIT_EXPECT_TRUE(test, mt76_dma_test_skb_filled(skb_peek_tail(&t->rx),
++							 0, 80, 0x22));
++	KUNIT_EXPECT_FALSE(test, q->rx_drop_rest);
++	KUNIT_EXPECT_EQ(test, q->tail, 8);
++}
++
++/* The rest of a dropped frame can come in a later poll: it is dropped then
++ * too, and the frame after it arrives. A cleanup of the ring forgets the
++ * rest of a dropped frame, which the hardware won't hand over any more: the
++ * first frame after it arrives.
++ */
++static void mt76_dma_test_rx_process_drop_later(struct kunit *test)
++{
++	struct mt76_dma_test *t = mt76_dma_test_init(test, NULL);
++	u32 last = MT_DMA_CTL_LAST_SEC0;
++	struct mt76_dev *dev = t->dev;
++	struct mt76_queue *q;
++
++	q = mt76_dma_test_rx_queue(t, MT_RXQ_MAIN, 16, 0);
++	mt76_dma_rx_fill(dev, q, false);
++	/* three buffers, the first flagged for dropping, the last not in yet */
++	mt76_dma_test_rx_desc(t, q, 0, 1000, 0xaa, MT_DMA_CTL_DROP, 0);
++	mt76_dma_test_rx_desc(t, q, 1, 1000, 0xbb, 0, 0);
++	mt76_dma_test_rx_desc(t, q, 2, 300, 0xcc, last, 0);
++	q->desc[2].ctrl &= ~cpu_to_le32(MT_DMA_CTL_DMA_DONE);
++
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 0);
++	KUNIT_EXPECT_EQ(test, skb_queue_len(&t->rx), 0);
++	KUNIT_EXPECT_NULL(test, q->rx_head);
++	KUNIT_EXPECT_TRUE(test, q->rx_drop_rest);
++	KUNIT_EXPECT_EQ(test, q->tail, 2);
++
++	q->desc[2].ctrl |= cpu_to_le32(MT_DMA_CTL_DMA_DONE);
++	mt76_dma_test_rx_frame(t, q, 3, 60, 0xdd);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 1);
++	KUNIT_ASSERT_EQ(test, skb_queue_len(&t->rx), 1);
++	KUNIT_EXPECT_TRUE(test, mt76_dma_test_skb_filled(skb_peek(&t->rx),
++							 0, 60, 0xdd));
++	KUNIT_EXPECT_FALSE(test, q->rx_drop_rest);
++	KUNIT_EXPECT_EQ(test, t->n_rx_check, 1);
++	KUNIT_EXPECT_EQ(test, q->tail, 4);
++
++	/* dropped again, and the ring emptied before the rest came */
++	mt76_dma_test_rx_desc(t, q, 4, 1000, 0xee, MT_DMA_CTL_DROP, 0);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 0);
++	KUNIT_EXPECT_TRUE(test, q->rx_drop_rest);
++
++	dev->queue_ops->rx_reset(dev, MT_RXQ_MAIN);
++	KUNIT_EXPECT_FALSE(test, q->rx_drop_rest);
++	mt76_dma_test_rx_frame(t, q, q->tail, 90, 0x33);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 16), 1);
++	KUNIT_ASSERT_EQ(test, skb_queue_len(&t->rx), 2);
++	KUNIT_EXPECT_TRUE(test, mt76_dma_test_skb_filled(skb_peek_tail(&t->rx),
++							 0, 90, 0x33));
++}
++
+ /* --- rx: a property fuzzer over frames and the buffers they span --------- */
+ 
+ #define MT76_DMA_FUZZ_ROUNDS	1000
+@@ -2932,6 +3046,8 @@ static struct kunit_case mt76_dma_test_rx_cases[] = {
+ 	KUNIT_CASE(mt76_dma_test_rx_process_empty),
+ 	KUNIT_CASE(mt76_dma_test_rx_process_too_long),
+ 	KUNIT_CASE(mt76_dma_test_rx_process_frag_overflow),
++	KUNIT_CASE(mt76_dma_test_rx_process_no_skb),
++	KUNIT_CASE(mt76_dma_test_rx_process_drop_later),
+ 	KUNIT_CASE(mt76_dma_test_rx_property_fuzz),
+ 	KUNIT_CASE(mt76_dma_test_rx_cleanup),
+ 	KUNIT_CASE(mt76_dma_test_rx_reset),

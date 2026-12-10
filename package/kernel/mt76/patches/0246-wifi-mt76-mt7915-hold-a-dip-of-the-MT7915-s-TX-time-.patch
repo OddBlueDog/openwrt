@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:58:57 +0000
+Subject: [PATCH] wifi: mt76: mt7915: hold a dip of the MT7915's TX time less
+ its backoff
+
+The port of "hold back a negative step of the firmware TX time" kept the
+fork's rule that a TX time below the last read is a restarted firmware's
+new baseline. On the MT7915 the TX time is read less the backoff, 79 us
+per TXOP start, which can outgrow it between two reads (TXOPs shorter
+than 79 us): the dip then became the baseline and the next reads counted
+it again, in the TX and the busy time. Upstream holds it.
+
+Hold a dip within 32 bits on the MT7915; a drop by more is still a new
+baseline. The MT7986 takes no backoff off and is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt7915/mcu.c             | 14 +++++++---
+ mt7915/tests/mcu2-test.c | 55 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 4cc964cb..a441c10f 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3870,10 +3870,18 @@ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch)
+ 	/* A step back of the TX time reaches the 64-bit sum as a 32-bit
+ 	 * wrap, far forward: kept at the last value until the sum is past it.
+ 	 * A sum below the last one is a restarted firmware's: a new baseline
+-	 * (mt7915_mib_delta()), as the other counters take it.
++	 * (mt7915_mib_delta()), as the other counters take it. Except on the
++	 * MT7915, where the backoff taken off it can dip below the last read
++	 * (TXOPs shorter than 79 us): a dip within 32 bits is held too.
+ 	 */
+-	if (!chan_switch && cc_tx >= state_ts->cc_tx)
+-		cc_tx = state_ts->cc_tx + max_t(s32, cc_tx - state_ts->cc_tx, 0);
++	if (!chan_switch) {
++		if (cc_tx >= state_ts->cc_tx)
++			cc_tx = state_ts->cc_tx +
++				max_t(s32, cc_tx - state_ts->cc_tx, 0);
++		else if (is_mt7915(&dev->mt76) &&
++			 state_ts->cc_tx - cc_tx <= S32_MAX)
++			cc_tx = state_ts->cc_tx;
++	}
+ 
+ 	cc_bss_rx = __res_u64(2);
+ 	cc_rx = cc_bss_rx + __res_u64(3);
+diff --git a/mt7915/tests/mcu2-test.c b/mt7915/tests/mcu2-test.c
+index 231300ef..2a6f18a3 100644
+--- a/mt7915/tests/mcu2-test.c
++++ b/mt7915/tests/mcu2-test.c
+@@ -2753,6 +2753,60 @@ static void mt7915_mcu2_chan_mib_tx_wrap_mt7915(struct kunit *test)
+ 	dev->mt76.rev = 0x79860000;
+ }
+ 
++/* On the MT7915 the backoff taken off the TX time (79 us per TXOP start)
++ * can outgrow it between two reads: the dip is held, not taken as a
++ * restarted firmware's new baseline, so the next reads don't count it
++ * again. A drop by more than 32 bits still is one.
++ */
++static void mt7915_mcu2_chan_mib_tx_dip_mt7915(struct kunit *test)
++{
++	static const u64 first[] = { 100, 10000, 300, 400, 2 };
++	static const u64 dip[] = { 110, 10050, 310, 410, 4 };
++	static const u64 past[] = { 120, 10500, 320, 420, 4 };
++	static const u64 restart[] = { 0, 1000, 0, 0, 0 };
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++	struct mt76_channel_state *state;
++	u64 busy;
++
++	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, state);
++	dev->mphy.chan_state = state;
++	dev->mt76.rev = 0x79150000;
++
++	mt7915_mcu2_mib_reply(test, 20, first, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10000 - 2 * 79);
++	busy = 100 + 10000 - 2 * 79 + 700;
++	KUNIT_EXPECT_EQ(test, state->cc_busy, busy);
++
++	/* 10050 - 4 * 79 = 9734, below 9842: held */
++	mt7915_mcu2_mib_reply(test, 20, dip, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10000 - 2 * 79);
++	KUNIT_EXPECT_EQ(test, dev->phy.state_ts.cc_tx, 10000 - 2 * 79);
++	busy += 10 + 20;
++	KUNIT_EXPECT_EQ(test, state->cc_busy, busy);
++
++	/* then counted from where it was held: 10500 - 316 - 9842 */
++	mt7915_mcu2_mib_reply(test, 20, past, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10500 - 4 * 79);
++	busy += 10 + (10500 - 4 * 79) - (10000 - 2 * 79) + 20;
++	KUNIT_EXPECT_EQ(test, state->cc_busy, busy);
++
++	/* a restarted firmware's sum, more than 32 bits down: a new baseline */
++	dev->phy.state_ts.cc_tx = 1ULL << 40;
++	mt7915_mcu2_mib_reply(test, 20, restart, 5);
++	KUNIT_ASSERT_EQ(test, mt7915_mcu_get_chan_mib_info(&dev->phy, false),
++			0);
++	KUNIT_EXPECT_EQ(test, state->cc_tx, 10500 - 4 * 79);
++	KUNIT_EXPECT_EQ(test, dev->phy.state_ts.cc_tx, 1000);
++	dev->mt76.rev = 0x79860000;
++}
++
+ /* A channel's DPD slot: 20 MHz channels by frequency (6 GHz first), 2.4 GHz
+  * by thirds after them, wider ones by the channel above, else below center.
+  */
+@@ -3337,6 +3391,7 @@ static struct kunit_case mt7915_mcu2_chan_cases[] = {
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap),
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap_switch),
+ 	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_wrap_mt7915),
++	KUNIT_CASE(mt7915_mcu2_chan_mib_tx_dip_mt7915),
+ 	KUNIT_CASE(mt7915_mcu2_dpd_idx),
+ 	KUNIT_CASE(mt7915_mcu2_dpd_idx_160),
+ 	KUNIT_CASE(mt7915_mcu2_tx_dpd_5g),

@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:54:13 +0000
+Subject: [PATCH] wifi: mt76: mt7915: set up a key's rx PN counters once the
+ firmware has it
+
+The rx PN counters are the wcid's, not the key's. mt7915_set_key() set
+them up for the new key before sending it to the firmware, and the
+hardware decrypts with the old key until the firmware installs the new
+one. In an in-place PTK rekey (mt7915 advertises
+NL80211_EXT_FEATURE_CAN_REPLACE_PTK0) a frame decrypted with the old key
+in that time takes the counters back up to the old key's PNs, after
+which every frame under the new key, whose PNs start again from 1, is
+dropped as a replay until the station reconnects.
+
+Set the counters up after the firmware has the key. A frame under the
+new key that arrives before that is checked against the old counters
+and dropped, for that moment only. A frame of the old key decrypted
+before the install but checked after the setup can still do the same,
+in a much shorter window; the descriptor doesn't say which key decrypted
+a frame.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt7915/main.c            | 12 +++++-
+ mt7915/tests/main-test.c | 83 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+), 1 deletion(-)
+
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 8f5f0151..75b3b88e 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -450,10 +450,20 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		goto out;
+ 	}
+ 
+-	mt76_wcid_key_setup(&dev->mt76, wcid, key);
++	/*
++	 * The rx PN counters are the wcid's, not the key's, and the hardware
++	 * decrypts with the old key until the firmware has the new one: a
++	 * frame it decrypted in between, checked after the counters were set
++	 * up for the new key, would take them back to the old key's PNs, and
++	 * every frame under the new key would then be dropped as a replay
++	 * (an in-place PTK rekey, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0). So
++	 * they're set up once the firmware has the key: what arrives under it
++	 * before that is checked against the old counters, and dropped.
++	 */
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
++	mt76_wcid_key_setup(&dev->mt76, wcid, key);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 649bbee0..4f233f20 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -2485,6 +2485,88 @@ static void mt7915_main_test_set_sta_key(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, sta, key), -EIO);
+ }
+ 
++struct mt7915_main_test_pn_seen {
++	struct mt76_wcid *wcid;
++	u8 pn[6];
++	int keys;
++};
++
++/* the station's TID 0 PN counter when its key reaches the firmware */
++static int mt7915_main_test_pn_at_key(struct mt76_test_fake *fake,
++				      const struct mt76_test_msg *msg)
++{
++	struct mt7915_main_test_pn_seen *seen = fake->priv;
++
++	if (msg->cmd == MCU_EXT_CMD(STA_REC_UPDATE) &&
++	    mt7915_main_test_tlv(msg, STA_REC_KEY_V2)) {
++		memcpy(seen->pn, seen->wcid->rx_key_pn[0], sizeof(seen->pn));
++		seen->keys++;
++	}
++	return 0;
++}
++
++/*
++ * A pairwise key replacing another (an in-place PTK rekey) has its rx PN
++ * counters set up once the firmware has it, not before: until then the
++ * hardware decrypts with the old key, and a frame of the old key checked
++ * against counters already reset would take them back up to the old PNs,
++ * after which every frame under the new key would be dropped as a replay.
++ * A refused install still leaves them set up for the new key.
++ */
++static void mt7915_main_test_set_sta_key_rekey(struct kunit *test)
++{
++	static const u8 old_pn[6] = { 0x78, 0x56, 0x34, 0x12, 0, 0 };
++	static const u8 zero[6] = {};
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct mt7915_main_test_pn_seen seen = {};
++	struct ieee80211_key_conf *key;
++	struct ieee80211_vif *vif;
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	int i;
++
++	vif = mt7915_main_test_ap(test, hw, 1);
++	sta = mt7915_main_test_add_sta(test, hw, vif, 1);
++	msta = mt7915_main_test_msta(sta);
++	msta->wcid.sta = 1;
++	mt7915_main_test_clear(fake);
++
++	/* the old key's counters, high */
++	msta->wcid.rx_check_pn = 1;
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++		memcpy(msta->wcid.rx_key_pn[i], old_pn, sizeof(old_pn));
++
++	seen.wcid = &msta->wcid;
++	fake->priv = &seen;
++	fake->mcu_hook = mt7915_main_test_pn_at_key;
++
++	/* a fresh key: mac80211's rx sequence counters at 0 */
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 0, 16);
++	key->flags |= IEEE80211_KEY_FLAG_PAIRWISE;
++	KUNIT_ASSERT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, sta, key), 0);
++	KUNIT_ASSERT_EQ(test, seen.keys, 1);
++	KUNIT_EXPECT_MEMEQ(test, seen.pn, old_pn, sizeof(old_pn));
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++		KUNIT_EXPECT_MEMEQ(test, msta->wcid.rx_key_pn[i], zero,
++				   sizeof(zero));
++	KUNIT_EXPECT_TRUE(test, msta->wcid.rx_check_pn);
++
++	/* refused: set up for the new key all the same */
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++		memcpy(msta->wcid.rx_key_pn[i], old_pn, sizeof(old_pn));
++	fake->mcu_ret = -EIO;
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, sta, key), -EIO);
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++		KUNIT_EXPECT_MEMEQ(test, msta->wcid.rx_key_pn[i], zero,
++				   sizeof(zero));
++
++	fake->mcu_ret = 0;
++	fake->mcu_hook = NULL;
++	fake->priv = NULL;
++}
++
+ /* --- BSS changes -------------------------------------------------------------- */
+ 
+ /* Association state drives the BSS info: up when associated (before the
+@@ -6449,6 +6531,7 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_set_bip_key_mesh_peer),
+ 	KUNIT_CASE(mt7915_main_test_set_key_unsupported),
+ 	KUNIT_CASE(mt7915_main_test_set_sta_key),
++	KUNIT_CASE(mt7915_main_test_set_sta_key_rekey),
+ 	KUNIT_CASE(mt7915_main_test_bss_assoc),
+ 	KUNIT_CASE(mt7915_main_test_bss_sta_bssid),
+ 	KUNIT_CASE(mt7915_main_test_bss_mesh_beacon),

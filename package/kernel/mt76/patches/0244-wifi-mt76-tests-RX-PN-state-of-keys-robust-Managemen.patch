@@ -1,0 +1,1005 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:17:30 +0000
+Subject: [PATCH] wifi: mt76: tests: RX PN state of keys, robust Management
+ frames out of order
+
+Tests for the RX PN side of the ported fixes:
+
+- mt76_wcid_key_setup() writing each PN counter under rx_lock and, for a
+  TID with an RX BA session (also a link's, through def_wcid), under that
+  session's lock, with the values of mac80211's counters for CCMP and
+  GCMP keys; the management frames' PN ranges reset by a new key and kept
+  only with MT_DRV_RX_MGMT_PN_GAPS.
+- The PN ranges of robust Management frames: taking a PN from a range
+  (split, shrunk, removed, the lowest dropped from a full list, expired
+  after MT76_RX_MGMT_PN_HOLD_MS), recording them as the counter moves,
+  each branch of mt76_check_ccmp_pn() for marked and unmarked frames, and
+  the strict rule for data TIDs, To DS frames and drivers without the
+  flag. A seeded property test drives random frames near the counter
+  against an oracle: no PN accepted twice, every PN above the counter
+  accepted, the strict rule without marked frames, accepted PNs only from
+  recently skipped ranges, and overtaken unmarked frames accepted.
+- Nearby: a BA session checking the PNs of the frames it releases in
+  sequence order, once, with no exception for marked data frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/agg-rx-test.c |  74 ++++
+ tests/core-test.c   | 850 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 924 insertions(+)
+
+diff --git a/tests/agg-rx-test.c b/tests/agg-rx-test.c
+index f9b1385f..4fdad20e 100644
+--- a/tests/agg-rx-test.c
++++ b/tests/agg-rx-test.c
+@@ -435,6 +435,79 @@ static void mt76_test_aggr_hole(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, tid->reorder_buf[102 % 8]);
+ }
+ 
++/* @skb decrypted (IV stripped) with PN @pn, marked as one that came on the
++ * path out of order with the rest of its band if @marked
++ */
++static struct sk_buff *mt76_test_aggr_pn(struct sk_buff *skb, u64 pn,
++					 bool marked)
++{
++	struct mt76_rx_status *status = mt76_test_aggr_status(skb);
++
++	status->flag |= RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED;
++	status->misrouted = marked;
++	put_unaligned_be48(pn, status->iv);
++	return skb;
++}
++
++/*
++ * A session's frames have their PN checked as the session passes them on,
++ * in sequence order: a frame that came early and waited for a hole is
++ * checked once the hole is filled, so the frame of the hole, with the lower
++ * PN, isn't taken for a replay. They are marked so that mt76_rx_complete()
++ * doesn't check them again. A replay goes to monitor interfaces only; one
++ * marked as out of order gets no exception on a data TID (the ranges are
++ * the management frames').
++ */
++static void mt76_test_aggr_pn_check(struct kunit *test)
++{
++	struct mt76_test_aggr *a = mt76_test_aggr(test, true, 100, 8);
++	struct mt76_wcid *wcid = a->wcid;
++	struct sk_buff *s[5];
++	int i;
++
++	wcid->rx_check_pn = true;
++	wcid->rx_mgmt_pn.enabled = true;
++	put_unaligned_be48(10, wcid->rx_key_pn[0]);
++
++	s[0] = mt76_test_aggr_pn(mt76_test_aggr_skb(test, wcid, 100), 11,
++				 false);
++	s[2] = mt76_test_aggr_pn(mt76_test_aggr_skb(test, wcid, 102), 13,
++				 false);
++	s[1] = mt76_test_aggr_pn(mt76_test_aggr_skb(test, wcid, 101), 12,
++				 false);
++	s[3] = mt76_test_aggr_pn(mt76_test_aggr_skb(test, wcid, 103), 13,
++				 true);
++	s[4] = mt76_test_aggr_pn(mt76_test_aggr_skb(test, wcid, 104), 12,
++				 false);
++
++	mt76_test_aggr_rx(a, s[0]);
++	mt76_test_aggr_rx(a, s[2]);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be48(wcid->rx_key_pn[0]), 11);
++	KUNIT_EXPECT_FALSE(test, mt76_test_aggr_status(s[2])->skip_pn_check);
++	mt76_test_aggr_rx(a, s[1]);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be48(wcid->rx_key_pn[0]), 13);
++	mt76_test_aggr_rx(a, s[3]);
++	mt76_test_aggr_rx(a, s[4]);
++
++	for (i = 0; i < 5; i++) {
++		struct mt76_rx_status *status = mt76_test_aggr_status(s[i]);
++		bool replay = i >= 3;
++
++		KUNIT_EXPECT_TRUE_MSG(test, status->skip_pn_check, "frame %d",
++				      i);
++		KUNIT_EXPECT_EQ_MSG(test, !!(status->flag &
++					     RX_FLAG_ONLY_MONITOR), replay,
++				    "frame %d", i);
++		KUNIT_EXPECT_EQ_MSG(test, (bool)status->pn_replay, replay,
++				    "frame %d", i);
++		KUNIT_EXPECT_EQ_MSG(test, !!(status->flag &
++					     RX_FLAG_PN_VALIDATED), !replay,
++				    "frame %d", i);
++	}
++	KUNIT_EXPECT_EQ(test, get_unaligned_be48(wcid->rx_key_pn[0]), 13);
++	MT76_TEST_AGGR_EXPECT(test, a, 100, 101, 102, 103, 104);
++}
++
+ /* A frame beyond the window moves it: what falls out of it is released,
+  * holes skipped.
+  */
+@@ -927,6 +1000,7 @@ static struct kunit_case mt76_agg_rx_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_aggr_not_reordered),
+ 	KUNIT_CASE(mt76_test_aggr_in_order),
+ 	KUNIT_CASE(mt76_test_aggr_hole),
++	KUNIT_CASE(mt76_test_aggr_pn_check),
+ 	KUNIT_CASE(mt76_test_aggr_window),
+ 	KUNIT_CASE(mt76_test_aggr_window_odd),
+ 	KUNIT_CASE(mt76_test_aggr_start_no_window),
+diff --git a/tests/core-test.c b/tests/core-test.c
+index f9ea9a4e..5516f1af 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -2655,6 +2655,660 @@ static void mt76_test_ccmp_pn_counters(struct kunit *test)
+ 	kfree_skb(skb);
+ }
+ 
++/* --- PNs of robust management frames out of rx order -------------------- */
++
++#define MT76_TEST_ACTION	(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION)
++/* what a frame ends up with: accepted, its PN checked for mac80211 */
++#define MT76_TEST_PN_OK		(MT76_TEST_DEC | RX_FLAG_PN_VALIDATED)
++/* dropped as a replay (to monitor interfaces only) */
++#define MT76_TEST_PN_REPLAY	(MT76_TEST_DEC | RX_FLAG_ONLY_MONITOR)
++
++/* A wcid checking PNs, its management frames' counter at @pn, where the
++ * driver marks the management frames that reach the host out of order
++ * with the rest of their band (MT_DRV_RX_MGMT_PN_GAPS).
++ */
++static struct mt76_wcid *mt76_test_mgmt_wcid(struct kunit *test, u64 pn)
++{
++	struct mt76_wcid *wcid;
++
++	wcid = kunit_kzalloc(test, sizeof(*wcid), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, wcid);
++	wcid->rx_check_pn = true;
++	wcid->rx_mgmt_pn.enabled = true;
++	mt76_test_set_pn(wcid->rx_key_pn[IEEE80211_NUM_TIDS], pn);
++	return wcid;
++}
++
++/* Check @skb, received with rx @flag on TID @tid with PN @pn from @wcid,
++ * marked as having come on the path out of order (status->misrouted) if
++ * @marked. Returns its rx flags after the check.
++ */
++static u32 mt76_test_pn_run(struct sk_buff *skb, struct mt76_wcid *wcid,
++			    u8 tid, u64 pn, bool marked, u32 flag)
++{
++	struct mt76_rx_status *status = mt76_test_status(skb);
++
++	status->wcid = wcid;
++	status->qos_ctl = tid;
++	status->flag = flag;
++	status->misrouted = marked;
++	status->pn_replay = false;
++	status->skip_pn_check = false;
++	mt76_test_set_pn(status->iv, pn);
++	mt76_check_ccmp_pn(skb);
++	return status->flag;
++}
++
++static void mt76_test_free_skb(void *skb)
++{
++	kfree_skb(skb);
++}
++
++/* an Action frame (robust: protected) from station 1, without To DS */
++static struct sk_buff *mt76_test_mgmt_skb(struct kunit *test)
++{
++	struct sk_buff *skb;
++
++	skb = mt76_test_rx_skb(test, MT76_TEST_ACTION, mt76_hwt_addr, 1, 8);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt76_test_free_skb, skb), 0);
++	return skb;
++}
++
++/* @skb's PN @pn checked as a management frame, its IV stripped */
++static u32 mt76_test_mgmt_pn(struct sk_buff *skb, struct mt76_wcid *wcid,
++			     u64 pn, bool marked)
++{
++	return mt76_test_pn_run(skb, wcid, 0, pn, marked, MT76_TEST_DEC);
++}
++
++/* the management PN ranges @wcid keeps, as if recorded @d jiffies earlier */
++static void mt76_test_mgmt_pn_age(struct mt76_wcid *wcid, u64 d)
++{
++	int i;
++
++	for (i = 0; i < MT76_RX_MGMT_PN_GAPS; i++)
++		wcid->rx_mgmt_pn.skipped[i].stamp -= d;
++	wcid->rx_mgmt_pn.overtaken.stamp -= d;
++}
++
++static void mt76_test_expect_gap(struct kunit *test,
++				 const struct mt76_rx_pn_gap *gap, u64 start,
++				 u64 end, u64 stamp, int i)
++{
++	KUNIT_EXPECT_EQ_MSG(test, gap->start, start, "gap %d", i);
++	KUNIT_EXPECT_EQ_MSG(test, gap->end, end, "gap %d", i);
++	KUNIT_EXPECT_EQ_MSG(test, gap->stamp, stamp, "gap %d", i);
++}
++
++#define MT76_TEST_EXPECT_GAPS(test, gaps, ...) do {			\
++	const u64 __g[][3] = { __VA_ARGS__ };				\
++	int __i;							\
++									\
++	for (__i = 0; __i < ARRAY_SIZE(__g); __i++)			\
++		mt76_test_expect_gap(test, &(gaps)[__i], __g[__i][0],	\
++				     __g[__i][1], __g[__i][2], __i);	\
++} while (0)
++
++/*
++ * A list of PN ranges (each from start up to end), sorted by PN with the
++ * empty ones first. Taking a PN from the middle of a range splits it in
++ * two, both keeping the time it was recorded; from an end it shrinks; its
++ * only PN removes it, the lower ones moving up. A PN outside every range,
++ * or taken already, isn't there to take. The lower part of a split goes
++ * one place down, dropping the lowest range of a full list; split at the
++ * lowest place, the lower part is dropped itself. A range recorded
++ * MT76_RX_MGMT_PN_HOLD_MS ago or more is removed when looked at, and gives
++ * nothing.
++ */
++static void mt76_test_rx_pn_gap_take(struct kunit *test)
++{
++	u64 hold = msecs_to_jiffies(MT76_RX_MGMT_PN_HOLD_MS);
++	u64 a = get_jiffies_64(), b = a - 1, c = a - 2, s;
++	struct mt76_rx_pn_gap g[MT76_RX_MGMT_PN_GAPS] = {
++		{ 0, 0, 0 }, { 10, 20, a }, { 30, 40, b }, { 50, 51, c },
++	};
++	struct mt76_rx_pn_gap one = { 100, 103, a };
++	int n = ARRAY_SIZE(g);
++
++	/* not in any (a range ends before its end) */
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 9));
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 20));
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 45));
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 51));
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 0));
++	MT76_TEST_EXPECT_GAPS(test, g, { 0, 0, 0 }, { 10, 20, a },
++			      { 30, 40, b }, { 50, 51, c });
++
++	/* the middle: split, the empty range first dropped for it */
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 35));
++	MT76_TEST_EXPECT_GAPS(test, g, { 10, 20, a }, { 30, 35, b },
++			      { 36, 40, b }, { 50, 51, c });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 35));
++
++	/* the ends: shrunk */
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 36));
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 39));
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 30));
++	MT76_TEST_EXPECT_GAPS(test, g, { 10, 20, a }, { 31, 35, b },
++			      { 37, 39, b }, { 50, 51, c });
++
++	/* the only PN: removed */
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 50));
++	MT76_TEST_EXPECT_GAPS(test, g, { 0, 0, 0 }, { 10, 20, a },
++			      { 31, 35, b }, { 37, 39, b });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 50));
++
++	/* a full list: a split drops the lowest range */
++	g[0] = (struct mt76_rx_pn_gap){ 1, 5, c };
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 15));
++	MT76_TEST_EXPECT_GAPS(test, g, { 10, 15, a }, { 16, 20, a },
++			      { 31, 35, b }, { 37, 39, b });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 2));
++	/* split at the lowest place: its lower part goes */
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 12));
++	MT76_TEST_EXPECT_GAPS(test, g, { 13, 15, a }, { 16, 20, a },
++			      { 31, 35, b }, { 37, 39, b });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 11));
++
++	/* one range alone (n = 1): a split keeps its upper part */
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(&one, 1, 101));
++	MT76_TEST_EXPECT_GAPS(test, &one, { 102, 103, a });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(&one, 1, 100));
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(&one, 1, 102));
++	MT76_TEST_EXPECT_GAPS(test, &one, { 0, 0, 0 });
++
++	/* nearly too old: still there */
++	s = get_jiffies_64() - hold + 5;
++	g[1].stamp = s;
++	KUNIT_EXPECT_TRUE(test, mt76_rx_pn_gap_take(g, n, 17));
++	MT76_TEST_EXPECT_GAPS(test, g, { 16, 17, s }, { 18, 20, s },
++			      { 31, 35, b }, { 37, 39, b });
++	/* too old: removed, and nothing given */
++	g[2].stamp = get_jiffies_64() - hold;
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 33));
++	MT76_TEST_EXPECT_GAPS(test, g, { 0, 0, 0 }, { 16, 17, s },
++			      { 18, 20, s }, { 37, 39, b });
++	KUNIT_EXPECT_FALSE(test, mt76_rx_pn_gap_take(g, n, 34));
++}
++
++/*
++ * Each time a management frame moves the counter on, the PNs it skipped
++ * are recorded as a range, with the time: the newest at the top of the
++ * list, the oldest dropped from a full one. A step of one skips nothing.
++ * A marked frame (one that came on the path out of order) also opens its
++ * range to the unmarked frames it overtook; the next frame that moves the
++ * counter closes it, opening its own if marked.
++ */
++static void mt76_test_rx_mgmt_pn_advance(struct kunit *test)
++{
++	struct mt76_wcid *wcid = mt76_test_mgmt_wcid(test, 10);
++	struct mt76_rx_mgmt_pn *mp = &wcid->rx_mgmt_pn;
++	struct sk_buff *skb = mt76_test_mgmt_skb(test);
++	u64 before, after;
++	int i;
++
++	before = get_jiffies_64();
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 20, false),
++			MT76_TEST_PN_OK);
++	after = get_jiffies_64();
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(
++			wcid->rx_key_pn[IEEE80211_NUM_TIDS]), 20);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].start, 11);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].end, 20);
++	KUNIT_EXPECT_TRUE(test, mp->skipped[3].stamp >= before &&
++				mp->skipped[3].stamp <= after);
++	KUNIT_EXPECT_EQ(test, mp->skipped[2].end, 0);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.end, 0);
++
++	/* by one: nothing skipped */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 21, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].start, 11);
++	KUNIT_EXPECT_EQ(test, mp->skipped[2].end, 0);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.end, 0);
++
++	/* marked */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 30, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mp->skipped[2].start, 11);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].start, 22);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].end, 30);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.start, 22);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.end, 30);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.stamp, mp->skipped[3].stamp);
++
++	/* marked again: its own range open instead */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 33, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.start, 31);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.end, 33);
++
++	/* unmarked: closed, even without a range of its own */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 34, false),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mp->overtaken.end, 0);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].start, 31);
++
++	/* full: the oldest is gone */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 40, false),
++			MT76_TEST_PN_OK);
++	for (i = 0; i < MT76_RX_MGMT_PN_GAPS; i++)
++		KUNIT_EXPECT_NE_MSG(test, mp->skipped[i].end, 0, "gap %d", i);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 44, false),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mp->skipped[0].start, 22);
++	KUNIT_EXPECT_EQ(test, mp->skipped[1].start, 31);
++	KUNIT_EXPECT_EQ(test, mp->skipped[2].start, 35);
++	KUNIT_EXPECT_EQ(test, mp->skipped[3].start, 41);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 15, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 25, true),
++			MT76_TEST_PN_OK);
++}
++
++/*
++ * Where the driver marks the robust management frames that come on a path
++ * out of order with the rest of their band, a frame at or below the
++ * management counter passes once if the counter skipped its PN less than
++ * MT76_RX_MGMT_PN_HOLD_MS ago: a marked frame from any recent range, an
++ * unmarked one only from the range of the last frame that moved the
++ * counter, if that was a marked one (it overtook the unmarked one). A PN
++ * taken is gone for both kinds. A frame that still carries its IV
++ * (mac80211 checks it again) gets no exception. A refused frame goes to
++ * monitor interfaces only and counts as a replay; an accepted one is
++ * validated for mac80211 and leaves the counter where it is.
++ */
++static void mt76_test_ccmp_pn_mgmt_gaps(struct kunit *test)
++{
++	struct mt76_wcid *wcid = mt76_test_mgmt_wcid(test, 10);
++	struct sk_buff *skb = mt76_test_mgmt_skb(test);
++	u64 hold = msecs_to_jiffies(MT76_RX_MGMT_PN_HOLD_MS);
++	u8 *mgmt = wcid->rx_key_pn[IEEE80211_NUM_TIDS];
++
++	/* a marked frame moves the counter on: 11 to 19 skipped, overtaken */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 20, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_FALSE(test, mt76_test_status(skb)->pn_replay);
++
++	/* an unmarked frame it overtook: once */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 12, false),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_FALSE(test, mt76_test_status(skb)->pn_replay);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(mgmt), 20);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 12, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_TRUE(test, mt76_test_status(skb)->pn_replay);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 12, true),
++			MT76_TEST_PN_REPLAY);
++
++	/* a marked one from the range: once, then not unmarked either */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 15, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 15, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 15, true),
++			MT76_TEST_PN_REPLAY);
++
++	/* the IV still in the frame: no exception, and the PN isn't used up */
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(skb, wcid, 0, 16, false,
++					       RX_FLAG_DECRYPTED),
++			RX_FLAG_DECRYPTED | RX_FLAG_ONLY_MONITOR);
++	KUNIT_EXPECT_TRUE(test, mt76_test_status(skb)->pn_replay);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(skb, wcid, 0, 17, true,
++					       RX_FLAG_DECRYPTED),
++			RX_FLAG_DECRYPTED | RX_FLAG_ONLY_MONITOR);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 16, false),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 17, true),
++			MT76_TEST_PN_OK);
++
++	/* not skipped: the counter itself and below where it was */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 20, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 10, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 3, false),
++			MT76_TEST_PN_REPLAY);
++
++	/* an unmarked frame moves it on: the range is closed to unmarked ones
++	 * (the ordered path brought them all by then), its own not opened
++	 */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 25, false),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(mgmt), 25);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 18, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 22, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 18, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 22, true),
++			MT76_TEST_PN_OK);
++
++	/* a marked frame moves it on: its range open to unmarked ones */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 30, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 23, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 26, false),
++			MT76_TEST_PN_OK);
++
++	/* recorded too long ago: refused, and gone */
++	mt76_test_mgmt_pn_age(wcid, hold);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 27, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 28, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 19, true),
++			MT76_TEST_PN_REPLAY);
++	mt76_test_mgmt_pn_age(wcid, -hold);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 28, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, wcid->rx_mgmt_pn.overtaken.end, 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(mgmt), 30);
++
++	/* above the counter: as ever */
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(skb, wcid, 31, false),
++			MT76_TEST_PN_OK);
++}
++
++/*
++ * Data frames keep the strict rule, marked or not, and their counters
++ * record no ranges; so do management frames sent with To DS (counted by
++ * TID), and all management frames where the driver marks none (no
++ * MT_DRV_RX_MGMT_PN_GAPS: nothing recorded either).
++ */
++static void mt76_test_ccmp_pn_mgmt_strict(struct kunit *test)
++{
++	struct mt76_wcid *wcid = mt76_test_mgmt_wcid(test, 10);
++	u16 todsfc = MT76_TEST_ACTION | IEEE80211_FCTL_TODS;
++	struct sk_buff *mgmt, *data, *tods;
++	struct mt76_rx_mgmt_pn none;
++
++	memset(&none, 0, sizeof(none));
++	mgmt = mt76_test_mgmt_skb(test);
++	data = mt76_test_rx_skb(test, MT76_TEST_QOS_DATA, mt76_hwt_addr, 1, 8);
++	tods = mt76_test_rx_skb(test, todsfc, mt76_hwt_addr, 1, 8);
++	mt76_test_set_pn(wcid->rx_key_pn[2], 10);
++	none.enabled = true;
++
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(data, wcid, 2, 20, true,
++					       MT76_TEST_DEC), MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(data, wcid, 2, 15, true,
++					       MT76_TEST_DEC),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(data, wcid, 2, 16, false,
++					       MT76_TEST_DEC),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(tods, wcid, 2, 30, true,
++					       MT76_TEST_DEC), MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_run(tods, wcid, 2, 25, true,
++					       MT76_TEST_DEC),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(wcid->rx_key_pn[2]), 30);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(
++			wcid->rx_key_pn[IEEE80211_NUM_TIDS]), 10);
++	KUNIT_EXPECT_MEMEQ(test, &wcid->rx_mgmt_pn, &none, sizeof(none));
++
++	wcid->rx_mgmt_pn.enabled = false;
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(mgmt, wcid, 20, true),
++			MT76_TEST_PN_OK);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(mgmt, wcid, 15, true),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_mgmt_pn(mgmt, wcid, 16, false),
++			MT76_TEST_PN_REPLAY);
++	KUNIT_EXPECT_EQ(test, mt76_test_get_pn(
++			wcid->rx_key_pn[IEEE80211_NUM_TIDS]), 20);
++	none.enabled = false;
++	KUNIT_EXPECT_MEMEQ(test, &wcid->rx_mgmt_pn, &none, sizeof(none));
++	kfree_skb(data);
++	kfree_skb(tods);
++}
++
++#define MT76_TEST_PN_SPACE	4096	/* PNs a round can reach */
++#define MT76_TEST_PN_ROUNDS	4
++#define MT76_TEST_PN_FRAMES	1500	/* per round */
++
++static u32 mt76_test_prng(u32 *state)
++{
++	u32 x = *state;
++
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	*state = x;
++	return x;
++}
++
++struct mt76_test_pn_frame {
++	u64 pn;
++	bool marked, stripped;
++};
++
++/* what the property fuzzer knows of a round */
++struct mt76_test_pn_oracle {
++	u64 counter;
++	unsigned long *accepted;	/* each PN accepted (bitmap) */
++	u64 *skipped_at;		/* when the counter skipped each PN */
++	u64 aged;			/* jiffies the ranges were aged by */
++	/* the range the last frame that moved the counter skipped, if marked */
++	bool open;
++	u64 open_start, open_end;
++	u64 open_high;			/* the highest PN taken since */
++	u64 open_at;			/* when (before that frame came) */
++	struct mt76_test_pn_frame script[24];
++	int n_script, next_script;
++};
++
++/* now, on the clock the aged ranges keep */
++static u64 mt76_test_pn_now(struct mt76_test_pn_oracle *o)
++{
++	return get_jiffies_64() + o->aged;
++}
++
++/* the next frame: a scripted one, or a random PN near the counter */
++static void mt76_test_pn_next(struct mt76_test_pn_oracle *o, u32 *seed,
++			      bool marking, struct mt76_test_pn_frame *f)
++{
++	u32 r = mt76_test_prng(seed);
++
++	if (o->next_script < o->n_script) {
++		*f = o->script[o->next_script++];
++		return;
++	}
++
++	/* An overtake: a marked frame some PNs on, then the unmarked frames
++	 * it overtook, in order, some of them lost, some repeated.
++	 */
++	if (marking && r % 100 < 10) {
++		u64 k = 2 + (r >> 8) % 8, x;
++
++		o->n_script = 0;
++		o->next_script = 0;
++		o->script[o->n_script++] = (struct mt76_test_pn_frame){
++			o->counter + k, true, true };
++		for (x = o->counter + 1; x < o->counter + k; x++) {
++			r = mt76_test_prng(seed);
++			if (r % 4 == 0)
++				continue;
++			o->script[o->n_script++] = (struct mt76_test_pn_frame){
++				x, false, (r >> 8) % 16 != 0 };
++			if (r % 8 == 1) {
++				o->script[o->n_script] =
++					o->script[o->n_script - 1];
++				o->n_script++;
++			}
++		}
++		*f = o->script[o->next_script++];
++		return;
++	}
++
++	r = mt76_test_prng(seed);
++	f->pn = o->counter + (r % 31) - 24;
++	f->marked = marking && (r >> 8) % 10 < 3;
++	f->stripped = (r >> 16) % 10 != 0;
++}
++
++/*
++ * Seeded property fuzzer over the management frames' PN check with the
++ * ranges kept (mt76_check_ccmp_pn()): rounds of frames with PNs near the
++ * counter, marked as out of order or not, IV stripped or not, now and then
++ * an overtake (a marked frame, then the unmarked frames it overtook, in
++ * order), and the ranges aged by a random time. Each frame is checked
++ * against what the rule allows:
++ * (a) no PN is accepted twice;
++ * (b) a PN above the counter is accepted, and moves the counter to it;
++ * (c) with no marked frame in the round, exactly the strict rule holds;
++ *     and always for a frame that carries its IV, and for an unmarked one
++ *     unless the last frame that moved the counter was marked;
++ * (d) a PN accepted at or below the counter lies in a range the counter
++ *     skipped less than MT76_RX_MGMT_PN_HOLD_MS ago (for an unmarked frame:
++ *     the last range, a marked frame's);
++ * (e) an unmarked frame that the last frame (marked) overtook, in order
++ *     with what was taken from its range since, is accepted while the
++ *     range is recent;
++ * and the flags say what was decided.
++ */
++static void mt76_test_ccmp_pn_mgmt_property_fuzz(struct kunit *test)
++{
++	u64 hold = msecs_to_jiffies(MT76_RX_MGMT_PN_HOLD_MS);
++	int below = 0, live = 0, expired = 0, round;
++	struct mt76_test_pn_oracle *o;
++	struct sk_buff *skb;
++
++	o = kunit_kzalloc(test, sizeof(*o), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, o);
++	o->accepted = kunit_kcalloc(test, BITS_TO_LONGS(MT76_TEST_PN_SPACE),
++				    sizeof(long), GFP_KERNEL);
++	o->skipped_at = kunit_kcalloc(test, MT76_TEST_PN_SPACE, sizeof(u64),
++				      GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, o->accepted);
++	KUNIT_ASSERT_NOT_NULL(test, o->skipped_at);
++	skb = mt76_test_mgmt_skb(test);
++
++	for (round = 0; round < MT76_TEST_PN_ROUNDS; round++) {
++		u32 seed = (0x7670ca00 ^ (round * 2654435761u)) ?: 1;
++		u32 round_seed = seed;
++		/* the first round marks no frame */
++		bool marking = round > 0;
++		struct mt76_rx_status *status = mt76_test_status(skb);
++		struct mt76_wcid *wcid;
++		int i;
++
++		bitmap_zero(o->accepted, MT76_TEST_PN_SPACE);
++		memset(o->skipped_at, 0, MT76_TEST_PN_SPACE * sizeof(u64));
++		o->counter = 1000;
++		o->aged = 0;
++		o->open = false;
++		o->n_script = 0;
++		o->next_script = 0;
++		wcid = mt76_test_mgmt_wcid(test, o->counter);
++
++		for (i = 0; i < MT76_TEST_PN_FRAMES; i++) {
++			struct mt76_test_pn_frame f;
++			bool ok, want_ok = false, must = false, in_open;
++			u64 t0, t1, c = o->counter;
++			const char *why = NULL;
++			u32 flag, r;
++
++			if (c + 16 >= MT76_TEST_PN_SPACE)
++				break;
++
++			r = mt76_test_prng(&seed);
++			if (r % 100 < 2) {
++				u64 d = 1 + (r >> 8) % (2 * hold);
++
++				mt76_test_mgmt_pn_age(wcid, d);
++				o->aged += d;
++			}
++
++			mt76_test_pn_next(o, &seed, marking, &f);
++			t0 = mt76_test_pn_now(o);
++			flag = mt76_test_pn_run(skb, wcid, 0, f.pn, f.marked,
++						f.stripped ? MT76_TEST_DEC :
++							     RX_FLAG_DECRYPTED);
++			t1 = mt76_test_pn_now(o);
++			ok = !(flag & RX_FLAG_ONLY_MONITOR);
++			in_open = o->open && f.pn >= o->open_start &&
++				  f.pn < o->open_end;
++
++			if (ok && test_bit(f.pn, o->accepted))
++				why = "accepted twice";
++			else if (f.pn > c) {
++				must = true;
++				want_ok = true;
++			} else if (!marking || !f.stripped ||
++				   (!f.marked && !o->open)) {
++				must = true;
++			} else if (ok && (!o->skipped_at[f.pn] ||
++					  t0 - o->skipped_at[f.pn] >= hold)) {
++				why = "accepted a PN not skipped recently";
++			} else if (ok && !f.marked && !in_open) {
++				why = "accepted an unmarked PN not overtaken";
++			} else if (!f.marked && in_open &&
++				   f.pn > o->open_high &&
++				   !test_bit(f.pn, o->accepted) &&
++				   t0 + 2 < o->open_at + hold) {
++				must = true;
++				want_ok = true;
++				live++;
++			}
++			if (!why && must && ok != want_ok)
++				why = want_ok ? "refused" : "accepted";
++			if (!why && ok != !status->pn_replay)
++				why = "replay mark wrong";
++			if (!why && !!(flag & RX_FLAG_PN_VALIDATED) !=
++				    (ok && f.stripped))
++				why = "validated flag wrong";
++
++			if (ok && f.pn <= c) {
++				below++;
++				if (in_open)
++					o->open_high = max(o->open_high, f.pn);
++			}
++			if (!ok && f.marked && f.stripped && f.pn <= c &&
++			    !test_bit(f.pn, o->accepted) &&
++			    o->skipped_at[f.pn] &&
++			    t0 - o->skipped_at[f.pn] >= hold)
++				expired++;
++			if (ok)
++				__set_bit(f.pn, o->accepted);
++			if (ok && f.pn > c) {
++				u64 x;
++
++				for (x = c + 1; x < f.pn; x++)
++					o->skipped_at[x] = t1;
++				o->open = f.marked && f.pn > c + 1;
++				o->open_start = c + 1;
++				o->open_end = f.pn;
++				o->open_high = c;
++				o->open_at = t0;
++				o->counter = f.pn;
++			}
++			if (!why && mt76_test_get_pn(
++				wcid->rx_key_pn[IEEE80211_NUM_TIDS]) !=
++				o->counter)
++				why = "counter wrong";
++
++			if (why) {
++				KUNIT_FAIL(test, "round %d (seed %#x) frame %d: PN %llu (%s, IV %s, counter %llu): %s",
++					   round, round_seed, i, f.pn,
++					   f.marked ? "marked" : "unmarked",
++					   f.stripped ? "stripped" : "kept",
++					   c, why);
++				return;
++			}
++		}
++		KUNIT_EXPECT_GT_MSG(test, i, MT76_TEST_PN_FRAMES / 2,
++				    "round %d", round);
++	}
++	/* the rule's exceptions were exercised, not just the strict rule */
++	KUNIT_EXPECT_GT(test, below, 200);
++	KUNIT_EXPECT_GT(test, live, 100);
++	KUNIT_EXPECT_GT(test, expired, 5);
++}
++
+ /* what mac80211 makes of @len bytes at the test frames' rate */
+ static u32 mt76_test_airtime(struct mt76_dev *dev, int len)
+ {
+@@ -3210,6 +3864,11 @@ static struct kunit_case mt76_core_rx_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_ccmp_pn_replay),
+ 	KUNIT_CASE(mt76_test_ccmp_pn_skipped),
+ 	KUNIT_CASE(mt76_test_ccmp_pn_counters),
++	KUNIT_CASE(mt76_test_rx_pn_gap_take),
++	KUNIT_CASE(mt76_test_rx_mgmt_pn_advance),
++	KUNIT_CASE(mt76_test_ccmp_pn_mgmt_gaps),
++	KUNIT_CASE(mt76_test_ccmp_pn_mgmt_strict),
++	KUNIT_CASE(mt76_test_ccmp_pn_mgmt_property_fuzz),
+ 	KUNIT_CASE(mt76_test_airtime_frames),
+ 	KUNIT_CASE(mt76_test_airtime_ampdu),
+ 	KUNIT_CASE(mt76_test_check_sta_signal),
+@@ -4019,6 +4678,195 @@ static void mt76_test_wcid_key_setup(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, wcid->rx_check_pn);
+ }
+ 
++/* each write of a PN counter by mt76_wcid_key_setup(), and the locks held */
++static struct {
++	struct mt76_dev *dev;
++	struct mt76_wcid *wcid;		/* the key's */
++	/* the session locks of each TID, NULL where there's no session */
++	spinlock_t *tid_lock[IEEE80211_NUM_TIDS];
++	int n;
++	struct {
++		int idx;		/* a TID, or 16: management */
++		bool rx_lock;
++		bool tid_lock;		/* its session's, if it has one */
++		bool other_lock;	/* another session's */
++	} w[IEEE80211_NUM_TIDS + 4];
++} mt76_test_pn_set;
++
++/* stands in for mt76_wcid_key_pn_set() (static stub) */
++static void mt76_test_key_pn_set(u8 *rx_pn, const u8 *pn)
++{
++	struct mt76_wcid *wcid = mt76_test_pn_set.wcid;
++	int i = mt76_test_pn_set.n++, idx, j;
++
++	idx = (rx_pn - wcid->rx_key_pn[0]) / IEEE80211_CCMP_PN_LEN;
++	if (i < ARRAY_SIZE(mt76_test_pn_set.w)) {
++		mt76_test_pn_set.w[i].idx = idx;
++		mt76_test_pn_set.w[i].rx_lock =
++			spin_is_locked(&mt76_test_pn_set.dev->rx_lock);
++		for (j = 0; j < IEEE80211_NUM_TIDS; j++) {
++			spinlock_t *lock = mt76_test_pn_set.tid_lock[j];
++
++			if (!lock)
++				continue;
++			if (j == idx)
++				mt76_test_pn_set.w[i].tid_lock =
++					spin_is_locked(lock);
++			else if (spin_is_locked(lock))
++				mt76_test_pn_set.w[i].other_lock = true;
++		}
++	}
++	memcpy(rx_pn, pn, IEEE80211_CCMP_PN_LEN);
++}
++
++/* mt76_wcid_key_setup() of a @cipher key for @wcid, each counter written
++ * once in order (TIDs, then management) under rx_lock, a TID with a
++ * session also under that session's lock, and no other session's; the
++ * values from mac80211's counters, consecutive in its key
++ */
++static void mt76_test_key_setup_locked(struct kunit *test, struct mt76_dev *dev,
++				       struct mt76_wcid *wcid, u32 cipher,
++				       const char *what)
++{
++	int i, j;
++	u8 base;
++
++	mt76_test_pn_set.n = 0;
++	memset(mt76_test_pn_set.w, 0, sizeof(mt76_test_pn_set.w));
++	mt76_test_pn_set.wcid = wcid;
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test, cipher));
++
++	KUNIT_ASSERT_EQ_MSG(test, mt76_test_pn_set.n, IEEE80211_NUM_TIDS + 1,
++			    "%s", what);
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++) {
++		bool session = i < IEEE80211_NUM_TIDS &&
++			       mt76_test_pn_set.tid_lock[i];
++
++		KUNIT_EXPECT_EQ_MSG(test, mt76_test_pn_set.w[i].idx, i,
++				    "%s write %d", what, i);
++		KUNIT_EXPECT_TRUE_MSG(test, mt76_test_pn_set.w[i].rx_lock,
++				      "%s counter %d", what, i);
++		KUNIT_EXPECT_EQ_MSG(test, mt76_test_pn_set.w[i].tid_lock,
++				    session, "%s counter %d", what, i);
++		KUNIT_EXPECT_FALSE_MSG(test, mt76_test_pn_set.w[i].other_lock,
++				       "%s counter %d", what, i);
++	}
++	base = wcid->rx_key_pn[0][0];
++	for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++		for (j = 0; j < IEEE80211_CCMP_PN_LEN; j++)
++			KUNIT_EXPECT_EQ_MSG(test, wcid->rx_key_pn[i][j],
++					    (u8)(base + 6 * i + j),
++					    "%s counter %d", what, i);
++	KUNIT_EXPECT_NE(test, mt76_test_get_pn(wcid->rx_key_pn[1]), 0);
++	KUNIT_EXPECT_FALSE(test, spin_is_locked(&dev->rx_lock));
++	for (i = 0; i < IEEE80211_NUM_TIDS; i++)
++		if (mt76_test_pn_set.tid_lock[i])
++			KUNIT_EXPECT_FALSE(test, spin_is_locked(
++					   mt76_test_pn_set.tid_lock[i]));
++}
++
++/*
++ * A pairwise key's rx PN counters are written under rx_lock, which the rx
++ * path checks them under on another CPU (mt76_rx_complete()), so that no
++ * frame sees a counter half old and half new. The counter of a TID with an
++ * rx BA session is also checked under that session's lock alone (its
++ * reorder path and timeout work): it is written under it too, inside
++ * rx_lock as mt76_rx_check_pn() takes them. A link's sessions are its
++ * primary's (def_wcid). CCMP and GCMP keys alike.
++ */
++static void mt76_test_wcid_key_setup_locks(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++	struct mt76_wcid *wcid, *link;
++	int i;
++
++	wcid = kunit_kzalloc(test, sizeof(*wcid), GFP_KERNEL);
++	link = kunit_kzalloc(test, sizeof(*link), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, wcid);
++	KUNIT_ASSERT_NOT_NULL(test, link);
++	mutex_lock(&dev->mutex);
++	KUNIT_ASSERT_EQ(test, mt76_rx_aggr_start(dev, wcid, 0, 0, 8), 0);
++	KUNIT_ASSERT_EQ(test, mt76_rx_aggr_start(dev, wcid, 5, 0, 8), 0);
++	mutex_unlock(&dev->mutex);
++	memset(&mt76_test_pn_set, 0, sizeof(mt76_test_pn_set));
++	mt76_test_pn_set.dev = dev;
++	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
++		struct mt76_rx_tid *tid = rcu_access_pointer(wcid->aggr[i]);
++
++		if (tid)
++			mt76_test_pn_set.tid_lock[i] = &tid->lock;
++	}
++	kunit_activate_static_stub(test, mt76_wcid_key_pn_set,
++				   mt76_test_key_pn_set);
++
++	mt76_test_key_setup_locked(test, dev, wcid, WLAN_CIPHER_SUITE_CCMP,
++				   "CCMP");
++	mt76_test_key_setup_locked(test, dev, wcid, WLAN_CIPHER_SUITE_GCMP,
++				   "GCMP");
++	mt76_test_key_setup_locked(test, dev, wcid,
++				   WLAN_CIPHER_SUITE_GCMP_256, "GCMP-256");
++	link->def_wcid = wcid;
++	mt76_test_key_setup_locked(test, dev, link, WLAN_CIPHER_SUITE_CCMP,
++				   "link");
++
++	/* keys without rx PNs write none */
++	mt76_test_pn_set.n = 0;
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test,
++					WLAN_CIPHER_SUITE_AES_CMAC));
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test,
++					WLAN_CIPHER_SUITE_TKIP));
++	mt76_wcid_key_setup(dev, wcid, NULL);
++	KUNIT_EXPECT_EQ(test, mt76_test_pn_set.n, 0);
++	kunit_deactivate_static_stub(test, mt76_wcid_key_pn_set);
++
++	mutex_lock(&dev->mutex);
++	mt76_rx_aggr_stop(dev, wcid, 0);
++	mt76_rx_aggr_stop(dev, wcid, 5);
++	mutex_unlock(&dev->mutex);
++}
++
++/* A new pairwise key starts the management frames' PN ranges afresh, none
++ * skipped or overtaken, kept only where the driver marks the frames that
++ * come out of order (MT_DRV_RX_MGMT_PN_GAPS). Keys without rx PNs leave
++ * them alone.
++ */
++static void mt76_test_wcid_key_setup_mgmt_pn(struct kunit *test)
++{
++	static const struct mt76_driver_ops gaps_ops = {
++		.drv_flags = MT_DRV_RX_MGMT_PN_GAPS,
++	};
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++	struct mt76_rx_mgmt_pn none, junk;
++	struct mt76_wcid *wcid;
++
++	wcid = kunit_kzalloc(test, sizeof(*wcid), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, wcid);
++	memset(&none, 0, sizeof(none));
++	memset(&junk, 0x5a, sizeof(junk));
++	junk.enabled = true;
++
++	memcpy(&wcid->rx_mgmt_pn, &junk, sizeof(junk));
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test,
++					WLAN_CIPHER_SUITE_CCMP));
++	KUNIT_EXPECT_MEMEQ(test, &wcid->rx_mgmt_pn, &none, sizeof(none));
++
++	dev->drv = &gaps_ops;
++	memcpy(&wcid->rx_mgmt_pn, &junk, sizeof(junk));
++	junk.enabled = false;
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test,
++					WLAN_CIPHER_SUITE_GCMP));
++	none.enabled = true;
++	KUNIT_EXPECT_MEMEQ(test, &wcid->rx_mgmt_pn, &none, sizeof(none));
++
++	/* a TKIP key: the ranges are its PN check's, which is off */
++	memcpy(&wcid->rx_mgmt_pn, &junk, sizeof(junk));
++	mt76_wcid_key_setup(dev, wcid, mt76_test_key(test,
++					WLAN_CIPHER_SUITE_TKIP));
++	KUNIT_EXPECT_FALSE(test, wcid->rx_check_pn);
++	KUNIT_EXPECT_MEMEQ(test, &wcid->rx_mgmt_pn, &junk, sizeof(junk));
++	dev->drv = &mt76_test_drv_ops;
++}
++
+ /* the chanctx_conf a vif link of @phy points at */
+ static struct ieee80211_chanctx_conf *
+ mt76_test_chanctx(struct kunit *test, struct mt76_phy *phy)
+@@ -4095,6 +4943,8 @@ static struct kunit_case mt76_core_sta_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_sta_readd_after_reset),
+ 	KUNIT_CASE(mt76_test_schedule_list_held),
+ 	KUNIT_CASE(mt76_test_wcid_key_setup),
++	KUNIT_CASE(mt76_test_wcid_key_setup_locks),
++	KUNIT_CASE(mt76_test_wcid_key_setup_mgmt_pn),
+ 	KUNIT_CASE(mt76_test_offchannel_notify),
+ 	{}
+ };

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: tests: a short translated frame, HE rates past
+ MCS 11
+
+Fixed cases for two rx fixes that only the property fuzzers covered:
+- mt7915: a translated frame without the translation error bit is
+  dropped below an Ethernet header's length, and passed with one;
+- connac: HE MCS 12 to 15 is refused in every HE mode, with or without
+  the flag bits above the MCS, and MCS 11 still passes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ mt7915/tests/mac-test.c | 21 +++++++++++++++++++++
+ tests/connac-mac-test.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index ba9e2998..840363b9 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -1229,6 +1229,9 @@ static void mt7915_test_rx_short_frames(struct kunit *test)
+ 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x81, 0x00, 0x00, 0x05,
+ 	};
+ 	static const u8 tiny[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
++	static const u8 eth[ETH_HLEN] = {
++		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x08, 0x00,
++	};
+ 	struct mt7915_test_env *env = mt7915_test_env(test);
+ 	struct mt7915_dev *dev = env->dev;
+ 	struct mt7915_test_rxd d;
+@@ -1252,6 +1255,24 @@ static void mt7915_test_rx_short_frames(struct kunit *test)
+ 	skb = mt7915_test_rx_skb(test, &d, vlan_cut, sizeof(vlan_cut));
+ 	KUNIT_EXPECT_EQ(test, mt7915_test_fill_rx(dev, skb, 0), -EINVAL);
+ 	kfree_skb(skb);
++
++	/* translated without the error bit: mac80211 reads a whole Ethernet
++	 * header from it all the same; 14 bytes is one
++	 */
++	mt7915_test_rxd_init(&d, 0, 0, true);
++	d.rxd[2] |= MT_RXD2_NORMAL_HDR_TRANS;
++	skb = mt7915_test_rx_skb(test, &d, tiny, sizeof(tiny));
++	KUNIT_EXPECT_EQ(test, mt7915_test_fill_rx(dev, skb, 0), -EINVAL);
++	kfree_skb(skb);
++
++	skb = mt7915_test_rx_skb(test, &d, eth, ETH_HLEN - 1);
++	KUNIT_EXPECT_EQ(test, mt7915_test_fill_rx(dev, skb, 0), -EINVAL);
++	kfree_skb(skb);
++
++	skb = mt7915_test_rx_skb(test, &d, eth, ETH_HLEN);
++	KUNIT_EXPECT_EQ(test, mt7915_test_fill_rx(dev, skb, 0), 0);
++	KUNIT_EXPECT_EQ(test, skb->len, ETH_HLEN);
++	kfree_skb(skb);
+ }
+ 
+ /* Buffers shorter than the base RXD, group 1 or group 2 descriptors cut off
+diff --git a/tests/connac-mac-test.c b/tests/connac-mac-test.c
+index aac41cbb..74aefe75 100644
+--- a/tests/connac-mac-test.c
++++ b/tests/connac-mac-test.c
+@@ -2274,6 +2274,45 @@ static void mt76_connac_test_rx_rate_he(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, (int)status.encoding, RX_ENC_HE);
+ }
+ 
++/* HE has MCS 0 to 11: a descriptor that says 12 to 15 is dropped, in every
++ * HE mode and whatever the flags above the MCS bits. mac80211 would warn and
++ * drop the frame itself.
++ */
++static void mt76_connac_test_rx_rate_he_mcs(struct kunit *test)
++{
++	static const u8 modes[] = {
++		MT_PHY_TYPE_HE_SU, MT_PHY_TYPE_HE_EXT_SU, MT_PHY_TYPE_HE_TB,
++		MT_PHY_TYPE_HE_MU,
++	};
++	struct mt76_dev *dev = mt76_connac_test_dev(test);
++	struct ieee80211_supported_band *sband = &dev->phy.sband_5g.sband;
++	struct mt76_rx_status status;
++	int i, mcs;
++	u8 mode;
++
++	for (i = 0; i < ARRAY_SIZE(modes); i++) {
++		for (mcs = 12; mcs <= 15; mcs++) {
++			KUNIT_EXPECT_EQ(test, mt76_connac_test_rx_rate(dev,
++					&status, sband,
++					mt76_connac_test_prxv(modes[i], mcs, 1,
++						IEEE80211_STA_RX_BW_80, 0, 0,
++						false), &mode), -EINVAL);
++			KUNIT_EXPECT_EQ(test, mt76_connac_test_rx_rate(dev,
++					&status, sband,
++					mt76_connac_test_prxv(modes[i],
++						mcs | MT_PRXV_TX_DCM, 1,
++						IEEE80211_STA_RX_BW_80, 0, 0,
++						false), &mode), -EINVAL);
++		}
++		KUNIT_EXPECT_EQ(test, mt76_connac_test_rx_rate(dev, &status,
++				sband,
++				mt76_connac_test_prxv(modes[i], 11, 1,
++						      IEEE80211_STA_RX_BW_80, 0,
++						      0, false), &mode), 0);
++		KUNIT_EXPECT_EQ(test, status.rate_idx, 11);
++	}
++}
++
+ /* Undefined modes and bandwidths are errors. */
+ static void mt76_connac_test_rx_rate_invalid(struct kunit *test)
+ {
+@@ -3074,6 +3113,7 @@ static struct kunit_case mt76_connac_mac_test_cases[] = {
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_legacy),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_ht_vht),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_he),
++	KUNIT_CASE(mt76_connac_test_rx_rate_he_mcs),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_invalid),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_mt7915),
+ 	KUNIT_CASE(mt76_connac_test_rx_rate_prxv_only),

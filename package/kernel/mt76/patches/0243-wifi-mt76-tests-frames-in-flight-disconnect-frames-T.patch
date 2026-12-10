@@ -1,0 +1,1346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:17:30 +0000
+Subject: [PATCH] wifi: mt76: tests: frames in flight, disconnect frames, TX
+ status fields
+
+Tests for the TX side of the ported fixes:
+
+- The count of frames in flight per primary wcid (MT_DRV_TX_INFLIGHT_LIMIT):
+  counted and stopping a burst at the limit, nothing counted without the
+  flag, never below zero, the completion to limit - 1 and a raised or
+  removed limit giving the station its txqs back on its own hw, a station
+  at its limit skipped by mt76_txq_send_burst() and by the scheduler (on
+  a real mac80211 txq), mt76_wcid_init() clearing the state.
+- Disassociation and Deauthentication: on BE for a station of an AP
+  interface with PS buffering in the hardware, sent at once past the
+  hold of a dozing station (unchanged by the disassociation after it),
+  in order behind a held management frame; ALTX for broadcast,
+  station-interface, station-less and off-channel frames; a
+  Disassociation on its AC queue without PS buffering in the hardware.
+  The two schedule tests that expected the old queues are updated.
+- The TX status fields after the rates cleared of the control data on
+  each way a frame is reported, the rates and mt76's tx_cb kept.
+- Nearby: the non-AQL release and a wake putting the txqs back on the
+  station's own hw.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/core-test.c |   98 ++++
+ tests/tx-test.c   | 1114 ++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 1204 insertions(+), 8 deletions(-)
+
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 2e76a466..f9ea9a4e 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -3858,6 +3858,103 @@ static void mt76_test_sta_readd_after_reset(struct kunit *test)
+ 	mt76_worker_teardown(&dev->tx_worker);
+ }
+ 
++/* Put @txq on mac80211's list of its AC and run mt76's scheduler for that
++ * AC once. Returns how many times mt76 gave the txq back to the list; the
++ * scheduler must have taken it off (a new round finds nothing).
++ */
++static int mt76_test_schedule_once(struct kunit *test, struct mt76_dev *dev,
++				   struct ieee80211_txq *txq)
++{
++	struct ieee80211_txq *left;
++
++	ieee80211_schedule_txq(dev->hw, txq);
++	memset(&mt76_test_sched, 0, sizeof(mt76_test_sched));
++	kunit_activate_static_stub(test, __ieee80211_schedule_txq,
++				   mt76_test_schedule_txq);
++	mt76_txq_schedule(&dev->phy, txq->ac);
++	kunit_deactivate_static_stub(test, __ieee80211_schedule_txq);
++
++	local_bh_disable();
++	ieee80211_txq_schedule_start(dev->hw, txq->ac);
++	left = ieee80211_next_txq(dev->hw, txq->ac);
++	ieee80211_txq_schedule_end(dev->hw, txq->ac);
++	local_bh_enable();
++	KUNIT_EXPECT_NULL(test, left);
++
++	return mt76_test_sched.n;
++}
++
++/*
++ * The tx scheduler leaves a station at its limit of frames in flight off
++ * mac80211's list, without sending to it (a completion below the limit or
++ * a raised limit puts its txqs back), as it does one at the non-AQL limit
++ * of frames without an airtime estimate; a link is held by its primary's
++ * counts. Below them its txq is returned (here unsent: the hardware queues
++ * are stopped). The txq is mac80211's own, an interface's, pointed at
++ * mt76 stations.
++ */
++static void mt76_test_schedule_list_held(struct kunit *test)
++{
++	struct mt76_hwt *hwt = mt76_hwt_new(test, &mt76_test_drv_ops);
++	struct mt76_dev *dev = hwt->dev;
++	struct mt76_wcid *wcid, *link;
++	struct ieee80211_txq *txq;
++	struct mt76_txq *mtxq;
++
++	mt76_hwt_iface(hwt, "managed");
++	txq = hwt->vif->txq;
++	KUNIT_ASSERT_NOT_NULL(test, txq);
++	mtxq = (struct mt76_txq *)txq->drv_priv;
++	/* the test runs the scheduler, not the tx worker */
++	mt76_worker_disable(&dev->tx_worker);
++	dev->queue_ops = &mt76_test_queue_ops;
++
++	wcid = mt76_test_sta_wcid(mt76_test_sta(test));
++	link = mt76_test_sta_wcid(mt76_test_sta(test));
++	mt76_wcid_init(wcid, MT_BAND0);
++	mt76_wcid_init(link, MT_BAND0);
++	wcid->idx = 7;
++	link->idx = 8;
++	wcid->sta = 1;
++	link->sta = 1;
++	link->def_wcid = wcid;
++	rcu_assign_pointer(dev->wcid[7], wcid);
++	rcu_assign_pointer(dev->wcid[8], link);
++	mtxq->wcid = 7;
++
++	wcid->tx_inflight_limit = 2;
++	atomic_set(&wcid->tx_inflight, 2);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 0);
++	atomic_set(&wcid->tx_inflight, 3);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 0);
++
++	atomic_set(&wcid->tx_inflight, 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 1);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_test_sched.txq[0], txq);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_test_sched.hw, dev->hw);
++
++	/* a link, its primary at the limit */
++	mtxq->wcid = 8;
++	atomic_set(&wcid->tx_inflight, 2);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 0);
++
++	/* no limit */
++	wcid->tx_inflight_limit = 0;
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 1);
++
++	/* the non-AQL limit, as before */
++	atomic_set(&wcid->non_aql_packets, MT_MAX_NON_AQL_PKT);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 0);
++	atomic_set(&wcid->non_aql_packets, MT_MAX_NON_AQL_PKT - 1);
++	KUNIT_EXPECT_EQ(test, mt76_test_schedule_once(test, dev, txq), 1);
++
++	mtxq->wcid = 0;
++	RCU_INIT_POINTER(dev->wcid[7], NULL);
++	RCU_INIT_POINTER(dev->wcid[8], NULL);
++	synchronize_rcu();
++	mt76_worker_enable(&dev->tx_worker);
++}
++
+ /* A key conf with mac80211's ieee80211_key in front of it. That struct is
+  * private to mac80211, so the bytes before the conf are a known pattern
+  * (byte i is i) and the copied PNs show which counter was read.
+@@ -3996,6 +4093,7 @@ static struct kunit_case mt76_core_sta_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_reset_device_unpublished),
+ 	KUNIT_CASE(mt76_test_reset_device_tx_status),
+ 	KUNIT_CASE(mt76_test_sta_readd_after_reset),
++	KUNIT_CASE(mt76_test_schedule_list_held),
+ 	KUNIT_CASE(mt76_test_wcid_key_setup),
+ 	KUNIT_CASE(mt76_test_offchannel_notify),
+ 	{}
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index 13c0728f..40a49deb 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -315,6 +315,116 @@ static void mt76_tx_test_pend(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 		list_add_tail(&wcid->tx_list, &phy->tx_list);
+ }
+ 
++/* the txqs put on mac80211's active list, with the hw they were put on */
++static struct {
++	int n;
++	struct ieee80211_hw *hw;
++	struct ieee80211_txq *txq[IEEE80211_NUM_TIDS];
++} mt76_tx_test_sched;
++
++/* stands in for mac80211's __ieee80211_schedule_txq() (static stub), which
++ * ieee80211_schedule_txq() and ieee80211_return_txq() call
++ */
++static void mt76_tx_test_schedule_txq(struct ieee80211_hw *hw,
++				      struct ieee80211_txq *txq, bool force)
++{
++	if (mt76_tx_test_sched.n < ARRAY_SIZE(mt76_tx_test_sched.txq))
++		mt76_tx_test_sched.txq[mt76_tx_test_sched.n] = txq;
++	mt76_tx_test_sched.n++;
++	mt76_tx_test_sched.hw = hw;
++}
++
++static void mt76_tx_test_stub_sched(struct mt76_tx_test *t)
++{
++	memset(&mt76_tx_test_sched, 0, sizeof(mt76_tx_test_sched));
++	kunit_activate_static_stub(t->test, __ieee80211_schedule_txq,
++				   mt76_tx_test_schedule_txq);
++}
++
++/* the tx status reports mac80211 got, each frame's info as it was then */
++static struct {
++	int n;
++	struct ieee80211_sta *sta[4];
++	struct ieee80211_tx_info info[4];
++} mt76_tx_test_txs;
++
++/* stands in for mac80211's ieee80211_tx_status_ext() (static stub): the
++ * stations here are bare ieee80211_sta structs mac80211 can't look into
++ */
++static void mt76_tx_test_tx_status_ext(struct ieee80211_hw *hw,
++				       struct ieee80211_tx_status *status)
++{
++	int i = mt76_tx_test_txs.n++;
++
++	if (i < ARRAY_SIZE(mt76_tx_test_txs.info)) {
++		mt76_tx_test_txs.sta[i] = status->sta;
++		mt76_tx_test_txs.info[i] = *IEEE80211_SKB_CB(status->skb);
++	}
++	dev_kfree_skb_any(status->skb);
++}
++
++static void mt76_tx_test_stub_txs(struct mt76_tx_test *t)
++{
++	memset(&mt76_tx_test_txs, 0, sizeof(mt76_tx_test_txs));
++	kunit_activate_static_stub(t->test, ieee80211_tx_status_ext,
++				   mt76_tx_test_tx_status_ext);
++}
++
++/* Station @wcid's txqs: @n bare ieee80211_txqs, one per AC from VO, that
++ * only the stubbed scheduler sees (mt76_tx_test_stub_sched()). Without a
++ * station of their own, mac80211 reports no airtime pending for them.
++ */
++static void mt76_tx_test_sta_txqs(struct mt76_tx_test *t,
++				  struct mt76_wcid *wcid, int n)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	int i;
++
++	KUNIT_ASSERT_NOT_NULL(t->test, sta);
++	for (i = 0; i < n; i++) {
++		struct ieee80211_txq *txq;
++
++		txq = devm_kzalloc(t->dev->dev, sizeof(*txq) +
++				   sizeof(struct mt76_txq), GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(t->test, txq);
++		txq->ac = i % IEEE80211_NUM_ACS;
++		txq->tid = i;
++		sta->txq[i] = txq;
++	}
++}
++
++/* A second radio of the device, on band 1, with an ieee80211_hw of its
++ * own (only its address is looked at: the scheduler is stubbed).
++ */
++static struct mt76_phy *mt76_tx_test_band1(struct mt76_tx_test *t)
++{
++	struct mt76_dev *dev = t->dev;
++	struct mt76_phy *phy;
++
++	phy = devm_kzalloc(dev->dev, sizeof(*phy), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(t->test, phy);
++	phy->hw = devm_kzalloc(dev->dev, sizeof(*phy->hw), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(t->test, phy->hw);
++	phy->dev = dev;
++	phy->band_idx = MT_BAND1;
++	mt76_tx_test_phy_init(t, phy);
++	dev->phys[MT_BAND1] = phy;
++
++	return phy;
++}
++
++static struct ieee80211_vif *mt76_tx_test_vif(struct mt76_tx_test *t,
++					      enum nl80211_iftype type)
++{
++	struct ieee80211_vif *vif;
++
++	vif = kunit_kzalloc(t->test, sizeof(*vif), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(t->test, vif);
++	vif->type = type;
++
++	return vif;
++}
++
+ /* --- mt76_tx() and the pending lists -------------------------------------- */
+ 
+ /* mt76_tx() queues a frame on its station's pending list, tagged with the
+@@ -545,11 +655,6 @@ static void mt76_tx_test_schedule_held(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t->n_queued, 1);
+ }
+ 
+-/* With a hardware management queue (the mt7915), management frames go to
+- * the PSD queue unless they are bufferable ones for a station with its
+- * rates set, still on the normal pending list; deauths and disassocs always
+- * do, data and 802.3-offloaded frames never.
+- */
+ /* the mt7915's: a management queue and PS buffering in the hardware */
+ static const struct mt76_driver_ops mt76_tx_test_drv_mgmt_hw_ps = {
+ 	.drv_flags = MT_DRV_HW_MGMT_TXQ | MT_DRV_HW_PS_BUFFERING,
+@@ -578,7 +683,11 @@ static struct sk_buff *mt76_tx_test_null(struct mt76_tx_test *t,
+  * in the station's AC queue with PS buffering in the hardware: on the PS
+  * queue (ALTX) it would go out at once and a dozing station would miss it.
+  * A PS response, a station interface's null frame (its PM signalling) and
+- * one for a wcid with no station still take the PS queue.
++ * one for a wcid with no station still take the PS queue. A deauth to the
++ * station of an AP interface goes on the BE queue (its queue mapping too),
++ * where the firmware holds it behind the station's best effort data; only
++ * one that waited over a second behind a dozing station's frame in flight
++ * goes on the PS queue (the mt76_tx_test_disconnect_*() tests).
+  */
+ static void mt76_tx_test_schedule_poll_null(struct kunit *test)
+ {
+@@ -628,7 +737,8 @@ static void mt76_tx_test_schedule_poll_null(struct kunit *test)
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[3].skb, own);
+ 	KUNIT_EXPECT_EQ(test, t->rec[3].qid, MT_TXQ_PSD);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[4].skb, deauth);
+-	KUNIT_EXPECT_EQ(test, t->rec[4].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_EQ(test, t->rec[4].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(deauth), IEEE80211_AC_BE);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[5].skb, nosta_null);
+ 	KUNIT_EXPECT_EQ(test, t->rec[5].qid, MT_TXQ_PSD);
+ }
+@@ -657,6 +767,13 @@ static void mt76_tx_test_schedule_poll_null_sw_ps(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_PSD);
+ }
+ 
++/* With a hardware management queue (the mt7915), management frames go to
++ * the PSD queue unless they are bufferable ones for a station with its
++ * rates set, still on the normal pending list. A disassoc is one of those
++ * and stays on its AC queue, for the hardware to hold while the station
++ * dozes; a deauth always goes to PSD here (no PS buffering in the
++ * hardware). Data and 802.3-offloaded frames never do.
++ */
+ static void mt76_tx_test_schedule_mgmt_txq(struct kunit *test)
+ {
+ 	struct mt76_tx_test *t;
+@@ -710,7 +827,7 @@ static void mt76_tx_test_schedule_mgmt_txq(struct kunit *test)
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[3].skb, deauth);
+ 	KUNIT_EXPECT_EQ(test, t->rec[3].qid, MT_TXQ_PSD);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[4].skb, disassoc);
+-	KUNIT_EXPECT_EQ(test, t->rec[4].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_EQ(test, t->rec[4].qid, MT_TXQ_VO);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[5].skb, resp);
+ 	KUNIT_EXPECT_EQ(test, t->rec[5].qid, MT_TXQ_PSD);
+ 	KUNIT_EXPECT_PTR_EQ(test, t->rec[5].q, phy->q_tx[MT_TXQ_PSD]);
+@@ -974,6 +1091,381 @@ static void mt76_tx_test_check_non_aql(struct kunit *test)
+ 	kfree_skb(skb);
+ }
+ 
++/* The completion that takes a station back below the non-AQL limit puts
++ * its txqs back on mac80211's list, on the hw of the station's own radio
++ * (the primary link's); no other completion does.
++ */
++static void mt76_tx_test_non_aql_reschedule(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_wcid *wcid, *link;
++	struct mt76_phy *band1;
++	struct sk_buff *skb;
++
++	band1 = mt76_tx_test_band1(t);
++	mt76_tx_test_stub_sched(t);
++	wcid = mt76_tx_test_wcid(t, 1, MT_BAND1, true, true);
++	link = mt76_tx_test_wcid(t, 2, MT_BAND0, true, true);
++	link->def_wcid = wcid;
++	mt76_tx_test_sta_txqs(t, wcid, 3);
++	skb = mt76_tx_test_data(t, 0);
++
++	atomic_set(&wcid->non_aql_packets, MT_MAX_NON_AQL_PKT);
++	mt76_tx_check_non_aql(t->dev, link, skb);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->non_aql_packets),
++			MT_MAX_NON_AQL_PKT - 1);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 3);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.hw, band1->hw);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[0],
++			    wcid_to_sta(wcid)->txq[0]);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[2],
++			    wcid_to_sta(wcid)->txq[2]);
++
++	/* further below: already back */
++	mt76_tx_check_non_aql(t->dev, link, skb);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 3);
++	kfree_skb(skb);
++	t->dev->phys[MT_BAND1] = NULL;
++}
++
++/* --- frames in flight (MT_DRV_TX_INFLIGHT_LIMIT) -------------------------- */
++
++/* the mt7915's: it holds a TWT station to the frame limit of its WA */
++static const struct mt76_driver_ops mt76_tx_test_drv_inflight = {
++	.drv_flags = MT_DRV_TX_INFLIGHT_LIMIT,
++	.tx_complete_skb = mt76_tx_test_complete,
++};
++
++/* With the driver flag, __mt76_tx_queue_skb() counts every station frame
++ * in flight, airtime estimate or not, on the primary link's wcid, and says
++ * to stop the burst once the count reaches the limit the driver set.
++ * Frames without a station, frames the queue refused, and (without a limit)
++ * no number of frames stop it.
++ */
++static void mt76_tx_test_queue_skb_inflight(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_inflight);
++	struct mt76_phy *phy = &t->dev->phy;
++	struct mt76_wcid *wcid, *link, *nosta;
++	struct ieee80211_sta *sta;
++	struct sk_buff *skb;
++	bool stop = false;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	link = mt76_tx_test_wcid(t, 2, 0, true, true);
++	nosta = mt76_tx_test_wcid(t, 3, 0, false, true);
++	link->def_wcid = wcid;
++	sta = wcid_to_sta(wcid);
++	wcid->tx_inflight_limit = 3;
++
++	/* on a link, with an airtime estimate: counted on the primary */
++	skb = mt76_tx_test_data(t, 0);
++	ieee80211_info_set_tx_time_est(IEEE80211_SKB_CB(skb), 100);
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE, skb, link,
++			sta, &stop), 0);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&link->tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->non_aql_packets), 0);
++
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), wcid, sta, &stop), 0);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 2);
++
++	/* no station: not counted */
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), nosta, NULL, &stop), 0);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&nosta->tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 2);
++
++	/* the third reaches the limit */
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), wcid, sta, &stop), 0);
++	KUNIT_EXPECT_TRUE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 3);
++	/* well below the non-AQL limit: the in-flight one stopped it */
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->non_aql_packets), 2);
++
++	/* refused by the queue: not in flight */
++	t->queue_ret = -ENOMEM;
++	stop = false;
++	KUNIT_EXPECT_EQ(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), wcid, sta, &stop), -ENOMEM);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 3);
++	t->queue_ret = 0;
++
++	/* no limit: counted, never a reason to stop */
++	wcid->tx_inflight_limit = 0;
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), wcid, sta, &stop), 0);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 4);
++}
++
++/* Without the driver flag nothing is counted, a limit set or not, and a
++ * completion leaves the count alone.
++ */
++static void mt76_tx_test_inflight_off(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_wcid *wcid;
++	bool stop = false;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	wcid->tx_inflight_limit = 1;
++
++	KUNIT_EXPECT_GE(test, __mt76_tx_queue_skb(&t->dev->phy, MT_TXQ_BE,
++			mt76_tx_test_data(t, 0), wcid, wcid_to_sta(wcid),
++			&stop), 0);
++	KUNIT_EXPECT_FALSE(test, stop);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 0);
++
++	atomic_set(&wcid->tx_inflight, 2);
++	mt76_tx_check_inflight(t->dev, wcid);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 2);
++}
++
++/* A completion takes the frame off the primary link's count, which never
++ * goes below zero. The one that brings it to one below the limit puts the
++ * station's txqs back on mac80211's list, on the hw of its own radio, and
++ * wakes the tx worker; others, and any without a limit, don't.
++ */
++static void mt76_tx_test_check_inflight(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_inflight);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_wcid *wcid, *link;
++	struct mt76_phy *band1;
++
++	band1 = mt76_tx_test_band1(t);
++	mt76_tx_test_stub_sched(t);
++	wcid = mt76_tx_test_wcid(t, 1, MT_BAND1, true, true);
++	link = mt76_tx_test_wcid(t, 2, MT_BAND0, true, true);
++	link->def_wcid = wcid;
++	mt76_tx_test_sta_txqs(t, wcid, 4);
++	wcid->tx_inflight_limit = 4;
++	atomic_set(&wcid->tx_inflight, 4);
++
++	/* completed on the link: the primary's count */
++	mt76_tx_check_inflight(dev, link);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 3);
++	KUNIT_EXPECT_EQ(test, atomic_read(&link->tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.hw, band1->hw);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[0],
++			    wcid_to_sta(wcid)->txq[0]);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[3],
++			    wcid_to_sta(wcid)->txq[3]);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* further below: already back */
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 2);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* above the limit (it was lowered): only the step to limit - 1 */
++	atomic_set(&wcid->tx_inflight, 6);
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 3);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 8);
++
++	/* no limit */
++	wcid->tx_inflight_limit = 0;
++	mt76_tx_test_worker_scheduled(dev);
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 2);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 8);
++	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* never below zero: a frame counted before a reset cleared the count */
++	atomic_set(&wcid->tx_inflight, 0);
++	mt76_tx_check_inflight(dev, link);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 0);
++	wcid->tx_inflight_limit = 1;
++	mt76_tx_check_inflight(dev, wcid);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 8);
++
++	/* no wcid (the frame's station is gone) */
++	mt76_tx_check_inflight(dev, NULL);
++	dev->phys[MT_BAND1] = NULL;
++}
++
++/* The frame's completion (DMA done, no tx status to wait for) is where the
++ * count drops: the station at its limit gets its txqs back.
++ */
++static void mt76_tx_test_complete_inflight(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_inflight);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_wcid *wcid;
++	struct sk_buff *skb;
++
++	mt76_tx_test_stub_sched(t);
++	mt76_tx_test_stub_txs(t);
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	mt76_tx_test_sta_txqs(t, wcid, 2);
++	wcid->tx_inflight_limit = 2;
++	atomic_set(&wcid->tx_inflight, 2);
++
++	skb = mt76_tx_test_data(t, 0);
++	/* an AQL frame: the non-AQL count has nothing to do with it */
++	ieee80211_info_set_tx_time_est(IEEE80211_SKB_CB(skb), 100);
++	mt76_tx_complete_skb(dev, wcid->idx, skb);
++
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_txs.n, 1);
++	KUNIT_EXPECT_EQ(test, t->n_freed, 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 1);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 2);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.hw, dev->hw);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++}
++
++/* A burst isn't started for a station at its limit of frames in flight
++ * (also seen on a link, by its primary), dozing or not; the non-AQL limit
++ * still holds without one. (The txq here can't be dequeued from: each burst
++ * is only tried once the station is seen as held.)
++ */
++static void mt76_tx_test_send_burst_inflight_limit(struct kunit *test)
++{
++	struct mt76_tx_test *t;
++	struct mt76_wcid *wcid, *link;
++	struct mt76_queue *q;
++	struct mt76_phy *phy;
++
++	t = mt76_tx_test_init(test, &mt76_tx_test_drv_hw_ps);
++	phy = &t->dev->phy;
++	q = phy->q_tx[MT_TXQ_BE];
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	link = mt76_tx_test_wcid(t, 2, 0, true, true);
++	link->def_wcid = wcid;
++	wcid->tx_inflight_limit = 2;
++	atomic_set(&wcid->tx_inflight, 2);
++
++	KUNIT_ASSERT_TRUE(test, mt76_wcid_tx_held(wcid));
++	KUNIT_EXPECT_EQ(test, mt76_txq_send_burst(phy, q, mt76_tx_test_mtxq(t),
++						  wcid), 0);
++	KUNIT_ASSERT_TRUE(test, mt76_wcid_tx_held(link));
++	KUNIT_EXPECT_EQ(test, mt76_txq_send_burst(phy, q, mt76_tx_test_mtxq(t),
++						  link), 0);
++
++	/* dozing, nothing of its pending: it would get its one frame */
++	set_bit(MT_WCID_FLAG_PS, &wcid->flags);
++	KUNIT_EXPECT_EQ(test, mt76_txq_send_burst(phy, q, mt76_tx_test_mtxq(t),
++						  wcid), 0);
++	clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++
++	/* above the limit (lowered meanwhile), held too */
++	wcid->tx_inflight_limit = 1;
++	KUNIT_EXPECT_TRUE(test, mt76_wcid_tx_held(wcid));
++	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
++	KUNIT_EXPECT_EQ(test, t->n_kick, 0);
++
++	/* below it, or without one: not held by it */
++	wcid->tx_inflight_limit = 3;
++	KUNIT_EXPECT_FALSE(test, mt76_wcid_tx_held(wcid));
++	wcid->tx_inflight_limit = 0;
++	KUNIT_EXPECT_FALSE(test, mt76_wcid_tx_held(link));
++
++	/* the non-AQL limit, on the primary, as before */
++	atomic_set(&wcid->non_aql_packets, MT_MAX_NON_AQL_PKT);
++	KUNIT_ASSERT_TRUE(test, mt76_wcid_tx_held(link));
++	KUNIT_EXPECT_EQ(test, mt76_txq_send_burst(phy, q, mt76_tx_test_mtxq(t),
++						  link), 0);
++	atomic_set(&wcid->non_aql_packets, MT_MAX_NON_AQL_PKT - 1);
++	KUNIT_EXPECT_FALSE(test, mt76_wcid_tx_held(link));
++	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
++}
++
++/* The driver sets a limit on the primary link. Raising or removing it gives
++ * the station its txqs back (on its own radio's hw) and wakes the tx worker:
++ * one held at the old limit may send again. A first limit, a lower one, or
++ * none again leave them be.
++ */
++static void mt76_tx_test_tx_limit_set(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_inflight);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_wcid *wcid, *link;
++	struct mt76_phy *band1;
++
++	band1 = mt76_tx_test_band1(t);
++	mt76_tx_test_stub_sched(t);
++	wcid = mt76_tx_test_wcid(t, 1, MT_BAND1, true, true);
++	link = mt76_tx_test_wcid(t, 2, MT_BAND0, true, true);
++	link->def_wcid = wcid;
++	mt76_tx_test_sta_txqs(t, wcid, 2);
++
++	/* a first limit, set through the link */
++	mt76_wcid_tx_limit_set(dev, link, 8);
++	KUNIT_EXPECT_EQ(test, wcid->tx_inflight_limit, 8);
++	KUNIT_EXPECT_EQ(test, link->tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 0);
++	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* lowered */
++	mt76_wcid_tx_limit_set(dev, wcid, 4);
++	KUNIT_EXPECT_EQ(test, wcid->tx_inflight_limit, 4);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 0);
++	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* the same again */
++	mt76_wcid_tx_limit_set(dev, wcid, 4);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 0);
++
++	/* raised */
++	mt76_wcid_tx_limit_set(dev, wcid, 6);
++	KUNIT_EXPECT_EQ(test, wcid->tx_inflight_limit, 6);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 2);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.hw, band1->hw);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[1],
++			    wcid_to_sta(wcid)->txq[1]);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* removed, through the link */
++	mt76_wcid_tx_limit_set(dev, link, 0);
++	KUNIT_EXPECT_EQ(test, wcid->tx_inflight_limit, 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++
++	/* none again */
++	mt76_wcid_tx_limit_set(dev, wcid, 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 4);
++	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(dev));
++	dev->phys[MT_BAND1] = NULL;
++}
++
++/* A wcid being set up (a new station, or one mac80211 re-adds after a full
++ * reset) has nothing in flight and no limit.
++ */
++static void mt76_tx_test_wcid_init_tx_state(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	atomic_set(&wcid->tx_inflight, 3);
++	atomic_set(&wcid->non_aql_packets, 2);
++	wcid->tx_inflight_limit = 4;
++
++	mt76_wcid_init(wcid, MT_BAND0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->tx_inflight), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&wcid->non_aql_packets), 0);
++	KUNIT_EXPECT_EQ(test, wcid->tx_inflight_limit, 0);
++}
++
+ /* --- tx status ---------------------------------------------------------------- */
+ 
+ /* Frames that want a tx status get a packet id (from 3) in their station's
+@@ -1281,6 +1773,211 @@ static void mt76_tx_test_complete_no_pktid(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t->n_freed, 3);
+ }
+ 
++/*
++ * The status part of a frame's ieee80211_tx_info shares its bytes with the
++ * control part mac80211 filled when it queued the frame (control.vif and the
++ * fields around it). mac80211 reads the status fields after the rates as
++ * the ACK signal, A-MPDU lengths, antenna, airtime and status flags.
++ */
++#define MT76_TX_TEST_ST_START	\
++	offsetofend(struct ieee80211_tx_info, status.rates)
++#define MT76_TX_TEST_ST_END	\
++	offsetof(struct ieee80211_tx_info, status.status_driver_data)
++
++/* @skb's info as mac80211 hands it over, before mt76 adds its tx_cb: the
++ * control data in the bytes the status fields share, and rates a tx status
++ * handler would read
++ */
++static void mt76_tx_test_control_data(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	memset((u8 *)info + MT76_TX_TEST_ST_START, 0x5a,
++	       MT76_TX_TEST_ST_END - MT76_TX_TEST_ST_START);
++	info->control.vif = (struct ieee80211_vif *)0x5a5a5a5a5a5a5a5aUL;
++	info->control.flags = IEEE80211_TX_CTRL_PS_RESPONSE;
++	info->status.rates[0].idx = 3;
++	info->status.rates[0].count = 2;
++	info->status.rates[1].idx = 1;
++	info->status.rates[1].count = 4;
++	info->status.rates[2].idx = -1;
++}
++
++/* the status fields after the rates hold nothing of the control data, the
++ * rates are kept
++ */
++static void
++mt76_tx_test_expect_status_clear(struct kunit *test,
++				 const struct ieee80211_tx_info *info,
++				 const char *what)
++{
++	KUNIT_EXPECT_EQ_MSG(test, info->status.ack_signal, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.ampdu_ack_len, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.ampdu_len, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.antenna, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.tx_time, 0, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.flags, 0, "%s", what);
++	KUNIT_EXPECT_NULL_MSG(test, memchr_inv((u8 *)info +
++			      MT76_TX_TEST_ST_START, 0,
++			      MT76_TX_TEST_ST_END - MT76_TX_TEST_ST_START),
++			      "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.rates[0].idx, 3, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, (int)info->status.rates[0].count, 2, "%s",
++			    what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.rates[1].idx, 1, "%s", what);
++	KUNIT_EXPECT_EQ_MSG(test, (int)info->status.rates[1].count, 4, "%s",
++			    what);
++	KUNIT_EXPECT_EQ_MSG(test, info->status.rates[2].idx, -1, "%s", what);
++}
++
++/* A frame without a packet id is reported when its DMA completes, with or
++ * without a known wcid: with the status fields cleared of the control data,
++ * its rates and mt76's tx_cb (status_driver_data) kept.
++ */
++static void mt76_tx_test_status_clear_direct(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_wcid *wcid;
++	struct mt76_tx_cb *cb;
++	struct sk_buff *skb;
++
++	mt76_tx_test_stub_txs(t);
++	wcid = mt76_tx_test_wcid(t, 1, 0, false, true);
++	skb = mt76_tx_test_data(t, 0);
++	mt76_tx_test_control_data(skb);
++	IEEE80211_SKB_CB(skb)->flags = IEEE80211_TX_CTL_NO_ACK;
++	KUNIT_ASSERT_EQ(test, mt76_tx_status_skb_add(dev, wcid, skb),
++			MT_PACKET_ID_NO_ACK);
++	cb = mt76_tx_skb_cb(skb);
++	cb->jiffies = 0x12345678;
++	cb->wcid = wcid->idx;
++
++	mt76_tx_complete_skb(dev, wcid->idx, skb);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_txs.n, 1);
++	mt76_tx_test_expect_status_clear(test, &mt76_tx_test_txs.info[0],
++					 "no packet id");
++	cb = (void *)mt76_tx_test_txs.info[0].status.status_driver_data;
++	KUNIT_EXPECT_EQ(test, cb->jiffies, 0x12345678);
++	KUNIT_EXPECT_EQ(test, cb->wcid, wcid->idx);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_txs.info[0].flags,
++			IEEE80211_TX_CTL_NO_ACK);
++
++	/* no wcid to go with it */
++	skb = mt76_tx_test_data(t, 0);
++	mt76_tx_test_control_data(skb);
++	mt76_tx_complete_skb(dev, 0xffff, skb);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_txs.n, 2);
++	mt76_tx_test_expect_status_clear(test, &mt76_tx_test_txs.info[1],
++					 "no wcid");
++	KUNIT_EXPECT_EQ(test, t->n_freed, 2);
++}
++
++/* A frame waiting for its tx status has the status fields cleared when the
++ * tx status handler gets it (mt76_tx_status_skb_get()), before it fills
++ * them: what it writes there is reported as it wrote it, once the DMA is
++ * done too.
++ */
++static void mt76_tx_test_status_clear_txs(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_dev *dev = t->dev;
++	struct ieee80211_tx_info *info;
++	struct sk_buff_head list;
++	struct mt76_wcid *wcid;
++	struct mt76_tx_cb *cb;
++	struct sk_buff *skb;
++	int pid;
++
++	mt76_tx_test_stub_txs(t);
++	wcid = mt76_tx_test_wcid(t, 1, 0, false, true);
++	skb = mt76_tx_test_data(t, 0);
++	mt76_tx_test_control_data(skb);
++	info = IEEE80211_SKB_CB(skb);
++	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
++	pid = mt76_tx_status_skb_add(dev, wcid, skb);
++	KUNIT_ASSERT_GE(test, pid, MT_PACKET_ID_FIRST);
++
++	mt76_tx_status_lock(dev, &list);
++	KUNIT_ASSERT_PTR_EQ(test, mt76_tx_status_skb_get(dev, wcid, pid,
++							 &list), skb);
++	mt76_tx_test_expect_status_clear(test, info, "as the handler gets it");
++	cb = mt76_tx_skb_cb(skb);
++	KUNIT_EXPECT_EQ(test, cb->pktid, pid);
++	KUNIT_EXPECT_EQ(test, cb->wcid, wcid->idx);
++
++	/* what a tx status handler fills in (mt76_connac2_mac_fill_txs()) */
++	info->status.ampdu_len = 1;
++	info->status.ampdu_ack_len = 1;
++	info->status.ack_signal = -40;
++	info->flags |= IEEE80211_TX_STAT_ACK;
++	mt76_tx_status_skb_done(dev, skb, &list);
++	mt76_tx_status_unlock(dev, &list);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_txs.n, 0);
++
++	mt76_tx_complete_skb(dev, wcid->idx, skb);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_txs.n, 1);
++	info = &mt76_tx_test_txs.info[0];
++	KUNIT_EXPECT_EQ(test, info->status.ampdu_len, 1);
++	KUNIT_EXPECT_EQ(test, info->status.ampdu_ack_len, 1);
++	KUNIT_EXPECT_EQ(test, info->status.ack_signal, -40);
++	KUNIT_EXPECT_EQ(test, info->status.antenna, 0);
++	KUNIT_EXPECT_EQ(test, info->status.tx_time, 0);
++	KUNIT_EXPECT_EQ(test, info->status.flags, 0);
++	KUNIT_EXPECT_EQ(test, info->status.rates[0].idx, 3);
++	KUNIT_EXPECT_TRUE(test, info->flags & IEEE80211_TX_STAT_ACK);
++	KUNIT_EXPECT_EQ(test, t->n_freed, 1);
++}
++
++/* A frame given up on (its tx status never came, or a flush) is reported
++ * with the status fields cleared too.
++ */
++static void mt76_tx_test_status_clear_stale(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_dev *dev = t->dev;
++	struct sk_buff_head list;
++	struct mt76_wcid *wcid;
++	struct sk_buff *skb[2];
++	struct mt76_tx_cb *cb;
++	int i, pid[2];
++
++	mt76_tx_test_stub_txs(t);
++	wcid = mt76_tx_test_wcid(t, 1, 0, false, true);
++	for (i = 0; i < 2; i++) {
++		skb[i] = mt76_tx_test_data(t, 0);
++		mt76_tx_test_control_data(skb[i]);
++		IEEE80211_SKB_CB(skb[i])->flags =
++			IEEE80211_TX_CTL_REQ_TX_STATUS;
++		pid[i] = mt76_tx_status_skb_add(dev, wcid, skb[i]);
++		KUNIT_ASSERT_GE(test, pid[i], MT_PACKET_ID_FIRST);
++		mt76_tx_skb_cb(skb[i])->flags = MT_TX_CB_DMA_DONE;
++	}
++	mt76_tx_skb_cb(skb[0])->jiffies = jiffies -
++					   2 * MT_TX_STATUS_SKB_TIMEOUT;
++	mt76_tx_skb_cb(skb[1])->jiffies = jiffies;
++
++	/* the status of another frame: the stale one is given up on */
++	mt76_tx_status_lock(dev, &list);
++	KUNIT_EXPECT_NULL(test, mt76_tx_status_skb_get(dev, wcid, 100, &list));
++	mt76_tx_status_unlock(dev, &list);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_txs.n, 1);
++	mt76_tx_test_expect_status_clear(test, &mt76_tx_test_txs.info[0],
++					 "timed out");
++	cb = (void *)mt76_tx_test_txs.info[0].status.status_driver_data;
++	KUNIT_EXPECT_EQ(test, cb->pktid, pid[0]);
++	KUNIT_EXPECT_TRUE(test, cb->flags & MT_TX_CB_TXS_FAILED);
++
++	/* a flush */
++	mt76_tx_status_check(dev, true);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_txs.n, 2);
++	mt76_tx_test_expect_status_clear(test, &mt76_tx_test_txs.info[1],
++					 "flushed");
++	cb = (void *)mt76_tx_test_txs.info[1].status.status_driver_data;
++	KUNIT_EXPECT_EQ(test, cb->pktid, pid[1]);
++	KUNIT_EXPECT_EQ(test, t->n_freed, 2);
++}
++
+ /* --- power save ------------------------------------------------------------------- */
+ 
+ /* Going to sleep marks the station and kicks the worker; waking clears it
+@@ -1352,6 +2049,389 @@ static void mt76_tx_test_ps_rearm_sw(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, mt76_tx_test_worker_scheduled(t->dev));
+ }
+ 
++/* Waking puts the station's txqs back on mac80211's list, on the hw of its
++ * own radio, and kicks the tx worker; dozing only kicks the worker (the
++ * hold decides what goes to a dozing station).
++ */
++static void mt76_tx_test_sta_ps_transition_txqs(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_hw_ps);
++	struct mt76_dev *dev = t->dev;
++	struct ieee80211_sta *sta;
++	struct mt76_wcid *wcid;
++	struct mt76_phy *band1;
++	int i;
++
++	band1 = mt76_tx_test_band1(t);
++	mt76_tx_test_stub_sched(t);
++	wcid = mt76_tx_test_wcid(t, 1, MT_BAND1, true, true);
++	mt76_tx_test_sta_txqs(t, wcid, 4);
++	sta = wcid_to_sta(wcid);
++
++	mt76_sta_ps_transition(dev, wcid, true);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_sched.n, 0);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++
++	mt76_sta_ps_transition(dev, wcid, false);
++	KUNIT_ASSERT_EQ(test, mt76_tx_test_sched.n, 4);
++	for (i = 0; i < 4; i++)
++		KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.txq[i],
++				    sta->txq[i]);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_tx_test_sched.hw, band1->hw);
++	KUNIT_EXPECT_TRUE(test, mt76_tx_test_worker_scheduled(dev));
++	dev->phys[MT_BAND1] = NULL;
++}
++
++/* --- deauths and disassocs ------------------------------------------------ */
++
++/* the mt7915's: a management queue, PS buffering and a frame limit */
++static const struct mt76_driver_ops mt76_tx_test_drv_mt7915 = {
++	.drv_flags = MT_DRV_HW_MGMT_TXQ | MT_DRV_HW_PS_BUFFERING |
++		     MT_DRV_TX_INFLIGHT_LIMIT,
++	.tx_complete_skb = mt76_tx_test_complete,
++};
++
++/* the station's address */
++static const u8 mt76_tx_test_sta_addr[ETH_ALEN] = {
++	0x02, 0x11, 0x22, 0x33, 0x44, 0x01
++};
++
++/* A deauth or disassoc (@stype) from @vif (NULL: injected) to @da, on VO
++ * as mac80211 queues management frames.
++ */
++static struct sk_buff *mt76_tx_test_disconnect(struct mt76_tx_test *t,
++					       u16 stype,
++					       struct ieee80211_vif *vif,
++					       const u8 *da)
++{
++	struct ieee80211_hdr *hdr;
++	struct sk_buff *skb;
++
++	skb = mt76_tx_test_frame(t, IEEE80211_FTYPE_MGMT | stype,
++				 IEEE80211_AC_VO);
++	hdr = (struct ieee80211_hdr *)skb->data;
++	memcpy(hdr->addr1, da, ETH_ALEN);
++	IEEE80211_SKB_CB(skb)->control.vif = vif;
++
++	return skb;
++}
++
++#define MT76_TX_TEST_DEAUTH	IEEE80211_STYPE_DEAUTH
++#define MT76_TX_TEST_DISASSOC	IEEE80211_STYPE_DISASSOC
++
++/*
++ * With PS buffering in the hardware, a deauth or a disassoc to the station
++ * of an AP interface goes on the BE queue, its queue mapping too: the
++ * firmware holds it with the station's data while it dozes, and the best
++ * effort data held before it leaves first at the wake. An awake station
++ * gets it at once.
++ */
++static void mt76_tx_test_disconnect_awake(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct mt76_phy *phy = &t->dev->phy;
++	struct sk_buff *deauth, *disassoc;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	disassoc = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap,
++					   mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, disassoc, &wcid->tx_pending);
++
++	mt76_txq_schedule_pending(phy);
++
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].q, phy->q_tx[MT_TXQ_BE]);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(deauth), IEEE80211_AC_BE);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, disassoc);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(disassoc),
++			IEEE80211_AC_BE);
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++}
++
++/*
++ * A dozing station's frame in flight holds the rest of its frames (the hold
++ * sends a dozing station one frame per AC at a time), but not a deauth or a
++ * disassoc: it goes to the hardware at once, on BE, for the firmware to
++ * hold with the station's frame and send at the wake. Waiting here, it
++ * would be looked at again after hostapd disassociated the station (right
++ * after sending it), and that takes the PS queue, which a dozing station
++ * misses. Once sent, the disassociation changes nothing for it.
++ */
++static void mt76_tx_test_disconnect_held(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_phy *phy = &dev->phy;
++	struct sk_buff *data, *deauth, *disassoc, *more;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	mt76_tx_test_stub_txs(t);
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	mt76_sta_ps_transition(dev, wcid, true);
++
++	data = mt76_tx_test_data(t, IEEE80211_AC_BE);
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	more = mt76_tx_test_data(t, IEEE80211_AC_BE);
++	mt76_tx_test_pend(phy, wcid, data, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, more, &wcid->tx_pending);
++
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, data);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(deauth), IEEE80211_AC_BE);
++	/* the data behind it still waits for the station */
++	KUNIT_EXPECT_PTR_EQ(test, skb_peek(&wcid->tx_pending), more);
++
++	/* hostapd disassociates it: the deauth already went, on BE */
++	skb_unlink(more, &wcid->tx_pending);
++	dev_kfree_skb(more);
++	wcid->tx_info &= ~MT_WCID_TX_INFO_SET;
++	wcid->sta = 0;
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	wcid->tx_info |= MT_WCID_TX_INFO_SET;
++	wcid->sta = 1;
++
++	/* a poll in flight (no airtime estimate): a disassoc goes as well */
++	atomic_set(&wcid->non_aql_packets, 1);
++	disassoc = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap,
++					   mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, disassoc, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 3);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[2].skb, disassoc);
++	KUNIT_EXPECT_EQ(test, t->rec[2].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++}
++
++/*
++ * Frames keep their order: a deauth queued behind a held bufferable
++ * management frame (one that waits like data) waits with it, and goes
++ * right after it when the station's frame in flight is done.
++ */
++static void mt76_tx_test_disconnect_held_order(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_phy *phy = &dev->phy;
++	struct sk_buff *action, *deauth;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	mt76_sta_ps_transition(dev, wcid, true);
++
++	/* its frame in flight (a poll: no airtime estimate) */
++	atomic_set(&wcid->non_aql_packets, 1);
++	action = mt76_tx_test_frame(t, MT76_TX_TEST_MGMT(ACTION),
++				    IEEE80211_AC_VO);
++	IEEE80211_SKB_CB(action)->control.vif = ap;
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, action, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
++	KUNIT_EXPECT_PTR_EQ(test, skb_peek(&wcid->tx_pending), action);
++
++	atomic_set(&wcid->non_aql_packets, 0);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, action);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_VO);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++}
++
++/*
++ * A dozing station with nothing in flight gets a deauth on BE at once,
++ * however long it has dozed. Its limit of frames in flight plays no part.
++ * A stopped hardware queue holds it until the queue runs again.
++ */
++static void mt76_tx_test_disconnect_held_idle(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct mt76_dev *dev = t->dev;
++	struct mt76_phy *phy = &dev->phy;
++	struct sk_buff *deauth, *limited;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	mt76_sta_ps_transition(dev, wcid, true);
++
++	/* the queue is stopped */
++	phy->q_tx[MT_TXQ_BE]->stopped = true;
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_EXPECT_EQ(test, t->n_queued, 0);
++	phy->q_tx[MT_TXQ_BE]->stopped = false;
++
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 1);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_BE);
++
++	/* at its limit of frames in flight, all with an airtime estimate */
++	wcid->tx_inflight_limit = 4;
++	atomic_set(&wcid->tx_inflight, 4);
++	limited = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					  mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, limited, &wcid->tx_pending);
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, limited);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_BE);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(limited),
++			IEEE80211_AC_BE);
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++}
++
++/*
++ * The rest still take the PS queue: a deauth to a broadcast address, one a
++ * station interface sends its AP, one without an interface (injected), one
++ * for a wcid without a station, and one on the off-channel list. Disassocs
++ * among those stay on their AC queue like other bufferable management
++ * frames, unless off channel.
++ */
++static void mt76_tx_test_disconnect_psd(struct kunit *test)
++{
++	static const u8 bcast[ETH_ALEN] = {
++		0xff, 0xff, 0xff, 0xff, 0xff, 0xff
++	};
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mt7915);
++	struct sk_buff *bc, *bc_dis, *own, *own_dis, *inj, *nosta_deauth;
++	struct sk_buff *off, *off_dis;
++	struct mt76_phy *phy = &t->dev->phy;
++	struct ieee80211_vif *ap, *client;
++	struct mt76_wcid *wcid, *nosta;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	nosta = mt76_tx_test_wcid(t, 2, 0, false, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	client = mt76_tx_test_vif(t, NL80211_IFTYPE_STATION);
++
++	bc = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap, bcast);
++	bc_dis = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap, bcast);
++	own = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, client,
++				      mt76_tx_test_sta_addr);
++	own_dis = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, client,
++					  mt76_tx_test_sta_addr);
++	inj = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, NULL,
++				      mt76_tx_test_sta_addr);
++	off = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++				      mt76_tx_test_sta_addr);
++	off_dis = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap,
++					  mt76_tx_test_sta_addr);
++	nosta_deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					       mt76_tx_test_sta_addr);
++
++	mt76_tx_test_pend(phy, wcid, bc, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, bc_dis, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, own, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, own_dis, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, inj, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, off, &wcid->tx_offchannel);
++	mt76_tx_test_pend(phy, wcid, off_dis, &wcid->tx_offchannel);
++	mt76_tx_test_pend(phy, nosta, nosta_deauth, &nosta->tx_pending);
++
++	mt76_txq_schedule_pending(phy);
++
++	KUNIT_ASSERT_EQ(test, t->n_queued, 8);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, off);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, off_dis);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[2].skb, bc);
++	KUNIT_EXPECT_EQ(test, t->rec[2].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[3].skb, bc_dis);
++	KUNIT_EXPECT_EQ(test, t->rec[3].qid, MT_TXQ_VO);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[4].skb, own);
++	KUNIT_EXPECT_EQ(test, t->rec[4].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[5].skb, own_dis);
++	KUNIT_EXPECT_EQ(test, t->rec[5].qid, MT_TXQ_VO);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[6].skb, inj);
++	KUNIT_EXPECT_EQ(test, t->rec[6].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[7].skb, nosta_deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[7].qid, MT_TXQ_PSD);
++	/* none of them moved to BE */
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(bc), IEEE80211_AC_VO);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(off), IEEE80211_AC_VO);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(nosta_deauth),
++			IEEE80211_AC_VO);
++}
++
++/*
++ * Without PS buffering in the hardware (mac80211 buffers for a dozing
++ * station, and hands over frames once it is awake), a disassoc to a
++ * station waits on its AC queue like other bufferable management frames,
++ * its queue mapping kept; a deauth goes on the PS queue, so that its tx
++ * status lets hostapd remove the station at once. A dozing station's frame
++ * in flight changes nothing.
++ */
++static void mt76_tx_test_disconnect_sw_ps(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test,
++						   &mt76_tx_test_drv_mgmt_txq);
++	struct mt76_phy *phy = &t->dev->phy;
++	struct sk_buff *deauth, *disassoc;
++	struct ieee80211_vif *ap;
++	struct mt76_wcid *wcid;
++
++	wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	ap = mt76_tx_test_vif(t, NL80211_IFTYPE_AP);
++	set_bit(MT_WCID_FLAG_PS, &wcid->flags);
++	atomic_set(&wcid->non_aql_packets, 1);
++
++	deauth = mt76_tx_test_disconnect(t, MT76_TX_TEST_DEAUTH, ap,
++					 mt76_tx_test_sta_addr);
++	disassoc = mt76_tx_test_disconnect(t, MT76_TX_TEST_DISASSOC, ap,
++					   mt76_tx_test_sta_addr);
++	mt76_tx_test_pend(phy, wcid, deauth, &wcid->tx_pending);
++	mt76_tx_test_pend(phy, wcid, disassoc, &wcid->tx_pending);
++
++	mt76_txq_schedule_pending(phy);
++
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[0].skb, deauth);
++	KUNIT_EXPECT_EQ(test, t->rec[0].qid, MT_TXQ_PSD);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].skb, disassoc);
++	KUNIT_EXPECT_EQ(test, t->rec[1].qid, MT_TXQ_VO);
++	KUNIT_EXPECT_PTR_EQ(test, t->rec[1].q, phy->q_tx[MT_TXQ_VO]);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(deauth), IEEE80211_AC_VO);
++	KUNIT_EXPECT_EQ(test, skb_get_queue_mapping(disassoc),
++			IEEE80211_AC_VO);
++}
++
+ /* Frames released for a sleeping station go to the PSD queue as
+  * power-save responses. All but the last carry MOREDATA; the last ends the
+  * service period: EOSP and a tx status, and for U-APSD QoS data the EOSP
+@@ -1959,6 +3039,14 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_send_burst_ps_aql),
+ 	KUNIT_CASE(mt76_tx_test_queue_skb_non_aql),
+ 	KUNIT_CASE(mt76_tx_test_check_non_aql),
++	KUNIT_CASE(mt76_tx_test_non_aql_reschedule),
++	KUNIT_CASE(mt76_tx_test_queue_skb_inflight),
++	KUNIT_CASE(mt76_tx_test_inflight_off),
++	KUNIT_CASE(mt76_tx_test_check_inflight),
++	KUNIT_CASE(mt76_tx_test_complete_inflight),
++	KUNIT_CASE(mt76_tx_test_send_burst_inflight_limit),
++	KUNIT_CASE(mt76_tx_test_tx_limit_set),
++	KUNIT_CASE(mt76_tx_test_wcid_init_tx_state),
+ 	KUNIT_CASE(mt76_tx_test_status_skb_add),
+ 	KUNIT_CASE(mt76_tx_test_status_skb_add_stale),
+ 	KUNIT_CASE(mt76_tx_test_status_skb_add_full),
+@@ -1967,9 +3055,19 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_status_timeout),
+ 	KUNIT_CASE(mt76_tx_test_status_ignore_failed),
+ 	KUNIT_CASE(mt76_tx_test_complete_no_pktid),
++	KUNIT_CASE(mt76_tx_test_status_clear_direct),
++	KUNIT_CASE(mt76_tx_test_status_clear_txs),
++	KUNIT_CASE(mt76_tx_test_status_clear_stale),
+ 	KUNIT_CASE(mt76_tx_test_sta_ps_transition),
+ 	KUNIT_CASE(mt76_tx_test_ps_rearm),
+ 	KUNIT_CASE(mt76_tx_test_ps_rearm_sw),
++	KUNIT_CASE(mt76_tx_test_sta_ps_transition_txqs),
++	KUNIT_CASE(mt76_tx_test_disconnect_awake),
++	KUNIT_CASE(mt76_tx_test_disconnect_held),
++	KUNIT_CASE(mt76_tx_test_disconnect_held_order),
++	KUNIT_CASE(mt76_tx_test_disconnect_held_idle),
++	KUNIT_CASE(mt76_tx_test_disconnect_psd),
++	KUNIT_CASE(mt76_tx_test_disconnect_sw_ps),
+ 	KUNIT_CASE(mt76_tx_test_queue_ps_skb),
+ 	KUNIT_CASE(mt76_tx_test_queue_ps_skb_more_data),
+ 	KUNIT_CASE(mt76_tx_test_queue_ps_skb_8023),
