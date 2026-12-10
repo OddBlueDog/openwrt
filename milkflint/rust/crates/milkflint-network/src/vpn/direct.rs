@@ -224,6 +224,18 @@ async fn catches_hup(root: &Root, pid: &Value) -> bool {
     false
 }
 
+/// The most names a log line gives.
+const NAMED: usize = 8;
+
+/// Names for a log line: all of a few, the first of many and how many more.
+fn named(names: &[String]) -> String {
+    let shown = names.get(..NAMED).unwrap_or(names).join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// A file's folder.
 fn dir_of(path: &str) -> &str {
     path.rfind('/')
@@ -309,14 +321,14 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         if a.flush {
             env.log(&format!(
                 "sites that go direct: {} taken off the list: both sets emptied, and the DNS caches cleared so the others go back in as they're looked up",
-                gone.join(", ")
+                named(&gone)
             ))
             .await;
         }
         if !skipped.is_empty() {
             env.log(&format!(
                 "sites that go direct: not a host name, left out: {}",
-                skipped.join(", ")
+                named(&skipped)
             ))
             .await;
         }

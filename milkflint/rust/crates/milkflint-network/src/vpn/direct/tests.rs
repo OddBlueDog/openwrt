@@ -98,6 +98,21 @@ async fn the_plan() {
 }
 
 #[test]
+fn a_log_line_names_a_few() {
+    assert_eq!(
+        named(&v(&["a.example", "b.example"])),
+        "a.example, b.example"
+    );
+    let many: Vec<String> = (0..20).map(|i| format!("s{i}.example")).collect();
+    assert_eq!(
+        named(&many),
+        "s0.example, s1.example, s2.example, s3.example, s4.example, s5.example, s6.example, s7.example and 12 more"
+    );
+    assert_eq!(named(&many[..8]), many[..8].join(", "));
+    assert_eq!(named(&[]), "");
+}
+
+#[test]
 fn the_copy() {
     let t = copy_text(&v(&["b.example", "c.example"]), &v(&["bad_name!"]));
     assert_eq!(t, "b.example\nc.example\n#bad_name!\n");
