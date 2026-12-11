@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:43:01 +0000
+Subject: [PATCH] wifi: mt76: end paced bursts when the airtime debt saturates
+
+At shares below 10 per thousand the capped debt cannot reach the one millisecond burst limit. End a best-effort or background turn when the cap is reached. Test both sides of the boundary.
+---
+ tests/tx-test.c | 22 ++++++++++++++++++++++
+ tx.c            | 31 +++++++++++++++++--------------
+ 2 files changed, 39 insertions(+), 14 deletions(-)
+
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index 5c6f2f74..0d95de86 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -2727,6 +2727,27 @@ static void mt76_tx_test_set_tx_blocked(struct kunit *test)
+ 
+ /* --- pacing (mt76_tx_pace_*()) -------------------------------------------- */
+ 
++static void mt76_tx_test_pace_small_shares(struct kunit *test)
++{
++	struct mt76_tx_test *t = mt76_tx_test_init(test, NULL);
++	struct mt76_wcid *wcid = mt76_tx_test_wcid(t, 1, 0, true, true);
++	int share, i;
++
++	for (share = 1; share <= 11; share++) {
++		int expected = min(share, 10);
++
++		wcid->tx_pace = share;
++		mt76_wcid_pace_wait(wcid, 1000, false);
++		mt76_wcid_pace_wait(wcid, 1000, true);
++		for (i = 1; i < expected; i++)
++			KUNIT_EXPECT_FALSE(test, mt76_wcid_pace_charge(wcid, 1000, 100));
++		KUNIT_EXPECT_TRUE(test, mt76_wcid_pace_charge(wcid, 1000, 100));
++		if (share <= 10)
++			KUNIT_EXPECT_EQ(test, mt76_wcid_pace_wait(wcid, 1000, true),
++					MT76_PACE_MAX_US);
++	}
++}
++
+ /* How long a paced station's next frame waits: nothing while the air is
+  * free or it isn't paced, then each frame's estimate divided by the share,
+  * whatever the times it is looked at; no time saved up, and never longer
+@@ -3148,6 +3169,7 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_queue_tx_complete),
+ 	KUNIT_CASE(mt76_tx_test_set_tx_blocked),
+ 	KUNIT_CASE(mt76_tx_test_pace_wait),
++	KUNIT_CASE(mt76_tx_test_pace_small_shares),
+ 	KUNIT_CASE(mt76_tx_test_pace_hold),
+ 	KUNIT_CASE(mt76_tx_test_token),
+ 	KUNIT_CASE(mt76_tx_test_rx_token),
+diff --git a/tx.c b/tx.c
+index ce70506c..16618bea 100644
+--- a/tx.c
++++ b/tx.c
+@@ -560,28 +560,32 @@ static u32 mt76_wcid_pace_wait(struct mt76_wcid *wcid, u64 now, bool busy)
+ 		     MT76_PACE_MAX_US);
+ }
+ 
+-/* a frame of @us of airtime was taken from @wcid's queue at @now */
+-static void mt76_wcid_pace_charge(struct mt76_wcid *wcid, u64 now, u32 us)
++/* Charge @us and report whether a paced burst should end. */
++static bool mt76_wcid_pace_charge(struct mt76_wcid *wcid, u64 now, u32 us)
+ {
+ 	u32 share = min_t(u32, READ_ONCE(wcid->tx_pace), 1000);
+-	s64 tokens;
++	s64 tokens, floor;
+ 
+ 	if (!share || !wcid->pace_on)
+-		return;
++		return false;
+ 
+-	/* never more owed than the longest wait pays off */
+ 	tokens = mt76_wcid_pace_tokens(wcid, now, share) - us;
+-	wcid->pace_tokens = max_t(s64, tokens,
+-				  -(s64)MT76_PACE_MAX_US * share / 1000);
++	floor = -(s64)MT76_PACE_MAX_US * share / 1000;
++	wcid->pace_tokens = max(tokens, floor);
+ 	wcid->pace_stamp = now;
++
++	/* Below a 1% share the longest wait pays off less than a burst.
++	 * Stop when the debt saturates instead of sending the rest free.
++	 */
++	return tokens <= -MT76_PACE_BURST_US || tokens <= floor;
+ }
+ 
+-static void mt76_tx_pace_charge_skb(struct mt76_wcid *wcid, u64 now,
++static bool mt76_tx_pace_charge_skb(struct mt76_wcid *wcid, u64 now,
+ 				    struct sk_buff *skb)
+ {
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 
+-	mt76_wcid_pace_charge(wcid, now, ieee80211_info_get_tx_time_est(info));
++	return mt76_wcid_pace_charge(wcid, now, ieee80211_info_get_tx_time_est(info));
+ }
+ 
+ /* @wcid's frames on @qid wait: its queues come back when the timer runs */
+@@ -1220,7 +1224,7 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 	struct sk_buff *skb;
+ 	int n_frames = 1;
+ 	bool stop = false;
+-	bool pace = false;
++	bool pace = false, burst_full = false;
+ 	u64 now = 0;
+ 	int idx;
+ 
+@@ -1251,7 +1255,7 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 		ieee80211_get_tx_rates(txq->vif, txq->sta, skb,
+ 				       info->control.rates, 1);
+ 	if (pace)
+-		mt76_tx_pace_charge_skb(wcid, now, skb);
++		burst_full = mt76_tx_pace_charge_skb(wcid, now, skb);
+ 
+ 	spin_lock(&q->lock);
+ 	idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, txq->sta, &stop);
+@@ -1282,8 +1286,7 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 			break;
+ 
+ 		/* a paced station that owes enough: the rest waits its time */
+-		if (pace && mt76_tx_pace_qid(qid) &&
+-		    wcid->pace_tokens <= -MT76_PACE_BURST_US)
++		if (burst_full && mt76_tx_pace_qid(qid))
+ 			break;
+ 
+ 		skb = mt76_txq_dequeue(phy, mtxq);
+@@ -1295,7 +1298,7 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 			ieee80211_get_tx_rates(txq->vif, txq->sta, skb,
+ 					       info->control.rates, 1);
+ 		if (pace)
+-			mt76_tx_pace_charge_skb(wcid, now, skb);
++			burst_full = mt76_tx_pace_charge_skb(wcid, now, skb);
+ 
+ 		spin_lock(&q->lock);
+ 		idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, txq->sta, &stop);

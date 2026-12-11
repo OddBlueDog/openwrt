@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:24:43 +0000
+Subject: [PATCH] wifi: mt76: mt7915: serialize shared station table group
+ selection
+
+Keep the poll lock across the group selection and its register snapshot, including the GI and ACK words. Take the same lock for association and fixed-rate writes. Leave firmware operations and airtime feedback outside. Test stations 1 and 129 sharing the low seven bits.
+---
+ mt7915/mac.c             | 32 ++++++++++++++++----------
+ mt7915/main.c            |  2 ++
+ mt7915/mcu.c             |  2 ++
+ mt7915/tests/mac-test.c  | 49 ++++++++++++++++++++++++++++++++++++++++
+ mt7915/tests/main-test.c |  5 +++-
+ 5 files changed, 77 insertions(+), 13 deletions(-)
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 77905fb6..2cb300c5 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -81,6 +81,10 @@ bool mt7915_mac_wtbl_update(struct mt7915_dev *dev, int idx, u32 mask)
+ 
+ u32 mt7915_mac_wtbl_lmac_addr(struct mt7915_dev *dev, u16 wcid, u8 dw)
+ {
++	/* The group selector is shared by both radios. Keep the lock until
++	 * the last access to the selected entry.
++	 */
++	lockdep_assert_held(&dev->mt76.sta_poll_lock);
+ 	mt76_wr(dev, MT_WTBLON_TOP_WDUCR,
+ 		FIELD_PREP(MT_WTBLON_TOP_WDUCR_GROUP, (wcid >> 7)));
+ 
+@@ -109,8 +113,8 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 	rcu_read_lock();
+ 
+ 	while (true) {
+-		bool clear = false, published;
+-		u32 addr, val;
++		bool clear = false, published, is_sta;
++		u32 addr, val = 0, ack = 0;
+ 		u16 idx;
+ 		s8 rssi[4];
+ 		u8 bw;
+@@ -132,14 +136,13 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		 */
+ 		published = rcu_access_pointer(dev->mt76.wcid[idx]) ==
+ 			    &msta->wcid;
+-		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+-
+-		if (!published)
++		if (!published) {
++			spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 			continue;
++		}
+ 
+-		/* refresh peer's airtime reporting. This selects the WTBL
+-		 * group of the station's entry, which the GI and ack signal
+-		 * reads below use too: nothing in between selects another.
++		/* Snapshot the entire entry before a poll or update on either
++		 * band can select a different group.
+ 		 */
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
+ 
+@@ -166,6 +169,13 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 			addr += 8;
+ 		}
+ 
++		is_sta = msta->wcid.sta;
++		if (is_sta) {
++			val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 7));
++			ack = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 30));
++		}
++		spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
+ 		/* A timed-out clear may leave the counters intact. Keep this
+ 		 * sample as the baseline and avoid another busy wait on every
+ 		 * TX completion. A late clear produces a zero delta above.
+@@ -181,7 +191,7 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 			}
+ 		}
+ 
+-		if (!msta->wcid.sta)
++		if (!is_sta)
+ 			continue;
+ 
+ 		sta = container_of((void *)msta, struct ieee80211_sta,
+@@ -206,7 +216,6 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		 * from per-sta counters directly.
+ 		 */
+ 		rate = &msta->wcid.rate;
+-		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 7));
+ 
+ 		switch (rate->bw) {
+ 		case RATE_INFO_BW_160:
+@@ -236,8 +245,7 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		}
+ 
+ 		/* get signal strength of resp frames (CTS/BA/ACK) */
+-		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 30));
+-
++		val = ack;
+ 		rssi[0] = to_rssi(GENMASK(7, 0), val);
+ 		rssi[1] = to_rssi(GENMASK(15, 8), val);
+ 		rssi[2] = to_rssi(GENMASK(23, 16), val);
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 05e7dbdc..f1dc6688 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1079,8 +1079,10 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		if (ret)
+ 			return ret;
+ 
++		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
+ 		mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
++		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, 0);
+ 		if (ret)
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 6837d539..46224b79 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -2018,11 +2018,13 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 		 * account, so driver should update here to reflect the
+ 		 * actual txrate hardware sends out.
+ 		 */
++		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 7);
+ 		if (sta->deflink.he_cap.has_he)
+ 			mt76_rmw_field(dev, addr, GENMASK(31, 24), phy.sgi);
+ 		else
+ 			mt76_rmw_field(dev, addr, GENMASK(15, 12), phy.sgi);
++		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, wcid, &phy,
+ 						     RATE_PARAM_FIXED_GI);
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index 0874167d..7e4da2c7 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -4122,6 +4122,54 @@ static void mt7915_test_sta_poll_group_once(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, msta->ack_signal, -61);
+ }
+ 
++/* The same low seven bits address both entries. Model a competing
++ * selector write at each unprotected read of the snapshot.
++ */
++static u32 mt7915_test_shared_group_rr(struct mt76_test_fake *fake, u32 addr,
++				      u32 val)
++{
++	u32 *selector = fake->priv;
++
++	lockdep_assert_held(&fake->dev->sta_poll_lock);
++	if (IS_ENABLED(CONFIG_SMP) && !spin_is_locked(&fake->dev->sta_poll_lock))
++		mt76_test_set_reg(fake, *selector, 2);
++
++	return 100 + mt76_test_reg(fake, *selector);
++}
++
++static void mt7915_test_sta_poll_groups(struct kunit *test)
++{
++	struct mt7915_test_env *env = mt7915_test_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct mt7915_vif *mvif = mt7915_test_vif(test, dev, 1);
++	struct mt7915_sta *a = mt7915_test_sta(test, dev, 1, mvif);
++	struct mt7915_sta *b = mt7915_test_sta(test, dev, 129, mvif);
++	u32 selector;
++	int i;
++
++	mt76_wr(dev, MT_WTBLON_TOP_WDUCR, 0);
++	/* These test stations have no mac80211 airtime accounting. Start
++	 * above every fake sample so polling records no airtime delta.
++	 */
++	for (i = 0; i < ARRAY_SIZE(a->airtime_ac); i++) {
++		a->airtime_ac[i] = 200;
++		b->airtime_ac[i] = 200;
++	}
++	selector = fake->last_addr;
++	fake->priv = &selector;
++	fake->rr_hook = mt7915_test_shared_group_rr;
++	mt7915_test_poll(dev, a);
++	mt7915_test_poll(dev, b);
++	fake->rr_hook = NULL;
++	fake->priv = NULL;
++
++	for (i = 0; i < ARRAY_SIZE(a->airtime_ac); i++) {
++		KUNIT_EXPECT_EQ(test, a->airtime_ac[i], 100);
++		KUNIT_EXPECT_EQ(test, b->airtime_ac[i], 101);
++	}
++}
++
+ /* --- TWT agreements ----------------------------------------------------- */
+ 
+ /* the firmware's TWT_AGRT_UPDATE request */
+@@ -8039,6 +8087,7 @@ static struct kunit_case mt7915_mac_tx_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_sta_poll_clear_timeout),
+ 	KUNIT_CASE(mt7915_test_sta_poll_no_sta),
+ 	KUNIT_CASE(mt7915_test_sta_poll_group_once),
++	KUNIT_CASE(mt7915_test_sta_poll_groups),
+ 	KUNIT_CASE(mt7915_test_tx_free_property_fuzz),
+ 	{}
+ };
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index b8432aa3..35dd789a 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4253,8 +4253,11 @@ static void mt7915_main_test_sta_assoc(struct kunit *test)
+ 	KUNIT_EXPECT_NOT_NULL(test, mt7915_main_test_tlv(
+ 		mt76_test_find_msg(fake, MCU_EXT_CMD(STA_REC_UPDATE)),
+ 		STA_REC_RA));
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
+-	KUNIT_EXPECT_EQ(test, mt76_rr(dev, addr) & 0xff, 0xa0);
++	n = mt76_rr(dev, addr) & 0xff;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++	KUNIT_EXPECT_EQ(test, n, 0xa0);
+ 	/* entry, airtime group, rate control */
+ 	KUNIT_ASSERT_EQ(test, fake->n_msgs, 3);
+ 	mt7915_main_test_check_group(test, mt76_test_msg(fake, 1), 0);

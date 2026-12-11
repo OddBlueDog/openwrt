@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:47:53 +0000
+Subject: [PATCH] wifi: mt76: unwind radio registration on worker and hardware
+ errors
+
+Only promote the TX thread after a successful start. Release the LED on failed hardware registration and undo registration if the worker could not start. Inject both failures in KUnit.
+---
+ mac80211.c        | 44 ++++++++++++++++++++++++++++++++++++--------
+ tests/core-test.c | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+), 8 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index 5150a282..aa9eb22c 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -256,10 +256,9 @@ static int mt76_led_init(struct mt76_phy *phy)
+ 
+ static void mt76_led_cleanup(struct mt76_phy *phy)
+ {
+-	if (!phy->leds.cdev.brightness_set && !phy->leds.cdev.blink_set)
+-		return;
+-
+-	led_classdev_unregister(&phy->leds.cdev);
++	/* A disabled device-tree LED has callbacks but was never registered. */
++	if (phy->leds.cdev.dev)
++		led_classdev_unregister(&phy->leds.cdev);
+ }
+ 
+ static void mt76_init_stream_cap(struct mt76_phy *phy,
+@@ -564,6 +563,13 @@ mt76_alloc_phy(struct mt76_dev *dev, unsigned int size,
+ }
+ EXPORT_SYMBOL_GPL(mt76_alloc_phy);
+ 
++static int mt76_register_hw(struct ieee80211_hw *hw)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_register_hw, hw);
++
++	return ieee80211_register_hw(hw);
++}
++
+ int mt76_register_phy(struct mt76_phy *phy, bool vht,
+ 		      struct ieee80211_rate *rates, int n_rates)
+ {
+@@ -603,9 +609,12 @@ int mt76_register_phy(struct mt76_phy *phy, bool vht,
+ 	mt76_check_sband(phy, &phy->sband_6g, NL80211_BAND_6GHZ);
+ 
+ 	if ((void *)phy == phy->hw->priv) {
+-		ret = ieee80211_register_hw(phy->hw);
+-		if (ret)
++		ret = mt76_register_hw(phy->hw);
++		if (ret) {
++			if (IS_ENABLED(CONFIG_MT76_LEDS))
++				mt76_led_cleanup(phy);
+ 			return ret;
++		}
+ 	}
+ 
+ 	set_bit(MT76_STATE_REGISTERED, &phy->state);
+@@ -783,6 +792,13 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
+ }
+ EXPORT_SYMBOL_GPL(mt76_alloc_device);
+ 
++static int mt76_start_tx_worker(struct mt76_dev *dev)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_start_tx_worker, dev);
++
++	return mt76_worker_setup(dev->hw, &dev->tx_worker, NULL, "tx");
++}
++
+ int mt76_register_device(struct mt76_dev *dev, bool vht,
+ 			 struct ieee80211_rate *rates, int n_rates)
+ {
+@@ -831,16 +847,28 @@ int mt76_register_device(struct mt76_dev *dev, bool vht,
+ 			return ret;
+ 	}
+ 
+-	ret = ieee80211_register_hw(hw);
++	ret = mt76_register_hw(hw);
+ 	if (ret)
++		goto cleanup_led;
++
++	ret = mt76_start_tx_worker(dev);
++	if (ret) {
++		if (IS_ENABLED(CONFIG_MT76_LEDS))
++			mt76_led_cleanup(phy);
++		ieee80211_unregister_hw(hw);
+ 		return ret;
++	}
+ 
+-	WARN_ON(mt76_worker_setup(hw, &dev->tx_worker, NULL, "tx"));
+ 	set_bit(MT76_STATE_REGISTERED, &phy->state);
+ 	sched_set_fifo_low(dev->tx_worker.task);
+ 	mt76_record_registered(dev);
+ 
+ 	return 0;
++
++cleanup_led:
++	if (IS_ENABLED(CONFIG_MT76_LEDS))
++		mt76_led_cleanup(phy);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mt76_register_device);
+ 
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 59492de2..56460faf 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -1425,6 +1425,48 @@ static void mt76_test_led_set(struct led_classdev *cdev,
+ 	mt76_test_drv.led_brightness = brightness;
+ }
+ 
++static int mt76_test_worker_failed(struct mt76_dev *dev)
++{
++	return -EAGAIN;
++}
++
++static int mt76_test_hw_failed(struct ieee80211_hw *hw)
++{
++	return -EIO;
++}
++
++static void mt76_test_register_unwind(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++
++	dev->phy.leds.cdev.brightness_set = mt76_test_led_set;
++	mt76_test_drv.n_led = 0;
++	kunit_activate_static_stub(test, mt76_register_hw, mt76_test_hw_failed);
++	KUNIT_EXPECT_EQ(test, mt76_register_device(dev, true, mt76_rates,
++						   ARRAY_SIZE(mt76_rates)), -EIO);
++	KUNIT_EXPECT_FALSE(test, dev->hw->wiphy->registered);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT76_STATE_REGISTERED, &dev->phy.state));
++	KUNIT_EXPECT_NULL(test, dev->tx_worker.task);
++	if (IS_ENABLED(CONFIG_MT76_LEDS))
++		KUNIT_EXPECT_GT(test, mt76_test_drv.n_led, 0);
++}
++
++static void mt76_test_register_no_worker(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++
++	dev->phy.leds.cdev.brightness_set = mt76_test_led_set;
++	mt76_test_drv.n_led = 0;
++	kunit_activate_static_stub(test, mt76_start_tx_worker, mt76_test_worker_failed);
++	KUNIT_EXPECT_EQ(test, mt76_register_device(dev, true, mt76_rates,
++						   ARRAY_SIZE(mt76_rates)), -EAGAIN);
++	KUNIT_EXPECT_FALSE(test, dev->hw->wiphy->registered);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT76_STATE_REGISTERED, &dev->phy.state));
++	KUNIT_EXPECT_NULL(test, dev->tx_worker.task);
++	if (IS_ENABLED(CONFIG_MT76_LEDS))
++		KUNIT_EXPECT_GT(test, mt76_test_drv.n_led, 0);
++}
++
+ /* A driver with an LED gets a "mt76-<phy>" LED driven by mac80211's
+  * throughput trigger, turned off and removed with the device.
+  */
+@@ -1690,6 +1732,8 @@ static struct kunit_case mt76_core_init_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_check_sband),
+ 	KUNIT_CASE(mt76_test_register_device),
+ 	KUNIT_CASE(mt76_test_register_device_hook_fails),
++	KUNIT_CASE(mt76_test_register_unwind),
++	KUNIT_CASE(mt76_test_register_no_worker),
+ 	KUNIT_CASE(mt76_test_unregister_device),
+ 	KUNIT_CASE(mt76_test_register_led),
+ 	KUNIT_CASE(mt76_test_register_led_dt),

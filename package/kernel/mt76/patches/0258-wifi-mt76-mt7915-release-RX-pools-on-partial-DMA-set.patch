@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:48:22 +0000
+Subject: [PATCH] wifi: mt76: mt7915: release RX pools on partial DMA setup
+
+Unwind the pools before the normal NAPI cleanup path is available. Exercise failure on a WED TX-free ring after its buffers have been posted.
+---
+ mt7915/dma.c            | 34 ++++++++++++++++++++++++++--------
+ mt7915/tests/dma-test.c | 25 +++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 8 deletions(-)
+
+diff --git a/mt7915/dma.c b/mt7915/dma.c
+index cd0a1fa9..7ac037f6 100644
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -417,7 +417,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 	u32 wa_rx_base, wa_rx_idx;
+ 	u32 hif1_ofs = 0;
+-	int ret;
++	int i, ret;
+ 
+ 	mt7915_dma_config(dev);
+ 
+@@ -495,7 +495,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 			       MT_RX_BUF_SIZE,
+ 			       MT_RXQ_RING_BASE(MT_RXQ_MCU));
+ 	if (ret)
+-		return ret;
++		goto free_rx;
+ 
+ 	/* event from WA */
+ 	if (mtk_wed_device_active(&mdev->mmio.wed) && is_mt7915(mdev)) {
+@@ -511,7 +511,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 			       wa_rx_idx, MT7915_RX_MCU_RING_SIZE,
+ 			       MT_RX_BUF_SIZE, wa_rx_base);
+ 	if (ret)
+-		return ret;
++		goto free_rx;
+ 
+ 	/* rx data queue for band0 */
+ 	if (!dev->phy.mt76->band_idx) {
+@@ -529,7 +529,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 				       MT_RX_BUF_SIZE,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_MAIN));
+ 		if (ret)
+-			return ret;
++			goto free_rx;
+ 	}
+ 
+ 	/* tx free notify event from WA for band0 */
+@@ -550,7 +550,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 				       wa_rx_idx, MT7915_RX_MCU_RING_SIZE,
+ 				       MT_RX_BUF_SIZE, wa_rx_base);
+ 		if (ret)
+-			return ret;
++			goto free_rx;
+ 	}
+ 
+ 	if (dev->dbdc_support || dev->phy.mt76->band_idx) {
+@@ -569,7 +569,7 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 				       MT_RX_BUF_SIZE,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_BAND1) + hif1_ofs);
+ 		if (ret)
+-			return ret;
++			goto free_rx;
+ 
+ 		/* tx free notify event from WA for band1 */
+ 		ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_BAND1_WA],
+@@ -578,12 +578,12 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 				       MT_RX_BUF_SIZE,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_BAND1_WA) + hif1_ofs);
+ 		if (ret)
+-			return ret;
++			goto free_rx;
+ 	}
+ 
+ 	ret = mt76_init_queues(dev, mt76_dma_rx_poll);
+ 	if (ret < 0)
+-		return ret;
++		goto free_rx;
+ 
+ 	netif_napi_add_tx(dev->mt76.tx_napi_dev, &dev->mt76.tx_napi,
+ 			  mt7915_poll_tx);
+@@ -592,6 +592,24 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 	mt7915_dma_enable(dev, false);
+ 
+ 	return 0;
++
++free_rx:
++	/* NAPI has not started. The rings are device-managed, their page
++	 * pools are not. WED may already have populated a TX-free ring,
++	 * even the one whose setup failed.
++	 */
++	mt76_for_each_q_rx(mdev, i) {
++		struct mt76_queue *q = &mdev->q_rx[i];
++
++		if (!q->page_pool)
++			continue;
++
++		if (q->queued)
++			mt76_queue_rx_cleanup(dev, q);
++		page_pool_destroy(q->page_pool);
++		q->page_pool = NULL;
++	}
++	return ret;
+ }
+ 
+ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+diff --git a/mt7915/tests/dma-test.c b/mt7915/tests/dma-test.c
+index e146fccf..8d27af7d 100644
+--- a/mt7915/tests/dma-test.c
++++ b/mt7915/tests/dma-test.c
+@@ -552,6 +552,30 @@ static void mt7915_dma_test_init_wed_chip(struct kunit *test, u32 rev,
+ 	KUNIT_EXPECT_EQ(test, w->n_detach, 1);
+ }
+ 
++/* WED takes the TX-free ring only after the driver filled it. Fail
++ * that handover, with pools also allocated for both MCU rings and RX.
++ */
++static void mt7915_dma_test_wed_setup_fails(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_dma_test_dev(test);
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt76_test_wed *wed;
++	int i;
++
++	wed = mt76_test_wed_init(test, &mdev->mmio.wed);
++	wed->txfree_ret = -EIO;
++	KUNIT_ASSERT_EQ(test, mt7915_dma_init(dev, NULL), -EIO);
++	KUNIT_EXPECT_EQ(test, wed->n_txfree, 1);
++	KUNIT_EXPECT_NE(test, mdev->q_rx[MT_RXQ_MCU].ndesc, 0);
++	KUNIT_EXPECT_NE(test, mdev->q_rx[MT_RXQ_MAIN_WA].ndesc, 0);
++	mt76_for_each_q_rx(mdev, i) {
++		KUNIT_EXPECT_NULL(test, mdev->q_rx[i].page_pool);
++		KUNIT_EXPECT_EQ(test, mdev->q_rx[i].queued, 0);
++		KUNIT_EXPECT_NULL(test, mdev->napi[i].dev);
++	}
++	KUNIT_EXPECT_NULL(test, mdev->tx_napi.dev);
++}
++
+ static void mt7915_dma_test_init_wed_mt7915(struct kunit *test)
+ {
+ 	mt7915_dma_test_init_wed_chip(test, 0x79150000, false);
+@@ -967,6 +991,7 @@ static struct kunit_case mt7915_dma_test_cases[] = {
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	KUNIT_CASE(mt7915_dma_test_start_wed),
+ 	KUNIT_CASE(mt7915_dma_test_init_wed),
++	KUNIT_CASE(mt7915_dma_test_wed_setup_fails),
+ 	KUNIT_CASE(mt7915_dma_test_init_wed_mt7915),
+ 	KUNIT_CASE(mt7915_dma_test_init_wed_mt7916),
+ #endif

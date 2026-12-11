@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:30:18 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a TX session the firmware refused is
+ ended, its peer's A-MSDU answer kept
+
+mac80211 marks a TX aggregation session operational whatever the driver
+returns for it, and the peer has agreed to it by then. With the host state
+left as it was after a failed firmware update, the session stayed up in
+mac80211 and at the peer with nothing behind it, and nothing asked for it
+again. Ask mac80211 to end it: the stop sends the firmware both updates
+with the session off, which also takes down what a command that failed
+halfway left there, and the frames that follow ask for a new session.
+
+A peer that takes no A-MSDU in the session has that applied before the
+commands again, as before the host state moved behind them: the first
+update may have set the session up in the firmware when the second fails.
+---
+ mt7915/main.c            | 17 +++++++++++++++++
+ mt7915/mcu.c             | 10 +++++++---
+ mt7915/tests/main-test.c | 31 ++++++++++++++++++++++++++++---
+ 3 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/mt7915/main.c b/mt7915/main.c
+index f1dc6688..e9c15f46 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1208,6 +1208,14 @@ static int mt7915_set_rts_threshold(struct ieee80211_hw *hw, int radio_idx,
+ 	return ret;
+ }
+ 
++/* (a seam for the KUnit tests, whose stations mac80211 doesn't know) */
++static void mt7915_stop_tx_ba(struct ieee80211_sta *sta, u16 tid)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt7915_stop_tx_ba, sta, tid);
++
++	ieee80211_stop_tx_ba_session(sta, tid);
++}
++
+ static int
+ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		    struct ieee80211_ampdu_params *params)
+@@ -1253,6 +1261,15 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		break;
+ 	case IEEE80211_AMPDU_TX_OPERATIONAL:
+ 		ret = mt7915_mcu_add_tx_ba(dev, params, true);
++		/*
++		 * mac80211 has the session up whatever this returns, and
++		 * the peer agreed to it. Without the firmware's half it is
++		 * ended: the stop takes down what a command that failed
++		 * halfway left in the firmware, and the frames that follow
++		 * ask for a new session (mt76_connac2_tx_check_aggr()).
++		 */
++		if (ret)
++			mt7915_stop_tx_ba(sta, tid);
+ 		break;
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 46224b79..1c8f1604 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1142,11 +1142,17 @@ int mt7915_mcu_add_tx_ba(struct mt7915_dev *dev,
+ 	int ret;
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
++	/* The peer takes no A-MSDU in this session whatever the firmware
++	 * makes of the update: a command that fails halfway can leave the
++	 * session set up in the firmware, so this goes first.
++	 */
++	if (enable && !params->amsdu)
++		msta->wcid.amsdu = false;
+ 	ret = mt76_connac_mcu_sta_ba(&dev->mt76, &mvif->mt76, params,
+ 				     MCU_EXT_CMD(STA_REC_UPDATE),
+ 				     enable, true);
+ 	/* Both updates must succeed before the TX worker sees a new
+-	 * session or a change in the station's A-MSDU capability.
++	 * session.
+ 	 */
+ 	if (enable && !ret) {
+ 		struct ieee80211_txq *txq = params->sta->txq[params->tid];
+@@ -1157,8 +1163,6 @@ int mt7915_mcu_add_tx_ba(struct mt7915_dev *dev,
+ 			mtxq->aggr = true;
+ 			mtxq->send_bar = false;
+ 		}
+-		if (!params->amsdu)
+-			msta->wcid.amsdu = false;
+ 	}
+ 	mt76_worker_enable(&dev->mt76.tx_worker);
+ 
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 35dd789a..4d90af0b 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4812,6 +4812,18 @@ static void mt7915_main_test_add_interface_after_reset(struct kunit *test)
+  * (flush) undoes both. A session without A-MSDU turns A-MSDU off for the
+  * station.
+  */
++/* in place of ieee80211_stop_tx_ba_session(): what was asked to end */
++static int mt7915_main_test_ba_stops;
++static struct ieee80211_sta *mt7915_main_test_ba_stop_sta;
++static u16 mt7915_main_test_ba_stop_tid;
++
++static void mt7915_main_test_stop_tx_ba(struct ieee80211_sta *sta, u16 tid)
++{
++	mt7915_main_test_ba_stops++;
++	mt7915_main_test_ba_stop_sta = sta;
++	mt7915_main_test_ba_stop_tid = tid;
++}
++
+ static void mt7915_main_test_ampdu_tx(struct kunit *test)
+ {
+ 	struct mt7915_dev *dev = mt7915_main_test_dev(test);
+@@ -4870,24 +4882,37 @@ static void mt7915_main_test_ampdu_tx(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, mtxq->aggr);
+ 	KUNIT_EXPECT_FALSE(test, test_bit(5, &msta->wcid.ampdu_state));
+ 
+-	/* Failure of either update keeps the old state for the next try. */
++	/* Either update failing: the TX worker sees no session, and since
++	 * mac80211 has it up whatever the driver returns, it is asked to end
++	 * it. The peer's "no A-MSDU" holds either way (the firmware may have
++	 * taken the first update), a peer that takes A-MSDU keeps it.
++	 */
++	kunit_activate_static_stub(test, mt7915_stop_tx_ba,
++				   mt7915_main_test_stop_tx_ba);
++	mt7915_main_test_ba_stops = 0;
+ 	p.action = IEEE80211_AMPDU_TX_OPERATIONAL;
+ 	mtxq->send_bar = true;
+-	msta->wcid.amsdu = true;
+ 	for (int i = 1; i <= 2; i++) {
++		p.amsdu = i == 1;
++		msta->wcid.amsdu = true;
+ 		mt7915_main_test_clear(fake);
+ 		mt7915_main_test_fail_at(fake, i, -EIO);
+ 		KUNIT_EXPECT_EQ(test, mt7915_ampdu_action(hw, vif, &p), -EIO);
+ 		KUNIT_EXPECT_EQ(test, fake->n_msgs, i);
+ 		KUNIT_EXPECT_FALSE(test, mtxq->aggr);
+ 		KUNIT_EXPECT_TRUE(test, mtxq->send_bar);
+-		KUNIT_EXPECT_TRUE(test, msta->wcid.amsdu);
++		KUNIT_EXPECT_EQ(test, !!msta->wcid.amsdu, !!p.amsdu);
++		KUNIT_EXPECT_EQ(test, mt7915_main_test_ba_stops, i);
++		KUNIT_EXPECT_PTR_EQ(test, mt7915_main_test_ba_stop_sta, sta);
++		KUNIT_EXPECT_EQ(test, mt7915_main_test_ba_stop_tid, p.tid);
+ 	}
++	/* the session asked for again once mac80211 has ended that one */
+ 	mt7915_main_test_clear(fake);
+ 	KUNIT_EXPECT_EQ(test, mt7915_ampdu_action(hw, vif, &p), 0);
+ 	KUNIT_EXPECT_TRUE(test, mtxq->aggr);
+ 	KUNIT_EXPECT_FALSE(test, mtxq->send_bar);
+ 	KUNIT_EXPECT_FALSE(test, msta->wcid.amsdu);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_ba_stops, 2);
+ 	fake->mcu_ret = -EIO;
+ 	p.action = IEEE80211_AMPDU_RX_STOP;
+ 	KUNIT_EXPECT_EQ(test, mt7915_ampdu_action(hw, vif, &p), -EIO);

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:49:02 +0000
+Subject: [PATCH] wifi: mt76: mt7915: keep the airtime baseline when a counter
+ clear times out
+
+Do not bill the last billion microseconds of airtime again on the next poll. Leave a second between attempts if the WTBL stays busy. Test a timeout, an unchanged reading and a successful retry.
+---
+ mt7915/mac.c            | 17 +++++++++++++----
+ mt7915/mt7915.h         |  1 +
+ mt7915/tests/mac-test.c | 28 ++++++++++++++++++++++++++++
+ 3 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index d16952bb..358303a0 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -166,10 +166,19 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 			addr += 8;
+ 		}
+ 
+-		if (clear) {
+-			mt7915_mac_wtbl_update(dev, idx,
+-					       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+-			memset(msta->airtime_ac, 0, sizeof(msta->airtime_ac));
++		/* A timed-out clear may leave the counters intact. Keep this
++		 * sample as the baseline and avoid another busy wait on every
++		 * TX completion. A late clear produces a zero delta above.
++		 */
++		if (clear && (!msta->airtime_clear_retry ||
++			      time_after_eq(jiffies, msta->airtime_clear_retry))) {
++			if (mt7915_mac_wtbl_update(dev, idx,
++						   MT_WTBL_UPDATE_ADM_COUNT_CLEAR)) {
++				memset(msta->airtime_ac, 0, sizeof(msta->airtime_ac));
++				msta->airtime_clear_retry = 0;
++			} else {
++				msta->airtime_clear_retry = jiffies + HZ;
++			}
+ 		}
+ 
+ 		if (!msta->wcid.sta)
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 0084ce22..062da5da 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -190,6 +190,7 @@ struct mt7915_sta {
+ 
+ 	struct list_head rc_list;
+ 	u32 airtime_ac[8];
++	unsigned long airtime_clear_retry;
+ 	/* mac80211's airtime weight, 0 until it sets one */
+ 	u16 airtime_weight;
+ 
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index a1c7bda2..08e21b9b 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -4033,6 +4033,33 @@ static void mt7915_test_sta_poll_airtime(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&msta->wcid.poll_list));
+ }
+ 
++static void mt7915_test_sta_poll_clear_timeout(struct kunit *test)
++{
++	struct mt7915_test_env *env = mt7915_test_env(test);
++	struct mt7915_dev *dev = env->dev;
++	struct mt7915_vif *mvif = mt7915_test_vif(test, dev, 1);
++	struct mt7915_sta *msta = mt7915_test_sta(test, dev, 9, mvif);
++	u32 sample = BIT(30) | 100;
++
++	msta->airtime_ac[2] = sample;
++	mt76_wr(dev, MT_WTBL_LMAC_OFFS(9, 24), sample);
++	mt76_wr(dev, MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY);
++	mt7915_test_poll(dev, msta);
++	KUNIT_EXPECT_EQ(test, msta->airtime_ac[2], sample);
++	KUNIT_EXPECT_NE(test, msta->airtime_clear_retry, 0);
++
++	/* No retry on the next poll, even if the register is idle now. */
++	mt76_wr(dev, MT_WTBL_UPDATE, 0);
++	mt7915_test_poll(dev, msta);
++	KUNIT_EXPECT_EQ(test, mt76_rr(dev, MT_WTBL_UPDATE), 0);
++	KUNIT_EXPECT_EQ(test, msta->airtime_ac[2], sample);
++
++	msta->airtime_clear_retry = jiffies;
++	mt7915_test_poll(dev, msta);
++	KUNIT_EXPECT_EQ(test, msta->airtime_ac[2], 0);
++	KUNIT_EXPECT_EQ(test, msta->airtime_clear_retry, 0);
++}
++
+ /* An interface's own entry on the poll list (no station behind it): its
+  * airtime counters are kept, nothing else.
+  */
+@@ -7997,6 +8024,7 @@ static struct kunit_case mt7915_mac_tx_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_sta_poll_gi),
+ 	KUNIT_CASE(mt7915_test_sta_poll_ack_signal),
+ 	KUNIT_CASE(mt7915_test_sta_poll_airtime),
++	KUNIT_CASE(mt7915_test_sta_poll_clear_timeout),
+ 	KUNIT_CASE(mt7915_test_sta_poll_no_sta),
+ 	KUNIT_CASE(mt7915_test_sta_poll_group_once),
+ 	KUNIT_CASE(mt7915_test_tx_free_property_fuzz),

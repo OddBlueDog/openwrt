@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:23:44 +0000
+Subject: [PATCH] wifi: mt76: retry a failed first TX enqueue for one
+ scheduling round
+
+The dropped frame cannot complete to wake an otherwise idle station. Give its AC one extra turn per schedule call. Dozing stations already schedule a worker pass. Exercise transient and persistent failures in the power save simulator.
+---
+ tests/ps-sim-test.c | 45 +++++++++++++++++++++++++++++++++++++++++++--
+ tx.c                | 16 ++++++++++++++--
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/tests/ps-sim-test.c b/tests/ps-sim-test.c
+index 14035456..8bbbe255 100644
+--- a/tests/ps-sim-test.c
++++ b/tests/ps-sim-test.c
+@@ -204,6 +204,7 @@ struct psim {
+ 	unsigned int n_probe_missed;
+ 	unsigned int n_resets;
+ 	unsigned long queue_fails;
++	bool fail_next_enqueue;
+ 	unsigned long reset_lost;	/* sent to a sleeper the firmware had awake */
+ 	bool resetting;
+ 	unsigned long reset_probes_lost;	/* polls among reset_lost */
+@@ -432,8 +433,8 @@ static int psim_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+ 			  s->step, psim_kind_name[ps->kind], f->tid, f->seq);
+ 
+ 	ac = psim_tid_to_ac[f->tid];
+-	if (s->cfg->queue_fail && !f->poll &&
+-	    psim_chance(s, s->cfg->queue_fail)) {
++	if (!f->poll && (s->fail_next_enqueue ||
++	    (s->cfg->queue_fail && psim_chance(s, s->cfg->queue_fail)))) {
+ 		/*
+ 		 * mt76_dma_tx_queue_skb() failing: no token left, no txwi, a
+ 		 * DMA mapping error. It reports the frame dropped itself.
+@@ -447,6 +448,7 @@ static int psim_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+ 		f->state = PF_FAILED;
+ 		ps->failed++;
+ 		ps->backlog--;
++		s->fail_next_enqueue = false;
+ 		s->queue_fails++;
+ 		spin_lock_bh(&s->dev->rx_lock);
+ 		ieee80211_tx_status_ext(phy->hw, &status);
+@@ -3029,6 +3031,43 @@ static void mt76_psim_test_sched_skips(struct kunit *test)
+ 	wcid->tx_info |= MT_WCID_TX_INFO_SET;
+ }
+ 
++static void mt76_psim_test_sched_first_failure(struct kunit *test)
++{
++	static const struct psim_cfg cfg = {
++		.seed = 7, .kinds = { PSIM_LAPTOP }, .n_sta = 1,
++	};
++	struct psim *s;
++
++	skb_queue_head_init(&psim_skbs);
++	s = psim_init(test, &cfg);
++	psim_enqueue(s, &s->sta[0], 0);
++	psim_enqueue(s, &s->sta[0], 0);
++	s->fail_next_enqueue = true;
++	KUNIT_ASSERT_TRUE(test, psim_worker(s));
++	KUNIT_EXPECT_EQ(test, s->queue_fails, 1);
++	KUNIT_EXPECT_EQ(test, psim_txq_depth(&s->sta[0], 0), 0);
++	KUNIT_EXPECT_EQ(test, s->frames[1].state, PF_HW);
++}
++
++static void mt76_psim_test_sched_persistent_failure(struct kunit *test)
++{
++	static const struct psim_cfg cfg = {
++		.seed = 7, .kinds = { PSIM_LAPTOP }, .n_sta = 1,
++		.queue_fail = 1000,
++	};
++	struct psim *s;
++	int i;
++
++	skb_queue_head_init(&psim_skbs);
++	s = psim_init(test, &cfg);
++	for (i = 0; i < 8; i++)
++		psim_enqueue(s, &s->sta[0], 0);
++	KUNIT_ASSERT_TRUE(test, psim_worker(s));
++	KUNIT_EXPECT_EQ(test, s->queue_fails, 2);
++	KUNIT_EXPECT_EQ(test, psim_txq_depth(&s->sta[0], 0), 6);
++	KUNIT_EXPECT_FALSE(test, psim_worker(s));
++}
++
+ /* A dozing station's frames, the firmware buffering them: one per AC goes
+  * to the hardware, then the burst stops.
+  */
+@@ -3132,6 +3171,8 @@ static struct kunit_case mt76_psim_test_cases[] = {
+ 	KUNIT_CASE(mt76_psim_test_agg_ssn),
+ 	KUNIT_CASE(mt76_psim_test_silent_work),
+ 	KUNIT_CASE(mt76_psim_test_sched_skips),
++	KUNIT_CASE(mt76_psim_test_sched_first_failure),
++	KUNIT_CASE(mt76_psim_test_sched_persistent_failure),
+ 	KUNIT_CASE(mt76_psim_test_sched_dozing),
+ 	KUNIT_CASE(mt76_psim_test_status_rate),
+ 	KUNIT_CASE(mt76_psim_test_non_aql_drain),
+diff --git a/tx.c b/tx.c
+index 16618bea..545b4433 100644
+--- a/tx.c
++++ b/tx.c
+@@ -1396,7 +1396,7 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 			if (unlikely(n_frames < 0)) {
+ 				ieee80211_return_txq(phy->hw, txq, false);
+ 				mt76_worker_schedule(&dev->tx_worker);
+-				return n_frames;
++				return 0; /* already rearmed, no inline retry */
+ 			}
+ 
+ 			/*
+@@ -1464,6 +1464,7 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 
+ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
++	bool retried = false;
+ 	int len;
+ 
+ 	if (qid >= 4)
+@@ -1476,7 +1477,18 @@ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 		ieee80211_txq_schedule_start(phy->hw, qid);
+ 		len = mt76_txq_schedule_list(phy, qid);
+ 		ieee80211_txq_schedule_end(phy->hw, qid);
+-	} while (len > 0);
++
++		/* A first enqueue failure drops that frame. There may be
++		 * nothing in flight to wake the worker for the next one.
++		 * Allow one more round per AC, even with no completions,
++		 * but don't drain a backlog into a persistent failure.
++		 */
++		if (unlikely(len < 0)) {
++			if (retried)
++				break;
++			retried = true;
++		}
++	} while (len);
+ 
+ 	rcu_read_unlock();
+ 	local_bh_enable();

@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:42:13 +0000
+Subject: [PATCH] wifi: mt76: keep reassigned station and interface slots on
+ removal after reset
+
+Check ownership before unpublishing a station or releasing the hardware indices of an interface. Serialize interface removal with reset and let wcid cleanup remove the poll entry. Exercise both removal callbacks with replacement slots on the second band.
+---
+ mac80211.c               |  6 +++++-
+ mt7915/main.c            | 29 ++++++++++++++---------------
+ mt7915/tests/main-test.c | 24 ++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 16 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index 9210ef07..5150a282 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -2156,7 +2156,11 @@ void mt76_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 
+ 	mutex_lock(&dev->mutex);
+ 	spin_lock_bh(&dev->status_lock);
+-	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
++	/* A full reset may have given this slot to the other radio while
++	 * removal waited for the mutex.
++	 */
++	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
+ 	mutex_unlock(&dev->mutex);
+ }
+diff --git a/mt7915/main.c b/mt7915/main.c
+index a50f288d..4221d4b3 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -324,33 +324,32 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	int idx = msta->wcid.idx;
+ 
+-	mt7915_mcu_add_bss_info(phy, vif, false);
+-	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+-
+ 	mutex_lock(&dev->mt76.mutex);
+-	mt76_testmode_reset(phy->mt76, true);
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	if (vif == phy->monitor_vif)
+ 		phy->monitor_vif = NULL;
+ 
++	/* Until mac80211 re-adds this interface after a full reset,
++	 * none of its old firmware indices are ours to release.
++	 */
++	if (rcu_access_pointer(dev->mt76.wcid[idx]) != &msta->wcid)
++		goto out;
++
++	mt7915_mcu_add_bss_info(phy, vif, false);
++	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
++	mt76_testmode_reset(phy->mt76, true);
+ 	mt7915_mcu_add_dev_info(phy, vif, false);
+ 
++	spin_lock_bh(&dev->mt76.status_lock);
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
++	spin_unlock_bh(&dev->mt76.status_lock);
+ 
+-	mutex_lock(&dev->mt76.mutex);
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+ 	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
+ 	phy->spr_vifs &= ~BIT_ULL(mvif->mt76.idx);
+-	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+-	mutex_unlock(&dev->mt76.mutex);
+-
+-	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	if (!list_empty(&msta->wcid.poll_list))
+-		list_del_init(&msta->wcid.poll_list);
+-	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+-
++	mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
++out:
+ 	mt76_wcid_cleanup(&dev->mt76, &msta->wcid);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ int mt7915_set_channel(struct mt76_phy *mphy)
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 9866c7e7..400f5b39 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4633,6 +4633,9 @@ static void mt7915_main_test_sta_remove_after_reset(struct kunit *test)
+ 	struct ieee80211_vif *vif;
+ 	struct ieee80211_sta *sta;
+ 	struct mt7915_sta *msta;
++	struct mt76_wcid *replacement;
++	struct mt7915_vif *mvif;
++	int vif_idx;
+ 	int idx;
+ 
+ 	vif = mt7915_main_test_ap(test, hw, 1);
+@@ -4643,6 +4646,14 @@ static void mt7915_main_test_sta_remove_after_reset(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_AUTH,
+ 					     IEEE80211_STA_ASSOC), 0);
+ 	idx = msta->wcid.idx;
++	mvif = mt7915_main_test_mvif(vif);
++	vif_idx = mvif->sta.wcid.idx;
++	replacement = kunit_kcalloc(test, 2, sizeof(*replacement), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, replacement);
++	mt76_wcid_init(&replacement[0], MT_BAND1);
++	mt76_wcid_init(&replacement[1], MT_BAND1);
++	replacement[0].idx = idx;
++	replacement[1].idx = vif_idx;
+ 	KUNIT_ASSERT_EQ(test, dev->mphy.num_sta, 1);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+@@ -4651,9 +4662,14 @@ static void mt7915_main_test_sta_remove_after_reset(struct kunit *test)
+ 	 * the global wcid the lowest free one)
+ 	 */
+ 	mt76_wcid_mask_set(dev->mt76.wcid_mask, idx);
++	mt76_wcid_mask_set(dev->mt76.wcid_mask, vif_idx);
++	dev->mt76.vif_mask |= BIT_ULL(mvif->mt76.idx);
++	rcu_assign_pointer(dev->mt76.wcid[idx], &replacement[0]);
++	rcu_assign_pointer(dev->mt76.wcid[vif_idx], &replacement[1]);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	KUNIT_EXPECT_EQ(test, dev->mphy.num_sta, 0);
+ 	mt7915_main_test_clear(fake);
++	mt76_sta_pre_rcu_remove(hw, vif, sta);
+ 
+ 	KUNIT_EXPECT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_ASSOC,
+ 					     IEEE80211_STA_AUTH), 0);
+@@ -4661,6 +4677,14 @@ static void mt7915_main_test_sta_remove_after_reset(struct kunit *test)
+ 					     IEEE80211_STA_NONE), 0);
+ 	KUNIT_EXPECT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_NONE,
+ 					     IEEE80211_STA_NOTEXIST), 0);
++	mt7915_remove_interface(hw, vif);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++	KUNIT_EXPECT_PTR_EQ(test, rcu_access_pointer(dev->mt76.wcid[idx]),
++			    &replacement[0]);
++	KUNIT_EXPECT_PTR_EQ(test, rcu_access_pointer(dev->mt76.wcid[vif_idx]),
++			    &replacement[1]);
++	KUNIT_EXPECT_TRUE(test, dev->mt76.vif_mask & BIT_ULL(mvif->mt76.idx));
++	KUNIT_EXPECT_TRUE(test, dev->mt76.wcid_mask[vif_idx / 32] & BIT(vif_idx % 32));
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(STA_REC_UPDATE)), 0);
+ 	KUNIT_EXPECT_EQ(test, dev->mphy.num_sta, 0);

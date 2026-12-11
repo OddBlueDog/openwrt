@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:42:33 +0000
+Subject: [PATCH] wifi: mt76: mt7915: reuse an exact gap in the TWT schedule
+
+Adjacent wake periods already share endpoints. Use the same rule for a gap at the start or between two flows, so the replacement need not wrap into the next interval.
+---
+ mt7915/mac.c            |  2 +-
+ mt7915/tests/mac-test.c | 27 +++++++++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 3aa4fb15..d16952bb 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2645,7 +2645,7 @@ mt7915_mac_twt_sched_list_add(struct mt7915_dev *dev,
+ 	list_for_each_entry(iter, &dev->twt_list, list) {
+ 		if (!iter->sched || iter->band_idx != flow->band_idx)
+ 			continue;
+-		if (iter->start_tsf > start_tsf + duration)
++		if (iter->start_tsf >= start_tsf + duration)
+ 			break;
+ 
+ 		start_tsf = iter->start_tsf +
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index 840363b9..a1c7bda2 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -4958,6 +4958,32 @@ static void mt7915_test_twt_schedule(struct kunit *test)
+ 			    struct mt7915_twt_flow, list), &f[5]);
+ }
+ 
++/* Three back-to-back wake periods fill an interval. Replacing the
++ * middle period at the tail would wake two clients at phase zero.
++ */
++static void mt7915_test_twt_schedule_exact_fit(struct kunit *test)
++{
++	struct mt7915_twt_flow f[3];
++	struct mt7915_dev *dev;
++	int i;
++
++	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	INIT_LIST_HEAD(&dev->twt_list);
++	for (i = 0; i < ARRAY_SIZE(f); i++) {
++		mt7915_test_twt_flow(&f[i], true, 0, 64);
++		f[i].start_tsf = mt7915_mac_twt_sched_list_add(dev, &f[i]);
++		KUNIT_ASSERT_EQ(test, f[i].start_tsf, i * 16384);
++	}
++
++	list_del_init(&f[1].list);
++	f[1].start_tsf = mt7915_mac_twt_sched_list_add(dev, &f[1]);
++	KUNIT_EXPECT_EQ(test, f[1].start_tsf, 16384);
++	KUNIT_EXPECT_PTR_EQ(test, list_next_entry(&f[0], list), &f[1]);
++	list_del_init(&f[0].list);
++	KUNIT_EXPECT_EQ(test, mt7915_mac_twt_sched_list_add(dev, &f[0]), 0);
++}
++
+ /* A band's TSF is its own: flows on another band take up no room. */
+ static void mt7915_test_twt_schedule_bands(struct kunit *test)
+ {
+@@ -7997,6 +8023,7 @@ static struct kunit_case mt7915_mac_twt_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_twt_next_tsf),
+ 	KUNIT_CASE(mt7915_test_twt_teardown_frame),
+ 	KUNIT_CASE(mt7915_test_twt_schedule),
++	KUNIT_CASE(mt7915_test_twt_schedule_exact_fit),
+ 	KUNIT_CASE(mt7915_test_twt_schedule_bands),
+ 	KUNIT_CASE(mt7915_test_twt_teardown),
+ 	KUNIT_CASE(mt7915_test_twt_property_fuzz),
