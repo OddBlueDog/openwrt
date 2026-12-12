@@ -586,6 +586,7 @@ type Script = VecDeque<(String, io::Result<Output>)>;
 /// keeps what it was asked.
 #[derive(Debug, Clone, Default)]
 pub struct FakeRunner {
+    start_error: Option<io::ErrorKind>,
     script: Arc<Mutex<Script>>,
     streams: Arc<Mutex<Streams>>,
     seen: Arc<Mutex<Vec<Cmd>>>,
@@ -602,6 +603,13 @@ impl FakeRunner {
     #[must_use]
     pub fn answer(self, prefix: &str, output: Output) -> Self {
         lock(&self.script).push_back((prefix.to_owned(), Ok(output)));
+        self
+    }
+
+    /// Fail detached launches while continuing to record each attempt.
+    #[must_use]
+    pub const fn fail_start(mut self, kind: io::ErrorKind) -> Self {
+        self.start_error = Some(kind);
         self
     }
 
@@ -647,7 +655,7 @@ impl Runner for FakeRunner {
 
     fn start(&self, cmd: Cmd) -> io::Result<()> {
         lock(&self.seen).push(cmd);
-        Ok(())
+        self.start_error.map_or(Ok(()), |kind| Err(kind.into()))
     }
 
     fn run(&self, cmd: Cmd) -> impl Future<Output = io::Result<Output>> + Send {

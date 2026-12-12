@@ -96,6 +96,9 @@ impl<R: Runner, C: Clock> Scan<R, C> {
                         .flatten()
                         .is_some() =>
                 {
+                    if names.iter().any(|seen| seen == n) {
+                        return json!({ "error": "invalid phys" });
+                    }
                     names.push(n.to_owned());
                 }
                 _ => return json!({ "error": "invalid phy" }),
@@ -106,9 +109,14 @@ impl<R: Runner, C: Clock> Scan<R, C> {
             return json!({ "error": "busy" });
         }
         let state = json!({ "state": "running", "started": now, "phys": phys });
-        write_state(&self.root, &state);
+        if let Err(e) = self.root.write_json(STATE, &state, 0o644) {
+            tracing::error!("couldn't write {STATE}: {e}");
+            return json!({ "error": "couldn't save scan state" });
+        }
         if let Err(e) = self.runner.start(Cmd::new(TOOL).args(&names)) {
             tracing::error!("couldn't start the scan: {e}");
+            write_state(&self.root, &json!({ "state": "failed", "started": now }));
+            return json!({ "error": "couldn't start the scan" });
         }
         json!({ "started": true })
     }
@@ -139,9 +147,7 @@ impl<R: Runner, C: Clock> Scan<R, C> {
 }
 
 fn write_state(root: &Root, state: &Value) {
-    // one level, as the plugin's mkdir(); there already is fine
-    std::fs::create_dir(root.path("/tmp/milkflint")).unwrap_or(());
-    if let Err(e) = root.write_atomic(STATE, ucjson::to_string(state).as_bytes(), 0o644) {
+    if let Err(e) = root.write_json(STATE, state, 0o644) {
         tracing::error!("couldn't write {STATE}: {e}");
     }
 }
@@ -257,88 +263,111 @@ fn trigger_error(e: &std::io::Error) -> String {
     }
 }
 
-/// Asks each radio with an access point to scan (again a second later if
-/// it was busy); the ones asked.
-fn trigger(nl: &mut Nl80211, radios: &mut [Radio]) -> Vec<usize> {
-    let flags = nl80211::SCAN_FLAG_AP | nl80211::SCAN_FLAG_FLUSH;
+/// While busy, the next completion belongs to the scan already in
+/// progress. Consume it before retrying, without blocking the other radios.
+enum Attempt {
+    Busy,
+    Started(Instant),
+}
+
+fn scan_radios(
+    radios: &mut [Radio],
+    mut trigger: impl FnMut(u32) -> std::io::Result<()>,
+    mut next: impl FnMut(Duration) -> std::io::Result<Option<ScanEvent>>,
+) {
+    let start = Instant::now();
+    let retry_window = Duration::from_secs(1);
     let mut pending = Vec::new();
-    for (i, r) in radios.iter_mut().enumerate() {
-        let Some(ifindex) = r.ifindex.filter(|_| r.error.is_none()) else {
+    for r in radios {
+        let Some(index) = r.ifindex.filter(|_| r.error.is_none()) else {
             continue;
         };
-        let mut res = nl.trigger_scan(ifindex, flags);
-        if res.is_err() {
-            // busy: another scan (hostapd's own, or LuCI's) is finishing
-            std::thread::sleep(Duration::from_secs(1));
-            res = nl.trigger_scan(ifindex, flags);
-        }
-        match res {
-            Ok(()) => pending.push(i),
+        let at = Instant::now();
+        match trigger(index) {
+            Ok(()) => pending.push((r, index, Attempt::Started(at))),
+            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                pending.push((r, index, Attempt::Busy));
+            }
             Err(e) => r.error = Some(trigger_error(&e)),
         }
     }
-    pending
-}
-
-/// Waits for each pending radio's scan to end (or be aborted), up to
-/// [`TIMEOUT`] from `start`.
-fn wait(
-    events: Option<&mut ScanEvents>,
-    radios: &mut [Radio],
-    mut pending: Vec<usize>,
-    start: Instant,
-) {
-    if let Some(events) = events {
-        while !pending.is_empty() {
-            let Some(left) = TIMEOUT
-                .checked_sub(start.elapsed())
-                .filter(|l| !l.is_zero())
-            else {
-                break;
-            };
-            let Some(ev) = events.next(left).ok().flatten() else {
-                break;
-            };
-            let (wiphy, aborted) = match ev {
-                ScanEvent::Done(w) => (w, false),
-                ScanEvent::Aborted(w) => (w, true),
-            };
-            let at = pending.iter().position(|i| {
-                radios
-                    .get(*i)
-                    .is_some_and(|r| r.wiphy.is_some() && r.wiphy == wiphy)
-            });
-            let Some(at) = at else { continue };
-            let i = pending.remove(at);
-            if let Some(r) = radios.get_mut(i) {
+    while !pending.is_empty() {
+        let retry = pending.iter().any(|(_, _, a)| matches!(a, Attempt::Busy));
+        let limit = if retry { retry_window } else { TIMEOUT };
+        let left = limit.saturating_sub(start.elapsed());
+        let event = if left.is_zero() { Ok(None) } else { next(left) };
+        let (wiphy, aborted) = match event {
+            Ok(Some(ScanEvent::Done(id))) => (id, false),
+            Ok(Some(ScanEvent::Aborted(id))) => (id, true),
+            Ok(None) if retry => {
+                pending.retain_mut(|(r, _, a)| {
+                    if matches!(a, Attempt::Busy) {
+                        r.error = Some("busy".into());
+                        return false;
+                    }
+                    true
+                });
+                continue;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                for (r, _, _) in pending {
+                    r.error = Some(nl80211::error_text(&e));
+                }
+                return;
+            }
+        };
+        let Some(pos) = pending
+            .iter()
+            .position(|(r, _, _)| r.wiphy.is_some() && r.wiphy == wiphy)
+        else {
+            continue;
+        };
+        let (r, index, attempt) = pending.swap_remove(pos);
+        match attempt {
+            Attempt::Busy => {
+                let at = Instant::now();
+                match trigger(index) {
+                    Ok(()) => pending.push((r, index, Attempt::Started(at))),
+                    Err(e) => r.error = Some(trigger_error(&e)),
+                }
+            }
+            Attempt::Started(at) => {
                 if aborted {
                     r.error = Some("scan aborted".to_owned());
                 }
-                r.duration_ms =
-                    Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+                r.duration_ms = Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
             }
         }
     }
-    for i in pending {
-        if let Some(r) = radios.get_mut(i) {
-            r.error = Some("no answer in time".to_owned());
-        }
+    for (r, _, _) in pending {
+        r.error = Some("no answer in time".to_owned());
     }
 }
 
-/// What the radios heard, without this router's own access points; a
-/// network more than one radio heard (a radio that does several bands):
-/// its strongest.
-fn networks(nl: &mut Nl80211, radios: &[Radio], own: &[String]) -> Vec<Value> {
+/// Read only completed scans. A failed trigger leaves an older cache in
+/// the kernel. A failed dump is different from a quiet channel.
+fn networks(
+    radios: &mut [Radio],
+    own: &[String],
+    mut dump: impl FnMut(u32) -> std::io::Result<Vec<nl80211::Bss>>,
+) -> Vec<Value> {
     let mut found = Map::new();
     for r in radios {
         let Some(ifindex) = r
             .ifindex
-            .filter(|_| r.error.as_deref() != Some("scan aborted"))
+            .filter(|_| r.error.is_none() && r.duration_ms.is_some())
         else {
             continue;
         };
-        for bss in nl.scan_results(ifindex).unwrap_or_default() {
+        let results = match dump(ifindex) {
+            Ok(results) => results,
+            Err(e) => {
+                r.error = Some(nl80211::error_text(&e));
+                continue;
+            }
+        };
+        for bss in results {
             let Some(n) = model::network(&bss, &r.phy) else {
                 continue;
             };
@@ -364,7 +393,6 @@ pub fn scan_main(args: &[OsString]) -> u8 {
     let clock = SystemClock;
     let now = || i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX);
     let started = now();
-    let start = Instant::now();
     let mut nl = Nl80211::new();
     let ifaces = nl.interfaces().unwrap_or_default();
     let own: Vec<String> = ifaces
@@ -376,8 +404,12 @@ pub fn scan_main(args: &[OsString]) -> u8 {
     // listen before triggering: a scan can end before a later listener would hear it
     match ScanEvents::open() {
         Ok(mut events) => {
-            let pending = trigger(&mut nl, &mut radios);
-            wait(Some(&mut events), &mut radios, pending, start);
+            let flags = nl80211::SCAN_FLAG_AP | nl80211::SCAN_FLAG_FLUSH;
+            scan_radios(
+                &mut radios,
+                |i| nl.trigger_scan(i, flags),
+                |left| events.next(left),
+            );
         }
         Err(e) => {
             tracing::error!("no scan events: {e}");
@@ -389,7 +421,7 @@ pub fn scan_main(args: &[OsString]) -> u8 {
             }
         }
     }
-    let networks = networks(&mut nl, &radios, &own);
+    let networks = networks(&mut radios, &own, |index| nl.scan_results(index));
     let state = json!({
         "state": "done",
         "started": started,
@@ -502,6 +534,10 @@ mod tests {
         let start = |v: Value| s.start(&StartArgs { phys: Some(v) });
         assert_eq!(start(json!([])), json!({ "error": "invalid phys" }));
         assert_eq!(
+            start(json!(["phy0", "phy0"])),
+            json!({ "error": "invalid phys" })
+        );
+        assert_eq!(
             start(json!(vec!["phy0"; 9])),
             json!({ "error": "invalid phys" })
         );
@@ -551,6 +587,98 @@ mod tests {
             s.results().unwrap(),
             json!({ "state": "none", "now": 1000 })
         );
+    }
+
+    fn radio(index: u32) -> Radio {
+        Radio {
+            phy: format!("phy{index}"),
+            wiphy: Some(index),
+            ifindex: Some(index),
+            fields: Map::new(),
+            error: None,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn an_old_scan_completion_can_only_start_the_retry() {
+        let mut radios = [radio(1), radio(2), radio(3)];
+        let mut calls = Vec::new();
+        let mut events = [
+            ScanEvent::Done(Some(2)),
+            ScanEvent::Aborted(Some(1)),
+            ScanEvent::Done(Some(1)),
+        ]
+        .into_iter();
+        scan_radios(
+            &mut radios,
+            |i| {
+                calls.push(i);
+                match i {
+                    1 if calls.len() == 1 => Err(std::io::ErrorKind::ResourceBusy.into()),
+                    3 => Err(std::io::ErrorKind::InvalidInput.into()),
+                    _ => Ok(()),
+                }
+            },
+            |_| Ok(events.next()),
+        );
+        assert_eq!(calls, [1, 2, 3, 1]);
+        assert_eq!(events.len(), 0);
+        assert!(radios[0].duration_ms.is_some() && radios[0].error.is_none());
+        assert!(radios[1].duration_ms.is_some() && radios[1].error.is_none());
+        assert!(radios[2].error.is_some());
+    }
+
+    #[test]
+    fn failed_scans_do_not_read_the_cache_and_failed_dumps_are_visible() {
+        let mut radios = [radio(1), radio(2), radio(3), radio(4)];
+        let mut events = [ScanEvent::Done(Some(2)), ScanEvent::Aborted(Some(3))].into_iter();
+        scan_radios(
+            &mut radios,
+            |i| {
+                if i == 1 {
+                    Err(std::io::ErrorKind::ResourceBusy.into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Ok(events.next()),
+        );
+        let mut calls = Vec::new();
+        let found = networks(&mut radios, &[], |i| {
+            calls.push(i);
+            Err(std::io::Error::other("dump failed"))
+        });
+        assert_eq!(found.len(), 0);
+        assert_eq!(calls, [2]);
+        assert_eq!(radios[0].error.as_deref(), Some("busy"));
+        assert_eq!(radios[1].error.as_deref(), Some("dump failed"));
+        assert_eq!(radios[2].error.as_deref(), Some("scan aborted"));
+        assert_eq!(radios[3].error.as_deref(), Some("no answer in time"));
+    }
+
+    #[test]
+    fn failed_launch_allows_immediate_retry() {
+        let (_dir, mut s, _) = scan();
+        let args = StartArgs {
+            phys: Some(json!(["phy0"])),
+        };
+        s.runner = FakeRunner::new().fail_start(std::io::ErrorKind::NotFound);
+        assert!(s.start(&args).get("error").is_some());
+        assert_eq!(s.results().unwrap()["state"], "failed");
+        s.runner = FakeRunner::new();
+        assert_eq!(s.start(&args)["started"], true);
+    }
+
+    #[test]
+    fn unrecordable_scans_do_not_launch() {
+        let (_dir, s, runner) = scan();
+        std::fs::write(s.root.path("/tmp/milkflint"), "blocked").unwrap();
+        let reply = s.start(&StartArgs {
+            phys: Some(json!(["phy0"])),
+        });
+        assert!(reply.get("error").is_some());
+        assert_eq!(runner.seen().len(), 0);
     }
 
     #[test]

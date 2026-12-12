@@ -8,6 +8,7 @@ pub mod ddns;
 pub mod diagnostics;
 pub mod mode;
 pub mod openvpn;
+pub mod priorities;
 pub mod processes;
 pub mod speed_limits;
 pub mod tuning;

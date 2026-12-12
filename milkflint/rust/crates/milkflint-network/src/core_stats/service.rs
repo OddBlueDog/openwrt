@@ -583,6 +583,12 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         let port = self.session_port(wan.as_deref());
         json!({ "qdiscs": qdiscs, "steering": self.steering(port.as_deref()) })
     }
+
+    /// What `sch_cake`'s round-trip measurement and the settings that use it
+    /// are doing now (`model::cake_rtt`): the Smart Queue page's live lines.
+    pub fn cake_rtt(&self) -> Value {
+        model::cake_rtt(|p| self.read(&format!("/sys/module/sch_cake/parameters/{p}")))
+    }
 }
 
 /// m°C as °C (a double, as ucode's `t / 1000.0`).
@@ -597,6 +603,8 @@ pub fn objects<R: Runner + 'static, C: Clock + 'static>(sys: Sys<R, C>) -> Vec<O
     let for_neighbors = Arc::clone(&sys);
     let for_stats = Arc::clone(&sys);
     let for_sqm = Arc::clone(&sys);
+    let for_priorities = Arc::clone(&sys);
+    let for_rtt = Arc::clone(&sys);
     let for_pipeline = Arc::clone(&sys);
     let for_processes = sys;
     vec![
@@ -612,6 +620,29 @@ pub fn objects<R: Runner + 'static, C: Clock + 'static>(sys: Sys<R, C>) -> Vec<O
             .method("sqm_status", NO_ARGS, move |_: Call, (): ()| {
                 let s = Arc::clone(&for_sqm);
                 async move { Ok::<_, HandlerError>(s.sqm_status().await) }
+            })
+            .method("priorities", NO_ARGS, move |_: Call, (): ()| {
+                let s = Arc::clone(&for_priorities);
+                async move {
+                    use crate::priorities::{NFT, STATUS, counters};
+                    let mut state = s
+                        .root
+                        .read_json(STATUS)
+                        .unwrap_or_else(|| json!({"message":"Waiting for traffic priorities."}));
+                    let text = s
+                        .run(NFT, &["list", "counters", "table", "inet", "mf_priorities"])
+                        .await;
+                    if let Some(obj) = state.as_object_mut() {
+                        let (packets, bytes) = counters(&text);
+                        drop(obj.insert("hits".to_owned(), json!(packets)));
+                        drop(obj.insert("bytes".to_owned(), json!(bytes)));
+                    }
+                    Ok::<_, HandlerError>(state)
+                }
+            })
+            .method("cake_rtt", NO_ARGS, move |_: Call, (): ()| {
+                let s = Arc::clone(&for_rtt);
+                async move { Ok::<_, HandlerError>(s.cake_rtt()) }
             })
             .method("pipeline", NO_ARGS, move |_: Call, (): ()| {
                 let s = Arc::clone(&for_pipeline);

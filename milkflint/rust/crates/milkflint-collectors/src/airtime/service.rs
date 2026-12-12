@@ -328,8 +328,8 @@ impl Ap {
 /// The radios: nl80211 and mac80211's debugfs (paths are absolute, under
 /// [`DEBUGFS`]).
 pub trait Driver {
-    /// An interface's devices (none where nl80211 says none or fails).
-    fn stations(&mut self, dev: &str) -> Vec<Station>;
+    /// A successful empty dump confirms departures. A failed dump is unknown.
+    fn stations(&mut self, dev: &str) -> Option<Vec<Station>>;
     /// The radio's counters for channel `freq`, `None` where it keeps none.
     fn survey(&mut self, dev: &str, freq: Num) -> Option<Air>;
     /// An interface's channel.
@@ -338,8 +338,7 @@ pub trait Driver {
     fn set_weight(&mut self, dev: &str, mac: &str, weight: Num);
     /// A file's text, `None` when it can't be read.
     fn read(&mut self, path: &str) -> Option<String>;
-    /// Writes a file that exists (debugfs makes none): `false` when it
-    /// can't be opened.
+    /// Returns true only when the driver accepts the complete write.
     fn write(&mut self, path: &str, text: &str) -> bool;
 }
 
@@ -368,17 +367,14 @@ impl System {
 }
 
 impl Driver for System {
-    fn stations(&mut self, dev: &str) -> Vec<Station> {
-        let Some(i) = self.ifindex(dev) else {
-            return Vec::new();
-        };
-        self.nl.stations(i).map_or_else(
-            |e| {
-                debug!("{dev}: stations: {e}");
-                Vec::new()
-            },
-            |list| list.iter().map(Station::from_nl80211).collect(),
-        )
+    fn stations(&mut self, dev: &str) -> Option<Vec<Station>> {
+        let i = self.ifindex(dev)?;
+        let list = self
+            .nl
+            .stations(i)
+            .inspect_err(|e| debug!("{dev}: stations: {e}"))
+            .ok()?;
+        Some(list.iter().map(Station::from_nl80211).collect())
     }
 
     fn survey(&mut self, dev: &str, freq: Num) -> Option<Air> {
@@ -442,8 +438,7 @@ impl Driver for System {
         else {
             return false;
         };
-        f.write_all(text.as_bytes()).unwrap_or(());
-        true
+        f.write_all(text.as_bytes()).is_ok()
     }
 }
 
@@ -452,27 +447,36 @@ fn station_path(phy: &str, dev: &str, mac: &str, file: &str) -> String {
     format!("{DEBUGFS}/{phy}/netdev:{dev}/stations/{mac}/{file}")
 }
 
-/// A device's AQL limits for best effort and background (`limits`, or the
-/// radio's own for `None`), one `limit <ac> <low> <high>` a write; `false`
-/// where the kernel has no such file.
+/// Remember best effort and background separately. If the driver takes
+/// only one write, the next pass retries the other one, and we can still
+/// undo the one that succeeded.
+type AppliedAql = [Option<[i64; 2]>; 2];
+
 fn set_aql(
     drv: &mut impl Driver,
     phy: &str,
     dev: &str,
     mac: &str,
+    applied: &mut AppliedAql,
     limits: Option<[i64; 2]>,
-) -> bool {
-    let defaults = aql_limits(
-        &drv.read(&format!("{DEBUGFS}/{phy}/aql_txq_limit"))
-            .unwrap_or_default(),
-    );
+) {
+    if *applied == [limits; 2] {
+        return;
+    }
+    let defaults = limits.is_none().then(|| {
+        aql_limits(
+            &drv.read(&format!("{DEBUGFS}/{phy}/aql_txq_limit"))
+                .unwrap_or_default(),
+        )
+    });
     let path = station_path(phy, dev, mac, "aql");
-    let mut done = false;
-    // (mac80211 numbers the ACs VO, VI, BE, BK)
-    for ac in [2_usize, 3] {
+    for (ac, current) in [2_usize, 3].into_iter().zip(applied) {
+        if *current == limits {
+            continue;
+        }
         let l = limits
             .map(|[lo, hi]| [Num::Int(lo), Num::Int(hi)])
-            .or_else(|| defaults.get(ac).copied().flatten());
+            .or_else(|| defaults.as_ref()?.get(ac).copied().flatten());
         let Some([lo, hi]) = l else {
             continue;
         };
@@ -480,10 +484,9 @@ fn set_aql(
             &path,
             &format!("limit {ac} {} {}\n", lo.to_text(), hi.to_text()),
         ) {
-            done = true;
+            *current = limits;
         }
     }
-    done
 }
 
 /// Writes a number to a device's file; `false` where it has none.
@@ -511,7 +514,7 @@ struct Sta {
     mac: String,
     policy: Option<Policy>,
     applied_weight: Num,
-    applied_aql: Option<[i64; 2]>,
+    applied_aql: AppliedAql,
     applied_tries: Num,
     applied_pace: Num,
     prev: Option<Prev>,
@@ -593,7 +596,7 @@ impl Airtime {
             mac: mac.to_owned(),
             policy: None,
             applied_weight: Num::Null,
-            applied_aql: None,
+            applied_aql: [None; 2],
             applied_tries: Num::ZERO,
             applied_pace: Num::ZERO,
             prev: None,
@@ -618,7 +621,21 @@ impl Airtime {
         }
         let mut rows = Vec::with_capacity(groups.len());
         for (phy, aps) in &groups {
-            if let Some(first) = aps.first() {
+            // A missing hostapd status says nothing about the band. A
+            // sibling AP on this radio can still supply its frequency.
+            let first = aps.iter().copied().find(|ap| ap.freq.gt(Num::ZERO));
+            // (no devices asked for on a radio whose band isn't known)
+            let dumps: Option<Vec<Cow<'_, [Station]>>> = first.and_then(|_| {
+                aps.iter()
+                    .map(|ap| {
+                        ap.stations.as_ref().map_or_else(
+                            || drv.stations(&ap.dev).map(Cow::Owned),
+                            |list| Some(Cow::Borrowed(list.as_slice())),
+                        )
+                    })
+                    .collect()
+            });
+            if let (Some(first), Some(dumps)) = (first, dumps) {
                 let band = band_of(first.freq);
                 let on = p.on.get(band.index()).copied().unwrap_or(false);
                 let cfg = settings_of(p.wifi, band);
@@ -629,7 +646,15 @@ impl Airtime {
                     cfg,
                     p,
                 };
-                rows.push(self.radio_pass(&cx, first, aps, drv));
+                rows.push(self.radio_pass(&cx, first, aps, &dumps, drv));
+            } else {
+                // Shares depend on every AP. Don't make decisions from a
+                // partial sample or lose the settings we have to restore.
+                for s in &mut self.stations {
+                    if s.phy == *phy && aps.iter().any(|ap| ap.dev == s.dev) {
+                        s.seen = true;
+                    }
+                }
             }
         }
         // devices that left: nothing to give back, the kernel forgot them
@@ -644,6 +669,7 @@ impl Airtime {
         cx: &Radio<'_>,
         first: &Ap,
         aps: &[&Ap],
+        dumps: &[Cow<'_, [Station]>],
         drv: &mut impl Driver,
     ) -> Row {
         let (p, cfg) = (cx.p, &cx.cfg);
@@ -686,17 +712,8 @@ impl Airtime {
         // each device's second, measured and judged; with the auto shares
         // what one may have depends on the others, so nothing is set until
         // every device has been looked at
-        let dumps: Vec<Cow<'_, [Station]>> = aps
-            .iter()
-            .map(|ap| {
-                ap.stations.as_ref().map_or_else(
-                    || Cow::Owned(drv.stations(&ap.dev)),
-                    |s| Cow::Borrowed(s.as_slice()),
-                )
-            })
-            .collect();
         let mut entries = Vec::new();
-        for (ai, (ap, stations)) in aps.iter().zip(&dumps).enumerate() {
+        for (ai, (ap, stations)) in aps.iter().zip(dumps).enumerate() {
             for (si, s) in stations.iter().enumerate() {
                 let e = self.measure(cx, ap, s, (ai, si), drv);
                 if e.paced.is_some() {
@@ -849,27 +866,34 @@ impl Airtime {
         // a driver without airtime weights: the policy can only watch
         let can = !s.weight.is_null();
         let want_weight = Num::Int(if on && can { pol.weight } else { WEIGHT_FULL });
-        let mut want_aql = if on && can { pol.aql } else { None };
+        let want_aql = if on && can { pol.aql } else { None };
         let mut want_tries = if on && can {
             Num::Int(pol.tries)
         } else {
             Num::ZERO
         };
-        let mut want_pace = if on && e.paced.is_some() {
-            Num::Int(pol.pace)
-        } else {
-            Num::ZERO
+        let mut want_pace = match e.paced {
+            None => st.applied_pace,
+            Some(_) if on => Num::Int(pol.pace),
+            Some(_) => Num::ZERO,
         };
-        if !p.dry {
+        if p.dry {
+            st.applied_aql = [want_aql; 2];
+        } else {
             // off, only what this service set is put back
             if can && !s.weight.same(want_weight) && (on || !st.applied_weight.is_null()) {
                 drv.set_weight(&ap.dev, &s.mac_text, want_weight);
             }
             // where the kernel has no such setting: nothing set, and the
             // page isn't told otherwise
-            if want_aql != st.applied_aql && !set_aql(drv, phy, &ap.dev, &s.mac_text, want_aql) {
-                want_aql = None;
-            }
+            set_aql(
+                drv,
+                phy,
+                &ap.dev,
+                &s.mac_text,
+                &mut st.applied_aql,
+                want_aql,
+            );
             if !want_tries.same(st.applied_tries)
                 && !set_number(
                     drv,
@@ -877,7 +901,7 @@ impl Airtime {
                     want_tries,
                 )
             {
-                want_tries = Num::ZERO;
+                want_tries = st.applied_tries;
             }
             // against what the driver has, not what was last written (a
             // device that joined again has none)
@@ -890,11 +914,10 @@ impl Airtime {
                     want_pace,
                 )
             {
-                want_pace = Num::ZERO;
+                want_pace = st.applied_pace;
             }
         }
         st.applied_weight = if on && can { want_weight } else { Num::Null };
-        st.applied_aql = want_aql;
         st.applied_tries = want_tries;
         st.applied_pace = want_pace;
         let pacing = want_pace.gt(Num::ZERO);
@@ -918,7 +941,7 @@ impl Airtime {
             } else {
                 s.weight.or(Num::Int(WEIGHT_FULL))
             },
-            narrowed: want_aql.is_some(),
+            narrowed: st.applied_aql.iter().any(Option::is_some),
             tries: want_tries,
             paced: pol.paced,
             pace: want_pace,
@@ -954,33 +977,71 @@ impl Airtime {
             row.write(j, history);
         }
         j.end_arr();
+        self.write_deferred(j, rows);
         j.end_obj();
     }
 
-    /// Gives back what the policy changed on every device (it may have
-    /// left already), and forgets them.
+    fn write_deferred(&self, j: &mut Json, rows: &[Row]) {
+        // Keep deferred restorations across a daemon restart without
+        // publishing stale measurements to the page.
+        let mut deferred = self
+            .stations
+            .iter()
+            .filter(|s| {
+                !rows.iter().any(|r| r.phy == s.phy)
+                    && (s.applied_aql.iter().any(Option::is_some)
+                        || s.applied_pace.truthy()
+                        || s.applied_tries.truthy()
+                        || !s.applied_weight.is_null())
+            })
+            .peekable();
+        if deferred.peek().is_some() {
+            j.key("deferred").arr();
+            for s in deferred {
+                j.item();
+                j.value(&json!({"phy": s.phy, "devices": [{
+                    "dev": s.dev, "mac": s.mac, "weight": s.applied_weight.to_value(),
+                    "tries": s.applied_tries.to_value(), "pace": s.applied_pace.to_value(),
+                    "narrowed": s.applied_aql.iter().any(Option::is_some),
+                    "aql_pending": s.applied_aql.map(|limit| limit.is_some())
+                }]}));
+            }
+            j.end_arr();
+        }
+    }
+
+    /// Give back the settings the driver accepted, retaining failed
+    /// debugfs restorations for another pass or a subsequent startup.
     pub fn release_all(&mut self, drv: &mut impl Driver) {
-        for st in &self.stations {
+        self.stations.retain_mut(|st| {
             if !st.applied_weight.is_null() && !st.applied_weight.same(Num::Int(WEIGHT_FULL)) {
                 drv.set_weight(&st.dev, &st.mac, Num::Int(WEIGHT_FULL));
             }
-            // (where the driver has no such file there was nothing to give back)
-            if st.applied_aql.is_some() && !set_aql(drv, &st.phy, &st.dev, &st.mac, None) {
-                debug!("{} {}: no AQL limits to give back", st.dev, st.mac);
-            }
-            for (set, file) in [(st.applied_tries, "tx_tries"), (st.applied_pace, "tx_pace")] {
+            st.applied_weight = Num::Null;
+            set_aql(drv, &st.phy, &st.dev, &st.mac, &mut st.applied_aql, None);
+            for (set, file) in [
+                (&mut st.applied_tries, "tx_tries"),
+                (&mut st.applied_pace, "tx_pace"),
+            ] {
                 if set.truthy()
-                    && !set_number(
+                    && set_number(
                         drv,
                         &station_path(&st.phy, &st.dev, &st.mac, file),
                         Num::ZERO,
                     )
                 {
-                    debug!("{} {}: no {file} to give back", st.dev, st.mac);
+                    *set = Num::ZERO;
                 }
             }
-        }
-        self.stations.clear();
+            let owed = st.applied_aql.iter().any(Option::is_some)
+                || st.applied_tries.truthy()
+                || st.applied_pace.truthy();
+            // a device that left took its files with it: the kernel forgot
+            // what was set, and no later write could reach it
+            owed && drv
+                .read(&station_path(&st.phy, &st.dev, &st.mac, "aql"))
+                .is_some()
+        });
     }
 
     /// What an earlier run left set, if it ended without putting it back
@@ -991,8 +1052,11 @@ impl Airtime {
         let Some(old) = text.and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
             return;
         };
-        let radios = old.get("radios").and_then(Value::as_array);
-        for r in radios.into_iter().flatten() {
+        let radios = ["radios", "deferred"]
+            .into_iter()
+            .filter_map(|key| old.get(key).and_then(Value::as_array))
+            .flatten();
+        for r in radios {
             let devices = r.get("devices").and_then(Value::as_array);
             for d in devices.into_iter().flatten() {
                 let field = |k: &str| d.get(k).cloned().unwrap_or(Value::Null);
@@ -1017,7 +1081,13 @@ impl Airtime {
                     st.policy = None;
                     st.prev = None;
                     st.applied_weight = weight;
-                    st.applied_aql = narrowed.then_some([0, 0]);
+                    st.applied_aql = std::array::from_fn(|queue| {
+                        d.get("aql_pending")
+                            .and_then(|q| q.get(queue))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(narrowed)
+                            .then_some([0, 0])
+                    });
                     st.applied_tries = Num::field(d, "tries").or(Num::ZERO);
                     st.applied_pace = Num::field(d, "pace").or(Num::ZERO);
                 }
@@ -1378,13 +1448,14 @@ fn save(root: &Root, text: &str) {
     }
 }
 
-fn save_idle(root: &Root, t: i64) {
+fn save_idle(root: &Root, t: i64, airtime: &Airtime) {
     let mut j = Json::new(false);
     j.obj();
     j.key("t").int(t);
     j.key("idle").bool(true);
     j.key("radios").arr();
     j.end_arr();
+    airtime.write_deferred(&mut j, &[]);
     j.end_obj();
     j.raw("\n");
     save(root, j.as_str());
@@ -1394,7 +1465,7 @@ fn save_idle(root: &Root, t: i64) {
 #[derive(Debug)]
 pub struct Daemon {
     airtime: Airtime,
-    idle: bool,
+    release_attempts: u8,
     known: Map<String, Value>,
     radio_of: Map<String, Value>,
     cached: i64,
@@ -1406,7 +1477,7 @@ impl Default for Daemon {
     fn default() -> Self {
         Self {
             airtime: Airtime::default(),
-            idle: false,
+            release_attempts: 0,
             known: Map::new(),
             radio_of: Map::new(),
             cached: 0,
@@ -1441,15 +1512,22 @@ impl Daemon {
         if !on.contains(&true) {
             // off on every band: nothing to set, and no measuring either,
             // even with the page open
-            if !self.idle {
+            // Retry transient write failures without polling stations.
+            // A departed station's files may never come back.
+            const MAX_ATTEMPTS: u8 = 3;
+            if self.release_attempts < MAX_ATTEMPTS {
                 self.airtime.release_all(drv);
                 self.airtime.radios.clear();
-                save_idle(root, secs(clock));
-                self.idle = true;
+                save_idle(root, secs(clock), &self.airtime);
+                self.release_attempts = if self.airtime.stations.is_empty() {
+                    MAX_ATTEMPTS
+                } else {
+                    self.release_attempts.saturating_add(1)
+                };
             }
             return IDLE_EVERY;
         }
-        self.idle = false;
+        self.release_attempts = 0;
         if bus.connected(Duration::from_secs(1)).await.is_ok() {
             if secs(clock).saturating_sub(self.cached) >= NAMES_EVERY {
                 self.known = names(root);
@@ -1481,7 +1559,7 @@ impl Daemon {
     /// Stopping: every device back on the kernel's defaults.
     pub fn stop(&mut self, root: &Root, clock: &impl Clock, drv: &mut impl Driver) {
         self.airtime.release_all(drv);
-        save_idle(root, secs(clock));
+        save_idle(root, secs(clock), &self.airtime);
     }
 }
 
@@ -1604,8 +1682,8 @@ impl Logged {
 }
 
 impl Driver for Logged {
-    fn stations(&mut self, _dev: &str) -> Vec<Station> {
-        Vec::new()
+    fn stations(&mut self, _dev: &str) -> Option<Vec<Station>> {
+        Some(Vec::new())
     }
 
     fn survey(&mut self, _dev: &str, _freq: Num) -> Option<Air> {
@@ -1718,7 +1796,7 @@ pub fn nl80211_report(root: &Root, dev: &str, set: Option<(&str, i64)>) -> Strin
     let mut j = Json::new(true);
     j.obj();
     j.key("stations").arr();
-    for s in sys.stations(dev) {
+    for s in sys.stations(dev).unwrap_or_default() {
         j.item();
         j.obj();
         j.key("mac").value(&s.mac);
@@ -2220,6 +2298,8 @@ mod tests {
     struct Fake {
         files: Logged,
         stations: Vec<Station>,
+        dump_failed: bool,
+        refuse: Option<String>,
         asked: usize,
         weights: Vec<(String, String, Num)>,
     }
@@ -2229,6 +2309,8 @@ mod tests {
             Self {
                 files: Logged::new(root.clone()),
                 stations: Vec::new(),
+                dump_failed: false,
+                refuse: None,
                 asked: 0,
                 weights: Vec::new(),
             }
@@ -2236,9 +2318,9 @@ mod tests {
     }
 
     impl Driver for Fake {
-        fn stations(&mut self, _dev: &str) -> Vec<Station> {
+        fn stations(&mut self, _dev: &str) -> Option<Vec<Station>> {
             self.asked += 1;
-            self.stations.clone()
+            (!self.dump_failed).then(|| self.stations.clone())
         }
 
         fn survey(&mut self, _dev: &str, _freq: Num) -> Option<Air> {
@@ -2268,6 +2350,13 @@ mod tests {
         }
 
         fn write(&mut self, path: &str, text: &str) -> bool {
+            if self
+                .refuse
+                .as_deref()
+                .is_some_and(|prefix| text.starts_with(prefix))
+            {
+                return false;
+            }
             let ok = self.files.write(path, text);
             if ok {
                 std::fs::write(self.files.root.path(path), text).unwrap();
@@ -2295,6 +2384,119 @@ mod tests {
             self.given = Given::default();
             self
         }
+    }
+
+    #[test]
+    fn missing_hostapd_status_uses_a_sibling_on_the_same_radio() {
+        for at in [0, 1] {
+            let mut f = fixture();
+            for step in f["steps"].as_array_mut().unwrap() {
+                let aps = step["aps"].as_array_mut().unwrap();
+                let missing = json!({"phy": aps[0]["phy"], "dev": "phy1-ap1",
+                                     "freq": 0, "stations": []});
+                aps.insert(at, missing);
+            }
+            assert_eq!(once_of(&f), once_of(&fixture()));
+        }
+    }
+
+    #[test]
+    fn partial_queue_writes_are_retried_and_released_individually() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let mut drv = Fake::new(&root);
+        let mut applied = [None; 2];
+        let limits = Some([1500, 2500]);
+        write(&root, &station_path("phy1", "ap", "mac", "aql"), "");
+        write(
+            &root,
+            &format!("{DEBUGFS}/phy1/aql_txq_limit"),
+            "BE 2500 5000\nBK 5000 12000\n",
+        );
+        let mut apply = |drv: &mut Fake, next| {
+            set_aql(drv, "phy1", "ap", "mac", &mut applied, next);
+            applied
+        };
+        drv.refuse = Some("limit 3".into());
+        assert_eq!(apply(&mut drv, limits), [limits, None]);
+        drv.refuse = None;
+        assert_eq!(apply(&mut drv, limits), [limits; 2]);
+        assert_eq!(drv.files.log.len(), 2);
+        drv.refuse = Some("limit 2".into());
+        assert_eq!(apply(&mut drv, None), [limits, None]);
+        drv.refuse = None;
+        assert_eq!(apply(&mut drv, None), [None; 2]);
+        assert_eq!(drv.files.log.len(), 4);
+        assert_eq!(drv.files.log[3][1], "limit 2 2500 5000\n");
+    }
+
+    #[test]
+    fn failed_samples_keep_restorations_until_a_successful_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let mac = "aa:00:00:00:00:03";
+        let phy = "phy1";
+        let dev = "phy1-ap0";
+        let old = json!({"radios": [{"phy": phy, "devices": [{
+            "dev": dev, "mac": mac, "weight": 64, "narrowed": true,
+            "tries": 6, "pace": 120
+        }]}]});
+        for file in ["tx_tries", "tx_pace", "aql"] {
+            write(&root, &station_path(phy, dev, mac, file), "");
+        }
+        write(
+            &root,
+            &format!("{DEBUGFS}/{phy}/aql_txq_limit"),
+            "AC\tAQL limit low\tAQL limit high\nBE\t2500\t\t5000\nBK\t5000\t\t12000\n",
+        );
+        let mut drv = Fake::new(&root);
+        let mut airtime = Airtime::default();
+        airtime.adopt(Some(&old.to_string()));
+        let mut aps = [Ap {
+            dev: dev.into(),
+            phy: phy.into(),
+            freq: Num::Int(5180),
+            ..Ap::default()
+        }];
+        let empty = Map::new();
+        for (freq, failed) in [(5180, true), (0, false), (5180, false)] {
+            aps[0].freq = Num::Int(freq);
+            drv.dump_failed = failed;
+            let p = PassInput {
+                aps: &aps,
+                radio_of: &empty,
+                known: &empty,
+                on: [true; 3],
+                now: Num::Int(100),
+                dry: false,
+                watched: false,
+                wifi: None,
+            };
+            let rows = airtime.pass(&p, &mut drv);
+            if !failed && freq != 0 {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(airtime.stations.len(), 0);
+                break;
+            }
+            assert_eq!(rows.len(), 0);
+            assert_eq!(drv.files.log.len(), 0);
+            assert_eq!(drv.weights.len(), 0);
+            assert_eq!(airtime.stations.len(), 1);
+            // A restarted service must still know what to undo.
+            let mut j = Json::new(false);
+            airtime.write_state(&mut j, Num::Int(100), &rows);
+            let mut restarted = Airtime::default();
+            restarted.adopt(Some(j.as_str()));
+            let mut restore = Fake::new(&root);
+            restarted.release_all(&mut restore);
+            assert_eq!(
+                restore.weights,
+                vec![(dev.into(), mac.into(), Num::Int(256))]
+            );
+            assert_eq!(restore.files.log.len(), 4);
+        }
+        airtime.release_all(&mut drv);
+        assert_eq!(drv.files.log.len(), 0);
     }
 
     async fn hostapd(_: Call, (): ()) -> Result<Value, HandlerError> {
@@ -2542,6 +2744,63 @@ mod tests {
         assert_eq!(weak("aql"), "limit 3 5000 12000\n");
         assert_eq!(weak("tx_tries"), "0\n");
         assert_eq!(state(&r.root)["idle"], true);
+    }
+
+    #[tokio::test]
+    async fn idle_retries_only_rejected_queues_even_across_restart() {
+        let r = rig().await;
+        let clock = FakeClock::new(1_800_000_000);
+        write(&r.root, "/etc/config/milkflint", "config wifi 'wifi'\n");
+        let mut d = Daemon::default();
+        d.airtime.adopt(Some(
+            r#"{"radios":[{"phy":"phy1","devices":[
+            {"dev":"phy1-ap0","mac":"aa:00:00:00:00:03","weight":64,"narrowed":true,"tries":6}
+        ]}]}"#,
+        ));
+        let mut drv = Fake::new(&r.root);
+        drv.refuse = Some("limit 3".into());
+        d.stop(&r.root, &clock, &mut drv);
+        let saved = state(&r.root);
+        assert_eq!(saved["idle"], true);
+        assert_eq!(
+            saved["deferred"][0]["devices"][0]["aql_pending"],
+            json!([false, true])
+        );
+        assert_eq!(drv.files.log.len(), 2);
+        let mut restarted = Daemon::default();
+        restarted.adopt(&r.root);
+        let _ = restarted.tick(&r.root, &clock, &r.bus, &mut drv).await;
+        assert!(state(&r.root).get("deferred").is_some());
+        drv.refuse = None;
+        let _ = restarted.tick(&r.root, &clock, &r.bus, &mut drv).await;
+        assert!(state(&r.root).get("deferred").is_none());
+        assert_eq!(drv.weights.len(), 1);
+        assert_eq!(drv.files.log.len(), 3);
+        assert_eq!(drv.files.log[2][1], "limit 3 5000 12000\n");
+        assert_eq!(drv.asked, 0);
+    }
+
+    #[tokio::test]
+    async fn a_device_that_left_owes_nothing() {
+        let r = rig().await;
+        let clock = FakeClock::new(1_800_000_000);
+        let mut d = Daemon::default();
+        // one still there whose write is refused, one whose files went
+        // with it
+        d.airtime.adopt(Some(
+            r#"{"radios":[{"phy":"phy1","devices":[
+            {"dev":"phy1-ap0","mac":"aa:00:00:00:00:03","weight":256,"narrowed":false,"tries":6},
+            {"dev":"phy1-ap0","mac":"aa:00:00:00:00:09","weight":64,"narrowed":true,"tries":6,"pace":120}
+        ]}]}"#,
+        ));
+        let mut drv = Fake::new(&r.root);
+        drv.refuse = Some("0".into());
+        d.stop(&r.root, &clock, &mut drv);
+        let saved = state(&r.root);
+        let deferred = saved["deferred"].as_array().unwrap();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0]["devices"][0]["mac"], "aa:00:00:00:00:03");
+        assert_eq!(drv.files.log.len(), 0);
     }
 
     #[tokio::test]

@@ -229,8 +229,8 @@ impl Tops {
     }
 }
 
-/// The recorder: what the front tells of every lookup, and what the page
-/// reads back.
+/// The recorder: what the front tells of each lookup it counts, and what
+/// the page reads back.
 pub struct Stats {
     levels: Levels,
     seed: u64,

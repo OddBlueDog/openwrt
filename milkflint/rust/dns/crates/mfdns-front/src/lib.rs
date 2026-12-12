@@ -4,7 +4,9 @@
 //! query, answers a blocked name at once, and passes anything else to the
 //! resolver behind it under an ID of its own; when the answer comes back
 //! it checks the CNAME targets, puts the device's ID back and sends it
-//! on. It keeps no cache.
+//! on. It keeps no cache. A lookup from the router itself (a loopback
+//! address) is answered and filtered the same, and left out of the
+//! statistics.
 //!
 //! Here it has no socket and no clock. A [`Front`] is handed each event
 //! with the time it happened ([`Input`]) and says what to send through an
@@ -186,6 +188,16 @@ fn outcome_of(verdict: Verdict) -> Option<(Outcome, u64)> {
     }
 }
 
+/// True if `device` is the router itself: a loopback address, IPv4's
+/// 127.0.0.0/8 as the front holds it (mapped into IPv6) or IPv6's `::1`.
+const fn from_the_router(device: &[u8; 16]) -> bool {
+    matches!(
+        device,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, ..]
+            | [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    )
+}
+
 /// True if `echoed` is the question `asked`: the same name, letters
 /// compared without regard to case, and the same type and class.
 fn same_question(echoed: &[u8], asked: &[u8]) -> bool {
@@ -326,7 +338,9 @@ impl Front {
         }
     }
 
-    /// Records one finished lookup, unless it is one of the monitor's own.
+    /// Records one finished lookup, unless it is one of the monitor's own
+    /// or the router asked it: the router's own checks of the path devices
+    /// take would crowd the devices out of the figures.
     fn record(
         &mut self,
         now: Duration,
@@ -339,6 +353,9 @@ impl Front {
         let Some((outcome, lists)) = outcome else {
             return;
         };
+        if from_the_router(&device) {
+            return;
+        }
         let mut text = [0_u8; KEY_TEXT_MAX];
         // the root, and a name with no text form, are recorded as no name
         let name = key_text(name, &mut text).unwrap_or_default();

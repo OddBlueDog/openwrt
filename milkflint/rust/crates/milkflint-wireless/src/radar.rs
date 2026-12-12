@@ -27,11 +27,11 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use milkflint_core::{names, uc, ucjson};
+use milkflint_core::{fs::FileLock, names, uc, ucjson};
 use milkflint_sys::nl80211::{self, Nl80211};
 use milkflint_sys::uci::Uci;
 use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
-use milkflint_ubus::{ArgType, HandlerError, NO_ARGS, Object, Policy, Status};
+use milkflint_ubus::{ArgType, Bus, HandlerError, NO_ARGS, Object, Policy, Status};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -40,6 +40,7 @@ const DIR: &str = "/tmp/milkflint";
 pub const STATE: &str = "/tmp/milkflint/radar-scan.json";
 const REQUEST: &str = "/tmp/milkflint/radar-scan-request.json";
 const STOP: &str = "/tmp/milkflint/radar-scan.stop";
+const LOCK: &str = "/tmp/milkflint/radar-scan.lock";
 const TOOL: &str = "/usr/libexec/milkflint/radar-scan";
 const WATCHDOG: &str = "/usr/libexec/milkflint/radar-scan-watchdog";
 const IFNAME: &str = "radarscan0";
@@ -186,27 +187,58 @@ impl<R: Runner, C: Clock> Radar<R, C> {
             Ok(b) => b,
             Err(e) => return json!({ "error": e }),
         };
+        self.launch(radio, phy, seconds, &blocks)
+    }
+
+    fn launch(&self, radio: &str, phy: &str, seconds: i64, blocks: &[Value]) -> Value {
+        // The watchdog holds the same lock while removing the old monitor
+        // interface and bringing the AP back.
+        if std::fs::create_dir_all(self.root.path(DIR)).is_err() {
+            return json!({ "error": "couldn't create the scan directory" });
+        }
+        let _guard = match FileLock::try_acquire(&self.root.path(LOCK)) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return json!({ "error": "busy" }),
+            Err(_) => return json!({ "error": "couldn't lock the scan state" }),
+        };
         if running(&self.root, self.root.read_json(STATE).as_ref(), self.now()) {
             return json!({ "error": "busy" });
         }
-        std::fs::create_dir_all(self.root.path(DIR)).unwrap_or(());
-        std::fs::remove_file(self.root.path(STOP)).unwrap_or(());
-        write_json(
-            &self.root,
-            REQUEST,
-            &json!({ "radio": radio, "phy": phy, "seconds": seconds, "blocks": blocks }),
+        if let Err(e) = std::fs::remove_file(self.root.path(STOP))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return json!({ "error": "couldn't clear the previous stop request" });
+        }
+        let run = format!(
+            "{}-{}",
+            std::process::id(),
+            self.clock.monotonic().as_nanos()
         );
+        let request =
+            json!({ "run": run, "radio": radio, "phy": phy, "seconds": seconds, "blocks": blocks });
+        if self.root.write_json(REQUEST, &request, 0o644).is_err() {
+            return json!({ "error": "couldn't save the scan request" });
+        }
         let waiting: Vec<Value> = blocks
             .iter()
             .map(|b| with(b, "status", json!("waiting")))
             .collect();
         let state = json!({
-            "state": "starting", "started": self.now(), "radio": radio, "phy": phy, "seconds": seconds,
+            "state": "starting", "started": self.now(), "run": run, "radio": radio, "phy": phy, "seconds": seconds,
             "blocks": waiting,
         });
-        write_json(&self.root, STATE, &state);
-        if let Err(e) = self.runner.start(Cmd::new(TOOL)) {
+        if self.root.write_json(STATE, &state, 0o644).is_err() {
+            return json!({ "error": "couldn't save the scan state" });
+        }
+        if let Err(e) = self.runner.start(Cmd::new(TOOL).arg(run)) {
             tracing::error!("couldn't start the radar scan: {e}");
+            write_json(
+                &self.root,
+                STATE,
+                &json!({"state":"done","ended":self.now(),
+                "error":"couldn't start the radar scan"}),
+            );
+            return json!({ "error": "couldn't start the radar scan" });
         }
         let total = i64::try_from(blocks.len())
             .unwrap_or(0)
@@ -217,12 +249,14 @@ impl<R: Runner, C: Clock> Radar<R, C> {
     /// Ends the scan early: it stops listening within a second and brings
     /// 5 GHz back.
     fn stop(&self) -> Value {
+        // none to stop (it may have ended a moment ago): not an error
         if !running(&self.root, self.root.read_json(STATE).as_ref(), self.now()) {
             return json!({ "stopping": false });
         }
         std::fs::create_dir_all(self.root.path(DIR)).unwrap_or(());
         if let Err(e) = std::fs::write(self.root.path(STOP), b"") {
             tracing::error!("couldn't ask the scan to stop: {e}");
+            return json!({ "stopping": false, "error": "couldn't ask the scan to stop" });
         }
         json!({ "stopping": true })
     }
@@ -237,6 +271,13 @@ impl<R: Runner, C: Clock> Radar<R, C> {
         // was answered (no table: rpcd's "no data"); anything else threw
         if s.is_array() {
             return Err(Status::NoData.into());
+        }
+        if s.get("state").and_then(Value::as_str) == Some("starting")
+            && s.get("pid").is_none()
+            && !running(&self.root, Some(&s), self.now())
+        {
+            s = with(&s, "state", json!("done"));
+            s = with(&s, "error", json!("the radar scan did not start"));
         }
         let alive = alive(&self.root, s.get("pid"));
         let obj = s
@@ -328,15 +369,42 @@ impl Scanner {
         write_json(&self.root, STATE, &Value::Object(self.state.clone()));
     }
 
-    async fn run(&self, program: &str, args: &[&str]) {
+    /// A stop requested after launch belongs to us. Never take the radio
+    /// down without a published owner and a running watchdog.
+    fn prepare(&mut self, runner: &impl Runner, watchdog: Cmd) -> Option<u8> {
+        let stopped = self.stop_asked();
+        if stopped {
+            self.set("stopped", json!(true));
+        } else {
+            let state = Value::Object(self.state.clone());
+            if self.root.write_json(STATE, &state, 0o644).is_err() {
+                return Some(1);
+            }
+            match runner.start(watchdog) {
+                Ok(()) => return None,
+                Err(e) => tracing::error!("couldn't start the watchdog: {e}"),
+            }
+            self.set(
+                "error",
+                json!("couldn't start the watchdog, Wi-Fi was left on"),
+            );
+        }
+        self.set("state", json!("done"));
+        self.set("ended", json!(Self::now()));
+        self.save();
+        Some(u8::from(!stopped))
+    }
+
+    async fn run(&self, program: &str, args: &[&str]) -> bool {
         let cmd = Cmd::new(program)
             .args(args)
             .timeout(Duration::from_secs(60));
-        let _: Option<_> = self.runner.run(cmd).await.ok();
+        self.runner.run(cmd).await.is_ok_and(|out| out.success())
     }
 
     async fn log(&self, msg: &str) {
-        self.run("/usr/bin/logger", &["-t", "radar-scan", msg])
+        let _ = self
+            .run("/usr/bin/logger", &["-t", "radar-scan", msg])
             .await;
     }
 
@@ -356,16 +424,6 @@ impl Scanner {
             .ok()
             .flatten()
             .is_some()
-    }
-
-    fn ap_up(&mut self, wiphy: Option<u32>) -> bool {
-        wiphy.is_some()
-            && self
-                .nl
-                .interfaces()
-                .unwrap_or_default()
-                .iter()
-                .any(|i| i.wiphy == wiphy && i.iftype == Some(nl80211::IFTYPE_AP))
     }
 
     async fn dfs(&self, phy: &str) -> HashMap<i64, (String, i64)> {
@@ -571,6 +629,21 @@ impl Scanner {
         lost
     }
 
+    async fn wait_for_down(&mut self, bus: &Bus, radio: &str, wiphy: Option<u32>) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) && !self.stop_asked() {
+            let status: Value = bus
+                .call_with_timeout("network.wireless", "status", &(), Duration::from_secs(1))
+                .await
+                .unwrap_or_default();
+            if radio_down(&status, radio) && !ap_up(&mut self.nl, wiphy) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        false
+    }
+
     /// The scan: the network down, the monitor up, each block heard; then
     /// everything put back.
     async fn scan(&mut self, req: &Value) -> Option<String> {
@@ -593,12 +666,22 @@ impl Scanner {
         let wiphy = uc::to_number(index.as_deref().map_or("-1", uc::trim))
             .as_i64()
             .and_then(|w| u32::try_from(w).ok());
-        self.run("/sbin/wifi", &["down", &radio]).await;
-        for _ in 0..40 {
-            if !self.ap_up(wiphy) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if self.stop_asked() {
+            return None;
+        }
+        if !self.run("/sbin/wifi", &["down", &radio]).await {
+            return Some("couldn't stop the 5 GHz network".into());
+        }
+        // netifd can still be removing interfaces after the AP disappears.
+        // A monitor created during that window can be deleted under us.
+        let bus = Bus::start(Vec::new());
+        let down = self.wait_for_down(&bus, &radio, wiphy).await;
+        bus.stop();
+        if self.stop_asked() {
+            return None;
+        }
+        if !down {
+            return Some("couldn't confirm the 5 GHz network stopped".into());
         }
         let added = match wiphy {
             Some(w) => self
@@ -610,7 +693,9 @@ impl Scanner {
         if let Err(err) = added {
             return Some(format!("can't add the listening interface: {err}"));
         }
-        self.run("/sbin/ip", &["link", "set", IFNAME, "up"]).await;
+        if !self.run("/sbin/ip", &["link", "set", IFNAME, "up"]).await {
+            return Some("couldn't bring the listening interface up".into());
+        }
         self.set("state", json!("running"));
         self.save();
         let count = self
@@ -631,22 +716,43 @@ impl Scanner {
 }
 
 /// `radar-scan`: the scan the request file asks for, with its watchdog.
-pub fn scan_main(_args: &[OsString]) -> u8 {
+pub fn scan_main(args: &[OsString]) -> u8 {
+    let Some(run) = args.first().and_then(|s| s.to_str()) else {
+        return 1;
+    };
+    run_worker(scan_async(run))
+}
+
+fn run_worker(worker: impl Future<Output = u8>) -> u8 {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return 1;
     };
-    rt.block_on(scan_async())
+    rt.block_on(worker)
 }
 
-async fn scan_async() -> u8 {
+fn pending_request(root: &Root, run: &str, now: i64) -> Option<Value> {
+    let state = root.read_json(STATE)?;
+    if state.get("run")?.as_str()? != run
+        || state.get("state")?.as_str()? != "starting"
+        || state.get("pid").is_some()
+        || !running(root, Some(&state), now)
+    {
+        return None;
+    }
+    root.read_json(REQUEST)
+        .filter(|r| r.get("run").and_then(Value::as_str) == Some(run))
+}
+
+async fn scan_async(run: &str) -> u8 {
     let root = Root::system();
-    std::fs::create_dir_all(root.path(DIR)).unwrap_or(());
-    std::fs::remove_file(root.path(STOP)).unwrap_or(());
-    let Some(req) = root.read_json(REQUEST).filter(Value::is_object) else {
-        tracing::error!("no request in {REQUEST}");
+    let Ok(guard) = FileLock::acquire(&root.path(LOCK)) else {
+        return 1;
+    };
+    let Some(req) = pending_request(&root, run, Scanner::now()) else {
+        tracing::error!("no pending request for scan {run}");
         return 1;
     };
     let radio = req
@@ -671,7 +777,7 @@ async fn scan_async() -> u8 {
         .map(|b| with(b, "status", json!("waiting")))
         .collect();
     let state = json!({
-        "state": "starting", "pid": pid, "radio": radio, "phy": req.get("phy"), "seconds": req.get("seconds"),
+        "state": "starting", "pid": pid, "run": run, "radio": radio, "phy": req.get("phy"), "seconds": req.get("seconds"),
         "started": started, "deadline": deadline, "blocks": waiting,
     });
     let mut s = Scanner {
@@ -680,11 +786,16 @@ async fn scan_async() -> u8 {
         nl: Nl80211::new(),
         state: state.as_object().cloned().unwrap_or_default(),
     };
-    s.save();
-    let watchdog = Cmd::new(WATCHDOG).args([pid.to_string(), deadline.to_string(), radio.clone()]);
-    if let Err(e) = s.runner.start(watchdog) {
-        tracing::error!("couldn't start the watchdog: {e}");
+    let watchdog = Cmd::new(WATCHDOG).args([
+        pid.to_string(),
+        deadline.to_string(),
+        radio.clone(),
+        run.to_owned(),
+    ]);
+    if let Some(code) = s.prepare(&SystemRunner, watchdog) {
+        return code;
     }
+    drop(guard);
     s.log(&format!(
         "radar scan of {} block(s), {} s each: {radio} off until it ends",
         blocks.len(),
@@ -696,8 +807,8 @@ async fn scan_async() -> u8 {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let error = s.scan(&req).await;
-    s.run("/sbin/ip", &["link", "set", IFNAME, "down"]).await;
+    let mut error = s.scan(&req).await;
+    let _ = s.run("/sbin/ip", &["link", "set", IFNAME, "down"]).await;
     if let Some(ifindex) = s.ifindex(IFNAME) {
         let _: Option<()> = s.nl.del_interface(ifindex).ok();
     }
@@ -710,37 +821,118 @@ async fn scan_async() -> u8 {
         .ok()
         .flatten();
     let wiphy = index.and_then(|t| t.trim().parse::<u32>().ok());
-    if !s.ap_up(wiphy) && s.phy_there(&phy) {
-        s.run("/sbin/wifi", &["up", &radio]).await;
+    if !ap_up(&mut s.nl, wiphy) && s.phy_there(&phy) && !s.run("/sbin/wifi", &["up", &radio]).await
+    {
+        // Leave the state active. Once we exit, the watchdog can retry.
+        s.set(
+            "error",
+            json!("couldn't restart 5 GHz, waiting for the watchdog"),
+        );
+        s.save();
+        return 1;
+    }
+    if !ap_returned(&s.root, &phy, &mut s.nl).await {
+        const MISSING: &str = "couldn't confirm the 5 GHz access point returned";
+        error = Some(error.map_or_else(|| MISSING.into(), |e| format!("{e}. {MISSING}")));
     }
     s.set("state", json!("done"));
     s.set("ended", json!(Scanner::now()));
     s.set("stopped", json!(s.stop_asked()));
     s.set("error", json!(error));
+    // Only the next launch clears STOP. Removing it after publishing
+    // "done" could consume the next scan's stop request.
     s.save();
-    std::fs::remove_file(s.root.path(STOP)).unwrap_or(());
     let why = error
         .as_ref()
         .map_or_else(String::new, |e| format!(" ({e})"));
-    s.log(&format!("radar scan ended{why}: {radio} back on"))
-        .await;
+    s.log(&format!("radar scan ended{why} on {radio}")).await;
     0
 }
 
+fn radio_down(status: &Value, radio: &str) -> bool {
+    status.get(radio).is_some_and(|r| {
+        r.get("up").and_then(Value::as_bool) == Some(false)
+            && r.get("pending").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+fn ap_up(nl: &mut Nl80211, wiphy: Option<u32>) -> bool {
+    wiphy.is_some()
+        && nl
+            .interfaces()
+            .unwrap_or_default()
+            .iter()
+            .any(|i| i.wiphy == wiphy && i.iftype == Some(nl80211::IFTYPE_AP))
+}
+
+// netifd returns before hostapd creates the AP. Its interface can be back
+// while DFS still requires a channel availability check before beaconing.
+async fn ap_returned(root: &Root, phy: &str, nl: &mut Nl80211) -> bool {
+    let path = format!("/sys/class/ieee80211/{phy}/index");
+    wait_for_ap(
+        || {
+            let idx = root.read_line(&path).and_then(|i| i.parse().ok());
+            ap_up(nl, idx)
+        },
+        Duration::from_millis(500),
+    )
+    .await
+}
+
+async fn wait_for_ap(mut present: impl FnMut() -> bool, interval: Duration) -> bool {
+    for _ in 0..24 {
+        if present() {
+            return true;
+        }
+        tokio::time::sleep(interval).await;
+    }
+    present()
+}
+
 /// `milkflintd radar-scan-watchdog-end`: the watchdog's last word in the
-/// state, after it ended a scan and brought 5 GHz back.
-pub fn watchdog_end_main(_args: &[OsString]) -> u8 {
-    let root = Root::system();
+/// state, after it ended a scan and attempted to restart 5 GHz.
+pub fn watchdog_end_main(args: &[OsString]) -> u8 {
+    let [run, result] = args else { return 1 };
+    let Some(run) = run.to_str() else { return 1 };
+    run_worker(async {
+        let root = Root::system();
+        let state = root.read_json(STATE).unwrap_or_default();
+        if state.get("run").and_then(Value::as_str) != Some(run)
+            || state.get("state").and_then(Value::as_str) == Some("done")
+        {
+            return 0;
+        }
+        let returned = result == "requested"
+            && ap_returned(
+                &root,
+                state.get("phy").and_then(Value::as_str).unwrap_or_default(),
+                &mut Nl80211::new(),
+            )
+            .await;
+        watchdog_end(&root, run, returned)
+    })
+}
+
+fn watchdog_end(root: &Root, run: &str, returned: bool) -> u8 {
     let mut s = root
         .read_json(STATE)
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    if s.get("run").and_then(Value::as_str) != Some(run)
+        || s.get("state").and_then(Value::as_str) == Some("done")
+    {
+        return 0;
+    }
     if let Some(m) = s.as_object_mut() {
         let _: Option<Value> = m.insert("state".to_owned(), json!("done"));
         let _: Option<Value> = m.insert("ended".to_owned(), json!(Scanner::now()));
         let _: Option<Value> = m.insert(
             "error".to_owned(),
-            json!("the scan stopped unexpectedly, and its watchdog brought 5 GHz back"),
+            if returned {
+                json!("the watchdog ended the scan and the 5 GHz access point returned")
+            } else {
+                json!("the watchdog ended the scan but couldn't confirm the 5 GHz access point returned")
+            },
         );
         if let Some(blocks) = m.get_mut("blocks").and_then(Value::as_array_mut) {
             for b in blocks.iter_mut().filter_map(Value::as_object_mut) {
@@ -756,5 +948,143 @@ pub fn watchdog_end_main(_args: &[OsString]) -> u8 {
     match root.write_atomic(STATE, ucjson::to_string(&s).as_bytes(), 0o644) {
         Ok(()) => 0,
         Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use milkflint_sys::{FakeClock, FakeRunner};
+
+    fn radar() -> (tempfile::TempDir, Radar<FakeRunner, FakeClock>) {
+        let dir = tempfile::tempdir().unwrap();
+        let radar = Radar {
+            root: Root::at(dir.path()),
+            runner: FakeRunner::new(),
+            clock: FakeClock::new(1000),
+        };
+        (dir, radar)
+    }
+
+    #[test]
+    fn failed_launch_and_missing_child_do_not_leave_the_page_busy() {
+        let (_dir, mut r) = radar();
+        r.runner = FakeRunner::new().fail_start(std::io::ErrorKind::NotFound);
+        let reply = r.launch("radio1", "phy1", 60, &[]);
+        assert!(reply.get("error").is_some());
+        assert_eq!(r.status().unwrap()["state"], "done");
+        // none to stop is no error for the page to show
+        assert_eq!(r.stop(), json!({ "stopping": false }));
+        r.runner = FakeRunner::new();
+        assert_eq!(r.launch("radio1", "phy1", 60, &[])["started"], true);
+        let state = r.status().unwrap();
+        let run = state["run"].as_str().unwrap();
+        assert_eq!(state["state"], "starting");
+        assert!(pending_request(&r.root, run, r.now()).is_some());
+        assert!(pending_request(&r.root, "stale", r.now()).is_none());
+        r.clock.advance(Duration::from_secs(16));
+        assert!(pending_request(&r.root, run, r.now()).is_none());
+        assert_eq!(r.status().unwrap()["state"], "done");
+    }
+
+    #[test]
+    fn stop_before_worker_start_and_watchdog_failure_leave_wifi_alone() {
+        let (_dir, r) = radar();
+        assert_eq!(r.launch("radio1", "phy1", 60, &[])["started"], true);
+        // a stop that can't be left for the scan says so
+        std::fs::create_dir(r.root.path(STOP)).unwrap();
+        assert_eq!(r.stop()["stopping"], false);
+        assert!(r.stop().get("error").is_some());
+        std::fs::remove_dir(r.root.path(STOP)).unwrap();
+        assert_eq!(r.stop(), json!({ "stopping": true }));
+        let mut scanner = Scanner {
+            root: r.root.clone(),
+            runner: SystemRunner,
+            nl: Nl80211::new(),
+            state: r
+                .root
+                .read_json(STATE)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let runner = FakeRunner::new().fail_start(std::io::ErrorKind::NotFound);
+        assert_eq!(scanner.prepare(&runner, Cmd::new(WATCHDOG)), Some(0));
+        assert_eq!(runner.seen().len(), 0);
+        assert_eq!(r.status().unwrap()["stopped"], true);
+        r.clock.advance(Duration::from_secs(1));
+        assert_eq!(r.launch("radio1", "phy1", 60, &[])["started"], true);
+        scanner.state = r
+            .root
+            .read_json(STATE)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(scanner.prepare(&runner, Cmd::new(WATCHDOG)), Some(1));
+        assert_eq!(runner.seen().len(), 1);
+        let status = r.status().unwrap();
+        assert_eq!(status["state"], "done");
+        assert!(status["error"].as_str().unwrap().contains("watchdog"));
+    }
+
+    #[test]
+    fn wait_for_netifd_to_finish_removing_interfaces_on_the_requested_radio() {
+        let status = json!({
+            "radio0": {"up": false, "pending": false},
+            "radio1": {"up": false, "pending": true},
+            "radio2": {"up": true, "pending": false}
+        });
+        assert!(radio_down(&status, "radio0"));
+        assert!(!radio_down(&status, "radio1"));
+        assert!(!radio_down(&status, "radio2"));
+        assert!(!radio_down(&Value::Null, "radio1"));
+    }
+
+    #[tokio::test]
+    async fn recovery_waits_for_the_access_point_and_times_out_if_missing() {
+        let mut checks = 0;
+        assert!(
+            wait_for_ap(
+                || {
+                    checks += 1;
+                    checks == 3
+                },
+                Duration::ZERO
+            )
+            .await
+        );
+        assert_eq!(checks, 3);
+        assert!(!wait_for_ap(|| false, Duration::ZERO).await);
+    }
+
+    #[test]
+    fn watchdog_owns_cleanup_only_for_its_run() {
+        let (_dir, r) = radar();
+        let blocks = [json!({"freq":5260,"width":20,"center":5260})];
+        assert_eq!(r.launch("radio1", "phy1", 60, &blocks)["started"], true);
+        let first = r.root.read_json(STATE).unwrap();
+        let old = first["run"].as_str().unwrap();
+        let lock = FileLock::acquire(&r.root.path(LOCK)).unwrap();
+        assert_eq!(watchdog_end(&r.root, old, true), 0);
+        assert_eq!(r.launch("radio1", "phy1", 60, &blocks)["error"], "busy");
+        drop(lock);
+        r.clock.advance(Duration::from_millis(1));
+        assert_eq!(r.launch("radio1", "phy1", 60, &blocks)["started"], true);
+        let second = r.root.read_json(STATE).unwrap();
+        let new = second["run"].as_str().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(watchdog_end(&r.root, old, false), 0);
+        assert_eq!(r.root.read_json(STATE).unwrap(), second);
+        assert_eq!(watchdog_end(&r.root, new, false), 0);
+        let status = r.status().unwrap();
+        assert_eq!(status["blocks"][0]["status"], "stopped");
+        assert!(
+            status["error"]
+                .as_str()
+                .unwrap()
+                .contains("couldn't confirm")
+        );
     }
 }

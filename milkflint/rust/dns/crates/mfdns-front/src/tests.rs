@@ -13,6 +13,7 @@
 
 mod support;
 
+use core::net::{Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use std::format;
 use std::string::String;
@@ -28,6 +29,7 @@ use support::{A, ALL, World, answer, framed, id_and_rest, peer, query, secs, wir
 use crate::{
     ANSWER_WAIT, Delivery, Dropped, Effects, Front, IN_FLIGHT, IN_FLIGHT_PER_DEVICE, Input, Peer,
     TCP_ANSWER_MAX, TCP_CONNECTIONS, TCP_FIRST_QUERY, TCP_IDLE, TCP_PER_DEVICE, TCP_QUERY_MAX,
+    from_the_router,
 };
 
 const AAAA: u16 = 28;
@@ -537,6 +539,191 @@ fn the_monitors_names_are_answered_and_not_counted() {
     // a special name that is a device's own business is counted
     assert_eq!(sim.ask(secs(1), 10, 3, "mask.icloud.com", A).len(), 1);
     assert_eq!(sim.recent(), [("mask.icloud.com".into(), Outcome::Special)]);
+}
+
+/// A program on the router itself, asking from the loopback address
+/// `device` holds.
+const fn on_the_router(device: [u8; 16]) -> Peer {
+    Peer {
+        device,
+        port: 53_000,
+        local: device,
+        interface: 1,
+    }
+}
+
+#[test]
+fn the_router_is_its_loopback_addresses() {
+    // as the shell holds them: IPv4 mapped into IPv6
+    let four = |a, b, c, d| Ipv4Addr::new(a, b, c, d).to_ipv6_mapped().octets();
+    let six = |text: &str| text.parse::<Ipv6Addr>().unwrap().octets();
+    for address in [
+        four(127, 0, 0, 1),
+        four(127, 0, 0, 0),
+        four(127, 1, 2, 3),
+        four(127, 255, 255, 255),
+        six("::1"),
+        six("::ffff:127.0.0.53"),
+    ] {
+        assert!(from_the_router(&address), "{address:?}");
+    }
+    for address in [
+        four(126, 255, 255, 255),
+        four(128, 0, 0, 1),
+        four(192, 168, 1, 127),
+        four(0, 0, 0, 1),
+        six("::"),
+        six("::2"),
+        six("::1:0:0:1"),
+        six("1::1"),
+        six("::127.0.0.1"),
+        six("::fffe:127.0.0.1"),
+        six("fe80::1"),
+        six("fd53::1"),
+    ] {
+        assert!(!from_the_router(&address), "{address:?}");
+    }
+}
+
+/// Lookups of each kind from the router itself at 10 s, over IPv4 and
+/// IPv6, UDP and TCP: answered and filtered as a device's are.
+fn ask_from_the_router(sim: &mut Sim) {
+    let four = on_the_router(Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+    let six = on_the_router(Ipv6Addr::LOCALHOST.octets());
+    let ask = |sim: &mut Sim, from: Peer, id: u16, name: &str| {
+        let mut packet = query(id, name, A);
+        sim.handle(
+            secs(10),
+            Input::Query {
+                listener: 0,
+                from,
+                packet: &mut packet,
+            },
+        )
+    };
+    let passed_on = |sent: &[Sent]| match sent {
+        [Sent::ToResolver(0, packet)] => id_and_rest(packet).0,
+        other => panic!("not passed on: {other:?}"),
+    };
+
+    // a blocked name is blocked for the router as for any device
+    for (from, id) in [(four, 1), (six, 2)] {
+        assert_eq!(
+            ask(sim, from, id, "ads.example.com"),
+            [Sent::ToDevice(0, from, blocked_a(id, "ads.example.com"))]
+        );
+    }
+    // the rest is passed on: its answer comes back, or the block a CNAME
+    // target turns it into
+    let upstream = passed_on(&ask(sim, four, 3, "openwrt.org"));
+    assert_eq!(
+        sim.reply(millis(10_020), answer(upstream, "openwrt.org", A, &[])),
+        [Sent::ToDevice(0, four, answer(3, "openwrt.org", A, &[]))]
+    );
+    let upstream = passed_on(&ask(sim, six, 4, "shop.example.org"));
+    let cloaked = answer(upstream, "shop.example.org", A, &["x.tracker.net"]);
+    assert_eq!(
+        sim.reply(millis(10_030), cloaked),
+        [Sent::ToDevice(0, six, blocked_a(4, "shop.example.org"))]
+    );
+    // one never answered
+    let _: u16 = passed_on(&ask(sim, six, 5, "slow.example"));
+    // and over TCP
+    let _: Vec<Sent> = sim.handle(
+        secs(10),
+        Input::TcpOpened {
+            connection: 1,
+            device: six.device,
+        },
+    );
+    assert_eq!(
+        sim.handle(
+            secs(10),
+            Input::TcpFromDevice {
+                connection: 1,
+                bytes: &framed(&query(6, "tracker.net", A)),
+            },
+        ),
+        [Sent::TcpToDevice(1, framed(&blocked_a(6, "tracker.net")))]
+    );
+    let _: Vec<Sent> = sim.handle(secs(10), Input::TcpClosed { connection: 1 });
+}
+
+#[test]
+fn the_routers_own_lookups_are_filtered_and_not_counted() {
+    let mut sim = Sim::new();
+    ask_from_the_router(&mut sim);
+    // a device on the LAN, in the same minutes
+    let _: Vec<Sent> = sim.ask(secs(10), 10, 7, "ads.example.com", A);
+    let upstream = sim.forwarded(secs(10), 10, 8, "example.org");
+    let _: Vec<Sent> = sim.reply(millis(10_040), answer(upstream, "example.org", A, &[]));
+    let _: Vec<Sent> = sim.handle(secs(20), Input::Tick);
+    assert_eq!(sim.front.in_flight(), 0);
+
+    // the device's two lookups are all that is counted, everywhere
+    let Some(ctl::Response::Status(status)) = sim.control(secs(70), &ctl::Request::Ping) else {
+        panic!("a ping is answered with the status");
+    };
+    assert_eq!((status.asked, status.blocked), (2, 1));
+    let Some(ctl::Response::Hours { hours, .. }) = sim.control(secs(70), &ctl::Request::Hours)
+    else {
+        panic!("the hours");
+    };
+    assert_eq!(
+        hours
+            .iter()
+            .map(|hour| (hour.asked, hour.blocked, hour.forwarded, hour.failed))
+            .collect::<Vec<_>>(),
+        [(2, 1, 1, 0)]
+    );
+    assert_eq!(hours[0].by_list, [(0, 1)]);
+    let Some(ctl::Response::FiveMinutes { counts, .. }) =
+        sim.control(secs(70), &ctl::Request::FiveMinutes)
+    else {
+        panic!("the five minutes");
+    };
+    assert_eq!(
+        counts,
+        [ctl::FiveMinutes {
+            asked: 2,
+            blocked: 1
+        }]
+    );
+    let top = |sim: &mut Sim, which| match sim.control(secs(70), &ctl::Request::Top(which)) {
+        Some(ctl::Response::Top(entries)) => entries
+            .into_iter()
+            .map(|entry| (entry.key, entry.count))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        top(&mut sim, ctl::TopList::BlockedNames),
+        [(b"ads.example.com".to_vec(), 1)]
+    );
+    assert_eq!(
+        top(&mut sim, ctl::TopList::AllowedNames),
+        [(b"example.org".to_vec(), 1)]
+    );
+    assert_eq!(
+        top(&mut sim, ctl::TopList::Devices),
+        [(peer(10).device.to_vec(), 2)]
+    );
+    let Some(ctl::Response::Recent { rows, .. }) =
+        sim.control(secs(70), &ctl::Request::Recent { skip: 0 })
+    else {
+        panic!("the last lookups");
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.device, row.name.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (peer(10).device, b"ads.example.com".as_slice()),
+            (peer(10).device, b"example.org".as_slice())
+        ]
+    );
+    // nothing about it was dropped either: it was answered
+    assert_eq!(sim.front.dropped(), Dropped::default());
 }
 
 #[test]

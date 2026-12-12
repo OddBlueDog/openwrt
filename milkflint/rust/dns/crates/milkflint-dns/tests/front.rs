@@ -629,6 +629,22 @@ fn answers_leave_from_the_address_and_interface_asked() {
             "{from} to {to}"
         );
     }
+    // answered alike, but what was asked from a loopback address
+    // (127.0.0.1, ::1), the router's own, is left out of the statistics:
+    // only fd53::1's and fe80::1's lookups are counted
+    let Some(Response::Status(status)) = front.control(&Request::Ping) else {
+        panic!("{}", front.log())
+    };
+    assert_eq!((status.asked, status.blocked), (4, 2), "{status:?}");
+    let Some(Response::Recent { rows, .. }) = front.control(&Request::Recent { skip: 0 }) else {
+        panic!("{}", front.log())
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|row| Ipv6Addr::from(row.device))
+            .collect::<Vec<_>>(),
+        [v6("fd53::1"), v6("fd53::1"), v6("fe80::1"), v6("fe80::1")]
+    );
 }
 
 #[test]
@@ -790,7 +806,9 @@ fn the_control_socket_rereads_pauses_and_lets_go() {
     let Some(Response::Status(status)) = front.control(&Request::Ping) else {
         panic!("{}", front.log())
     };
-    assert_eq!(status.asked, 6, "{status:?}");
+    // all six were asked from 127.0.0.1, the router itself: answered, and
+    // not counted
+    assert_eq!(status.asked, 0, "{status:?}");
 }
 
 /// The checksum a marker file names.

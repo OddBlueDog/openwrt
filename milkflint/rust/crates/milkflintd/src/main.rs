@@ -144,6 +144,9 @@ const TOOLS: &[(&str, Tool)] = &[
         Some(vpn_cli::vpn_dns_main(args, &mut out, &mut err))
     }),
     ("vpn-direct", |_| Some(vpn_cli::vpn_direct_main())),
+    ("priorities", |args| {
+        Some(milkflint_network::priorities::main(args))
+    }),
     // each device's speed limits (All devices), put in place with tc
     ("speed-limits", |args| {
         let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());

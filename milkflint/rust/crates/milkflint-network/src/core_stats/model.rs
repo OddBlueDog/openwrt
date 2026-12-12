@@ -391,6 +391,53 @@ pub fn meminfo_bytes(meminfo: &str, key: &str) -> i64 {
         .saturating_mul(1024)
 }
 
+/// A count from a line of `key=value` words (`rtt_stats`, `rwnd_stats`);
+/// `None` without it.
+pub fn stat_count(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+}
+
+/// `sch_cake`'s round-trip measurement and the two settings that use it.
+///
+/// From its module parameters: `read` gives a parameter's text, `None` where
+/// the module has no such parameter (or isn't loaded), each then `null`. The
+/// counts are read only while what they count is on, as each read scans the
+/// module's table: `rtt_stats`' connections measured now while `rtt_track`
+/// is, `rwnd_stats`' downloads held in the last second while `rwnd_clamp` is
+/// as well.
+pub fn cake_rtt(read: impl Fn(&str) -> Option<String>) -> Value {
+    let track = read("rtt_track").and_then(|t| match t.trim() {
+        "Y" | "1" => Some(true),
+        "N" | "0" => Some(false),
+        _ => None,
+    });
+    let number = |p: &str| read(p).and_then(|t| t.trim().parse::<u64>().ok());
+    let clamp = number("rwnd_clamp");
+    let wan = read("rtt_wan").map(|t| {
+        t.split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let on = track == Some(true);
+    let conns = on
+        .then(|| read("rtt_stats").and_then(|s| stat_count(&s, "conns")))
+        .flatten();
+    let held = (on && clamp.is_some_and(|c| c > 0))
+        .then(|| read("rwnd_stats").and_then(|s| stat_count(&s, "conns")))
+        .flatten();
+    json!({
+        "track": track,
+        "wan": wan,
+        "rwnd_clamp": clamp,
+        "rtt_interval": number("rtt_interval"),
+        "conns": conns,
+        "held": held,
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,
@@ -493,6 +540,80 @@ mod tests {
         assert_eq!(process(9, "gone", None, None, &|u| u.into()), None);
     }
 
+    /// A pretend `sch_cake`: its parameters' texts, and which were read
+    fn cake(params: &[(&str, &str)]) -> (Value, Vec<String>) {
+        let read = std::cell::RefCell::new(Vec::new());
+        let v = cake_rtt(|p| {
+            read.borrow_mut().push(p.to_owned());
+            params
+                .iter()
+                .find(|(k, _)| *k == p)
+                .map(|(_, t)| (*t).to_owned())
+        });
+        (v, read.into_inner())
+    }
+
+    #[test]
+    fn cake_rtt_on_with_both() {
+        let (v, _) = cake(&[
+            ("rtt_track", "Y\n"),
+            ("rtt_wan", "pppoe-wan,eth1.7\n"),
+            ("rwnd_clamp", "2\n"),
+            ("rtt_interval", "200\n"),
+            (
+                "rtt_stats",
+                "conns=23 wan=900 lan=850 syn=40 evict=0 full=0 late=1 clash=0 slots=8192 iv_short=5\n",
+            ),
+            ("rwnd_stats", "conns=3 acks=100 rewritten=60 start=4\n"),
+        ]);
+        assert_eq!(
+            v,
+            json!({"track": true, "wan": ["pppoe-wan", "eth1.7"], "rwnd_clamp": 2, "rtt_interval": 200, "conns": 23, "held": 3})
+        );
+    }
+
+    #[test]
+    fn cake_rtt_counts_only_while_on() {
+        let (v, read) = cake(&[
+            ("rtt_track", "N\n"),
+            ("rtt_wan", "\n"),
+            ("rwnd_clamp", "0\n"),
+            ("rtt_interval", "0\n"),
+            ("rtt_stats", "conns=0\n"),
+            ("rwnd_stats", "conns=0\n"),
+        ]);
+        assert_eq!(
+            v,
+            json!({"track": false, "wan": [], "rwnd_clamp": 0, "rtt_interval": 0, "conns": null, "held": null})
+        );
+        assert!(!read.iter().any(|p| p.ends_with("_stats")), "{read:?}");
+        // measuring, the receive-window setting off: its table isn't scanned
+        let (v, read) = cake(&[
+            ("rtt_track", "Y\n"),
+            ("rwnd_clamp", "0\n"),
+            ("rtt_stats", "conns=7\n"),
+        ]);
+        assert_eq!((&v["conns"], &v["held"]), (&json!(7), &Value::Null));
+        assert!(!read.iter().any(|p| p == "rwnd_stats"), "{read:?}");
+    }
+
+    #[test]
+    fn cake_rtt_without_the_parameters() {
+        let (v, _) = cake(&[]);
+        assert_eq!(
+            v,
+            json!({"track": null, "wan": null, "rwnd_clamp": null, "rtt_interval": null, "conns": null, "held": null})
+        );
+        // rtt_track alone (no rwnd_clamp, rtt_interval in this module)
+        let (v, _) = cake(&[("rtt_track", "Y\n"), ("rtt_stats", "junk\n")]);
+        assert_eq!(
+            v,
+            json!({"track": true, "wan": null, "rwnd_clamp": null, "rtt_interval": null, "conns": null, "held": null})
+        );
+        assert_eq!(stat_count("connsx=1 conns=2", "conns"), Some(2));
+        assert_eq!(stat_count("conns=-1", "conns"), None);
+    }
+
     proptest! {
         #[test]
         fn parsers_never_panic(s in "\\PC{0,300}") {
@@ -504,6 +625,8 @@ mod tests {
             let _ = command_line(&s);
             let _ = process(1, &s, Some(&s), Some(&s), &|u| u.into());
             let _ = net_thread(1, "x", &s, &s, &s);
+            let _ = stat_count(&s, "conns");
+            let _ = cake_rtt(|_| Some(s.clone()));
         }
     }
 }
