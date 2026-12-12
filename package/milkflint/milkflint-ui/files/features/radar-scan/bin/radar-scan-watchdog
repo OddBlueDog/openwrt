@@ -4,14 +4,21 @@
 # is still running once DEADLINE (unix time) has passed, this ends it,
 # removes its listening interface and brings the radio's network back.
 # radar-scan starts it, detached, before it touches anything.
-#   radar-scan-watchdog PID DEADLINE RADIO
+#   radar-scan-watchdog PID DEADLINE RADIO RUN
 PID=$1
 DEADLINE=$2
 RADIO=$3
+RUN=$4
 STATE=/tmp/milkflint/radar-scan.json
 
 finished() {
-	[ "$(jsonfilter -i "$STATE" -e @.state 2> /dev/null)" = done ]
+	local run
+	run=$(jsonfilter -i "$STATE" -e @.run 2> /dev/null)
+	# A second scan may start before the previous watchdog wakes up: the
+	# state is that scan's now. A state that can't be read is no one's, and
+	# this scan's radio still needs its network back.
+	[ -n "$run" ] && [ "$run" != "$RUN" ] && return 0
+	[ "$run" = "$RUN" ] && [ "$(jsonfilter -i "$STATE" -e @.state 2> /dev/null)" = done ]
 }
 
 is_scan() {
@@ -21,6 +28,10 @@ is_scan() {
 while sleep 5; do
 	finished && exit 0
 	is_scan && [ "$(date +%s)" -lt "$DEADLINE" ] && continue
+	# Exclude a new launch through cleanup and the final state write.
+	exec 9> /tmp/milkflint/radar-scan.lock
+	flock 9 || exit 1
+	finished && exit 0
 	if is_scan; then
 		kill "$PID" 2> /dev/null
 		sleep 2
@@ -30,9 +41,13 @@ while sleep 5; do
 	finished && exit 0
 	ip link set radarscan0 down 2> /dev/null
 	iw dev radarscan0 del 2> /dev/null
-	wifi up "$RADIO"
+	if wifi up "$RADIO" 9>&-; then
+		result=requested
+	else
+		result=failed
+	fi
 	logger -t radar-scan "radarscan0: DFS-SCAN-END result=stopped reason=watchdog"
-	logger -t radar-scan "radar scan ended by its watchdog: $RADIO back on"
-	/usr/sbin/milkflintd radar-scan-watchdog-end
+	logger -t radar-scan "radar scan ended by its watchdog, $RADIO restart $result"
+	/usr/sbin/milkflintd radar-scan-watchdog-end "$RUN" "$result"
 	exit 0
 done

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Two experimental settings of Smart Queue's download CAKE (the Smart Queue
-# page's Advanced sheet), for sch_cake:
+# The Smart Queue page's settings for sch_cake's module parameters: two of
+# its download CAKE (the Advanced sheet), and the round-trip ones (More
+# settings).
 #
 # Whether CAKE drops one packet of a grouped (GRO) packet it takes whole,
 # rather than the whole group, from milkflint.cake.drop_one_segment: "1" on,
@@ -15,35 +16,267 @@
 # goes ahead is charged to it, so the rate holds over time (sch_cake's
 # sparse_ahead_us).
 #
-# sch_cake takes both at once and keeps them while it stays loaded.
+# Whether CAKE measures each TCP connection's round trips where it crosses
+# the internet connection, from milkflint.cake.rtt_track: "1" on, unset (or
+# anything else) off (sch_cake's rtt_track). It measures at the CAKEs of the
+# devices named in its rtt_wan, which this writes every time it runs (below).
+# One setting uses the measurement, and is off while it is, whatever it
+# says: milkflint.cake.rwnd_clamp, downloads held to their share, each
+# keeping about so many ms of queue (sch_cake's rwnd_clamp): 1 to 4, all
+# sch_cake takes, or "auto", which follows the download's latency target:
+# two fifths of it in whole ms, 1 to 4, so 2 ms at CAKE's usual 5 ms and 1 ms
+# at 2.5 ms. CAKE's target is a twentieth of its rtt, so that is a fiftieth
+# of the rtt in the first internet queue's download options (the last rtt
+# keyword or preset there, as CAKE takes it; 100 ms without one), as the
+# Smart Queue page works it out (ui/src/features/sqm/rtt.ts, rwndAutoMs).
+# Unset (or anything else) is 0, off. It goes off before the measurement
+# does, and comes on after it, once it reads on: it is never left on with
+# the measurement off, even when that couldn't be turned on. sch_cake's
+# rtt_interval, which the page used to set, is always written 0.
+#
+# rtt_wan: the devices Smart Queue shapes for the internet, four at most, in
+# sqm's order: each queue that's on, on a device of the firewall's wan zone,
+# whatever its network is called (each of the zone's networks' devices: a
+# PPPoE session's, pppoe-<network>, whether it's connected or not, a VLAN's or
+# a modem's as netifd has it, and the port under it; and the zone's own
+# devices). Not the port a PPPoE session runs over: CAKE sees the session's
+# frames there and can't read the connections in them. A guest network's or
+# other subnet's queue isn't named, nor a VPN tunnel's (whose zone is its
+# own): what goes through a tunnel crosses the internet connection as the
+# tunnel's own packets, so connections inside it aren't measured. The Smart
+# Queue page (ui/src/features/sqm/model.ts, rttWan) finds them the same way,
+# to say when the settings would do nothing. sch_cake finds the named
+# devices when rtt_wan is written and when a CAKE is set up; a PPPoE session's
+# device is made anew at each connection, so the iface hotplug
+# 12-milkflint-cake-ecn runs this after sqm on each ifup, and
+# milkflint-tuning when the devices it names change.
+#
+# sch_cake takes them all at once and keeps them while it stays loaded.
 # milkflint-tuning runs this at boot and when a setting changes, and the
 # iface hotplug 12-milkflint-cake-ecn after sqm.
 #
-#   cake-shaper
+#   cake-shaper        put the settings into effect
+#   cake-shaper wan    print the devices it names in rtt_wan, comma-separated
+#   cake-shaper rwnd   print what milkflint.cake.rwnd_clamp comes to, ms (0: off)
 #
 # Exits 1 when sch_cake isn't loaded, so nothing was set: milkflint-tuning
 # then doesn't count it as done. A sch_cake without a parameter has nothing
-# to set for it.
+# to set for it, and says nothing of it.
 
 P=/sys/module/sch_cake/parameters
+# the most devices sch_cake's rtt_wan takes
+WAN_MAX=4
+# the longest allowance sch_cake's rwnd_clamp takes, ms
+RWND_MAX=4
+
+# <device>: a subnet's (a guest network's too) or a VPN tunnel's queue, not
+# the internet's
+not_internet() {
+	case "$1" in
+	br-guest* | ifb4br-guest* | br-net[1-8] | ifb4br-net[1-8]) return 0 ;;
+	wg_out* | ifb4wg_out* | ovpn_out* | ifb4ovpn_out*) return 0 ;;
+	esac
+	return 1
+}
+
+# <device>: added to $wan_devs, once, if the kernel would take it as a name
+wan_dev() {
+	case "$1" in
+	'' | . | .. | *[[:space:]/:,]* | ????????????????*) return 0 ;;
+	esac
+	case " $wan_devs " in *" $1 "*) return 0 ;; esac
+	wan_devs="$wan_devs $1"
+}
+
+# <network>: its devices, as the queue on it may be named; a PPPoE (or PPPoA)
+# network's session device alone, its port into $ppp_ports
+wan_net() {
+	local net=$1 proto dev
+	proto=$(uci -q get "network.$net.proto")
+	case "$proto" in
+		pppoe | pppoa)
+			# the session's device, there only while it's connected
+			wan_dev "$proto-$net"
+			ppp_ports="$ppp_ports $(uci -q get "network.$net.device")"
+			network_get_physdev dev "$net" 2> /dev/null && ppp_ports="$ppp_ports $dev"
+			return 0
+			;;
+	esac
+	dev=$(uci -q get "network.$net.device")
+	case "$dev" in @*) ;; *) wan_dev "$dev" ;; esac
+	network_get_device dev "$net" 2> /dev/null && wan_dev "$dev"
+	network_get_physdev dev "$net" 2> /dev/null && wan_dev "$dev"
+}
+
+wan_zone() {
+	local name networks devices n
+	config_get name "$1" name
+	[ "$name" = wan ] || return 0
+	config_get networks "$1" network
+	config_get devices "$1" device
+	for n in $networks; do wan_net "$n"; done
+	for n in $devices; do wan_dev "$n"; done
+}
+
+# sqm queue sections: one on a WAN device goes into $names, four at most;
+# the first one's download options into $wan_opts
+wan_queue() {
+	local iface enabled opts
+	config_get iface "$1" interface
+	config_get enabled "$1" enabled 0
+	[ -n "$iface" ] && [ "$enabled" = 1 ] && ! not_internet "$iface" || return 0
+	case " $wan_devs " in *" $iface "*) ;; *) return 0 ;; esac
+	case " $ppp_ports " in *" $iface "*) return 0 ;; esac
+	case ",$names," in *",$iface,"*) return 0 ;; esac
+	[ "$count" -lt $WAN_MAX ] || return 0
+	if [ "$count" = 0 ]; then
+		config_get opts "$1" iqdisc_opts
+		wan_opts=$opts
+	fi
+	names="${names:+$names,}$iface"
+	count=$((count + 1))
+}
+
+# sets $names, the devices for rtt_wan, comma-separated (empty: none), and
+# $wan_opts, the first one's download options
+wan_scan() {
+	local wan_devs= ppp_ports= count=0
+	names=
+	wan_opts=
+	. /lib/functions.sh
+	. /lib/functions/network.sh
+	config_load firewall
+	config_foreach wan_zone zone
+	config_load sqm
+	config_foreach wan_queue queue
+}
+
+# <value> <max>: a whole number from 1 to <max> without leading zeros
+# (sch_cake would read them as octal); 0, off, for anything else
+whole() {
+	local n
+	case "$1" in
+		'' | *[!0-9]* | ?????*) n=0 ;;
+		*)
+			n=${1#"${1%%[!0]*}"}
+			n=${n:-0}
+			[ "$n" -le "$2" ] || n=0
+			;;
+	esac
+	echo "$n"
+}
+
+# <download options>: Automatic's allowance for them, ms: a fiftieth of
+# CAKE's rtt there, whole, 1 to $RWND_MAX. The last rtt keyword or preset
+# counts, as CAKE takes it; 100 ms without one; 1 for a time it can't read.
+auto_rwnd() {
+	local us=100000 prev= w v mul pad int frac n
+	for w in $1; do
+		if [ "$prev" = rtt ]; then
+			us=
+			v=$w
+			mul=
+			case "$v" in
+				*us) v=${v%us} mul=1 pad= ;;
+				*ms) v=${v%ms} mul=1000 pad=000 ;;
+				*s) v=${v%s} mul=1000000 pad=000000 ;;
+			esac
+			case "$v" in '' | *[!0-9.]* | *.*.* | .* | *.) mul= ;; esac
+			if [ -n "$mul" ]; then
+				int=${v%%.*}
+				frac=
+				case "$v" in *.*) frac=${v#*.} ;; esac
+				int=${int#"${int%%[!0]*}"}
+				if [ ${#int} -gt 6 ]; then
+					us=1000000000
+				else
+					# the fraction, in the unit's microseconds
+					[ -z "$pad" ] && frac= || frac=$(printf '%s' "$frac$pad" | cut -c1-${#pad})
+					frac=${frac#"${frac%%[!0]*}"}
+					us=$((${int:-0} * mul + ${frac:-0}))
+				fi
+			fi
+			prev=
+			continue
+		fi
+		case "$w" in
+			datacentre) us=100 ;;
+			lan) us=1000 ;;
+			metro) us=10000 ;;
+			regional) us=30000 ;;
+			internet) us=100000 ;;
+			oceanic) us=300000 ;;
+			satellite) us=1000000 ;;
+			interplanetary) us=1000000000 ;;
+		esac
+		prev=$w
+	done
+	# an rtt with nothing after it
+	[ "$prev" != rtt ] || us=
+	[ -n "$us" ] || { echo 1; return 0; }
+	n=$((us / 50000))
+	[ "$n" -ge 1 ] || n=1
+	[ "$n" -le $RWND_MAX ] || n=$RWND_MAX
+	echo "$n"
+}
+
+# prints what milkflint.cake.rwnd_clamp comes to, ms: 0 off (the measurement
+# off too); needs wan_scan's $wan_opts for "auto"
+rwnd_ms() {
+	local v
+	[ "$(uci -q get milkflint.cake.rtt_track)" = 1 ] || { echo 0; return 0; }
+	v=$(uci -q get milkflint.cake.rwnd_clamp)
+	if [ "$v" = auto ]; then auto_rwnd "$wan_opts"; else whole "$v" $RWND_MAX; fi
+}
+
+case "$1" in
+	wan)
+		wan_scan
+		echo "$names"
+		exit 0
+		;;
+	rwnd)
+		wan_scan
+		rwnd_ms
+		exit 0
+		;;
+esac
 
 [ -d "$P" ] || exit 1
+
+# <parameter> <value>: written to sch_cake, quietly; false if it wasn't (a
+# sch_cake without it, or one that refused the value)
+param() {
+	[ -w "$P/$1" ] || return 1
+	{ printf '%s\n' "$2" > "$P/$1"; } 2> /dev/null
+}
 
 if [ -w "$P/drop_one_segment" ]; then
 	if [ "$(uci -q get milkflint.cake.drop_one_segment)" = 1 ]; then echo Y; else echo N; fi > "$P/drop_one_segment"
 fi
 
 if [ -w "$P/sparse_ahead_us" ]; then
-	v=$(uci -q get milkflint.cake.sparse_ahead)
-	case "$v" in
-		'' | *[!0-9]* | ?????*) n=0 ;;
-		*)
-			# no leading zeros: sch_cake would read them as octal
-			n=${v#"${v%%[!0]*}"}
-			n=${n:-0}
-			[ "$n" -le 1000 ] || n=0
-			;;
-	esac
-	echo "$n" > "$P/sparse_ahead_us"
+	echo "$(whole "$(uci -q get milkflint.cake.sparse_ahead)" 1000)" > "$P/sparse_ahead_us"
+fi
+
+# the round trips, in a sch_cake that measures them
+if [ -e "$P/rtt_track" ]; then
+	track=N
+	[ "$(uci -q get milkflint.cake.rtt_track)" = 1 ] && track=Y
+	wan_scan
+	clamp=$(rwnd_ms)
+	# what goes off, before the measurement can; the page no longer sets
+	# rtt_interval, and one left on from before goes off
+	[ "$clamp" != 0 ] || param rwnd_clamp 0
+	param rtt_interval 0
+	# names it refuses leave none named, rather than the ones before
+	param rtt_wan "$names" || param rtt_wan ''
+	param rtt_track $track
+	if [ "$(cat "$P/rtt_track" 2> /dev/null)" = Y ]; then
+		[ "$clamp" = 0 ] || param rwnd_clamp "$clamp"
+	else
+		# off, or it couldn't be turned on: nothing that needs it is on
+		param rwnd_clamp 0
+	fi
 fi
 exit 0

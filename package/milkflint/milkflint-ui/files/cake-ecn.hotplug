@@ -1,11 +1,13 @@
 # MilkFlint: Smart Queue's ECN setting (milkflint.cake.ecn_drop), whether
 # downloads get back their connection's DSCP (milkflint.cake.dscp_restore),
-# and the experimental download settings (milkflint.cake.drop_one_segment,
-# .sparse_ahead), for sch_cake, and milkflint.cake.ifb_direct, for ifb, after
-# sqm has set up an interface's queues (11-sqm), so a sch_cake (or ifb)
-# loaded only then gets them too. Installed as
-# /etc/hotplug.d/iface/12-milkflint-cake-ecn; hotplug-call sources it, so it
-# returns rather than exits.
+# and its other module settings (milkflint.cake.drop_one_segment,
+# .sparse_ahead, .rtt_track, .rwnd_clamp), for sch_cake, and
+# milkflint.cake.ifb_direct, for ifb, after sqm has set up an interface's
+# queues (11-sqm), so a sch_cake (or ifb) loaded only then gets them too.
+# cake-shaper names the WAN's devices in sch_cake's rtt_wan again each time,
+# so its round-trip measurement finds a device made anew (a PPPoE session's,
+# at each connection). Installed as /etc/hotplug.d/iface/12-milkflint-cake-ecn;
+# hotplug-call sources it, so it returns rather than exits.
 
 [ "$ACTION" = ifup ] || return 0
 /usr/libexec/milkflint/cake-ecn

@@ -1,0 +1,1 @@
+import{T as e,a as t,h as n,w as r}from"./ubus-BFAoh_Wb.js";async function i(i){return(await t(`milkflint.vpn`,`${i}_ports`,{},e({ports:n(r())}))).ports}export{i as t};

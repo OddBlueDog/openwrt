@@ -37,6 +37,12 @@
 # - milkflint.cake.drop_one_segment and .sparse_ahead: the Smart Queue
 #   page's experimental download settings (/usr/libexec/milkflint/cake-shaper;
 #   the same iface hotplug, and put_done, as cake-ecn);
+# - milkflint.cake.rtt_track and .rwnd_clamp: the Smart Queue page's
+#   round-trip measurement and the setting that uses it (the same script,
+#   hotplug and put_done), with the devices it names in sch_cake's rtt_wan
+#   (cake-shaper wan) and what an automatic allowance comes to (cake-shaper
+#   rwnd): those change with sqm and the firewall, so a reload for either
+#   writes them when they did;
 # - milkflint.cake.ifb_direct: the Smart Queue page's experimental hand-back
 #   of a shaped download straight from CAKE's dequeue, "1" on
 #   (/usr/libexec/milkflint/ifb-direct; the same iface hotplug, and put_done:
@@ -116,7 +122,7 @@ apply() {
 	put rx_delay "$(uci -q get milkflint.steering.rx_delay)" /usr/libexec/milkflint/rx-delay
 	put eth_dim "$(uci -q get milkflint.steering.rx_dim_per_ring) $(uci -q get milkflint.steering.qdma_tx_dim)" /usr/libexec/milkflint/eth-dim
 	put_done cake_ecn "$(uci -q get milkflint.cake.ecn_drop) $(uci -q get milkflint.cake.l4s)" /usr/libexec/milkflint/cake-ecn
-	put_done cake_shaper "$(uci -q get milkflint.cake.drop_one_segment) $(uci -q get milkflint.cake.sparse_ahead)" /usr/libexec/milkflint/cake-shaper
+	put_done cake_shaper "$(uci -q get milkflint.cake.drop_one_segment) $(uci -q get milkflint.cake.sparse_ahead) $(uci -q get milkflint.cake.rtt_track) $(uci -q get milkflint.cake.rwnd_clamp) $(/usr/libexec/milkflint/cake-shaper rwnd) $(/usr/libexec/milkflint/cake-shaper wan)" /usr/libexec/milkflint/cake-shaper
 	put_done cake_dscp "$(uci -q get milkflint.cake.dscp_restore)" /usr/libexec/milkflint/cake-dscp
 	put_done ifb_direct "$(uci -q get milkflint.cake.ifb_direct)" /usr/libexec/milkflint/ifb-direct
 	put vo_aggr "$(uci -q get milkflint.wifi.vo_aggr)" /usr/libexec/milkflint/wifi-vo-aggr

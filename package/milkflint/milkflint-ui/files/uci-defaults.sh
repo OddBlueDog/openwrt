@@ -26,6 +26,11 @@ done
 [ -f /etc/config/milkflint ] || touch /etc/config/milkflint
 # It can hold VPN profile keys: readable by root only, like /etc/config/network.
 chmod 600 /etc/config/milkflint
+# A new install: none of these has run before (ping_off is the oldest, and
+# an upgrade that kept its settings has it marked). For the defaults below
+# that a new install gets and an upgrade doesn't.
+fresh=
+[ -n "$(uci -q get milkflint.defaults.ping_off)" ] || fresh=1
 if [ -z "$(uci -q get milkflint.defaults.ping_off)" ]; then
 	for rule in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='Allow-Ping'$/\1/p"); do
 		uci set "firewall.$rule.enabled=0"
@@ -258,6 +263,34 @@ if [ -z "$(uci -q get milkflint.defaults.sqm_gso)" ]; then
 		commit milkflint
 	UCI
 fi
+
+# Downloads are held to their share (Smart Queue's More settings): CAKE
+# measures each TCP connection's round trips and lowers the receive window
+# its acknowledgements carry to what its share of the line needs, with a
+# queue allowance that follows the latency target (milkflint.cake.rtt_track
+# and .rwnd_clamp "auto"; features/tuning/bin/cake-shaper). It does nothing
+# until Smart Queue shapes the internet connection. On for a new install; an
+# upgrade keeps what it had, on or off. Once.
+if [ -z "$(uci -q get milkflint.defaults.rwnd_auto)" ]; then
+	if [ -n "$fresh" ] && [ -z "$(uci -q get milkflint.cake.rtt_track)" ] &&
+		[ -z "$(uci -q get milkflint.cake.rwnd_clamp)" ]; then
+		uci -q batch <<-UCI
+			set milkflint.cake=cake
+			set milkflint.cake.rtt_track='1'
+			set milkflint.cake.rwnd_clamp='auto'
+		UCI
+	fi
+	uci -q batch <<-UCI
+		set milkflint.defaults=defaults
+		set milkflint.defaults.rwnd_auto='1'
+		commit milkflint
+	UCI
+fi
+
+# The Smart Queue page no longer has "React at each connection's own pace"
+# (milkflint.cake.rtt_interval): a saved one goes, and cake-shaper keeps
+# sch_cake's off.
+uci -q delete milkflint.cake.rtt_interval && uci commit milkflint
 
 # A guest network's speed limit is shared out per device (dual-srchost on
 # the way in, dual-dsthost on the way out), so CAKE has to see each guest's
