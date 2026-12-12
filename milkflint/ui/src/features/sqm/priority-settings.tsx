@@ -322,15 +322,15 @@ function SwarmSettings({ form, values, errors }: { form: Form; values: SqmForm; 
             unit: 'peers',
             mode: 'numeric',
             hint: `Count distinct remote IPs reached from the same source IP and port. Usually ${String(SWARM.peers.usual)}.`,
-            why: 'TCP and UDP count separately. Several connections to the same remote IP count as one peer. Lowering this number can include game lobbies.',
+            why: 'TCP and UDP count separately. Each remote IP counts once, even across several ports. Peers must exchange data in both directions. Lowering this number can include game lobbies.',
           },
           {
             id: 'p2pMinMbit',
             label: 'Slowest swarm to count',
             unit: 'Mbit/s',
             mode: 'decimal',
-            hint: `Combined upload or download speed over ten seconds. Usually ${String(SWARM.kbit.usual / 1000)}.`,
-            why: 'A game’s peer-to-peer lobby also reaches many players from one port, but sends far less than a transfer. Below this pace a swarm is left alone: it has little to give way with. Lower it to catch slow transfers on a slow line; raise it if a game with many players is being matched.',
+            hint: `Sustained upload or download speed across active peers. Usually ${String(SWARM.kbit.usual / 1000)}.`,
+            why: 'Traffic must be spread across peers. One busy peer cannot carry the group. The router normally checks ten seconds of traffic. At twice this speed it can recognise a swarm in about four seconds. A swarm already in Background is kept there down to a quarter of this speed. Raise the threshold if a multiplayer game is being matched.',
           },
         ] as const
       ).map((box) => (
@@ -662,7 +662,7 @@ export function PriorityCard({
                           hint={
                             name === 'p2p'
                               ? `Many active peers on one local port: ${swarmText(values)}.`
-                              : 'Sustained transfers on one or more connections. UDP stays in Observe.'
+                              : 'Heavy TCP downloads can match in about four seconds. Slower ones need more time. UDP stays in Observe.'
                           }
                         />
                       )}
