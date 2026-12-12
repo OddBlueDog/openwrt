@@ -87,7 +87,7 @@ export const SECURITY_PLAIN: Record<string, string> = {
   sae: 'WPA3 only',
   psk2: 'WPA2 only',
   'psk-mixed': 'WPA/WPA2 (very old devices)',
-  none: 'None: an open network',
+  none: 'Open (no password)',
 };
 
 // Wi-Fi mode is the first part of OpenWrt's htmode (HE80 = 802.11ax at

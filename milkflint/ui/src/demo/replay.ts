@@ -11,6 +11,24 @@ type Growth = number | null | Growth[] | { [key: string]: Growth };
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
+// What tells a list's items apart (a process's pid, a device's address, a
+// lookup's name); an item with none of these is told by all its text.
+const IDENTITY = ['pid', 'id', 'key', 'mac', 'addr', 'address', 'ip', 'ifname', 'name', 'device', 'src', 'dst'];
+
+/**
+ * True if a list's item at one place is the same item in every sample.
+ * Lists sorted by a figure (the busiest, the last lookups, processes) move
+ * their items along between samples: another item at the same place isn't
+ * a counter that grew, and drawing between the two would make up figures.
+ */
+function sameItem(items: readonly Record<string, unknown>[]): boolean {
+  const first = items[0];
+  if (first === undefined) return true;
+  let keys = IDENTITY.filter((k) => k in first);
+  if (keys.length === 0) keys = Object.keys(first).filter((k) => typeof first[k] === 'string' || typeof first[k] === 'boolean');
+  return items.every((x) => keys.every((k) => x[k] === first[k]));
+}
+
 function growthOf(values: readonly unknown[]): Growth {
   const first = values[0];
   if (typeof first === 'number') {
@@ -22,7 +40,10 @@ function growthOf(values: readonly unknown[]): Growth {
   }
   if (Array.isArray(first)) {
     if (!values.every((v) => Array.isArray(v) && v.length === first.length)) return null;
-    return first.map((_, i) => growthOf(values.map((v) => (v as unknown[])[i])));
+    return first.map((_, i) => {
+      const items = values.map((v) => (v as unknown[])[i]);
+      return items.every(isObject) && !sameItem(items) ? null : growthOf(items);
+    });
   }
   if (isObject(first)) {
     if (!values.every(isObject)) return null;

@@ -1,9 +1,9 @@
 // A band's card on Networks & radios, the whole band in one place: whether
-// it's on air and how it's doing now, its network (name, password, security,
+// it's on air and how it's doing now, its network (name, security, password,
 // the QR code to join it), then its radio (radio-card.tsx).
 import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
-import { ArrowDownIcon, ArrowUpIcon, EyeIcon, EyeOffIcon } from 'lucide-react';
+import { ArrowDownIcon, ArrowUpIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useState } from 'react';
 import { SNR_HINT } from '@/components/charts/signal-bars';
 import { TimeChart } from '@/components/charts/time-chart';
@@ -13,15 +13,14 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { formatBitrate, formatBytes, formatPercent } from '@/lib/format';
 import { wifiQrText } from '@/lib/qr';
 import { cn } from '@/lib/utils';
 import { explain } from '@/components/explain';
 import { channelLabel, LIVE_POLL_MS, LIVE_WINDOW_S, type LiveBand, modeLabel } from './live';
-import { bandLabel, cipherFits, networkErrors, type RadioForm, type RadioOptions, SECURITY_PLAIN } from './model';
-import { securityOptions } from './security';
+import { bandLabel, cipherFits, networkErrors, type RadioForm, type RadioOptions } from './model';
+import { SecurityFields } from './security-fields';
 import type { RegRule } from '@/lib/api/wireless';
 import { RadioFields } from './radio-card';
 
@@ -262,47 +261,6 @@ function JoinCode({ saved, edited }: { saved: RadioForm; edited: boolean }): Rea
   );
 }
 
-function PasswordInput({
-  id,
-  value,
-  invalid,
-  onChange,
-}: {
-  id: string;
-  value: string;
-  invalid: boolean;
-  onChange: (v: string) => void;
-}): ReactElement {
-  const [show, setShow] = useState(false);
-  return (
-    <div className="relative">
-      <Input
-        id={id}
-        type={show ? 'text' : 'password'}
-        autoComplete="new-password"
-        value={value}
-        className="pr-10 font-mono"
-        aria-invalid={invalid}
-        aria-describedby={invalid ? `${id}-error` : undefined}
-        onChange={(e) => {
-          onChange(e.target.value);
-        }}
-      />
-      <button
-        type="button"
-        onClick={() => {
-          setShow((v) => !v);
-        }}
-        className="absolute inset-y-0 right-0 flex w-10 cursor-pointer items-center justify-center rounded-r-lg text-muted-foreground hover:text-foreground"
-        aria-label={show ? 'Hide password' : 'Show password'}
-        aria-pressed={show}
-      >
-        {show ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
-      </button>
-    </div>
-  );
-}
-
 export function BandCard({
   form,
   saved,
@@ -328,7 +286,6 @@ export function BandCard({
   const id = (field: string): string => `${form.radio}-${field}`;
   const band = bandLabel(form.band);
   const iface = form.iface;
-  const security = securityOptions.find((o) => o.value === form.encryption);
   const credentialsEdited =
     form.ssid !== saved.ssid || form.key !== saved.key || form.encryption !== saved.encryption || form.hidden !== saved.hidden;
 
@@ -392,59 +349,20 @@ export function BandCard({
                     }}
                   />
                 </Field>
-                {form.encryption !== 'none' && (
-                  <Field
-                    id={id('key')}
-                    label="Password"
-                    error={errors.key}
-                    {...explain('8 to 63 characters. Devices already joined need the new one to join again.', [
-                      `wireless.${iface}.key`,
-                    ])}
-                  >
-                    <PasswordInput
-                      id={id('key')}
-                      value={form.key}
-                      invalid={errors.key !== undefined}
-                      onChange={(v) => {
-                        set('key', v);
-                      }}
-                    />
-                  </Field>
-                )}
-                <Field
-                  id={id('security')}
-                  label="Security"
-                  {...explain(
-                    `${security?.hint ?? 'Set outside this page.'} ${security === undefined ? '' : `In OpenWrt’s terms: ${security.label} (${security.value}).`} The cipher is further down this card.`,
-                    [`wireless.${iface}.encryption`],
-                  )}
-                >
-                  <Select
-                    value={form.encryption}
-                    onValueChange={(v) => {
-                      set('encryption', v);
-                      // a cipher the new mode can't have would keep the network from starting
-                      if (form.cipher !== '' && !cipherFits(form.cipher, v)) set('cipher', '');
-                    }}
-                  >
-                    <SelectTrigger id={id('security')}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {securityOptions.map((o) => (
-                        <SelectItem key={o.value} value={o.value}>
-                          {SECURITY_PLAIN[o.value] ?? o.label}
-                        </SelectItem>
-                      ))}
-                      {security === undefined && (
-                        <SelectItem value={form.encryption}>
-                          {form.encryption}
-                          {form.cipher === '' ? '' : `+${form.cipher}`} (set elsewhere)
-                        </SelectItem>
-                      )}
-                    </SelectContent>
-                  </Select>
-                </Field>
+                <SecurityFields
+                  at={form.radio}
+                  aps={[iface]}
+                  network={form}
+                  error={errors.key}
+                  onSecurity={(v) => {
+                    set('encryption', v);
+                    // A cipher the new mode can't use would prevent the network from starting.
+                    if (form.cipher !== '' && !cipherFits(form.cipher, v)) set('cipher', '');
+                  }}
+                  onPassword={(v) => {
+                    set('key', v);
+                  }}
+                />
               </div>
             )}
             <div className="@min-[28rem]:col-start-2 @min-[28rem]:row-span-2 @min-[28rem]:row-start-1">

@@ -92,6 +92,17 @@ function touched(changes: readonly Change[]): string[] {
 
 const DRIVER_OPTIONS = /he_spr_|he_mu_edca_|he_twt_responder|multicast_to_unicast|qos_map_set/;
 
+test('saving an open network removes the saved key and never writes a password draft', () => {
+  const before = band('radio0', '2g');
+  const open = { ...before, encryption: 'none', key: 'draft' };
+  assert.deepEqual(networkErrors(open), {});
+  const changes = networkChanges(open, before);
+  assert.deepEqual(
+    changes.filter((change) => touched([change]).includes('default_radio0.key')),
+    [{ op: 'unset', config: 'wireless', section: 'default_radio0', options: ['key'] }],
+  );
+});
+
 test('a network save writes the band’s network and radio, never a driver option', () => {
   const [before] = two();
   assert.ok(before !== undefined);

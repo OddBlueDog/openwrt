@@ -262,6 +262,8 @@ export class FakeRouter {
         return [code, data];
       }
     }
+    // Smart Queue's traffic priorities, turned on in the demo: a worker with nothing matched yet
+    if (name === 'milkflint.priorities') return [OK, { message: null, warning: null, devices: [], total: 0, more: 0, hits: {} }];
     if (object === 'file' && method === 'exec') return [OK, { code: 0, stdout: '', stderr: '' }];
     if (object === 'file' && method === 'read') return [NOT_FOUND];
     // done, in the words the app's replies use for it

@@ -35,6 +35,7 @@ import {
   type Direction,
   type DirectionForm,
   downloadMq,
+  fillLinkPreset,
   RTT_PRESETS,
   scriptTins,
   advancedFieldNames,
@@ -55,7 +56,7 @@ import {
   sparseAheadNow,
 } from './cake-extras';
 import { cakeTargetMs, NO_SPLIT_GSO_KBIT, takesWhole } from './gso';
-import { linkPresets, lowMemlimit, presetOverhead } from './model';
+import { linkPresets, lowMemlimit } from './model';
 import { multiQueueThresholdKbit, usesMultiQueue } from './multi-queue';
 
 export type TabId = Direction | 'line' | 'queue';
@@ -446,7 +447,7 @@ function DirectionTab({
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Kept on for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off on the page to change this.'
+                  ? 'Kept on for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under Traffic priorities, Queue settings, to change this.'
                   : 'After sorting downloads into tins, CAKE clears the marks they came with: your provider’s mean nothing on your network.'
               }
               onChange={(v) => {
@@ -462,7 +463,7 @@ function DirectionTab({
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Follows Prioritise by traffic type while Keep devices’ priorities on downloads is on: on, downloads go into tins by their connection’s own mark. Change either on the page.'
+                  ? 'Follows Prioritise by traffic type while Keep devices’ priorities on downloads is on: on, downloads go into tins by their connection’s own mark. Change either under Traffic priorities, Queue settings.'
                   : 'With layer_cake, downloads get tins by the marks they arrive with; off, they share one tin (sqm-scripts’ default).'
               }
               onChange={(v) => {
@@ -483,7 +484,7 @@ function DirectionTab({
                 ? 'Overrides Clear DSCP marks above; usually left as it is.'
                 : d.wash === 'nowash'
                   ? 'Keep devices’ priorities on downloads can’t work with this: it puts each connection’s own mark back where CAKE clears the provider’s. Choose Same as Clear DSCP marks.'
-                  : 'Kept as Clear DSCP marks for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off on the page to change this.'
+                  : 'Kept as Clear DSCP marks for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under Traffic priorities, Queue settings, to change this.'
           }
         >
           <Pick
@@ -904,16 +905,7 @@ function LineTab({
               type="button"
               className="rounded-md border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               onClick={() => {
-                setF((x) => ({
-                  ...x,
-                  linklayer: p.linklayer,
-                  overhead: presetOverhead(p, data.device),
-                  mpu: 'mpu' in p ? p.mpu : '',
-                  // the presets are CAKE's own compensation
-                  llam: ['', 'default', 'cake'].includes(x.llam) ? x.llam : '',
-                  down: { ...x.down, ptm: 'ptm' in p },
-                  up: { ...x.up, ptm: 'ptm' in p },
-                }));
+                setF((x) => fillLinkPreset(x, p, data.device));
               }}
             >
               {p.label}

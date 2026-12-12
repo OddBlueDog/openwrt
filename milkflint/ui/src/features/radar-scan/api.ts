@@ -100,7 +100,9 @@ export async function startScan(radio: string, phy: string, blocks: readonly Blo
 }
 
 export async function stopScan(): Promise<void> {
-  await call('milkflint.radarscan', 'stop', {}, z.object({ stopping: z.boolean() }));
+  // `stopping` false alone is a scan that had already ended: nothing went wrong
+  const res = await call('milkflint.radarscan', 'stop', {}, z.object({ stopping: z.boolean(), error: z.string().optional() }));
+  if (res.error !== undefined) throw new Error('The router couldn’t pass the stop on to the scan.');
 }
 
 /** The chip's last radar reports, newest last; null when the Wi-Fi driver doesn't keep them. */

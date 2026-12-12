@@ -47,7 +47,7 @@ test('Custom… stays picked while a figure is typed, through one the list has, 
   const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
   const screen = await renderWithProviders(
     <TooltipProvider>
-      <AdvancedSheet data={advancedData(queue, [], false)} onClose={vi.fn()} onSubmit={onSubmit} />
+      <AdvancedSheet data={advancedData(queue, [], false, 'eth1')} onClose={vi.fn()} onSubmit={onSubmit} />
     </TooltipProvider>,
   );
   const pick = screen.getByRole('combobox', { name: LABEL });
@@ -81,7 +81,7 @@ test('one saved by hand opens on Custom… with its figure; a preset picked hide
   const cake = section('cake', 'cake', { sparse_ahead: '750' });
   const screen = await renderWithProviders(
     <TooltipProvider>
-      <AdvancedSheet data={advancedData(queue, [cake], false)} onClose={vi.fn()} onSubmit={vi.fn()} />
+      <AdvancedSheet data={advancedData(queue, [cake], false, 'eth1')} onClose={vi.fn()} onSubmit={vi.fn()} />
     </TooltipProvider>,
   );
   const pick = screen.getByRole('combobox', { name: LABEL });

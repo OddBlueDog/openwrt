@@ -1,81 +1,21 @@
 // A network's Wi-Fi fields, shared by Guest Wi-Fi and Subnets & VLANs: its
-// name, password and security, and the bands it's on. Each "Why?" names the
+// name, security and password, and the bands it's on. Each "Why?" names the
 // UCI options the control writes.
 import { Link } from '@tanstack/react-router';
-import { CheckIcon, EyeIcon, EyeOffIcon, RefreshCwIcon } from 'lucide-react';
-import { type ReactElement, useState } from 'react';
+import { CheckIcon } from 'lucide-react';
+import type { ReactElement } from 'react';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
-import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
-import { SECURITY_PLAIN } from '../wifi/model';
-import { securityOptions } from '../wifi/security';
+import { SecurityFields } from '../wifi/security-fields';
 import { bandLabel, type Creds, generateKey, type Radio } from './model';
 
 /** `option` of each access point, as the "Why?" lists them. */
 const apOptions = (aps: readonly string[], option: string): string[] => aps.map((a) => `wireless.${a}.${option}`);
 
-export function PasswordInput({
-  id,
-  value,
-  invalid,
-  onChange,
-  onGenerate,
-}: {
-  id: string;
-  value: string;
-  invalid: boolean;
-  onChange: (v: string) => void;
-  onGenerate: () => void;
-}): ReactElement {
-  const [show, setShow] = useState(false);
-  return (
-    <div className="flex gap-2">
-      <div className="relative flex-1">
-        <Input
-          id={id}
-          type={show ? 'text' : 'password'}
-          autoComplete="new-password"
-          value={value}
-          className="pr-10 font-mono"
-          aria-invalid={invalid}
-          aria-describedby={invalid ? `${id}-error` : undefined}
-          onChange={(e) => {
-            onChange(e.target.value);
-          }}
-        />
-        <button
-          type="button"
-          onClick={() => {
-            setShow((v) => !v);
-          }}
-          className="absolute inset-y-0 right-0 flex w-10 cursor-pointer items-center justify-center rounded-r-lg text-muted-foreground hover:text-foreground"
-          aria-label={show ? 'Hide password' : 'Show password'}
-          aria-pressed={show}
-        >
-          {show ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
-        </button>
-      </div>
-      <Button
-        variant="outline"
-        size="icon"
-        aria-label="Make up a new password"
-        title="Make up a new password"
-        onClick={() => {
-          onGenerate();
-          setShow(true);
-        }}
-      >
-        <RefreshCwIcon />
-      </Button>
-    </div>
-  );
-}
-
-/** A network name, password and security: a network's own, or one band's. */
+/** A network name, security and password: a network's own, or one band's. */
 export function CredsFields({
   at,
   creds,
@@ -99,7 +39,6 @@ export function CredsFields({
   const set = (patch: Partial<Creds>): void => {
     onChange({ ...creds, ...patch });
   };
-  const security = securityOptions.find((o) => o.value === creds.encryption);
   return (
     <>
       <Field
@@ -119,57 +58,20 @@ export function CredsFields({
           }}
         />
       </Field>
-      {creds.encryption !== 'none' && (
-        <Field
-          id={`${at}-key`}
-          label="Password"
-          error={keyError}
-          {...explain(
-            '8 to 63 characters. A new one locks out every device that has the old, until it joins again with the new.',
-            apOptions(aps, 'key'),
-          )}
-        >
-          <PasswordInput
-            id={`${at}-key`}
-            value={creds.key}
-            invalid={keyError !== undefined}
-            onChange={(key) => {
-              set({ key });
-            }}
-            onGenerate={() => {
-              set({ key: generateKey() });
-            }}
-          />
-        </Field>
-      )}
-      <Field
-        id={`${at}-security`}
-        label="Security"
-        {...explain(
-          `${security?.hint ?? 'Set outside this page.'}${security === undefined ? '' : ` In OpenWrt’s terms: ${security.label} (${security.value}).`}`,
-          apOptions(aps, 'encryption'),
-        )}
-      >
-        <Select
-          value={creds.encryption}
-          onValueChange={(v) => {
-            // a cipher chosen in LuCI belongs to the mode it was chosen for
-            set({ encryption: v, cipher: v === saved.encryption ? saved.cipher : '' });
-          }}
-        >
-          <SelectTrigger id={`${at}-security`}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {securityOptions.map((o) => (
-              <SelectItem key={o.value} value={o.value}>
-                {SECURITY_PLAIN[o.value] ?? o.label}
-              </SelectItem>
-            ))}
-            {security === undefined && <SelectItem value={creds.encryption}>{creds.encryption} (set elsewhere)</SelectItem>}
-          </SelectContent>
-        </Select>
-      </Field>
+      <SecurityFields
+        at={at}
+        network={creds}
+        aps={aps}
+        error={keyError}
+        generate={generateKey}
+        onPassword={(key) => {
+          set({ key });
+        }}
+        onSecurity={(v) => {
+          // A cipher chosen in LuCI belongs to the mode it was chosen for.
+          set({ encryption: v, cipher: v === saved.encryption ? saved.cipher : '' });
+        }}
+      />
     </>
   );
 }

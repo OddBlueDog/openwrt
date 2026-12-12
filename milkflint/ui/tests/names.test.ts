@@ -1,7 +1,15 @@
 // The shared names module: MAC -> name, and address -> device, plus the one DHCP lease call's mapping.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { addressNamesFrom, givenNames, leasedNames, namesFrom, namesFromRouter } from '../src/lib/api/names.ts';
+import {
+  addressNamesFrom,
+  frameAddressNamesFrom,
+  givenNames,
+  leasedNames,
+  namesFrom,
+  namesFromRouter,
+} from '../src/lib/api/names.ts';
+import { priorityDevices } from '../src/features/sqm/priority-devices.ts';
 import { leasesFrom, type Lease, type Lease6, type Neighbor } from '../src/lib/api/network.ts';
 import type { Section } from '../src/lib/api/uci.ts';
 
@@ -123,4 +131,49 @@ test('leasedNames: a nameless IPv6 lease does not erase the IPv4 lease name of t
   const leased = leasedNames(v4, v6);
   assert.equal(leased.get('aa:bb:cc:00:00:01'), 'laptop');
   assert.equal(leased.has('aa:bb:cc:00:00:02'), false);
+});
+
+test('frameAddressNamesFrom: a computer whose DHCPv6 lease is under another adapter’s MAC is one device, by the MAC on the wire', () => {
+  // on Wi-Fi as …:aa, with a DHCPv6 lease whose identifier was made from its Ethernet port, …:ee
+  const wifi = '02:00:00:00:00:aa';
+  const fromDuid = '02:00:00:00:00:EE';
+  const hints = {
+    [fromDuid]: { name: 'DESKTOP', ip6addrs: ['2001:db8:1::3fe', 'fd00::3fe'] },
+    '02:00:00:00:00:AA': { name: 'DESKTOP.lan', ipaddrs: ['192.168.1.50'], ip6addrs: ['2001:db8:1::abcd'] },
+  };
+  const v4 = [{ macaddr: wifi, ipaddr: '192.168.1.50', hostname: 'DESKTOP' }];
+  const v6 = [{ macaddr: fromDuid, ip6addrs: ['2001:db8:1::3fe', 'fd00::3fe'], hostname: 'DESKTOP' }];
+  const names = new Map([
+    [wifi, 'DESKTOP'],
+    [fromDuid.toLowerCase(), 'DESKTOP'],
+  ]);
+  // shown, either MAC will do: the lease's addresses stay under the lease's MAC, two devices
+  assert.equal(priorityDevices(addressNamesFrom(hints, v4, v6, [], names)).length, 2);
+  // matched against frames: asleep, the leased addresses are in nobody's neighbour table and are left out
+  const asleep = priorityDevices(frameAddressNamesFrom(hints, v4, v6, [], names));
+  assert.deepEqual(
+    asleep.map((d) => [d.mac, d.name, d.ips]),
+    [[wifi, 'DESKTOP', ['192.168.1.50', '2001:db8:1::abcd']]],
+  );
+  // awake and using a leased address: the neighbour table says whose it is on the wire
+  const awake = priorityDevices(
+    frameAddressNamesFrom(hints, v4, v6, [{ ip: '2001:db8:1::3fe', mac: wifi, dev: 'br-lan', state: 2 }], names),
+  );
+  assert.deepEqual(
+    awake.map((d) => [d.mac, d.ips]),
+    [[wifi, ['192.168.1.50', '2001:db8:1::3fe', '2001:db8:1::abcd']]],
+  );
+  // plugged in by that Ethernet port as well: its MAC is on the wire too, and is a device of its own
+  const both = frameAddressNamesFrom(hints, v4, v6, [{ ip: '192.168.1.51', mac: fromDuid, dev: 'br-lan', state: 2 }], names);
+  assert.equal(both.get('fd00::3fe')?.mac, fromDuid.toLowerCase());
+  assert.equal(priorityDevices(both).length, 2);
+  // a device known by IPv6 alone, from the neighbour table, is still listed
+  const v6only = frameAddressNamesFrom(
+    {},
+    [],
+    [],
+    [{ ip: 'fd00::77', mac: '02:00:00:00:00:77', dev: 'br-lan', state: 4 }],
+    new Map(),
+  );
+  assert.deepEqual([...v6only], [['fd00::77', { mac: '02:00:00:00:00:77' }]]);
 });

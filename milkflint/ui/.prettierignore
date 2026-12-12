@@ -4,6 +4,8 @@ dist-demo
 demo/recording.json
 demo/recording.raw.json
 dist-ssr
+# scratch: previews and logs left by tools (git-ignored)
+out
 node_modules
 # written by pnpm
 pnpm-lock.yaml

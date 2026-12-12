@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { OPENWRT_QOS_MAP } from '../src/features/wifi/qos-map.ts';
+import { priorityMapsOf } from '../src/features/sqm/api.ts';
+import { section } from './uci-fixture.ts';
+import { newRule } from '../src/features/sqm/priority-presets.ts';
+import { markingLabel, priorityMap, shadowedRules, wifiPriority } from '../src/features/sqm/priority-match.ts';
+
+test('wireless preview keeps only distinct QoS maps of enabled access points', () => {
+  const ap = { mode: 'ap', device: 'radio0' };
+  assert.deepEqual(
+    priorityMapsOf([
+      section('wifi-device', 'radio0'),
+      section('wifi-device', 'radio1', { disabled: '1' }),
+      section('wifi-iface', 'off', { ...ap, disabled: '1', qos_map_set: 'inactive' }),
+      section('wifi-iface', 'no-radio', { ...ap, device: 'radio1', qos_map_set: 'inactive' }),
+      section('wifi-iface', 'station', { ...ap, mode: 'sta', qos_map_set: 'inactive' }),
+      section('wifi-iface', 'main', ap),
+      section('wifi-iface', 'guest', { ...ap, qos_map_set: OPENWRT_QOS_MAP }),
+      section('wifi-iface', 'iot', { ...ap, qos_map_set: OPENWRT_QOS_MAP }),
+    ]),
+    ['', OPENWRT_QOS_MAP],
+  );
+});
+
+test('preview follows Diffserv4 and per-AP user priorities, including exceptions and unknown maps', () => {
+  for (const [key, code, tin, wifi] of [
+    ['normal', 0, 'Best effort', 'Best effort'],
+    ['background', 1, 'Bulk', 'Background'],
+    ['gaming', 32, 'Voice', 'Video'],
+    ['video', 34, 'Video', 'Video'],
+    ['voice', 46, 'Voice', 'Voice'],
+  ] as const) {
+    assert.equal(priorityMap[key].dscp, code);
+    assert.equal(priorityMap[key].cake, tin);
+    assert.equal(wifiPriority(key, undefined), wifi);
+    assert.equal(wifiPriority(key, ['']), wifi);
+    assert.equal(wifiPriority(key, [OPENWRT_QOS_MAP]), wifi);
+  }
+  const ranges = '0,7,8,15,16,23,24,31,32,39,40,47,48,55,56,63';
+  assert.equal(wifiPriority('voice', [ranges]), 'Video');
+  assert.equal(wifiPriority('voice', ['46,1,' + ranges]), 'Background');
+  assert.equal(wifiPriority('voice', ['', ranges, ranges]), 'Voice / Video');
+  assert.equal(wifiPriority('gaming', ['invalid']), 'Custom map');
+  assert.equal(markingLabel(0), 'Unmarked (0)');
+  assert.equal(markingLabel(46), 'EF (46)');
+  assert.equal(markingLabel(63), 'DSCP 63');
+});
+
+test('a conflict must cover source, destination, ports, protocol, family and incoming marking', () => {
+  const broad = {
+    ...newRule('192.168.1.0/24'),
+    subnet: '203.0.113.0/24',
+    sourcePorts: '1000-2000',
+    ports: '3000-4000',
+    matchDscp: 46,
+  };
+  const specific = {
+    ...broad,
+    device: '192.168.1.100',
+    subnet: '203.0.113.128/25',
+    sourcePorts: '1500',
+    ports: '3500',
+    protocol: 'udp' as const,
+  };
+  assert.deepEqual(shadowedRules([broad, specific]).get(1), [0]);
+  assert.equal(shadowedRules([specific, broad]).size, 0);
+  for (const patch of [
+    { device: '192.168.2.1' },
+    { device: '02:00:00:00:00:50' },
+    { subnet: '' },
+    { subnet: '203.0.112.0/23' },
+    { ports: '3500-4100' },
+    { sourcePorts: '999' },
+    { matchDscp: 0 },
+    { matchDscp: undefined },
+    { enabled: false },
+  ]) {
+    assert.equal(shadowedRules([broad, { ...specific, ...patch }]).size, 0);
+  }
+  const v6 = { ...newRule('2001:db8:1::/48') };
+  assert.deepEqual(shadowedRules([v6, newRule('2001:db8:1:2::1')]).get(1), [0]);
+  assert.equal(shadowedRules([v6, newRule('any')]).size, 0);
+  assert.equal(shadowedRules([{ ...broad, enabled: false }, specific]).size, 0);
+  assert.equal(shadowedRules([newRule(), specific]).size, 0);
+});
+
+test('overrides precede main LAN presets, preserving IPv6 ports, trust resets and both transports', () => {
+  const preset = newRule('02:00:00:00:00:50', true);
+  const both = { ...newRule('any'), ports: '19132', ports6: '19133' };
+  assert.deepEqual(shadowedRules([preset, both]).get(0), [1]);
+  assert.equal(shadowedRules([preset, { ...both, ports6: '' }]).size, 0);
+  assert.equal(shadowedRules([preset, { ...both, matchDscp: 46 }]).size, 0);
+  assert.equal(shadowedRules([preset, { ...both, matchDscp: 0 }], true).size, 0);
+  assert.deepEqual(shadowedRules([preset, { ...both, matchDscp: 0 }]).get(0), [1]);
+  assert.deepEqual(shadowedRules([{ ...both, protocol: 'tcp' }, { ...both, protocol: 'udp' }, both]).get(2), [0, 1]);
+  assert.equal(shadowedRules([{ ...both, protocol: 'tcp' }, both]).size, 0);
+});

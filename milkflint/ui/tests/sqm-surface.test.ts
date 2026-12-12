@@ -55,7 +55,7 @@ test('More settings names what isn’t at its usual value', () => {
   assert.deepEqual(moreSummary(data.form, data), []);
   assert.deepEqual(
     moreSummary({ ...data.form, prioritise: true, latency: 'low', perDevice: true, restoreDscp: true, device: 'eth0' }, data),
-    ['Prioritise by traffic type', 'Low latency target', 'Fair share per device', 'Devices’ priorities kept', 'Shapes eth0'],
+    ['Low latency target', 'Fair share per device', 'Shapes eth0'],
   );
   assert.deepEqual(moreSummary({ ...data.form, latency: 'custom' }, data), ['Custom latency target']);
 });

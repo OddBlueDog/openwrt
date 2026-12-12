@@ -99,12 +99,61 @@ export function addressNamesFrom(
   return out;
 }
 
-export async function loadAddressNames(): Promise<Map<string, AddressName>> {
+/**
+ * As addressNamesFrom, for when the MAC is matched against the frames a
+ * device sends (a firewall or priority rule by MAC) and not only shown: the
+ * MAC of the address in the neighbour table first, as that is who answers for
+ * it on the wire, then a DHCPv4 lease's and a hint's IPv4 addresses (the
+ * hardware address the device asked with).
+ *
+ * A DHCPv6 lease has no hardware address. Its MAC is worked out from the
+ * client's identifier (DUID), which a computer makes once from one of its
+ * adapters and uses on all of them: a laptop on Wi-Fi can lease under its
+ * Ethernet port's. So a hint's IPv6 addresses and a DHCPv6 lease's count only
+ * for a MAC also seen one of the ways above. Under a MAC known from an
+ * identifier alone they are left out, and the device has one entry, not two.
+ */
+export function frameAddressNamesFrom(
+  hints: HostHints,
+  v4: Lease[],
+  v6: Lease6[],
+  neighbors: Neighbor[],
+  names: Map<string, string>,
+): Map<string, AddressName> {
+  const out = new Map<string, AddressName>();
+  const seen = new Set<string>();
+  const add = (addr: string | undefined, rawMac: string | undefined, onWire: boolean) => {
+    if (addr === undefined || addr === '' || rawMac === undefined || rawMac === '') return;
+    const mac = rawMac.toLowerCase();
+    if (onWire) seen.add(mac);
+    else if (!seen.has(mac)) return;
+    if (out.has(addr)) return;
+    const name = names.get(mac);
+    out.set(addr, name === undefined ? { mac } : { mac, name });
+  };
+  for (const n of neighbors) add(n.ip, n.mac, true);
+  for (const l of v4) add(l.ipaddr, l.macaddr, true);
+  for (const [mac, h] of Object.entries(hints)) for (const a of h.ipaddrs ?? []) add(a, mac, true);
+  for (const [mac, h] of Object.entries(hints)) for (const a of h.ip6addrs ?? []) add(a, mac, false);
+  for (const l of v6) for (const a of l.ip6addrs) add(a, l.macaddr, false);
+  return out;
+}
+
+async function routerNames(): Promise<[HostHints, Lease[], Lease6[], Neighbor[], Map<string, string>]> {
   const [leases, hints, neighbors, dhcp] = await Promise.all([
     getDhcpLeases().catch(() => ({ v4: [] as Lease[], v6: [] as Lease6[] })),
     getHostHints().catch((): HostHints => ({})),
     getNeighbors().catch((): Neighbor[] => []),
     getConfig('dhcp').catch(() => []),
   ]);
-  return addressNamesFrom(hints, leases.v4, leases.v6, neighbors, namesFromRouter(leases, hints, dhcp));
+  return [hints, leases.v4, leases.v6, neighbors, namesFromRouter(leases, hints, dhcp)];
+}
+
+/** Address -> its device by the MAC its frames carry (frameAddressNamesFrom). */
+export async function loadFrameAddressNames(): Promise<Map<string, AddressName>> {
+  return frameAddressNamesFrom(...(await routerNames()));
+}
+
+export async function loadAddressNames(): Promise<Map<string, AddressName>> {
+  return addressNamesFrom(...(await routerNames()));
 }

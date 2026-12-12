@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
 import { cakeExtrasOf, cakeExtrasOptions, SPARSE_AHEAD_MAX } from './cake-extras';
 import { takesWhole, type Whole, wholeOf, wholeValue, words } from './gso';
+import { type LinkPresetDef, presetOverhead } from './model';
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
 
 export type Direction = 'down' | 'up';
@@ -127,7 +128,10 @@ export const advancedFieldNames = advancedFields.keyof().options;
 export interface AdvancedData {
   form: AdvancedForm;
   section: string;
-  /** the WAN port it shapes; the download's CAKE is on its ifb */
+  /**
+   * the device it shapes; the download's CAKE is on its ifb. Where the queue
+   * has no interface saved, the one the Smart Queue page shows for it (sqmData's)
+   */
   device: string;
   queue: Section;
   milkflint: Section[];
@@ -233,8 +237,11 @@ export function optsWith(current: string | undefined, was: DirectionForm, now: D
   return changed ? items.flatMap((i) => i.words).join(' ') : undefined;
 }
 
-/** @param pppoe the internet connection is PPPoE: Automatic multi-queue's threshold is its (./multi-queue.ts) */
-export function advancedData(queue: Section, milkflint: Section[], pppoe: boolean): AdvancedData {
+/**
+ * @param pppoe the internet connection is PPPoE: Automatic multi-queue's threshold is its (./multi-queue.ts)
+ * @param device the queue's device, as sqmData has it (its form's): the queue's interface, or the internet connection's while none is saved
+ */
+export function advancedData(queue: Section, milkflint: Section[], pppoe: boolean, device: string): AdvancedData {
   const downloadKbit = Number(str(queue, 'download') ?? '0');
   const iq = str(queue, 'iqdisc_opts');
   const mqEgress = str(queue, 'use_mq_egress');
@@ -267,7 +274,7 @@ export function advancedData(queue: Section, milkflint: Section[], pppoe: boolea
       verbosity: str(queue, 'verbosity') ?? '',
     },
     section: queue['.name'],
-    device: str(queue, 'interface') ?? '',
+    device,
     queue,
     milkflint,
     downloadKbit,
@@ -275,6 +282,24 @@ export function advancedData(queue: Section, milkflint: Section[], pppoe: boolea
     useMq: bool(queue, 'use_mq'),
     dscpRestore: str(cake, 'dscp_restore') === '1',
     pppoe,
+  };
+}
+
+/**
+ * The form with a connection type's link options filled in, for a queue on
+ * this device (the line tab's Fill in for): its overhead there, and CAKE's own
+ * compensation. Nothing is saved until the sheet is.
+ */
+export function fillLinkPreset(f: AdvancedForm, p: LinkPresetDef, device: string): AdvancedForm {
+  return {
+    ...f,
+    linklayer: p.linklayer,
+    overhead: presetOverhead(p, device),
+    mpu: p.mpu ?? '',
+    // the presets are CAKE's own compensation
+    llam: ['', 'default', 'cake'].includes(f.llam) ? f.llam : '',
+    down: { ...f.down, ptm: p.ptm === true },
+    up: { ...f.up, ptm: p.ptm === true },
   };
 }
 

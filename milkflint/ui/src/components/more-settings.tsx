@@ -3,6 +3,8 @@ import { ChevronDownIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useId, useState } from 'react';
 import { cn } from '@/lib/utils';
 
+export type Disclosure = readonly [open: boolean, setOpen: (open: boolean) => void];
+
 /**
  * Rarely changed settings, folded away under "More settings"; `summary`
  * says which of them aren't at their usual value, so nothing unusual hides
@@ -14,6 +16,7 @@ export function MoreSettings({
   title = 'More settings',
   summary,
   forceOpen = false,
+  disclosure,
   layout = 'row',
   className,
   children,
@@ -22,13 +25,16 @@ export function MoreSettings({
   title?: string;
   summary: string | undefined;
   forceOpen?: boolean;
+  /** Let a shortcut elsewhere on the page open this panel. */
+  disclosure?: Disclosure | undefined;
   /** 'row' around a settings card's rows (the default), 'stacked' around a sheet's fields. */
   layout?: 'row' | 'stacked';
   /** Where it sits in its parent (a grid cell, the foot of a card) */
   className?: string;
   children: ReactNode;
 }): ReactElement {
-  const [chosen, setOpen] = useState(false);
+  const local = useState(false);
+  const [chosen, setOpen] = disclosure ?? local;
   const open = chosen || forceOpen;
   const panel = useId();
   return (
@@ -38,7 +44,7 @@ export function MoreSettings({
         aria-expanded={open}
         aria-controls={panel}
         onClick={() => {
-          setOpen((o) => !o);
+          setOpen(!chosen);
         }}
         className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-sm py-2 text-left text-sm font-medium hover:text-primary"
       >

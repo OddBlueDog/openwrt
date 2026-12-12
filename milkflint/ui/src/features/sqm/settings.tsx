@@ -1,5 +1,6 @@
 // Smart Queue's settings on the page: the line's speeds and its connection
-// type first, then the less often changed ones under More settings. The
+// type first, then the less often changed ones under More settings, the
+// round-trip ones at their foot (./rtt-settings.tsx). The
 // expert ones (multi-queue, the upload's ACK filter and memory) are in the
 // advanced sheet; the page still offers the ACK filter when the speeds call
 // for it, and one CAKE when multi-queue can't run with what's set.
@@ -7,7 +8,7 @@ import { InfoIcon, TriangleAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { FormField, SelectField, SwitchField } from '@/components/form';
-import { MoreSettings } from '@/components/more-settings';
+import { type Disclosure, MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -16,10 +17,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import type { SettingsFormApi } from '@/lib/form/use-settings-form';
 import { ACK_FILTER_RATIO, suggestsAckFilter } from './ack-filter';
 import {
-  isPppoeDevice,
   type LatencyTarget,
   latencyTargets,
-  type LinkGap,
   type LinkPreset,
   linkPresets,
   presetOverhead,
@@ -27,21 +26,8 @@ import {
   type SqmErrors,
   type SqmForm,
 } from './model';
-import { linkUnasked, moreSummary } from './surface';
-
-/** What the Connection type's choice has instead, when it's near a preset (./model.ts), for a queue on this device */
-function gapText(gap: LinkGap, device: string): string {
-  switch (gap) {
-    case 'mpu':
-      return 'no smallest packet size';
-    case 'ptm':
-      return 'no PTM';
-    case 'overhead':
-      return isPppoeDevice(device) ? 'the internet port’s overhead, short on a PPPoE session' : 'a PPPoE session’s overhead';
-    case 'mechanism':
-      return 'tc’s size table instead of CAKE’s own (in LuCI)';
-  }
-}
+import { RttSettings } from './rtt-settings';
+import { customLinkLabel, linkNearText, linkUnasked, moreSummary } from './surface';
 
 type Form = SettingsFormApi<SqmForm>;
 
@@ -97,12 +83,7 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
                     With no compensation, the queue can build up in your modem instead.
                   </span>
                 )}
-                {near !== undefined && (
-                  <span className="mt-1 block text-warning">
-                    {linkPresets[near.preset].label} with {near.gaps.map((g) => gapText(g, data.form.device)).join(', ')}: choose{' '}
-                    {linkPresets[near.preset].label} again to set it as this page does.
-                  </span>
-                )}
+                {near !== undefined && <span className="mt-1 block">{linkNearText(near, data.form.device)}</span>}
               </>
             )
           }
@@ -133,13 +114,7 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
                       : `${p.label} · ${presetOverhead(p, values.device)} bytes`}
                   </SelectItem>
                 ))}
-                {values.link === 'custom' && (
-                  <SelectItem value="custom">
-                    {data.linkNear === undefined
-                      ? 'Custom: see Advanced'
-                      : `Custom: near ${linkPresets[data.linkNear.preset].label}`}
-                  </SelectItem>
-                )}
+                {values.link === 'custom' && <SelectItem value="custom">{customLinkLabel(data.linkNear)}</SelectItem>}
               </SelectContent>
             </Select>
           )}
@@ -149,49 +124,14 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
   );
 }
 
-function More({ form, values, data }: { form: Form; values: SqmForm; data: SqmData }): ReactElement {
+function More({ form, values, data, errors, more }: SettingsProps): ReactElement {
   const unusual = moreSummary(values, data);
-  const downloadsTinned = values.restoreDscp || data.squash.squash_ingress === '0';
   return (
-    <MoreSettings summary={unusual.length > 0 ? unusual.join(' · ') : 'Mode, latency target, fairness, interface'}>
-      <form.Field name="prioritise">
-        {(field) => (
-          <FormField
-            field={field}
-            id="mode"
-            label="Mode"
-            hint={
-              values.prioritise
-                ? 'Calls and games go ahead of downloads and backups.'
-                : 'One fair queue for everything. Best for most homes.'
-            }
-            why={
-              values.prioritise
-                ? downloadsTinned
-                  ? 'CAKE sorts traffic into tins by its DSCP marks, both ways (diffserv tins). sqm’s script: layer_cake.qos.'
-                  : 'CAKE sorts uploads into tins by their DSCP marks (diffserv tins). Downloads arrive with your provider’s marks, which mean nothing here: they get tins with Keep devices’ priorities on downloads. sqm’s script: layer_cake.qos.'
-                : 'Every flow gets its fair share, with small ones such as calls and games going first anyway. sqm’s script: piece_of_cake.qos.'
-            }
-          >
-            {(control) => (
-              <Select
-                value={field.state.value ? 'layer' : 'simple'}
-                onValueChange={(v) => {
-                  field.handleChange(v === 'layer');
-                }}
-              >
-                <SelectTrigger {...control} onBlur={field.handleBlur}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="simple">Simple (piece_of_cake)</SelectItem>
-                  <SelectItem value="layer">Prioritise by traffic type (layer_cake)</SelectItem>
-                </SelectContent>
-              </Select>
-            )}
-          </FormField>
-        )}
-      </form.Field>
+    <MoreSettings
+      disclosure={more}
+      summary={unusual.length > 0 ? unusual.join(' · ') : 'Latency target, fairness, interface'}
+      forceOpen={errors.rwndClamp !== undefined}
+    >
       <form.Field name="latency">
         {(field) => (
           <SelectField
@@ -213,35 +153,8 @@ function More({ form, values, data }: { form: Form; values: SqmForm; data: SqmDa
             field={field}
             id="perDevice"
             label="Fair share per device"
-            hint="One device’s downloads can’t crowd out the others."
+            hint="Share bandwidth between devices, even when one opens many connections. This applies with or without traffic priorities."
             why="CAKE’s per-host isolation behind NAT: nat, dual-dsthost and ingress in the download’s options (iqdisc_opts), nat and dual-srchost in the upload’s (eqdisc_opts)."
-          />
-        )}
-      </form.Field>
-      <form.Field name="restoreDscp">
-        {(field) => (
-          <SwitchField
-            field={field}
-            id="restoreDscp"
-            label="Keep devices’ priorities on downloads"
-            hint={values.enabled ? 'Downloads get back the priority mark their connection was sent with.' : undefined}
-            status={values.enabled ? undefined : 'Needs Smart Queue on.'}
-            disabled={!values.enabled}
-            why={
-              <>
-                Devices mark what they send as calls, video or background transfers (DSCP), but the marks don’t survive the way
-                back from the internet. This puts each connection’s mark back on its downloads, so Wi-Fi sends a call’s ahead of
-                other traffic and a backup’s behind it
-                {values.prioritise ? ', and Prioritise by traffic type applies to downloads as well' : ''}. Sets
-                milkflint.cake.dscp_restore, with sqm’s squash_dscp and squash_ingress.
-                {!values.restoreDscp && data.squash.squash_dscp === '0' && (
-                  <span className="mt-1 block">
-                    Downloads keep your provider’s marks now (set in LuCI). This needs CAKE to clear them, so they’re cleared, and
-                    stay so if you turn it off again.
-                  </span>
-                )}
-              </>
-            }
           />
         )}
       </form.Field>
@@ -268,22 +181,20 @@ function More({ form, values, data }: { form: Form; values: SqmForm; data: SqmDa
           />
         )}
       </form.Field>
+      <RttSettings form={form} values={values} data={data} />
     </MoreSettings>
   );
 }
 
-export function SettingsCard({
-  form,
-  values,
-  data,
-  errors,
-}: {
+interface SettingsProps {
   form: Form;
   values: SqmForm;
   data: SqmData;
-  /** the checks as they stand: the multi-queue one shows as a note */
   errors: SqmErrors;
-}): ReactElement {
+  more?: Disclosure | undefined;
+}
+
+export function SettingsCard({ form, values, data, errors, more }: SettingsProps): ReactElement {
   const ackChanged = values.ackFilter !== data.form.ackFilter;
   const suggestAck = values.enabled && values.ackFilter === 'off' && suggestsAckFilter(values.downloadMbit, values.uploadMbit);
   return (
@@ -342,7 +253,7 @@ export function SettingsCard({
           )}
           <ConnectionType form={form} values={values} data={data} />
         </div>
-        <More form={form} values={values} data={data} />
+        <More form={form} values={values} data={data} errors={errors} more={more} />
       </CardContent>
     </Card>
   );

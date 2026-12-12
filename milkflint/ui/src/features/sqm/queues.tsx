@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { queueKey } from '@/hooks/use-network-live';
-import { formatBitrate } from '@/lib/format';
+import { formatBitrate, formatBytes } from '@/lib/format';
 import { pathSentence } from '@/lib/network-text';
 import { cn } from '@/lib/utils';
 import { delayMs } from './cake';
@@ -41,7 +41,10 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
   const fill = d.download ? 'bg-chart-2' : 'bg-chart-1';
   const share = (rate: number | undefined): number =>
     rate === undefined || d.rate === undefined || d.rate <= 0 ? 0 : (rate / d.rate) * 100;
-  const names = tinNames[d.root.options?.diffserv ?? 'besteffort'] ?? [];
+  const names =
+    tinNames[
+      d.root.options?.diffserv ?? d.queues[0]?.options?.diffserv ?? (d.queues[0]?.tins?.length === 4 ? 'diffserv4' : 'besteffort')
+    ] ?? [];
   // per-tin delays for layer_cake: a single queue's own
   const tins = d.queues.length === 1 ? (d.queues[0]?.tins ?? []) : [];
   return (
@@ -94,6 +97,18 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
             );
           })}
         </div>
+      )}
+      {names.length === 4 && d.queues.some((q) => q.tins?.length === 4) && (
+        <dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs" aria-label="CAKE bytes by priority">
+          {names.map((name, i) => (
+            <div key={name} className="flex gap-1.5">
+              <dt className="text-muted-foreground">{name}</dt>
+              <dd className="font-medium tabular">
+                {formatBytes(d.queues.reduce((sum, q) => sum + (q.tins?.[i]?.sent_bytes ?? 0), 0))}
+              </dd>
+            </div>
+          ))}
+        </dl>
       )}
       {tins.length > 1 && (
         <dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs">

@@ -44,8 +44,6 @@ function Legend({ swatch, children }: { swatch: string; children: ReactNode }): 
 export function NearbyNetworks(): ReactElement {
   const radiosPoll = useLive(wifiScanQueries.radios());
   const radios = useMemo(() => radiosPoll.data ?? [], [radiosPoll.data]);
-  // a scan asked for here, until the router has it: the start time of the scan it replaces, and its radios
-  const [asked, setAsked] = useState<{ replaces: number | undefined; phys: string[] }>();
   const [fast, setFast] = useState(false);
   const scan = useLive(wifiScanQueries.scan(fast ? 1000 : 60_000));
   const start = useStartWifiScan();
@@ -58,9 +56,9 @@ export function NearbyNetworks(): ReactElement {
 
   const state = scan.data;
   const running = state?.state === 'running';
-  // from the click on: a real scan can be over before a poll sees it running
-  const waiting = asked !== undefined && state?.started === asked.replaces;
-  const scanning = running || waiting;
+  // The mutation waits for a fresh status. A scan can already be done
+  // by then, even in the same second as the last one.
+  const scanning = running || start.isPending;
   // keep polling quickly until the scan is over
   if (scanning !== fast) setFast(scanning);
   // while a new scan runs, the last one's results stay up
@@ -89,7 +87,7 @@ export function NearbyNetworks(): ReactElement {
   );
 
   const scannable = radios.filter((r) => r.online && r.phy !== undefined);
-  const listening = new Set(running ? (state.phys ?? []) : (asked?.phys ?? []));
+  const listening = new Set(running ? (state.phys ?? []) : (start.variables ?? []));
   const selectedNetwork = networks.find((n) => n.bssid === selected);
   const failed = (shown?.radios ?? []).filter((r) => r.error !== null);
   const finishedAgo = shown?.finished === undefined || state === undefined ? undefined : state.now - shown.finished;
@@ -98,15 +96,10 @@ export function NearbyNetworks(): ReactElement {
 
   const onScan = (chosen: readonly Radio[]): void => {
     // two clicks before the page redraws (a fast double click) ask for one scan
-    if (scanning || start.isPending) return;
+    if (scanning) return;
     setSelected(undefined);
     const phys = chosen.flatMap((r) => (r.phy === undefined ? [] : [r.phy]));
-    setAsked({ replaces: state?.started, phys });
-    start.mutate(phys, {
-      onError: () => {
-        setAsked(undefined);
-      },
-    });
+    start.mutate(phys);
   };
 
   const elapsed = running ? Math.max(0, state.now - (state.started ?? state.now)) : undefined;
@@ -119,7 +112,7 @@ export function NearbyNetworks(): ReactElement {
       : `Last scan ${ago(finishedAgo)}${longest > 0 ? ` (took ${(longest / 1000).toFixed(1)} s)` : ''}: ${String(networks.length)} network${networks.length === 1 ? '' : 's'} heard.`;
   const radarStatus = running
     ? `Listening… ${String(elapsed ?? 0)} s`
-    : waiting
+    : start.isPending
       ? 'Listening…'
       : state === undefined
         ? undefined

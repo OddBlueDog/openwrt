@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cakeExtrasOf } from '../src/features/sqm/cake-extras.ts';
+import { downloadTargetMs, type NetIf, rttWan } from '../src/features/sqm/model.ts';
+import { rttOf, rwndAutoMs } from '../src/features/sqm/rtt.ts';
 import { aqlAutoTotal, aqlTotalOf, L4S_DEFAULT, RX_DELAY_DEFAULT, readKnobs } from '../src/features/tuning/knobs.ts';
 import { functionsSh, uciExport } from './openwrt-shell.ts';
 
@@ -66,6 +68,23 @@ esac
 chmodSync(join(root, 'bin', 'uci'), 0o755);
 chmodSync(join(root, 'bin', 'logger'), 0o755);
 chmodSync(join(root, 'bin', 'iw'), 0o755);
+// OpenWrt's shell libraries for the scripts that read configs: config_load
+// reads <root>/etc/config (each test writes the configs it needs), and
+// netifd's devices for a network come from the environment, NET_L3_<network>
+// (network_get_device) and NET_DEV_<network> (network_get_physdev), none
+// unless set
+const configDir = join(root, 'etc', 'config');
+mkdirSync(configDir, { recursive: true });
+mkdirSync(join(root, 'lib', 'functions'), { recursive: true });
+writeFileSync(join(root, 'lib', 'functions.sh'), functionsSh(configDir));
+writeFileSync(
+  join(root, 'lib', 'functions', 'network.sh'),
+  [
+    'network_get_device() { local v; eval "v=\\${NET_L3_$2:-}"; [ -n "$v" ] || return 1; eval "$1=\\$v"; }',
+    'network_get_physdev() { local v; eval "v=\\${NET_DEV_$2:-}"; [ -n "$v" ] || return 1; eval "$1=\\$v"; }',
+    '',
+  ].join('\n'),
+);
 
 /** A script's copy with /sys pointing at the pretend files; its path */
 function stage(name: string, dir = scripts): string {
@@ -75,7 +94,9 @@ function stage(name: string, dir = scripts): string {
     .replaceAll('/sys/module/mt76_connac_lib/parameters', wifiParams)
     .replaceAll('/sys/module/mtk_eth/parameters', ethParams)
     .replaceAll('/sys/module/ifb', ifbModule)
-    .replaceAll('/sys/kernel/debug/ieee80211', join(root, 'ieee80211'));
+    .replaceAll('/sys/kernel/debug/ieee80211', join(root, 'ieee80211'))
+    .replaceAll('. /lib/functions.sh', `. ${join(root, 'lib', 'functions.sh')}`)
+    .replaceAll('. /lib/functions/network.sh', `. ${join(root, 'lib', 'functions', 'network.sh')}`);
   const path = join(root, name);
   writeFileSync(path, text);
   return path;
@@ -300,6 +321,421 @@ test('cake-shaper: a sch_cake without a parameter: the other is still set, and n
   run('cake-shaper', { 'milkflint.cake.drop_one_segment': '1', 'milkflint.cake.sparse_ahead': '100' });
   assert.equal(existsSync(join(cakeParams, 'drop_one_segment')), false);
   assert.equal(readFileSync(join(cakeParams, 'sparse_ahead_us'), 'utf8').trim(), '100');
+});
+
+// The round trips (More settings): sch_cake's rtt_track and the one that
+// uses it, rwnd_clamp, with the devices cake-shaper names in rtt_wan.
+// rtt_interval, which the page used to set, is always written off.
+
+const RTT = 'milkflint.cake.rtt_track';
+const RWND = 'milkflint.cake.rwnd_clamp';
+const INTERVAL = 'milkflint.cake.rtt_interval';
+const RTT_PARAMS = ['rtt_track', 'rtt_wan', 'rwnd_clamp', 'rtt_interval'] as const;
+type RttParam = (typeof RTT_PARAMS)[number];
+
+interface Zone {
+  /** its networks, space-separated */
+  network?: string;
+  /** devices of its own, space-separated */
+  device?: string;
+}
+
+/** The configs cake-shaper reads for rtt_wan: the firewall's zones by name, and sqm's queues */
+function rttConfigs(zones: Record<string, Zone>, queues: Record<string, Record<string, string>>): void {
+  writeFileSync(
+    join(configDir, 'firewall'),
+    uciExport('firewall', 'zone', Object.fromEntries(Object.entries(zones).map(([name, z]) => [`zone_${name}`, { name, ...z }]))),
+  );
+  writeFileSync(join(configDir, 'sqm'), uciExport('sqm', 'queue', queues));
+}
+
+function rttConfigsGone(): void {
+  rmSync(join(configDir, 'firewall'), { force: true });
+  rmSync(join(configDir, 'sqm'), { force: true });
+}
+
+const ZONES: Record<string, Zone> = { lan: { network: 'lan' }, wan: { network: 'wan wan6' } };
+/** a WAN on eth1 by DHCP, its IPv6 on the same device */
+const DHCP = {
+  'network.wan.proto': 'dhcp',
+  'network.wan.device': 'eth1',
+  'network.wan6.proto': 'dhcpv6',
+  'network.wan6.device': '@wan',
+};
+const queueOn = (iface: string, more: Record<string, string> = {}): Record<string, string> => ({
+  enabled: '1',
+  interface: iface,
+  download: '500000',
+  upload: '50000',
+  ...more,
+});
+
+/** cake-shaper wan: the devices it names, with these zones, queues, uci options (network's) and netifd's devices (NET_L3_<network>, NET_DEV_<network>) */
+function wanNames(
+  zones: Record<string, Zone>,
+  queues: Record<string, Record<string, string>>,
+  uci: Record<string, string>,
+  netifd: Record<string, string> = {},
+): string {
+  rttConfigs(zones, queues);
+  try {
+    return execFileSync('sh', [stage('cake-shaper'), 'wan'], { env: envOf(uci, netifd), encoding: 'utf8' }).trim();
+  } finally {
+    rttConfigsGone();
+  }
+}
+
+test('cake-shaper wan: a plain WAN, by DHCP: the device Smart Queue shapes there', () => {
+  assert.equal(wanNames(ZONES, { eth1: queueOn('eth1') }, DHCP, { NET_L3_wan: 'eth1', NET_DEV_wan: 'eth1' }), 'eth1');
+  // netifd hasn't set it up yet (at boot): the network's own device
+  assert.equal(wanNames(ZONES, { eth1: queueOn('eth1') }, DHCP), 'eth1');
+  // multi-queue CAKE is the same device
+  assert.equal(wanNames(ZONES, { eth1: queueOn('eth1', { use_mq: '1', use_mq_egress: '1' }) }, DHCP), 'eth1');
+  // Smart Queue off: nothing named
+  assert.equal(wanNames(ZONES, { eth1: queueOn('eth1', { enabled: '0' }) }, DHCP), '');
+  assert.equal(wanNames(ZONES, {}, DHCP), '');
+});
+
+test('cake-shaper wan: PPPoE: the session’s device, connected or not; never the port under it', () => {
+  const pppoe = { ...DHCP, 'network.wan.proto': 'pppoe' };
+  const queue = { wan: queueOn('pppoe-wan') };
+  assert.equal(wanNames(ZONES, queue, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1' }), 'pppoe-wan');
+  assert.equal(wanNames(ZONES, queue, pppoe), 'pppoe-wan');
+  // Smart Queue on the port under PPPoE (the page says so): CAKE can't read the session's packets there
+  assert.equal(wanNames(ZONES, { wan: queueOn('eth1') }, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1' }), '');
+  // ... nor through wan6, an alias whose device netifd gives as the port
+  assert.equal(
+    wanNames(ZONES, { wan: queueOn('eth1') }, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1', NET_DEV_wan6: 'eth1' }),
+    '',
+  );
+});
+
+test('cake-shaper wan: the internet on a network that isn’t called wan: whichever of the wan zone’s Smart Queue is on', () => {
+  // a PPPoE network made by hand, with wan still there on another port
+  const zones = { ...ZONES, wan: { network: 'wan wan6 dsl' } };
+  const uci = { ...DHCP, 'network.dsl.proto': 'pppoe', 'network.dsl.device': 'eth1.7' };
+  assert.equal(wanNames(zones, { q: queueOn('pppoe-dsl') }, uci, { NET_L3_wan: 'eth1' }), 'pppoe-dsl');
+  assert.equal(wanNames(zones, { q: queueOn('eth1.7') }, uci, { NET_L3_wan: 'eth1' }), '');
+});
+
+test('cake-shaper wan: a VLAN’d WAN and a modem: the device netifd has, a path for one left out', () => {
+  assert.equal(
+    wanNames(ZONES, { wan: queueOn('eth1.7') }, { ...DHCP, 'network.wan.device': 'eth1.7' }, { NET_L3_wan: 'eth1.7' }),
+    'eth1.7',
+  );
+  // PPPoE over a VLAN
+  assert.equal(
+    wanNames(
+      ZONES,
+      { wan: queueOn('pppoe-wan') },
+      { 'network.wan.proto': 'pppoe', 'network.wan.device': 'eth1.7' },
+      { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1.7' },
+    ),
+    'pppoe-wan',
+  );
+  // a QMI modem's network: its device option is a path, its device netifd's
+  const zones = { ...ZONES, wan: { network: 'wan wan6 wwan' } };
+  assert.equal(
+    wanNames(
+      zones,
+      { wwan: queueOn('wwan0') },
+      { ...DHCP, 'network.wwan.proto': 'qmi', 'network.wwan.device': '/sys/bus/usb/devices/2-1:1.4' },
+      { NET_L3_wwan: 'wwan0' },
+    ),
+    'wwan0',
+  );
+});
+
+test('cake-shaper wan: a VPN tunnel’s queue, a guest network’s and the LAN’s aren’t named', () => {
+  const queues = {
+    guest: queueOn('br-guest'),
+    vpn: queueOn('wg_out'),
+    ovpn: queueOn('ovpn_out1'),
+    lan: queueOn('br-lan'),
+    wan: queueOn('eth1'),
+  };
+  const zones = { ...ZONES, guest: { network: 'guest' }, wg_out: { network: 'wg_out' } };
+  const netifd = { NET_L3_wan: 'eth1', NET_L3_wg_out: 'wg_out', NET_L3_lan: 'br-lan', NET_L3_guest: 'br-guest' };
+  assert.equal(wanNames(zones, queues, DHCP, netifd), 'eth1');
+  // a tunnel put in the wan zone by hand: still not named
+  assert.equal(wanNames({ ...zones, wan: { network: 'wan wan6 wg_out' } }, queues, DHCP, netifd), 'eth1');
+});
+
+test('cake-shaper wan: several WANs: in sqm’s order, each once, four at most; the zone’s own devices count', () => {
+  const zones = { ...ZONES, wan: { network: 'wan wan6 wanb wanc wand', device: 'eth2' } };
+  const uci = {
+    ...DHCP,
+    'network.wanb.device': 'lan4',
+    'network.wanc.device': 'usb0',
+    'network.wand.device': 'eth3',
+  };
+  const queues = {
+    q1: queueOn('lan4'),
+    q2: queueOn('eth1'),
+    q3: queueOn('eth1', { download: '100000' }),
+    q4: queueOn('eth2'),
+    q5: queueOn('usb0'),
+    q6: queueOn('eth3'),
+  };
+  assert.equal(wanNames(zones, queues, uci), 'lan4,eth1,eth2,usb0');
+  // no wan zone (an access point): none
+  assert.equal(wanNames({ lan: { network: 'lan' } }, queues, uci), '');
+});
+
+test('cake-shaper wan and the Smart Queue page agree on which devices the measurement works on', () => {
+  type Layout = [Record<string, Zone>, Record<string, string>, Record<string, string>];
+  const pppoe = { ...DHCP, 'network.wan.proto': 'pppoe' };
+  const layouts: Layout[] = [
+    [ZONES, DHCP, { NET_L3_wan: 'eth1', NET_DEV_wan: 'eth1' }],
+    [ZONES, DHCP, {}],
+    [ZONES, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1', NET_DEV_wan6: 'eth1' }],
+    [ZONES, pppoe, {}],
+    [ZONES, { ...DHCP, 'network.wan.device': 'eth1.7' }, { NET_L3_wan: 'eth1.7', NET_DEV_wan: 'eth1.7' }],
+    [
+      { ...ZONES, wan: { network: 'wan wan6 wwan', device: 'eth2' } },
+      { ...DHCP, 'network.wwan.proto': 'qmi', 'network.wwan.device': '/sys/bus/usb/devices/2-1:1.4' },
+      { NET_L3_wwan: 'wwan0', NET_L3_wan: 'eth1' },
+    ],
+    [{ lan: { network: 'lan' } }, DHCP, { NET_L3_wan: 'eth1' }],
+  ];
+  for (const [zones, uci, netifd] of layouts) {
+    // the page's view of the same router: the firewall's zones, the network config, netifd's interfaces
+    const firewall = Object.entries(zones).map(([name, z]) => ({
+      '.type': 'zone',
+      '.name': `zone_${name}`,
+      name,
+      network: (z.network ?? '').split(' ').filter((x) => x !== ''),
+      device: (z.device ?? '').split(' ').filter((x) => x !== ''),
+    }));
+    const nets = [...new Set(Object.keys(uci).map((k) => k.split('.')[1] ?? ''))];
+    const config = nets.map((n) => ({
+      '.type': 'interface',
+      '.name': n,
+      ...Object.fromEntries(
+        Object.entries(uci).flatMap(([k, v]) => (k.startsWith(`network.${n}.`) ? [[k.split('.')[2] ?? '', v]] : [])),
+      ),
+    }));
+    const interfaces: NetIf[] = nets.map((n) => ({
+      interface: n,
+      proto: uci[`network.${n}.proto`] ?? 'none',
+      l3_device: netifd[`NET_L3_${n}`],
+      device: netifd[`NET_DEV_${n}`],
+    }));
+    const page = rttWan(firewall, { config, interfaces });
+    for (const dev of ['eth1', 'eth1.7', 'pppoe-wan', 'wwan0', 'eth2', 'br-lan', 'wg_out']) {
+      const named = wanNames(zones, { q: queueOn(dev) }, uci, netifd) === dev;
+      assert.equal(page.devices.includes(dev), named, `${dev} in ${JSON.stringify([zones, uci, netifd])}`);
+    }
+  }
+});
+
+test('cake-shaper wan: a name sch_cake would refuse isn’t written', () => {
+  const zones = { ...ZONES, wan: { network: 'wan wan6', device: 'a:b toolongtobeadevice0' } };
+  assert.equal(wanNames(zones, { a: queueOn('a:b'), b: queueOn('toolongtobeadevice0'), wan: queueOn('eth1') }, DHCP), 'eth1');
+});
+
+/** param()'s write in cake-shaper: the tests log each through it */
+const PARAM_WRITE = `{ printf '%s\\n' "$2" > "$P/$1"; } 2> /dev/null`;
+
+/**
+ * cake-shaper with the round trips' parameters in the pretend sch_cake (as
+ * `before` has them, sch_cake's defaults otherwise; `missing` without, and
+ * `refused` not taking a write) and a WAN on eth1 that Smart Queue shapes
+ * (`queue`: its sqm options): each parameter it wrote, in order, and what
+ * each has after
+ */
+function rtt(
+  settings: Record<string, string>,
+  {
+    before = {},
+    missing = [],
+    refused = [],
+    queue = {},
+  }: {
+    before?: Partial<Record<RttParam, string>>;
+    missing?: RttParam[];
+    refused?: RttParam[];
+    queue?: Record<string, string>;
+  } = {},
+): { writes: string[]; now: Partial<Record<RttParam, string>> } {
+  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0', rtt_interval: '0' };
+  for (const p of RTT_PARAMS) {
+    if (!missing.includes(p)) writeFileSync(join(cakeParams, p), `${before[p] ?? defaults[p]}\n`);
+    if (refused.includes(p)) chmodSync(join(cakeParams, p), 0o444);
+  }
+  const log = join(root, 'rtt-writes');
+  rmSync(log, { force: true });
+  rttConfigs(ZONES, { eth1: queueOn('eth1', queue) });
+  const path = stage('cake-shaper');
+  const text = readFileSync(path, 'utf8');
+  assert.ok(text.includes(PARAM_WRITE), 'cake-shaper writes each parameter through param()');
+  writeFileSync(path, text.replace(PARAM_WRITE, `${PARAM_WRITE} && echo "$1=$2" >> '${log}'`));
+  try {
+    execFileSync('sh', [path], { env: envOf({ ...DHCP, ...settings }), stdio: 'pipe' });
+    const now: Partial<Record<RttParam, string>> = {};
+    for (const p of RTT_PARAMS) if (existsSync(join(cakeParams, p))) now[p] = readFileSync(join(cakeParams, p), 'utf8').trim();
+    return { writes: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], now };
+  } finally {
+    rttConfigsGone();
+    for (const p of RTT_PARAMS) rmSync(join(cakeParams, p), { force: true });
+  }
+}
+
+/** cake-shaper rwnd: what the allowance comes to, with these settings and the WAN queue's download options */
+function rwndMs(settings: Record<string, string>, iqdiscOpts?: string): string {
+  rttConfigs(ZONES, { eth1: queueOn('eth1', iqdiscOpts === undefined ? {} : { iqdisc_opts: iqdiscOpts }) });
+  try {
+    return execFileSync('sh', [stage('cake-shaper'), 'rwnd'], { env: envOf({ ...DHCP, ...settings }), encoding: 'utf8' }).trim();
+  } finally {
+    rttConfigsGone();
+  }
+}
+
+test('cake-shaper: the round trips on: the devices, then the measurement, then what uses it', () => {
+  const r = rtt({ [RTT]: '1', [RWND]: '2' });
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' });
+  assert.deepEqual(r.writes, ['rtt_interval=0', 'rtt_wan=eth1', 'rtt_track=Y', 'rwnd_clamp=2']);
+});
+
+test('cake-shaper: the round trips off: what uses the measurement goes off before it, whatever it says', () => {
+  const on = { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '4', rtt_interval: '100' } as const;
+  for (const settings of [{}, { [RTT]: '0', [RWND]: '2' }, { [RWND]: '2' }, { [RWND]: 'auto' }]) {
+    const r = rtt(settings, { before: on });
+    assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' }, JSON.stringify(settings));
+    const at = (w: string): number => r.writes.indexOf(w);
+    assert.ok(at('rwnd_clamp=0') >= 0 && at('rwnd_clamp=0') < at('rtt_track=N'), r.writes.join(' '));
+    assert.ok(at('rtt_interval=0') >= 0 && at('rtt_interval=0') < at('rtt_track=N'), r.writes.join(' '));
+  }
+});
+
+test('cake-shaper: the allowance turned off with the measurement on goes off before anything else', () => {
+  const r = rtt({ [RTT]: '1' }, { before: { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' } });
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' });
+  assert.deepEqual(r.writes, ['rwnd_clamp=0', 'rtt_interval=0', 'rtt_wan=eth1', 'rtt_track=Y']);
+});
+
+test('cake-shaper: the pace setting the page used to have is never applied, and one left on goes off', () => {
+  const r = rtt(
+    { [RTT]: '1', [RWND]: '2', [INTERVAL]: '200' },
+    { before: { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '200' } },
+  );
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' });
+  assert.ok(!r.writes.includes('rtt_interval=200'), r.writes.join(' '));
+});
+
+test('cake-shaper: a measurement sch_cake doesn’t turn on leaves the allowance off', () => {
+  const r = rtt({ [RTT]: '1', [RWND]: '2' }, { refused: ['rtt_track'] });
+  assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' });
+  assert.ok(!r.writes.includes('rwnd_clamp=2'), r.writes.join(' '));
+  // names sch_cake refuses: none named rather than the ones before
+  const names = rtt({ [RTT]: '1' }, { before: { rtt_wan: 'old0' }, refused: ['rtt_wan'] });
+  assert.equal(names.now.rtt_wan, 'old0');
+});
+
+test('cake-shaper: run twice, the round trips come out the same', () => {
+  for (const settings of [
+    { [RTT]: '1', [RWND]: '4' },
+    { [RTT]: '1', [RWND]: 'auto' },
+  ]) {
+    const first = rtt(settings);
+    const again = rtt(settings, { before: first.now });
+    assert.deepEqual(again.now, first.now);
+    assert.deepEqual(again.writes, first.writes);
+  }
+});
+
+test('cake-shaper: the allowance, as the page reads it: 1 to 4 ms, all sch_cake takes; anything else off', () => {
+  for (const [v, want] of [
+    ['1', '1'],
+    ['2', '2'],
+    ['3', '3'],
+    ['4', '4'],
+    ['04', '4'],
+    ['5', '0'],
+    ['20', '0'],
+    ['0', '0'],
+    ['00004', '0'],
+    ['-2', '0'],
+    ['2ms', '0'],
+    ['Auto', '0'],
+    ['2; reboot', '0'],
+  ] as const) {
+    assert.equal(rtt({ [RTT]: '1', [RWND]: v }).now.rwnd_clamp, want, v);
+    assert.equal(rttOf('1', v).rwndClamp.replace(/^$/, '0'), want, `page, ${v}`);
+  }
+  // the measurement: only "1", as the page reads it
+  for (const v of ['0', 'Y', 'on', '1 ', '']) {
+    assert.equal(rtt({ [RTT]: v }).now.rtt_track, 'N', v);
+    assert.equal(rttOf(v, undefined).rttTrack, false, `page, ${v}`);
+  }
+});
+
+test('cake-shaper: an automatic allowance follows the download’s latency target, as the page works it out', () => {
+  const on = { [RTT]: '1', [RWND]: 'auto' };
+  for (const [opts, want] of [
+    [undefined, '2'],
+    ['nat dual-dsthost', '2'],
+    ['rtt 50ms', '1'],
+    ['nat rtt 50ms dual-dsthost ingress', '1'],
+    ['rtt 100ms', '2'],
+    ['rtt 149ms', '2'],
+    ['rtt 150ms', '3'],
+    ['rtt 200ms', '4'],
+    ['rtt 1s', '4'],
+    ['rtt 0.15s', '3'],
+    ['rtt 62.5ms', '1'],
+    ['rtt 100000us', '2'],
+    ['rtt 20ms', '1'],
+    ['metro', '1'],
+    ['regional', '1'],
+    ['internet', '2'],
+    ['oceanic', '4'],
+    ['interplanetary', '4'],
+    // the last of them counts, as CAKE takes it
+    ['rtt 50ms oceanic', '4'],
+    ['oceanic rtt 50ms', '1'],
+    ['rtt 300ms rtt 50ms', '1'],
+  ] as const) {
+    assert.equal(rwndMs(on, opts), want, opts ?? 'no options');
+    const page = rwndAutoMs(downloadTargetMs('custom', opts));
+    assert.equal(String(page), want, `page, ${opts ?? 'no options'}`);
+  }
+  // a time it can't read: the least; the page can't tell and names no figure
+  for (const opts of ['rtt soon', 'rtt 50', 'rtt 1.2.3ms', 'rtt']) {
+    assert.equal(rwndMs(on, opts), '1', opts);
+    if (opts !== 'rtt') assert.equal(rwndAutoMs(downloadTargetMs('custom', opts)), null, `page, ${opts}`);
+  }
+  // off with the measurement, and as set otherwise
+  assert.equal(rwndMs({ [RWND]: 'auto' }, 'rtt 50ms'), '0');
+  assert.equal(rwndMs({ [RTT]: '1' }, 'rtt 50ms'), '0');
+  assert.equal(rwndMs({ [RTT]: '1', [RWND]: '3' }, 'rtt 50ms'), '3');
+  // and it is what sch_cake gets
+  assert.equal(rtt(on, { queue: { iqdisc_opts: 'rtt 50ms' } }).now.rwnd_clamp, '1');
+  assert.equal(rtt(on).now.rwnd_clamp, '2');
+});
+
+test('cake-shaper: a sch_cake without some of the round trips’ parameters: the rest set, nothing made', () => {
+  const r = rtt({ [RTT]: '1', [RWND]: '2' }, { missing: ['rtt_interval'] });
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2' });
+  // without the measurement: none of them touched (rtt_wan stays as it was), nothing made
+  const none = rtt(
+    { [RTT]: '1', [RWND]: '2' },
+    { missing: ['rtt_track', 'rwnd_clamp', 'rtt_interval'], before: { rtt_wan: 'untouched' } },
+  );
+  assert.deepEqual(none.now, { rtt_wan: 'untouched' });
+  assert.deepEqual(none.writes, []);
+});
+
+test('cake-shaper: sch_cake not loaded: exit 1 with the round trips set, and nothing made', () => {
+  rttConfigs(ZONES, { eth1: queueOn('eth1') });
+  try {
+    withoutCake(() => {
+      assert.equal(status('cake-shaper', { ...DHCP, [RTT]: '1', [RWND]: '2' }), 1);
+      assert.equal(existsSync(cakeParams), false);
+    });
+  } finally {
+    rttConfigsGone();
+  }
 });
 
 function ifbDirect(settings: Record<string, string>): string {
@@ -528,7 +964,8 @@ test('milkflint-tuning: CAKE’s settings from a run without sch_cake aren’t k
   assert.deepEqual(cakeNow(), ['16', '60', '1', 'Y', '250']);
   assert.equal(readFileSync(join(root, 'tuning-run', 'cake_ecn'), 'utf8').trim(), '16 60');
   assert.equal(readFileSync(join(root, 'tuning-run', 'cake_dscp'), 'utf8').trim(), '1');
-  assert.equal(readFileSync(join(root, 'tuning-run', 'cake_shaper'), 'utf8').trim(), '1 250');
+  // drop one, how far ahead, the measurement and the allowance (neither set), what the allowance comes to, no device to name
+  assert.equal(readFileSync(join(root, 'tuning-run', 'cake_shaper'), 'utf8').trim(), '1 250   0');
 
   // done: a reload with nothing changed leaves sch_cake alone
   writeFileSync(join(cakeParams, 'ecn_fail_count'), 'untouched');
@@ -580,6 +1017,44 @@ test('milkflint-tuning: the ifb hand-back from a run without ifb isn’t kept as
   assert.equal(readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim(), 'untouched');
   tuningApply({});
   assert.equal(readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim(), 'N');
+});
+
+test('milkflint-tuning: the round trips go in at boot, when a setting changes, and when the devices to name do', () => {
+  rmSync(join(root, 'tuning-run'), { recursive: true, force: true });
+  const params = (): string[] => RTT_PARAMS.map((p) => readFileSync(join(cakeParams, p), 'utf8').trim());
+  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0', rtt_interval: '0' };
+  for (const p of RTT_PARAMS) writeFileSync(join(cakeParams, p), `${defaults[p]}\n`);
+  rttConfigs(ZONES, { eth1: queueOn('eth1') });
+  try {
+    // the pace setting the page used to have, still saved: not applied
+    const on = { ...DHCP, [RTT]: '1', [RWND]: '2', [INTERVAL]: '200' };
+    tuningApply(on, true);
+    assert.deepEqual(params(), ['Y', 'eth1', '2', '0']);
+    // done: a reload with nothing changed leaves them alone
+    writeFileSync(join(cakeParams, 'rtt_wan'), 'untouched\n');
+    tuningApply(on);
+    assert.equal(params()[1], 'untouched');
+    // Smart Queue moved to a VLAN on the port: the new device named at the next reload
+    rttConfigs(ZONES, { eth1: queueOn('eth1.7') });
+    tuningApply({ ...on, 'network.wan.device': 'eth1.7' });
+    assert.equal(params()[1], 'eth1.7');
+    // an automatic allowance: what it comes to at the queue's latency target, and again when that changes
+    const auto = { ...on, 'network.wan.device': 'eth1.7', [RWND]: 'auto' };
+    tuningApply(auto);
+    assert.equal(params()[2], '2');
+    writeFileSync(join(cakeParams, 'rtt_wan'), 'untouched\n');
+    tuningApply(auto);
+    assert.equal(params()[1], 'untouched');
+    rttConfigs(ZONES, { eth1: queueOn('eth1.7', { iqdisc_opts: 'nat rtt 50ms', eqdisc_opts: 'nat rtt 50ms' }) });
+    tuningApply(auto);
+    assert.deepEqual(params(), ['Y', 'eth1.7', '1', '0']);
+    // the measurement turned off: the allowance with it
+    tuningApply({ ...DHCP, 'network.wan.device': 'eth1.7', [RWND]: 'auto' });
+    assert.deepEqual(params(), ['N', 'eth1.7', '0', '0']);
+  } finally {
+    rttConfigsGone();
+    for (const p of RTT_PARAMS) rmSync(join(cakeParams, p), { force: true });
+  }
 });
 
 const wifiBin = fileURLToPath(new URL('../../../package/milkflint/milkflint-ui/files/features/wifi/bin/', import.meta.url));

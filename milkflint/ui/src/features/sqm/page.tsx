@@ -2,8 +2,8 @@
 // the answer (whether the line is shaped, at what speeds, and how long
 // packets wait in CAKE, every 2 s), or, while it's off, on what it does and
 // how to set it up. The line's speeds and connection type come next, the
-// rest under More settings, and everything sqm-scripts and CAKE take in the
-// advanced sheet. How the queues sit on the CPUs is at the bottom.
+// less common line options under More settings. Traffic priorities sit
+// below the line and live queues. The advanced sheet exposes CAKE options.
 import { useQuery } from '@tanstack/react-query';
 import { SlidersHorizontalIcon, TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
@@ -29,6 +29,7 @@ import { ShapingNow } from './answer';
 import { useSqmLive } from './live';
 import { type SqmData, type SqmErrors, sqmFormSchema, toChanges } from './model';
 import { multiQueueThresholdKbit, usesMultiQueue } from './multi-queue';
+import { PriorityCard } from './priority-settings';
 import { sqmQueries } from './queries';
 import { QueuesCard } from './queues';
 import { shapingProblems } from './running';
@@ -104,6 +105,7 @@ export function SqmPage(): ReactElement {
 
 function SqmSettings({ data }: { data: SqmData }): ReactElement {
   // hardware offloading with WED turns Smart Queue off; turning it on here turns WED off
+  const lineSettings = useState(false);
   const wed = useWed();
   const { state, apply } = useApply(wed.reload);
   const schema = useMemo(() => sqmFormSchema(data), [data]);
@@ -155,7 +157,8 @@ function SqmSettings({ data }: { data: SqmData }): ReactElement {
       ? `RSS isn’t spreading downloads now, so they all use one queue${net.rps.length > 0 ? `, and packet steering spreads the rest over ${cpuText(net.rps)}` : ''}.`
       : undefined;
   const sheetData = useMemo(
-    () => (data.queue === undefined ? undefined : advancedData(data.queue, data.milkflint, data.pppoe !== undefined)),
+    () =>
+      data.queue === undefined ? undefined : advancedData(data.queue, data.milkflint, data.pppoe !== undefined, data.form.device),
     [data],
   );
   // the sheet's save: it closes once that went through, and keeps the failure on screen when it didn't
@@ -263,7 +266,7 @@ function SqmSettings({ data }: { data: SqmData }): ReactElement {
           </Alert>
         )}
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,30rem)]">
-          <SettingsCard form={form} values={values} data={data} errors={errors} />
+          <SettingsCard more={lineSettings} form={form} values={values} data={data} errors={errors} />
           {live.data !== undefined && (
             <QueuesCard
               live={live.data}
@@ -279,6 +282,15 @@ function SqmSettings({ data }: { data: SqmData }): ReactElement {
             />
           )}
         </div>
+        <PriorityCard
+          showLineSettings={() => {
+            lineSettings[1](true);
+          }}
+          form={form}
+          values={values}
+          data={data}
+          errors={errors}
+        />
       </div>
       <FormSaveBar settings={{ ...settings, invalid: Object.keys(errors).length > 0 }} busy={state.phase === 'applying'} />
     </>

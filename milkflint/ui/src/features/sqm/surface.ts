@@ -1,9 +1,20 @@
 // What the Smart Queue page shows on its surface, from the form and the live
 // figures, kept apart from the drawing so it can be tested: what's folded
 // under More settings and not at its usual value, whether the connection
-// type was ever chosen, and each direction's live rate against its limit.
+// type was ever chosen, when the round-trip settings would do nothing, and
+// each direction's live rate against its limit.
 import type { CakeQdisc } from '@/lib/api/stats';
-import type { SqmData, SqmForm } from './model';
+import {
+  type LinkGap,
+  type LinkMatch,
+  type LinkPresetDef,
+  linkPresets,
+  isPppoeDevice,
+  presetOverhead,
+  type SqmData,
+  type SqmForm,
+} from './model';
+import { RWND_AUTO } from './rtt';
 
 /**
  * Whether the page should ask for the connection type instead of showing
@@ -14,19 +25,84 @@ export function linkUnasked(data: SqmData): boolean {
   return data.form.link === 'none' && !data.form.enabled;
 }
 
+/** The queue's link options are a preset's but for gaps: what presetOf found (./model.ts) */
+type LinkNear = NonNullable<LinkMatch['near']>;
+
+/**
+ * One gap in whole sentences, for a queue on this device: what it has, and
+ * what this page would set. The mpu gap is only ever an unset tcMPU (a set
+ * one that differs makes the options custom, not near), and an overhead gap
+ * is the other kind of device's figure for the preset.
+ */
+function gapSentence(gap: LinkGap, near: LinkNear, device: string): string {
+  const preset: LinkPresetDef = linkPresets[near.preset];
+  switch (gap) {
+    case 'overhead': {
+      const wanted = presetOverhead(preset, device);
+      return isPppoeDevice(device)
+        ? `The overhead is ${near.overhead} bytes; for a PPPoE connection like yours this page would set ${wanted}.`
+        : `The overhead is ${near.overhead} bytes, the figure for PPPoE; for this connection this page would set ${wanted}.`;
+    }
+    case 'mpu':
+      return `No smallest packet size is set; this page would set ${preset.mpu ?? '0'} bytes.`;
+    case 'ptm':
+      return 'PTM isn’t set; this page would set it.';
+    case 'mechanism':
+      return 'It uses tc’s size table (set in LuCI); this page would use CAKE’s own.';
+  }
+}
+
+/**
+ * What the Connection type says when the queue's link options are custom but
+ * close to a preset: what differs and what this page would set, as a note
+ * (they may be that way on purpose), and how to take the page's values.
+ */
+export function linkNearText(near: LinkNear, device: string): string {
+  const label = linkPresets[near.preset].label;
+  return [
+    `Custom settings, close to ${label}.`,
+    ...near.gaps.map((g) => gapSentence(g, near, device)),
+    `If that’s what you want, leave it. To use this page’s values, choose ${label} again and save.`,
+  ].join(' ');
+}
+
+/** The Connection type's item for link options that are no preset's */
+export function customLinkLabel(near: LinkMatch['near']): string {
+  return near === undefined ? 'Custom: see Advanced' : `Custom (close to ${linkPresets[near.preset].label})`;
+}
+
 /**
  * What's under More settings that isn't at its usual value, in a few
  * words each; empty when it's all as usual.
  */
 export function moreSummary(form: SqmForm, data: SqmData): string[] {
   const out: string[] = [];
-  if (form.prioritise) out.push('Prioritise by traffic type');
   if (form.latency === 'low') out.push('Low latency target');
   else if (form.latency === 'custom') out.push('Custom latency target');
   if (form.perDevice) out.push('Fair share per device');
-  if (form.restoreDscp) out.push('Devices’ priorities kept');
   if (data.wanDevice !== undefined && form.device !== data.wanDevice) out.push(`Shapes ${form.device}`);
+  // the round trips: the setting that uses the measurement says it's on
+  if (form.rttTrack) {
+    if (form.rwndClamp === '') out.push('Round trips measured');
+    else out.push(`Downloads held to their share${form.rwndClamp === RWND_AUTO ? '' : ` (${form.rwndClamp} ms)`}`);
+  }
   return out;
+}
+
+/**
+ * Why measuring round trips would do nothing with these settings, in a
+ * sentence; undefined when it would work. sch_cake measures only at the CAKEs
+ * on the devices cake-shaper names, those of the firewall's wan zone a queue
+ * can read the connections on (data.rttWan), and only connections that pass
+ * both a download and an upload CAKE there.
+ */
+export function rttIdle(form: SqmForm, data: SqmData): string | undefined {
+  if (!form.enabled) return 'Needs Smart Queue on: it measures at Smart Queue’s queues.';
+  const wan = data.rttWan;
+  if (wan === undefined || wan.devices.includes(form.device)) return undefined;
+  if (wan.pppoePorts.includes(form.device))
+    return `Needs Smart Queue on the PPPoE session’s own device${data.pppoe === undefined ? '' : `, ${data.pppoe}`} (Interface, above): on the port under it, CAKE can’t read the connections.`;
+  return `Needs Smart Queue on your internet connection (Interface, above): ${form.device} isn’t one of its devices.`;
 }
 
 /** cake_mq's sub-queue number, from its parent (1:3 is 3); 0 for a plain CAKE */

@@ -75,7 +75,7 @@ test('a speed change writes only the speed', () => {
   ];
   const data = load(sqm);
   assert.equal(data.form.link, 'custom');
-  assert.deepEqual(data.linkNear, { preset: 'ethernet', gaps: ['mpu'] });
+  assert.deepEqual(data.linkNear, { preset: 'ethernet', gaps: ['mpu'], overhead: '44' });
   assert.equal(data.form.multiQueue, 'on');
   assert.equal(data.form.perDevice, false);
   const changes = save(data, { downloadMbit: '400', uploadMbit: '40' });
@@ -400,12 +400,12 @@ test('a new queue’s upload stays one CAKE; an existing queue’s choice isn’
   assert.equal(q['use_mq'], '1');
   assert.equal(q['use_mq_egress'], '0');
   // as sqm-scripts gets it: multi-queue down, one CAKE up (without use_mq_egress the upload followed use_mq)
-  const adv = advancedData(q, [], false);
+  const adv = advancedData(q, [], false, 'eth1');
   assert.equal(cakeArgs(adv.form, adv, 'down')[0], 'cake_mq');
   assert.equal(cakeArgs(adv.form, adv, 'up')[0], 'cake');
   const unset = { ...q };
   Reflect.deleteProperty(unset, 'use_mq_egress');
-  const was = advancedData(unset, [], false);
+  const was = advancedData(unset, [], false, 'eth1');
   assert.equal(cakeArgs(was.form, was, 'up')[0], 'cake_mq');
   // a queue that's there: nothing about it, whatever the speed does
   for (const values of [{}, { use_mq_egress: '1' }]) {
