@@ -91,8 +91,8 @@ pub(super) fn parse(
     let mut samples = Samples::new();
     // The table isn't read in one go: a connection moving in the kernel's
     // table meanwhile can show twice. Which counters are its own can't be
-    // told, so it sits this sample out (and starts its history again); the
-    // others' evidence stands.
+    // told, so it sits this sample out (the detector keeps its history for
+    // the next); the others' evidence stands.
     let mut twice = HashSet::new();
     for entry in reader.finish().entries {
         if entry.inbound || entry.owner == "router" || entry.in_bytes <= 0 || entry.out_bytes <= 0 {

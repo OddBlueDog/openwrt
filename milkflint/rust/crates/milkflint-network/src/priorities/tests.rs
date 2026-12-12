@@ -504,7 +504,10 @@ fn grouped_download_rate_ratio_latch_close_and_reuse() {
         drop(tick(&mut d, t, 10_000_000 + t, 7_000_000 * t));
     }
     assert!(tick(&mut d, 13, 10_000_030, 84_000_010)[0].background);
-    assert!(tick(&mut d, 14, 1, 10).is_empty());
+    // Counters that start again from zero are an accounting drain: the same
+    // connection, still a download.
+    assert!(tick(&mut d, 14, 1, 10)[0].background);
+    // A close takes it out of a sample. The tuple's next use starts clean.
     assert!(d.update(&p, HashMap::new()).is_empty());
     assert!(tick(&mut d, 15, 1, 99_000_000).is_empty());
 }
@@ -964,4 +967,440 @@ fn a_swarms_size_and_pace_come_from_the_settings() {
     let high = read(" option p2p_min_kbit '8000'\n").unwrap();
     assert_eq!(replay(&usual, &peers(10), 60_000).len(), 10);
     assert!(replay(&high, &peers(10), 60_000).is_empty());
+}
+
+// Feed *increments* so these traces read like interval samples. Start with
+// old counters already high to catch accidental use of lifetime totals.
+fn trace(p: &Policy, f: Flow, intervals: &[(u64, u64, u64)]) -> Vec<Vec<Hit>> {
+    let mut d = Detector::default();
+    let mut s = point(0, 80_000, 500_000_000);
+    assert!(d.update(p, HashMap::from([(f, s)])).is_empty());
+    intervals
+        .iter()
+        .map(|&(ms, up, down)| {
+            s.ms += ms;
+            s.up += up;
+            s.down += down;
+            d.update(p, HashMap::from([(f, s)]))
+        })
+        .collect()
+}
+
+#[test]
+fn fast_download_uses_both_elapsed_intervals_and_respects_modes() {
+    let mut p = policy("[]");
+    p.kbit = 500_000;
+    // 300 Mbit/s on a 500 Mbit/s line, with jitter either side of 2 s.
+    let mut times = [(1800, 100_000, 67_500_000), (2200, 100_000, 82_500_000)];
+    let tcp = flow(1);
+    let hits = trace(&p, tcp, &times);
+    assert!(hits[0].is_empty());
+    assert!(hits[1][0].background && hits[1][0].download);
+    let udp = Flow { udp: true, ..tcp };
+    assert!(!trace(&p, udp, &times)[1][0].background);
+    p.downloads = Mode::Observe;
+    assert!(!trace(&p, tcp, &times)[1][0].background);
+    p.downloads = Mode::Off;
+    assert!(trace(&p, tcp, &times)[1].is_empty());
+    p.downloads = Mode::Background;
+    times[1].2 -= 1;
+    assert!(trace(&p, tcp, &times)[1].is_empty());
+    times[1] = (2200, 12_000_000, 82_500_000);
+    assert!(trace(&p, tcp, &times)[1].is_empty());
+}
+
+#[test]
+fn bursts_and_old_totals_cannot_supply_missing_evidence() {
+    let mut p = policy("[]");
+    p.kbit = 200_000;
+    let burst = (2000, 100_000, 45_000_000);
+    let trickle = (2000, 100, 10_000);
+    // Over 25% on average, but alternating full-speed video segments
+    // and pauses. No pair qualifies and the lower tail stays small.
+    let segments = [burst, trickle].repeat(20);
+    assert!(trace(&p, flow(1), &segments).iter().all(Vec::is_empty));
+    // One stall in a sustained transfer is acceptable.
+    let steady = (2000, 100_000, 17_000_000);
+    let hits = trace(&p, flow(1), &[steady, trickle, steady, steady, steady]);
+    assert!(hits[..4].iter().all(Vec::is_empty));
+    assert!(hits[4][0].background);
+    // A single missed scan cannot stand in for two observations.
+    let gap = (4600, 100_000, 100_000_000);
+    let hits = trace(&p, flow(1), &[burst, gap, burst, burst]);
+    assert!(hits[..3].iter().all(Vec::is_empty));
+    assert!(hits[3][0].background);
+}
+
+#[test]
+fn slow_line_needs_continuous_pressure_and_fresh_bytes() {
+    let mut p = policy("[]");
+    p.kbit = 8_000;
+    let half = (2000, 20_000, 1_000_000);
+    let mut samples = [half; 8];
+    let hits = trace(&p, flow(1), &samples);
+    assert!(hits[..7].iter().all(Vec::is_empty));
+    assert!(hits[7][0].background);
+    samples[1].2 -= 1;
+    assert!(trace(&p, flow(1), &samples).iter().all(Vec::is_empty));
+    // A slower file can still earn 32 MiB across more than 16 polls.
+    let hits = trace(&p, flow(1), &[(2000, 10_000, 524_288); 64]);
+    assert!(hits[..63].iter().all(Vec::is_empty));
+    assert!(hits[63][0].background);
+}
+
+#[test]
+fn parallel_download_requires_independent_matching_sockets() {
+    let mut p = policy("[]");
+    p.kbit = 500_000;
+    let run = |parts: &[(u64, u64)]| {
+        let mut d = Detector::default();
+        let mut hits = Vec::new();
+        for t in 0..=5 {
+            let samples = parts
+                .iter()
+                .enumerate()
+                .map(|(i, &(up, down))| {
+                    let f = Flow {
+                        sport: u16::try_from(3000 + i).unwrap(),
+                        ..flow(1)
+                    };
+                    (f, point(t, up * t, down * t))
+                })
+                .collect();
+            hits.push(d.update(&p, samples));
+        }
+        hits
+    };
+    let part = (20_000, 26_000_000);
+    let call = (2_000_000, 2_000_000);
+    let small = (10_000, 1_000_000);
+    let hits = run(&[part, part, part, call, small]);
+    assert!(hits[1].is_empty());
+    for tick in &hits[2..] {
+        assert_eq!(tick.len(), 3);
+        assert!(tick.iter().all(|h| h.background && h.flow.sport < 3003));
+    }
+    assert!(run(&[part, part, call]).iter().all(Vec::is_empty));
+    // Even if both smaller requests meet the individual minimum, one
+    // big file cannot decide their priority.
+    let side = (10_000, 2_000_000);
+    let hits = run(&[(100_000, 85_000_000), side, side]);
+    assert_eq!(hits[4].len(), 1);
+    assert_eq!(hits[5].len(), 1);
+    assert_eq!(hits[5][0].flow.sport, 3000);
+}
+
+#[test]
+fn duplex_transition_clears_download_evidence_before_reentry() {
+    let mut p = policy("[]");
+    p.kbit = 500_000;
+    let file = (2000, 100_000, 100_000_000);
+    let call = (2000, 250_000, 250_000);
+    let hits = trace(&p, flow(1), &[file, file, call, call, file, file]);
+    assert!(hits[1][0].background && hits[2][0].background);
+    assert!(hits[3].is_empty() && hits[4].is_empty());
+    assert!(hits[5][0].background);
+}
+
+fn peer_trace(p: &Policy, ticks: u64, traffic: impl Fn(u64, u16) -> (u64, u64)) -> Vec<Vec<Hit>> {
+    drained_peer_trace(p, ticks, &[], traffic)
+}
+
+// At each tick in `drains` every counter starts again from zero half way
+// through the interval, as an accounting collector leaves them.
+fn drained_peer_trace(
+    p: &Policy,
+    ticks: u64,
+    drains: &[u64],
+    traffic: impl Fn(u64, u16) -> (u64, u64),
+) -> Vec<Vec<Hit>> {
+    let mut d = Detector::default();
+    let mut totals = HashMap::new();
+    (0..=ticks)
+        .map(|t| {
+            for i in 1..=10 {
+                let f = Flow {
+                    udp: true,
+                    dport: 40000,
+                    ..flow(i)
+                };
+                let s = totals.entry(f).or_insert_with(|| point(0, 20_000, 20_000));
+                let (up, down) = if t == 0 { (0, 0) } else { traffic(t, i) };
+                *s = if drains.contains(&t) {
+                    point(t, up / 2, down / 2)
+                } else {
+                    point(t, s.up + up, s.down + down)
+                };
+            }
+            d.update(p, totals.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn swarm_early_and_steady_boundaries_apply_in_either_direction() {
+    let mut p = policy("[]");
+    for (per_poll, first) in [
+        (49_999, None),
+        (50_000, Some(5)),
+        (99_999, Some(5)),
+        (100_000, Some(2)),
+    ] {
+        for seed in [true, false] {
+            let hits = peer_trace(&p, 6, |_, _| {
+                if seed {
+                    (per_poll, 300)
+                } else {
+                    (300, per_poll)
+                }
+            });
+            assert_eq!(hits.iter().position(|v| !v.is_empty()), first);
+            for tick in hits.iter().filter(|v| !v.is_empty()) {
+                assert_eq!(tick.len(), 10);
+                assert!(tick.iter().all(|h| h.background && h.p2p && !h.download));
+            }
+        }
+    }
+    p.swarm_kbit = 4000;
+    p.p2p = Mode::Observe;
+    let hits = peer_trace(&p, 2, |_, _| (500, 200_000));
+    assert_eq!(hits[2].len(), 10);
+    assert!(hits[2].iter().all(|h| !h.background));
+    p.p2p = Mode::Off;
+    assert!(
+        peer_trace(&p, 6, |_, _| (500, 200_000))
+            .iter()
+            .all(Vec::is_empty)
+    );
+}
+
+#[test]
+fn swarm_rejects_one_way_noise_sequential_bursts_and_stale_peers() {
+    let p = policy("[]");
+    // Old non-zero counters are not fresh replies.
+    assert!(
+        peer_trace(&p, 8, |_, _| (0, 200_000))
+            .iter()
+            .all(Vec::is_empty)
+    );
+    let bursts = peer_trace(&p, 8, |t, _| {
+        if t % 2 == 0 {
+            (500, 200_000)
+        } else {
+            (500, 500)
+        }
+    });
+    assert!(bursts.iter().all(Vec::is_empty));
+    // Nine active peers plus a tenth that stopped after one interval.
+    let stale = peer_trace(&p, 8, |t, i| {
+        if i == 10 && t > 1 {
+            (0, 0)
+        } else {
+            (500, 200_000)
+        }
+    });
+    assert!(stale.iter().all(Vec::is_empty));
+    // Do not add upstream and downstream, even across different IPs.
+    let split = peer_trace(
+        &p,
+        8,
+        |_, i| if i <= 5 { (75_000, 500) } else { (500, 75_000) },
+    );
+    assert!(split.iter().all(Vec::is_empty));
+}
+
+#[test]
+fn parallel_ports_on_one_remote_cannot_carry_a_lobby() {
+    let p = policy("[]");
+    let mut d = Detector::default();
+    for t in 0..=10 {
+        let mut samples = HashMap::new();
+        // Nine modest but active peers plus 16 busy sockets at one IP.
+        for i in 2..=10 {
+            let _old = samples.insert(flow(i), point(t, 300 * t, 15_000 * t));
+        }
+        for port in 40000..40016 {
+            let f = Flow {
+                dport: port,
+                ..flow(1)
+            };
+            let _old = samples.insert(f, point(t, 300 * t, 200_000 * t));
+        }
+        assert!(d.update(&p, samples).is_empty());
+    }
+}
+
+#[test]
+fn a_dissolved_swarm_cannot_renew_its_mark_with_keepalives() {
+    let p = policy("[]");
+    let hits = peer_trace(&p, 8, |t, i| {
+        if t <= 2 || i == 1 {
+            (500, 120_000)
+        } else {
+            (50, 50)
+        }
+    });
+    for (t, tick) in hits.iter().enumerate().take(7).skip(2) {
+        assert_eq!(tick.len(), 10);
+        assert!(tick.iter().all(|h| h.remaining_ms == (7 - t as u64) * 2000));
+    }
+    assert!(hits[7..].iter().all(Vec::is_empty));
+}
+
+// The kernel's counters for one download, zeroed half way through every
+// fifteenth interval: nlbwmon's 30 seconds at this sampler's two.
+fn drained_trace(p: &Policy, per_tick: (u64, u64), ticks: u64) -> Vec<bool> {
+    let mut d = Detector::default();
+    let (mut up, mut down) = (80_000, 500_000_000);
+    (0..=ticks)
+        .map(|t| {
+            if t > 0 && t % 15 == 10 {
+                (up, down) = (per_tick.0 / 2, per_tick.1 / 2);
+            } else if t > 0 {
+                up += per_tick.0;
+                down += per_tick.1;
+            }
+            d.update(p, HashMap::from([(flow(1), point(t, up, down))]))
+                .first()
+                .is_some_and(|h| h.background && h.download)
+        })
+        .collect()
+}
+
+#[test]
+fn an_accounting_drain_keeps_a_download_and_what_it_has_shown() {
+    let mut p = policy("[]");
+    p.kbit = 8_000;
+    // Half of a slow line: found on sustained use before the first drain,
+    // and still a download after each one.
+    let found = drained_trace(&p, (20_000, 1_000_000), 60);
+    assert_eq!(found.iter().position(|&f| f), Some(8));
+    assert!(found[8..].iter().all(|&f| f));
+    // Under a third of it: only its bytes can show it, and 32 MiB takes
+    // longer than the 30 seconds between two drains. They add up across
+    // them, short of what each drained interval hid.
+    let found = drained_trace(&p, (10_000, 600_000), 80);
+    let first = found.iter().position(|&f| f).unwrap();
+    assert!((56..=62).contains(&first), "found at {first}");
+    assert!(found[first..].iter().all(|&f| f));
+}
+
+#[test]
+fn an_accounting_drain_does_not_unmark_a_swarm() {
+    let p = policy("[]");
+    // 2.4 Mbit/s between ten peers, drained every 30 seconds.
+    let hits = drained_peer_trace(&p, 40, &[8, 23, 38], |_, _| (500, 60_000));
+    let first = hits.iter().position(|v| !v.is_empty()).unwrap();
+    assert_eq!(first, 5);
+    for tick in &hits[first..] {
+        assert_eq!(tick.len(), 10);
+        assert!(tick.iter().all(|h| h.background && h.remaining_ms > 0));
+    }
+}
+
+#[test]
+fn a_squeezed_swarm_is_held_and_a_slower_one_is_let_go() {
+    let p = policy("[]");
+    // Found at 2.4 Mbit/s. As Background on a busy line it then gets 600
+    // kbit/s, then 400 kbit/s from tick 31 and its first pace from tick 51.
+    let pace = |t: u64| match t {
+        0..=6 | 51.. => 60_000,
+        7..=30 => 15_000,
+        _ => 10_000,
+    };
+    let hits = peer_trace(&p, 60, |t, _| (500, pace(t)));
+    assert!(hits[..5].iter().all(Vec::is_empty));
+    for tick in &hits[5..=30] {
+        assert_eq!(tick.len(), 10);
+        assert!(tick.iter().all(|h| h.background && h.p2p));
+    }
+    // Below a quarter of the pace it is let go within the ten-second window
+    // and the ten-second lease, and stays so.
+    let gone = hits[31..].iter().position(Vec::is_empty).unwrap() + 31;
+    assert!(gone <= 41, "let go at {gone}");
+    // Found again only as any swarm is: 2 Mbit/s over ten seconds.
+    assert!(hits[gone..54].iter().all(Vec::is_empty));
+    assert!(hits[54..].iter().all(|v| v.len() == 10));
+    // The lower pace holds a swarm. It never finds one.
+    assert!(
+        peer_trace(&p, 30, |_, _| (500, 15_000))
+            .iter()
+            .all(Vec::is_empty)
+    );
+    // Three marked peers get no replies at all for a while (Background can
+    // starve a connection's packets) and the device goes on sending to
+    // them: they stay with the swarm the other seven still hold.
+    let starved = peer_trace(&p, 30, |t, i| match (t, i) {
+        (..=6, _) => (500, 60_000),
+        (_, 8..) => (15_000, 0),
+        _ => (500, 20_000),
+    });
+    assert!(starved[5..].iter().all(|v| v.len() == 10));
+}
+
+#[test]
+fn a_held_swarm_takes_new_peers_and_needs_half_of_them() {
+    let mut p = policy("[]");
+    // Nine peers make this swarm. A tenth joins once it is held at 600
+    // kbit/s, a pace that would not get it found.
+    p.swarm_peers = 9;
+    let late = peer_trace(&p, 30, |t, i| match (t, i) {
+        (..=16, 10) => (0, 0),
+        (..=12, _) => (500, 70_000),
+        _ => (500, 17_000),
+    });
+    assert!(late[5..=16].iter().all(|v| v.len() == 9));
+    let joined = late.iter().position(|v| v.len() == 10).unwrap();
+    assert!((18..=21).contains(&joined), "joined at {joined}");
+    assert!(late[joined..].iter().all(|v| v.len() == 10));
+    p.swarm_peers = 10;
+    // Five of ten peers still hold it at that pace. Four do not.
+    for (left, held) in [(5, true), (4, false)] {
+        let hits = peer_trace(&p, 40, |t, i| match (t, i) {
+            (..=8, _) => (500, 60_000),
+            (_, i) if i <= left => (500, 32_000),
+            _ => (0, 0),
+        });
+        assert_eq!(hits[8].len(), 10);
+        assert_eq!(hits[40].len(), if held { 5 } else { 0 }, "{left} peers");
+    }
+}
+
+#[test]
+fn one_missed_sample_is_not_a_close() {
+    let mut p = policy("[]");
+    p.kbit = 200_000;
+    let other = flow(2);
+    // A marked download and a bystander. The download is missing from one
+    // pass over the table, then from two.
+    let run = |missing: &[u64]| {
+        let mut d = Detector::default();
+        (0..=12)
+            .map(|t| {
+                let mut samples = HashMap::from([(other, point(t, 100 * t, 100 * t))]);
+                if !missing.contains(&t) {
+                    let _new = samples.insert(flow(1), point(t, 100_000 * t, 45_000_000 * t));
+                }
+                d.update(&p, samples).len()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(&[])[2..], [1; 11]);
+    // Missed once, it keeps its place in the set and what it has shown.
+    assert_eq!(run(&[6])[2..], [1; 11]);
+    // Missed twice, it is gone, and found again as a new connection is.
+    assert_eq!(run(&[6, 7])[6..], [1, 0, 0, 0, 1, 1, 1]);
+    // The same when it is the only connection there is: the sample then has
+    // nothing in it but its time.
+    let mut d = Detector::default();
+    let lone = |d: &mut Detector, t: u64| {
+        let samples = HashMap::from([(flow(1), point(t, 100_000 * t, 45_000_000 * t))]);
+        d.sample(&p, t * 2000, samples).len()
+    };
+    assert_eq!([0, 1, 2, 3].map(|t| lone(&mut d, t)), [0, 0, 1, 1]);
+    assert_eq!(d.sample(&p, 8000, HashMap::new()).len(), 1);
+    assert_eq!(lone(&mut d, 5), 1);
+    assert_eq!(d.sample(&p, 12_000, HashMap::new()).len(), 1);
+    assert_eq!(d.sample(&p, 14_000, HashMap::new()).len(), 0);
+    assert_eq!(lone(&mut d, 8), 0);
 }

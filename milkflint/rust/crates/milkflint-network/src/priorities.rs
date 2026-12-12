@@ -216,7 +216,7 @@ async fn monitor(
             }
             Ok(samples) => {
                 let any = !samples.is_empty();
-                let hits = detector.update(p, samples);
+                let hits = detector.sample(p, ms, samples);
                 if !any || detector.moved() {
                     last_activity = Instant::now();
                 }
