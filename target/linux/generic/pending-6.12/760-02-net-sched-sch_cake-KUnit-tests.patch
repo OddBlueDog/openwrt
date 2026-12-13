@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit 9d44d918366c1cf80064b299cef919cc21582c95 (base..main):
+Generated from cake/ commit ccc30893a1a0d7b9b2d78a83d65291063d632531 (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -84,6 +84,18 @@ d4c0581aee4c net/sched: sch_cake: rwnd_clamp: a GSO packet's share per segment, 
 c6a383a448ad net/sched: sch_cake: rwnd_clamp: the cost test checks its data went through the hooks
 3203a7c711ce net/sched: sch_cake: rtt_track: the two helpers only the tests call may go unused
 9d44d918366c net/sched: sch_cake: rwnd_clamp: a probe counts a whole GSO packet's own segments as queued
+66b19601a502 net/sched: sch_cake: cake_mq: bound early service during Bulk holds
+3f182e184547 net/sched: sch_cake: pace sparse bursts across cake_mq Bulk holds
+3f33fffbf156 net/sched: sch_cake: share Bulk priority across a host’s transmit queues
+df93c8b71a80 net/sched: sch_cake: keep the failsafe watchdog test backlogged
+15e96e411a7a net/sched: sch_cake: enable both cake_mq Bulk fixes by default
+718a4e6d07f7 net/sched: sch_cake: measure the rate change window in KUnit
+90d08c25166c net/sched: sch_cake: tighten pending wakes for sparse priority traffic
+ff7cd7bf7aae net/sched: sch_cake: reuse a shaped tin across empty flow cleanup
+5b47c972e7b0 net/sched: sch_cake: shortcut proven ACK pairs and duplicate scans
+fcdc72267e02 net/sched: sch_cake: bound unlimited DRR after a shaper change
+9eae312e8215 net/sched: sch_cake: serve an independent singleton during a Bulk hold
+ccc30893a1a0 net/sched: sch_cake: check recovery and tuple changes in ACK shortcuts
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -114,10 +126,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..a6455c5
+index 0000000..712b304
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,13892 @@
+@@ -0,0 +1,15214 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -1105,6 +1117,8 @@ index 0000000..a6455c5
 +	q->tins = cake_test_alloc(test, CAKE_MAX_TINS * sizeof(*q->tins));
 +	q->tin_cnt = 4;
 +	q->time_next_packet = now + 12 * ms;
++	q->mq_bulk_due = now + 9 * ms;
++	q->mq_bulk_next = now + 2 * ms;
 +	q->failsafe_next_packet = now + 18 * ms;
 +	for (t = 0; t < CAKE_MAX_TINS; t++)
 +		q->tins[t].time_next_packet = now + left[t] * ms;
@@ -1112,6 +1126,11 @@ index 0000000..a6455c5
 +	cake_mq_rescale_waits(q, now, 1000, 3000);
 +
 +	KUNIT_EXPECT_EQ(test, q->time_next_packet, now + 4 * ms);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_due, now + 3 * ms);
++	/* The early-service budget runs at the line rate's fraction,
++	 * independent of changes to this sub-cake's share.
++	 */
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_next, now + 2 * ms);
 +	KUNIT_EXPECT_EQ(test, q->failsafe_next_packet, now + 6 * ms);
 +	KUNIT_EXPECT_EQ(test, q->tins[0].time_next_packet, now + 3 * ms);
 +	KUNIT_EXPECT_EQ(test, q->tins[1].time_next_packet, now);
@@ -1122,6 +1141,8 @@ index 0000000..a6455c5
 +
 +	/* and back down: as they were */
 +	cake_mq_rescale_waits(q, now, 3000, 1000);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_due, now + 9 * ms);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_next, now + 2 * ms);
 +	KUNIT_EXPECT_EQ(test, q->tins[0].time_next_packet, now + 9 * ms);
 +	KUNIT_EXPECT_EQ(test, q->tins[3].time_next_packet, now + 30 * ms);
 +}
@@ -2704,7 +2725,7 @@ index 0000000..a6455c5
 + */
 +static struct {
 +	unsigned int ecn_fail_count, l4s_ramp, sparse_ahead_us, wake_slack_us;
-+	bool dscp_restore;
++	bool dscp_restore, mq_bulk_ahead, mq_bulk_split, priority_wake;
 +	/* rtt_track: the switch, the table and the hooks' static key */
 +	bool rtt_track, rtt_on, rtt_gone;
 +	struct cake_rtt_table *rtt_table;
@@ -3736,8 +3757,7 @@ index 0000000..a6455c5
 +{
 +	struct sk_buff *ack;
 +
-+	flow_queue_add(flow, cake_test_tcp_skb(test, t));
-+	ack = cake_ack_filter(q, flow);
++	ack = cake_queue_skb(q, flow, cake_test_tcp_skb(test, t));
 +	kfree_skb(ack);
 +	return ack;
 +}
@@ -3749,8 +3769,9 @@ index 0000000..a6455c5
 +	struct ipv6hdr _iph;
 +	const struct tcphdr *tcph = cake_get_tcphdr(flow->tail, _tcph, sizeof(_tcph));
 +	const struct iphdr *iph = cake_get_iphdr(flow->tail, &_iph);
++	bool aggressive = q->config->ack_filter == CAKE_ACK_AGGRESSIVE;
 +
-+	return tcph && iph ? __cake_ack_filter(q, flow, iph, tcph) : NULL;
++	return tcph && iph ? __cake_ack_filter(flow, aggressive, iph, tcph) : NULL;
 +}
 +
 +/* An upload's data packets all carry the ACK flag: none counts, so none
@@ -3886,12 +3907,11 @@ index 0000000..a6455c5
 +		}
 +		t.ack = ack;
 +
-+		flow_queue_add(flow, cake_test_tcp_skb(test, &t));
 +		qlen++;
 +		/* the conservative filter needs two, the aggressive one */
 +		skipped = flow->pure_acks <
 +			  (q->config->ack_filter == CAKE_ACK_AGGRESSIVE ? 1 : 2);
-+		dropped = cake_ack_filter(q, flow);
++		dropped = cake_queue_skb(q, flow, cake_test_tcp_skb(test, &t));
 +		if (dropped) {
 +			drops++;
 +			qlen--;
@@ -3909,6 +3929,264 @@ index 0000000..a6455c5
 +	}
 +	KUNIT_EXPECT_GT(test, drops, 200);
 +	KUNIT_EXPECT_GT(test, skips, 200);
++}
++
++/* A pair is a proof that the full scanner will drop the head. Exercise
++ * the narrow boundaries directly, including TCP sequence wrap and ECE/CWR
++ * transitions between the candidates (the trigger can have other flags).
++ */
++static void cake_test_ack_pair(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_flow *f = cake_test_ack_flow(test, q, CAKE_ACK_FILTER);
++	struct cake_test_tcp t = { .flags = TCP_FLAG_ACK, .ack = U32_MAX - 1, .tsval = U32_MAX };
++	struct sk_buff *a, *b, *tail, *victim;
++	struct tcphdr *tcp;
++	struct iphdr *ip;
++
++	KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++	KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++	a = f->head;
++	b = f->tail;
++	t.ack = 2;
++	t.tsval = 1;
++	t.flags |= TCP_FLAG_CWR;
++	tail = cake_test_tcp_skb(test, &t);
++	flow_queue_add(f, tail);
++	ip = ip_hdr(tail);
++	tcp = tcp_hdr(tail);
++	KUNIT_EXPECT_TRUE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->ack_seq = tcp->ack_seq;
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->ack_seq = htonl(t.ack + BIT(31));
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->ack_seq = tcp_hdr(a)->ack_seq;
++	tcp_hdr(b)->ece = 1;
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->ece = 0;
++	tcp_hdr(b)->cwr = 1;
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->cwr = 0;
++	tcp_hdr(b)->dest = htons(80);
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	tcp_hdr(b)->dest = tcp->dest;
++	ip_hdr(a)->daddr = htonl(7);
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	ip_hdr(a)->daddr = ip->daddr;
++	put_unaligned_be32(2, (u8 *)(tcp_hdr(a) + 1) + 8);
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	put_unaligned_be32(0, (u8 *)(tcp_hdr(a) + 1) + 8);
++	get_cobalt_cb(b)->pure_ack = false;
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	get_cobalt_cb(b)->pure_ack = true;
++	skb_shinfo(a)->gso_size = 100;
++	KUNIT_EXPECT_FALSE(test, cake_ack_pair(f, ip, tcp));
++	skb_shinfo(a)->gso_size = 0;
++	KUNIT_EXPECT_TRUE(test, cake_ack_pair(f, ip, tcp));
++	victim = cake_test_ack_scan(q, f);
++	KUNIT_EXPECT_PTR_EQ(test, victim, a);
++	kfree_skb(victim);
++}
++
++/* A duplicate train fills the count. A different trigger must still
++ * filter, and a removal or an unfiltered append invalidates the miss.
++ */
++static void cake_test_ack_repeat(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_flow *f = cake_test_ack_flow(test, q, CAKE_ACK_FILTER);
++	struct cake_test_tcp t = { .flags = TCP_FLAG_ACK, .ack = 1000 };
++	int i, layout;
++
++	for (layout = 0; layout < 4; layout++) {
++		struct sk_buff *first, *victim, *next;
++
++		t.sack = layout ? 4000 : 0;
++		t.v6 = layout == 2;
++		t.sixin4 = layout == 3;
++		t.ip_opts = t.sixin4 ? 40 : 0;
++		t.ack = 1000;
++		q->config->ack_filter = CAKE_ACK_FILTER;
++		for (i = 0; i < 1024; i++)
++			KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++		KUNIT_EXPECT_EQ(test, (int)f->ack_miss, (int)CAKE_ACK_FILTER);
++		KUNIT_EXPECT_EQ(test, f->pure_acks, U8_MAX);
++		KUNIT_EXPECT_EQ(test, cake_test_flagged(f), U8_MAX);
++		first = f->head;
++		next = first->next;
++		t.ack++;
++		victim = cake_queue_skb(q, f, cake_test_tcp_skb(test, &t));
++		KUNIT_EXPECT_PTR_EQ(test, victim, first);
++		kfree_skb(victim);
++		KUNIT_EXPECT_PTR_EQ(test, f->head, next);
++		KUNIT_EXPECT_EQ(test, (int)f->ack_miss, 0);
++		KUNIT_EXPECT_EQ(test, f->pure_acks, U8_MAX - 1);
++		t.ack--;
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++		q->config->ack_filter = CAKE_ACK_AGGRESSIVE;
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++		KUNIT_EXPECT_EQ(test, (int)f->ack_miss, (int)CAKE_ACK_AGGRESSIVE);
++		kfree_skb(dequeue_head(f));
++		KUNIT_EXPECT_EQ(test, (int)f->ack_miss, 0);
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++		KUNIT_EXPECT_NE(test, (int)f->ack_miss, 0);
++		q->config->ack_filter = CAKE_ACK_NONE;
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++		KUNIT_EXPECT_EQ(test, (int)f->ack_miss, 0);
++		KUNIT_EXPECT_FALSE(test, get_cobalt_cb(f->tail)->pure_ack);
++		cake_test_drain_flow(f);
++		KUNIT_EXPECT_EQ(test, f->pure_acks, 0);
++	}
++}
++
++/* Put the headers in a page. A repeated SACK must compare the actual
++ * TCP options. A larger block covers both queued ACKs at the same ack_seq.
++ */
++static void cake_test_ack_scattered(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_flow *f = cake_test_ack_flow(test, q, CAKE_ACK_FILTER);
++	struct cake_test_tcp t = {
++		.flags = TCP_FLAG_ACK, .ack = 1000, .tsval = 7,
++		.sacks = { { 2000, 3000 }, { 4000, 5000 }, { 6000, 7000 } },
++	};
++	struct sk_buff *first, *skb;
++	int i;
++
++	for (i = 0; i < 5; i++) {
++		struct page *page = alloc_page(GFP_KERNEL);
++		u32 rest;
++
++		KUNIT_ASSERT_NOT_NULL(test, page);
++		skb = cake_test_tcp_skb(test, &t);
++		rest = skb->len - ETH_HLEN;
++		memcpy(page_address(page), skb->data + ETH_HLEN, rest);
++		skb_trim(skb, ETH_HLEN);
++		skb_add_rx_frag(skb, 0, page, 0, rest, PAGE_SIZE);
++		KUNIT_ASSERT_NULL(test, cake_queue_skb(q, f, skb));
++	}
++	first = f->head;
++	KUNIT_EXPECT_EQ(test, (int)f->ack_miss, (int)CAKE_ACK_FILTER);
++	t.sacks[2][1]++;
++	skb = cake_queue_skb(q, f, cake_test_tcp_skb(test, &t));
++	KUNIT_EXPECT_PTR_EQ(test, skb, first);
++	kfree_skb(skb);
++	KUNIT_EXPECT_EQ(test, f->pure_acks, 5);
++}
++
++/* Never suppress recovery information. Identical DSACKs can reuse a
++ * miss, but a later cumulative advance still has to keep the DSACKs.
++ * A different IP address with the same TCP header needs a fresh scan.
++ */
++static void cake_test_ack_recovery(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_flow *f = cake_test_ack_flow(test, q, CAKE_ACK_FILTER);
++	struct cake_test_tcp t = { .flags = TCP_FLAG_ACK, .ack = 10000, .sack = 7000 };
++	struct sk_buff *first, *other, *victim;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++	first = f->head;
++	KUNIT_ASSERT_EQ(test, (int)f->ack_miss, (int)CAKE_ACK_FILTER);
++	t.ack += 1400;
++	KUNIT_EXPECT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++	KUNIT_EXPECT_PTR_EQ(test, f->head, first);
++	KUNIT_EXPECT_EQ(test, f->pure_acks, 5);
++	cake_test_drain_flow(f);
++
++	t.sack = 0;
++	for (i = 0; i < 2; i++)
++		KUNIT_ASSERT_FALSE(test, cake_test_ack_in(test, q, f, &t));
++	first = f->head;
++	t.ack += 1400;
++	other = cake_test_tcp_skb(test, &t);
++	ip_hdr(other)->saddr = htonl(0xc0a80106);
++	KUNIT_ASSERT_NULL(test, cake_queue_skb(q, f, other));
++	KUNIT_ASSERT_EQ(test, (int)f->ack_miss, (int)CAKE_ACK_FILTER);
++	victim = cake_queue_skb(q, f, cake_test_tcp_skb(test, &t));
++	KUNIT_EXPECT_PTR_EQ(test, victim, first);
++	kfree_skb(victim);
++	KUNIT_EXPECT_EQ(test, (int)f->ack_miss, 0);
++	KUNIT_EXPECT_EQ(test, f->pure_acks, 3);
++}
++
++/* Independent packet copies and a full scan for every eligible trigger.
++ * Check the victim by ID and every surviving packet in queue order.
++ */
++static void cake_test_ack_equivalence(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_flow *f = cake_test_ack_flow(test, q, CAKE_ACK_FILTER);
++	struct cake_flow *ref = cake_test_alloc(test, sizeof(*ref));
++	struct cake_test_tcp t = { .flags = TCP_FLAG_ACK };
++	u32 ack = U32_MAX - 12000, drops = 0, repeats = 0;
++	struct rnd_state rnd;
++	int i;
++
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_drain_flow, ref));
++	prandom_seed_state(&rnd, 0xaca734);
++	for (i = 1; i <= 8192; i++) {
++		u32 r = prandom_u32_state(&rnd), old, got, count = 0;
++		struct sk_buff *a, *b, *victim = NULL;
++		u8 mode = (i % 131 < 3) ? CAKE_ACK_NONE :
++			(i / 257) % 2 ? CAKE_ACK_AGGRESSIVE : CAKE_ACK_FILTER;
++		u8 threshold = mode == CAKE_ACK_AGGRESSIVE ? 1 : 2;
++		u8 queued = ref->pure_acks;
++
++		q->config->ack_filter = mode;
++		if (r % 4) {
++			ack += (r >> 16) % 3 * 700;
++			t.ack = ack - ((r >> 8) % 7 ? 0 : 1400);
++			t.tsval = r & 1 ? i : 0;
++			t.data = r % 11 ? 0 : 70;
++			t.sack = r % 5 ? 0 : ack + 2800;
++			t.other = r % 13 == 0;
++			t.v6 = i % 256 >= 180;
++			t.sixin4 = i % 256 >= 224;
++			t.ip_opts = r % 19 ? 0 : 12;
++			t.flags = TCP_FLAG_ACK;
++			if (r % 17 == 0)
++				t.flags |= TCP_FLAG_ECE;
++			if (r % 23 == 0)
++				t.flags |= TCP_FLAG_CWR;
++		} else if (f->ack_miss) {
++			repeats++;
++		}
++		a = cake_test_tcp_skb(test, &t);
++		b = cake_test_tcp_skb(test, &t);
++		a->mark = i;
++		b->mark = i;
++		flow_queue_add(ref, b);
++		if (mode && !t.data && queued < U8_MAX) {
++			get_cobalt_cb(b)->pure_ack = true;
++			ref->pure_acks++;
++		}
++		if (mode && queued >= threshold)
++			victim = cake_test_ack_scan(q, ref);
++		old = victim ? victim->mark : 0;
++		kfree_skb(victim);
++		victim = cake_queue_skb(q, f, a);
++		got = victim ? victim->mark : 0;
++		kfree_skb(victim);
++		KUNIT_ASSERT_EQ_MSG(test, got, old, "victim at %d", i);
++		drops += !!got;
++		for (a = f->head, b = ref->head; a && b; a = a->next, b = b->next) {
++			KUNIT_ASSERT_EQ_MSG(test, a->mark, b->mark, "order at %d", i);
++			KUNIT_ASSERT_EQ(test, (int)get_cobalt_cb(a)->pure_ack,
++					(int)get_cobalt_cb(b)->pure_ack);
++			count++;
++		}
++		KUNIT_ASSERT_TRUE(test, !a && !b);
++		KUNIT_ASSERT_EQ(test, f->pure_acks, ref->pure_acks);
++		if (count > 32 || r % 3 == 0) {
++			kfree_skb(dequeue_head(f));
++			kfree_skb(dequeue_head(ref));
++		}
++	}
++	KUNIT_EXPECT_GT(test, drops, 500);
++	KUNIT_EXPECT_GT(test, repeats, 100);
 +}
 +
 +/* Through cake_enqueue() and cake_dequeue(), and a reset with ACKs queued:
@@ -3950,8 +4228,10 @@ index 0000000..a6455c5
 +		rcu_read_unlock_bh();
 +		KUNIT_EXPECT_LT(test, left, 40);
 +		KUNIT_EXPECT_EQ(test, sch->q.qlen, 0);
-+		for (i = 0; i < CAKE_QUEUES; i++)
++		for (i = 0; i < CAKE_QUEUES; i++) {
 +			KUNIT_ASSERT_EQ_MSG(test, q->tins[0].flows[i].pure_acks, 0, "flow %d", i);
++			KUNIT_ASSERT_EQ(test, (int)q->tins[0].flows[i].ack_miss, 0);
++		}
 +	}
 +	KUNIT_EXPECT_GT(test, sent, 0);
 +}
@@ -4687,13 +4967,14 @@ index 0000000..a6455c5
 +		struct Qdisc *root = cake_test_mq_root(test, mq, 4, rate, CAKE_DIFFSERV_BESTEFFORT);
 +		u64 new_rate = div_u64(rate * num[c], den[c]);
 +		struct cake_sched_data *q0 = cake_test_mq_q(mq, 0);
++		struct nlattr *opts = cake_test_opts(test, new_rate, CAKE_DIFFSERV_BESTEFFORT, false);
 +		struct sk_buff *skb[4][2];
++		u64 elapsed, first, last;
 +		ktime_t now;
 +
 +		for (s = 0; s < 4; s++)
 +			cake_test_pkts(test, skb[s], 2, 10 + s, 1514);
 +		rcu_read_lock_bh();
-+		now = ktime_get();
 +		for (s = 0; s < 4; s++) {
 +			struct cake_sched_data *q = cake_test_mq_q(mq, s);
 +
@@ -4704,19 +4985,24 @@ index 0000000..a6455c5
 +			 */
 +			cake_configure_rates(mq->sch[s], rate / 4, true);
 +			q->synced_rate = rate / 4;
-+			q->last_checked_active = ktime_to_ns(now);
-+			WRITE_ONCE(q->last_active, ktime_to_ns(now));
 +			WRITE_ONCE(q->mq_usage, rate / 4);
 +			WRITE_ONCE(q->mq_saturated, true);
-+			q->time_next_packet = ktime_add_ns(now, wait);
-+			q->failsafe_next_packet = ktime_add_ns(now, wait);
-+			q->tins[0].time_next_packet = ktime_add_ns(now, wait);
 +		}
 +		rcu_read_unlock_bh();
 +
 +		rtnl_lock();
-+		ret[c] = cake_mq_change(root, cake_test_opts(test, new_rate,
-+							     CAKE_DIFFSERV_BESTEFFORT, false), NULL);
++		now = ktime_get();
++		for (s = 0; s < 4; s++) {
++			struct cake_sched_data *q = cake_test_mq_q(mq, s);
++
++			q->last_checked_active = ktime_to_ns(now);
++			WRITE_ONCE(q->last_active, ktime_to_ns(now));
++			q->time_next_packet = ktime_add_ns(now, wait);
++			q->failsafe_next_packet = ktime_add_ns(now, wait);
++			q->tins[0].time_next_packet = ktime_add_ns(now, wait);
++		}
++		ret[c] = cake_mq_change(root, opts, NULL);
++		elapsed = min_t(u64, ktime_get_ns() - ktime_to_ns(now), wait);
 +		rtnl_unlock();
 +		tin_rate[c] = q0->tins[0].tin_rate_bps;
 +
@@ -4737,15 +5023,15 @@ index 0000000..a6455c5
 +		/* sent at its share from the change on */
 +		KUNIT_EXPECT_EQ_MSG(test, tin_rate[c], div_u64(new_rate, 4), "case %d", c);
 +		KUNIT_EXPECT_EQ_MSG(test, synced[c], div_u64(new_rate, 4), "case %d", c);
-+		/* the wait as long as the share's change makes it, give or
-+		 * take the time the test took
++		/* Only the wait remaining at the change is rescaled. Bound
++		 * the deadline by changing at the start and end of the
++		 * measured interval. A rate increase reverses the bounds.
 +		 */
-+		KUNIT_EXPECT_LE_MSG(test, left[c], div_u64(wait * den[c], num[c]) + NSEC_PER_MSEC,
-+				    "case %d", c);
-+		KUNIT_EXPECT_GE_MSG(test, left[c], div_u64(wait * den[c], num[c]) - NSEC_PER_MSEC,
-+				    "case %d", c);
-+		KUNIT_EXPECT_LE_MSG(test, tin_left[c],
-+				    div_u64(wait * den[c], num[c]) + NSEC_PER_MSEC, "case %d", c);
++		first = div_u64(wait * den[c], num[c]);
++		last = elapsed + div_u64((wait - elapsed) * den[c], num[c]);
++		KUNIT_EXPECT_GE_MSG(test, left[c], min(first, last), "case %d", c);
++		KUNIT_EXPECT_LE_MSG(test, left[c], max(first, last), "case %d", c);
++		KUNIT_EXPECT_EQ_MSG(test, tin_left[c], left[c], "case %d", c);
 +	}
 +}
 +
@@ -4831,10 +5117,10 @@ index 0000000..a6455c5
 +
 +/* --- the Bulk tin across cake_mq's sub-cakes ------------------------------- */
 +
-+/* The weight a sub-cake bids with: its tins' bulk weights, diffserv3's and
-+ * diffserv4's Bulk tin (1) at a sixteenth; with none, a sixteenth of one
-+ * host's when all it sent since its last resync, and holds, is Bulk's. Not
-+ * in the tin modes without that tin. What it sent starts again each resync.
++/* Diffserv3 and diffserv4 bid a sixteenth for the Bulk tin (1). With no
++ * backlogged weight, sparse traffic in another tin has its own reservation
++ * and leaves the Bulk bid alone unless splitting is disabled. What the
++ * sub-cake sent starts again each resync.
 + */
 +static void cake_test_mq_bulk_weight(struct kunit *test)
 +{
@@ -4847,17 +5133,20 @@ index 0000000..a6455c5
 +		u8 seen;
 +		bool backlog1;	/* packets queued in tin 1 */
 +		u32 want;
++		bool split_off;
 +	} cases[] = {
 +		{ bulk_order, 4, { 65535, 65535 }, 0, false, 65535 + 4095 },
 +		{ bulk_order, 4, { 0, 65535 }, 0, false, 4095 },
 +		{ bulk_order, 4, { 0, 3 }, 0, false, 1 },
 +		{ bulk_order, 4, { 0, 0, 65535, 65535 }, 0, false, 2 * 65535 },
 +		{ bulk_order, 3, { 0, 2 * 65535 }, 0, false, 8191 },
-+		/* no bulk flow: Bulk's alone bids a sixteenth of one host's */
++		/* No backlogged flow. */
 +		{ bulk_order, 4, { 0 }, BIT(1), false, 4095 },
 +		{ bulk_order, 4, { 0 }, 0, true, 4095 },
-+		{ bulk_order, 4, { 0 }, BIT(0) | BIT(1), false, 0 },
-+		{ bulk_order, 4, { 0 }, BIT(1) | BIT(3), false, 0 },
++		{ bulk_order, 4, { 0 }, BIT(0) | BIT(1), false, 4095 },
++		{ bulk_order, 4, { 0 }, BIT(1) | BIT(3), false, 4095 },
++		{ bulk_order, 4, { 0 }, BIT(0) | BIT(1), false, 0, true },
++		{ bulk_order, 4, { 0 }, BIT(1) | BIT(3), false, 0, true },
 +		{ bulk_order, 4, { 0 }, 0, false, 0 },
 +		/* besteffort, diffserv8, precedence: as before */
 +		{ normal_order, 8, { 0, 65535 }, 0, false, 65535 },
@@ -4868,6 +5157,7 @@ index 0000000..a6455c5
 +
 +	q->tins = cake_test_alloc(test, CAKE_MAX_TINS * sizeof(*q->tins));
 +	for (c = 0; c < ARRAY_SIZE(cases); c++) {
++		WRITE_ONCE(mq_bulk_split, !cases[c].split_off);
 +		q->tin_order = cases[c].order;
 +		q->tin_cnt = cases[c].tin_cnt;
 +		for (t = 0; t < CAKE_MAX_TINS; t++) {
@@ -5015,6 +5305,660 @@ index 0000000..a6455c5
 +	}
 +}
 +
++/* Two of one host's ten Bulk flows share a queue. The other eight
++ * together with that host's Best Effort flow have the remaining bids.
++ * Host load is per tin. 1/17 is for all ten, not for each queue.
++ */
++static void cake_test_mq_bulk_fraction(struct kunit *test)
++{
++	struct cake_test_hosts *h = cake_test_hosts_alloc(test);
++	struct cake_sched_data *q = h->q[0], *other = h->q[1];
++	struct cake_mq_peers p = { .count = 2 };
++	struct cake_flow *flows[10];
++	struct cake_tin_data *b;
++	const u64 rate = 1250000;
++	u64 share;
++	int i;
++
++	q->tin_order = other->tin_order = bulk_order;
++	q->tin_cnt = other->tin_cnt = 4;
++	cake_init_flowchains(&q->tins[1]);
++	cake_init_flowchains(&other->tins[1]);
++	cake_test_bulk_flow(test, &other->tins[0], CAKE_FLOW_DUAL_SRC, 5, 40000);
++	for (i = 0; i < 10; i++) {
++		b = i < 2 ? &q->tins[1] : &other->tins[1];
++		flows[i] = cake_test_bulk_flow(test, b, CAKE_FLOW_DUAL_SRC, 5, 41000 + i);
++	}
++	/* As each flow comes around for another refill at the settled load. */
++	for (i = 0; i < 10; i++) {
++		b = i < 2 ? &q->tins[1] : &other->tins[1];
++		cake_mq_set_weight(b, flows[i],
++				   quantum_div[cake_host_load(b, flows[i], CAKE_FLOW_DUAL_SRC)]);
++	}
++	KUNIT_EXPECT_EQ(test, other->tins[0].mq_weight, CAKE_TEST_UNIT);
++	KUNIT_EXPECT_EQ(test, cake_mq_tins_weight(q), (2 * (CAKE_TEST_UNIT / 10)) >> 4);
++	p.bids = p.sat_bids = cake_mq_tins_weight(other);
++	share = cake_mq_share(rate, cake_mq_tins_weight(q), 0, &p);
++	KUNIT_EXPECT_LE(test, abs_diff(share, div_u64(rate, 85)), 10);
++}
++
++/* A mixed sub-cake gets nearly the whole line, but has one of a host's
++ * four Bulk flows. Limit only that tin's priority and rescale its wait
++ * even when the share itself stays put. */
++static void cake_test_mq_bulk_split(struct kunit *test)
++{
++	const u64 rate = 16ULL * CAKE_MQ_UNIT, share = rate - 16000;
++	const u32 weight = CAKE_MQ_UNIT / 4;
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct Qdisc *sch = mq->sch[0];
++	ktime_t now = ktime_get();
++	struct cake_tin_data *b;
++
++	cake_test_mq_root(test, mq, 1, rate, CAKE_DIFFSERV_DIFFSERV4);
++	b = &q->tins[1];
++	b->mq_weight = weight;
++	WRITE_ONCE(mq_bulk_split, false);
++	cake_mq_sync_rates(sch, q, now, rate, share, 3);
++	KUNIT_ASSERT_EQ(test, b->tin_rate_bps, share >> 4);
++	b->time_next_packet = now + (share >> 4);
++	WRITE_ONCE(mq_bulk_split, true);
++	cake_mq_sync_rates(sch, q, now, rate, share, 3);
++	KUNIT_EXPECT_EQ(test, q->synced_rate, share);
++	KUNIT_EXPECT_EQ(test, q->tins[0].tin_rate_bps, share);
++	KUNIT_EXPECT_EQ(test, b->tin_rate_bps, weight);
++	KUNIT_EXPECT_EQ(test, b->time_next_packet,
++			now + div64_u64((share >> 4) * (share >> 4), weight));
++
++	/* The cap follows the weight. A lower local threshold wins. */
++	b->mq_weight = weight * 2;
++	cake_mq_sync_rates(sch, q, now, rate, share, 3);
++	KUNIT_EXPECT_EQ(test, b->tin_rate_bps, weight * 2);
++	cake_mq_sync_rates(sch, q, now, rate, rate / 8, 3);
++	KUNIT_EXPECT_EQ(test, b->tin_rate_bps, rate >> 7);
++	cake_mq_sync_rates(sch, q, now, rate, share, 3);
++	KUNIT_EXPECT_EQ(test, b->tin_rate_bps, weight * 2);
++	WRITE_ONCE(mq_bulk_split, false);
++	cake_mq_sync_rates(sch, q, now, rate, share, 3);
++	KUNIT_EXPECT_EQ(test, b->tin_rate_bps, share >> 4);
++	KUNIT_EXPECT_EQ(test, cake_mq_bulk_threshold(rate, share, 0, 3), share >> 4);
++	KUNIT_EXPECT_EQ(test, cake_mq_bulk_threshold(rate, share, weight, 1), share >> 4);
++	KUNIT_EXPECT_EQ(test, cake_mq_bulk_threshold(rate, share, CAKE_MQ_UNIT, 3), share >> 4);
++}
++
++/* A sparse Bulk sender competes through its bid, with no reservation.
++ * A Voice packet still gets its reservation without raising that bid.
++ */
++static void cake_test_mq_bulk_reservation(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *bulk, *voice;
++	bool ok;
++
++	cake_test_mq_root(test, mq, 1, 1250000, CAKE_DIFFSERV_DIFFSERV4);
++	mq->cfg->sync_time = NSEC_PER_SEC;
++	cake_test_pkts(test, &bulk, 1, 5, 682);
++	cake_test_pkts(test, &voice, 1, 6, 100);
++	cake_test_set_dsfield(bulk, 8 << 2);
++	cake_test_set_dsfield(voice, 32 << 2);
++	rcu_read_lock_bh();
++	q->last_checked_active = ktime_get_ns();
++	ok = cake_test_in(sch, bulk) && cake_test_out(sch, bulk);
++	ok &= cake_test_in(sch, voice);
++	q->time_next_packet = ktime_get();
++	ok &= cake_test_out(sch, voice);
++	rcu_read_unlock_bh();
++	KUNIT_EXPECT_TRUE(test, ok);
++	KUNIT_EXPECT_EQ(test, q->mq_bytes, 782);
++	KUNIT_EXPECT_EQ(test, q->mq_sparse_bytes, 100);
++	KUNIT_EXPECT_EQ(test, cake_mq_tins_weight(q), CAKE_MQ_UNIT >> 4);
++	WRITE_ONCE(mq_bulk_split, false);
++	KUNIT_EXPECT_EQ(test, cake_mq_tins_weight(q), 0);
++}
++
++/* Inspect the actual hard expiry, not the time the VM happens to run a
++ * callback.  A priority packet is either the first packet on a held
++ * qdisc or joins a held Best Effort queue with a timer already pending.
++ */
++static void cake_test_priority_wake_deadline(struct kunit *test)
++{
++	int busy;
++
++	for (busy = 0; busy < 2; busy++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 1250000,
++								CAKE_DIFFSERV_DIFFSERV4);
++		struct hrtimer *timer = &q->watchdog.timer;
++		struct Qdisc *sch = mq->sch[0];
++		struct sk_buff *be = NULL, *voice, *out;
++		ktime_t due = ktime_add_ms(ktime_get(), 10000);
++		ktime_t initial = 0, first, hard, soft;
++		bool ok = true;
++
++		KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++		if (busy)
++			cake_test_pkts(test, &be, 1, 5, 1514);
++		cake_test_pkts(test, &voice, 1, 6, 100);
++		cake_test_set_dsfield(voice, 32 << 2);
++		rcu_read_lock_bh();
++		q->time_next_packet = ktime_add_ms(due, 10);
++		q->failsafe_next_packet = due;
++		if (busy) {
++			ok = cake_test_in(sch, be);
++			initial = hrtimer_get_expires(timer);
++		}
++		ok &= cake_test_in(sch, voice);
++		first = hrtimer_get_expires(timer);
++		out = cake_dequeue(sch);
++		soft = hrtimer_get_softexpires(timer);
++		hard = hrtimer_get_expires(timer);
++		rcu_read_unlock_bh();
++
++		KUNIT_EXPECT_TRUE(test, ok);
++		KUNIT_EXPECT_PTR_EQ(test, out, NULL);
++		kfree_skb(out);
++		KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(timer));
++		if (busy)
++			KUNIT_EXPECT_EQ(test, initial, due + CAKE_WAKE_SLACK_US * NSEC_PER_USEC);
++		else
++			KUNIT_EXPECT_EQ(test, first, due);
++		KUNIT_EXPECT_EQ(test, soft, due);
++		KUNIT_EXPECT_EQ(test, hard, due);
++		KUNIT_EXPECT_EQ(test, sch->q.qlen, 1 + busy);
++		KUNIT_EXPECT_EQ(test, q->time_next_packet, ktime_add_ms(due, 10));
++		KUNIT_EXPECT_EQ(test, q->failsafe_next_packet, due);
++	}
++}
++
++/* A new-flow list can still contain empty and depleted heads. The first
++ * serviceable flow decides, with a strict limit on the search.
++ */
++static void cake_test_priority_flow(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
++	struct sk_buff *skb = cake_test_skb(test, false, IPPROTO_UDP, 5, 41000, 0);
++	struct sk_buff *other = cake_test_skb(test, false, IPPROTO_UDP, 6, 41000, 0);
++	struct cake_flow *last = &b->flows[CAKE_AHEAD_LOOK];
++	struct cake_flow *first = b->flows;
++	int i;
++
++	cake_init_flowchains(b);
++	for (i = 0; i <= CAKE_AHEAD_LOOK; i++) {
++		b->flows[i].deficit = 1;
++		list_add_tail(&b->flows[i].flowchain, &b->new_flows);
++	}
++	flow_queue_add(last, skb);
++	qdisc_skb_cb(skb)->pkt_len = 512;
++	get_cobalt_cb(skb)->adjusted_len = 512;
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, false));
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, true));
++	list_del_init(&b->flows[1].flowchain);
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, false), last);
++	flow_queue_add(first, other);
++	qdisc_skb_cb(other)->pkt_len = 513;
++	get_cobalt_cb(other)->adjusted_len = 512;
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, false));
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, true), last);
++	first->deficit = 0;
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, false), last);
++	first->deficit = 1;
++	qdisc_skb_cb(other)->pkt_len = 512;
++	get_cobalt_cb(other)->adjusted_len = 513;
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, false));
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, true), last);
++	get_cobalt_cb(other)->adjusted_len = 512;
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, false), first);
++	first->head = cake_test_gso_skb(test, false, 100, 2);
++	get_cobalt_cb(first->head)->adjusted_len = 308;
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, false));
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, true), last);
++	first->head = other;
++	flow_queue_add(first, cake_test_skb(test, false, IPPROTO_UDP, 5, 41001, 0));
++	KUNIT_EXPECT_NULL(test, cake_priority_flow(b, false));
++	KUNIT_EXPECT_PTR_EQ(test, cake_priority_flow(b, true), last);
++	other->next = NULL;
++}
++
++/* The earlier of the shaper clocks, capped for a resync, stays the
++ * earliest wake. Check both sides of the tin deadline, the runtime
++ * switch and a pending timer spanning a change to zero slack.
++ */
++static void cake_test_priority_wake_mq(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct hrtimer *timer = &q->watchdog.timer;
++	struct Qdisc *sch = mq->sch[0];
++	ktime_t now = ktime_add_ms(ktime_get(), 10000);
++	ktime_t cap = now + CAKE_MQ_TAU;
++	struct sk_buff *skb;
++	bool ok;
++
++	cake_test_mq_root(test, mq, 1, 1250000, CAKE_DIFFSERV_DIFFSERV3);
++	cake_test_pkts(test, &skb, 1, 5, 100);
++	cake_test_set_dsfield(skb, 46 << 2);
++	rcu_read_lock_bh();
++	ok = cake_test_in(sch, skb);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	KUNIT_ASSERT_EQ(test, cake_mq_wake_by(q, now + 10 * NSEC_PER_MSEC, now), cap);
++	WRITE_ONCE(wake_slack_us, 123);
++	q->tins[2].time_next_packet = cap + 1;
++	cake_watchdog(q, cap);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(timer), cap + 123 * NSEC_PER_USEC);
++	q->tins[2].time_next_packet = cap;
++	WRITE_ONCE(priority_wake, false);
++	cake_watchdog(q, cap);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(timer), cap + 123 * NSEC_PER_USEC);
++	WRITE_ONCE(priority_wake, true);
++	cake_watchdog(q, cap);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires(timer), cap);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(timer), cap);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_next, 0);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_due, 0);
++	KUNIT_EXPECT_FALSE(test, hrtimer_is_queued(&q->mq_watchdog.timer));
++
++	WRITE_ONCE(priority_wake, false);
++	cake_watchdog(q, cap + NSEC_PER_MSEC);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(timer),
++			cap + NSEC_PER_MSEC + 123 * NSEC_PER_USEC);
++	WRITE_ONCE(wake_slack_us, 0);
++	cake_watchdog(q, cap + NSEC_PER_MSEC);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(timer), cap + NSEC_PER_MSEC);
++}
++
++/* A due Voice backlog takes precedence over a small Video singleton.
++ * Neither the numerical index of an unrelated tin nor a stale sparse
++ * count after a drain is a reason to turn batching off.
++ */
++static void cake_test_priority_wake_tins(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 1250000,
++							CAKE_DIFFSERV_DIFFSERV4);
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *video, *voice;
++	ktime_t at = ktime_add_ms(ktime_get(), 10000);
++	bool ok;
++
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++	cake_test_pkts(test, &video, 1, 5, 512);
++	cake_test_pkts(test, &voice, 1, 6, 513);
++	cake_test_set_dsfield(video, 34 << 2);
++	cake_test_set_dsfield(voice, 32 << 2);
++	rcu_read_lock_bh();
++	ok = cake_test_in(sch, video);
++	ok &= cake_test_in(sch, voice);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	KUNIT_EXPECT_FALSE(test, cake_priority_due(q, at));
++	q->tins[3].time_next_packet = at + 1;
++	KUNIT_EXPECT_TRUE(test, cake_priority_due(q, at));
++	q->config->tin_mode = CAKE_DIFFSERV_DIFFSERV8;
++	cake_reconfigure(sch);
++	KUNIT_EXPECT_FALSE(test, cake_priority_due(q, at));
++	q->config->tin_mode = CAKE_DIFFSERV_DIFFSERV4;
++	cake_reconfigure(sch);
++	KUNIT_EXPECT_TRUE(test, cake_priority_due(q, at));
++	cake_reset(sch);
++	KUNIT_EXPECT_FALSE(test, cake_priority_due(q, at));
++}
++
++/* A successful send also arms the watchdog. The Video packet behind
++ * Voice is due and alone, but only small enough without link overhead.
++ */
++static void cake_test_priority_wake_after_send(struct kunit *test)
++{
++	int overhead;
++
++	for (overhead = 0; overhead <= 1; overhead++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 1250,
++								CAKE_DIFFSERV_DIFFSERV4);
++		struct Qdisc *sch = mq->sch[0];
++		struct hrtimer *timer = &q->watchdog.timer;
++		struct sk_buff *video, *voice;
++		ktime_t soft, hard;
++		bool ok;
++
++		KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++		q->config->rate_overhead = overhead;
++		cake_test_pkts(test, &video, 1, 5, 512);
++		cake_test_pkts(test, &voice, 1, 6, 1514);
++		cake_test_set_dsfield(video, 34 << 2);
++		cake_test_set_dsfield(voice, 32 << 2);
++		rcu_read_lock_bh();
++		ok = cake_test_in(sch, video);
++		ok &= cake_test_in(sch, voice);
++		ok &= cake_test_out(sch, voice);
++		soft = hrtimer_get_softexpires(timer);
++		hard = hrtimer_get_expires(timer);
++		rcu_read_unlock_bh();
++		KUNIT_ASSERT_TRUE(test, ok);
++		KUNIT_EXPECT_EQ(test, sch->q.qlen, 1);
++		KUNIT_EXPECT_EQ(test, soft, q->time_next_packet);
++		KUNIT_EXPECT_EQ(test, hard - soft, overhead * CAKE_WAKE_SLACK_US * NSEC_PER_USEC);
++	}
++}
++
++/* While paying for one Bulk packet at a small share, two game clients
++ * can share a bounded burst, even above the local tin threshold.
++ * Hold the share fixed during dequeue.
++ */
++static void cake_test_mq_bulk_ahead(struct kunit *test)
++{
++	static const struct {
++		bool on, ingress;
++		u8 mode, first, probe;
++		int len, packets;
++		bool early, second_early;
++	} cases[] = {
++		{ false, false, CAKE_DIFFSERV_DIFFSERV4, 8, 32, 100, 1, false, false },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 8, 32, 100, 1, true, true },
++		{ true, true, CAKE_DIFFSERV_DIFFSERV4, 1, 32, 100, 1, true, true },
++		{ true, true, CAKE_DIFFSERV_DIFFSERV3, 8, 46, 100, 1, true, true },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 8, 34, 100, 1, true, true },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 8, 32, 513, 1, false, true },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 8, 32, 100, 2, false, true },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 0, 32, 100, 1, false, false },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV4, 8, 8, 100, 1, false, false },
++		{ true, false, CAKE_DIFFSERV_DIFFSERV8, 1, 32, 100, 1, false, false },
++	};
++	int c, i;
++
++	for (c = 0; c < ARRAY_SIZE(cases); c++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct Qdisc *sch = mq->sch[0];
++		struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++		struct sk_buff *bulk[2], *probe[2], *again, *out, *second;
++		u32 sent = cases[c].early + cases[c].second_early;
++		u64 next, failsafe, dur;
++		bool ok = true;
++
++		cake_test_mq_root(test, mq, 1, 1250000, cases[c].mode);
++		mq->cfg->sync_time = NSEC_PER_SEC;
++		if (cases[c].ingress)
++			mq->cfg->rate_flags |= CAKE_FLAG_INGRESS;
++		cake_configure_rates(sch, 12500, true);
++		q->synced_rate = 12500;
++		WRITE_ONCE(mq_bulk_ahead, cases[c].on);
++		cake_test_pkts(test, bulk, 2, 5, 1514);
++		cake_test_pkts(test, probe, cases[c].packets, 6, cases[c].len);
++		cake_test_pkts(test, &again, 1, 7, 100);
++		cake_test_set_dsfield(again, cases[c].probe << 2);
++		rcu_read_lock_bh();
++		q->last_checked_active = ktime_get_ns();
++		for (i = 0; i < 2; i++) {
++			cake_test_set_dsfield(bulk[i], cases[c].first << 2);
++			ok &= cake_test_in(sch, bulk[i]);
++		}
++		ok &= cake_test_out(sch, bulk[0]);
++		next = q->time_next_packet;
++		failsafe = q->failsafe_next_packet;
++		q->mq_sparse_bytes = q->mq_bytes = 0;
++		for (i = 0; i < cases[c].packets; i++) {
++			cake_test_set_dsfield(probe[i], cases[c].probe << 2);
++			ok &= cake_test_in(sch, probe[i]);
++		}
++		out = cake_dequeue(sch);
++		ok &= cake_test_in(sch, again);
++		second = cake_dequeue(sch);
++		rcu_read_unlock_bh();
++
++		KUNIT_EXPECT_TRUE_MSG(test, ok, "case %d", c);
++		KUNIT_EXPECT_PTR_EQ_MSG(test, out, cases[c].early ? probe[0] : NULL, "case %d", c);
++		if (cases[c].second_early)
++			KUNIT_EXPECT_PTR_EQ_MSG(test, second, again, "case %d", c);
++		else
++			KUNIT_EXPECT_NULL_MSG(test, second, "case %d", c);
++		dur = (100 * q->rate_ns) >> q->rate_shft;
++		KUNIT_EXPECT_EQ(test, q->time_next_packet, next + sent * dur);
++		KUNIT_EXPECT_EQ(test, q->failsafe_next_packet,
++				failsafe + sent * (dur + (dur >> 1)));
++		KUNIT_EXPECT_EQ(test, q->mq_bytes, sent * 100);
++		KUNIT_EXPECT_EQ(test, q->mq_sparse_bytes, q->mq_bytes);
++		kfree_skb(out);
++		kfree_skb(second);
++		cake_reset(sch);
++		KUNIT_EXPECT_EQ(test, q->mq_bulk_due, 0);
++		KUNIT_EXPECT_EQ(test, q->mq_bulk_next, 0);
++	}
++}
++
++/* Each priority tin has a flow with two packets ahead of independent
++ * clients. Early service must keep their order and credit intact. Use
++ * fixed future clocks so a slow VM cannot end the original hold.
++ */
++static void cake_test_mq_bulk_bypass(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *busy[2][2], *probe[5], *bulk, *out;
++	struct cake_flow *head[2];
++	ktime_t due, step;
++	s32 credit[2];
++	int i, j;
++	bool ok;
++
++	cake_test_mq_root(test, mq, 1, 1250000, CAKE_DIFFSERV_DIFFSERV4);
++	mq->cfg->sync_time = NSEC_PER_SEC;
++	mq->cfg->flow_mode = CAKE_FLOW_FLOWS;
++	cake_configure_rates(sch, 12500, true);
++	q->synced_rate = 12500;
++	cake_test_pkts(test, &bulk, 1, 5, 1514);
++	cake_test_set_dsfield(bulk, 8 << 2);
++	for (i = 0; i < 2; i++) {
++		cake_test_pkts(test, busy[i], 2, 6 + i, 100);
++		for (j = 0; j < 2; j++) {
++			skb_set_hash(busy[i][j], 10 + i, PKT_HASH_TYPE_L4);
++			cake_test_set_dsfield(busy[i][j], (i ? 34 : 32) << 2);
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(probe); i++) {
++		cake_test_pkts(test, &probe[i], 1, 8 + i, 100);
++		skb_set_hash(probe[i], 20 + i, PKT_HASH_TYPE_L4);
++		cake_test_set_dsfield(probe[i], (i & 1 ? 34 : 32) << 2);
++	}
++	rcu_read_lock_bh();
++	ok = cake_test_in(sch, bulk);
++	for (i = 0; i < 2; i++) {
++		for (j = 0; j < 2; j++)
++			ok &= cake_test_in(sch, busy[i][j]);
++		head[i] = &q->tins[3 - i].flows[10 + i];
++		credit[i] = head[i]->deficit;
++	}
++	q->last_checked_active = ktime_get_ns();
++	due = ktime_add_ms(q->last_checked_active, 10000);
++	q->mq_bulk_due = due;
++	q->time_next_packet = due;
++	q->failsafe_next_packet = due;
++	step = (100 * q->rate_ns) >> q->rate_shft;
++	for (i = 0; i < 4; i++) {
++		ok &= cake_test_in(sch, probe[i]);
++		ok &= cake_test_out(sch, probe[i]);
++	}
++	ok &= cake_test_in(sch, probe[4]);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_due, due);
++	KUNIT_EXPECT_EQ(test, q->time_next_packet, due + 4 * step);
++	KUNIT_EXPECT_EQ(test, q->failsafe_next_packet, due + 4 * (step + (step >> 1)));
++	KUNIT_EXPECT_EQ(test, q->mq_sparse_bytes, 400);
++	KUNIT_EXPECT_EQ(test, q->mq_bytes, 400);
++	KUNIT_EXPECT_EQ(test, sch->q.qlen, 6);
++	KUNIT_EXPECT_FALSE(test, cake_priority_due(q, due));
++	for (i = 0; i < 2; i++) {
++		KUNIT_ASSERT_PTR_EQ(test, head[i]->head, busy[i][0]);
++		KUNIT_EXPECT_PTR_EQ(test, head[i]->head->next, busy[i][1]);
++		KUNIT_EXPECT_EQ(test, head[i]->deficit, credit[i]);
++		KUNIT_EXPECT_EQ(test, q->tins[3 - i].tin_deficit, -200);
++	}
++
++	/* Still paying for the early sends, but the original hold has
++	 * ended. Even with Bulk queued, no more overtaking in this tin.
++	 */
++	KUNIT_EXPECT_NULL(test, cake_mq_bulk_ahead(sch, q, due));
++	q->time_next_packet = 0;
++	q->failsafe_next_packet = 0;
++	q->tins[3].time_next_packet = 0;
++	rcu_read_lock_bh();
++	out = cake_dequeue(sch);
++	rcu_read_unlock_bh();
++	KUNIT_EXPECT_PTR_EQ(test, out, busy[0][0]);
++	kfree_skb(out);
++	KUNIT_EXPECT_PTR_EQ(test, head[0]->head, busy[0][1]);
++}
++
++/* The first eligible Voice packet is 512 bytes. A smaller one in its
++ * own tin and another in Video would each fit. Neither gets to jump a
++ * failed charge. Exercise outstanding debt and pacing independently.
++ */
++static void cake_test_mq_bulk_budget_order(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct Qdisc *sch = mq->sch[0];
++	const u32 sizes[] = { 513, 512, 100, 100 };
++	struct sk_buff *skb[ARRAY_SIZE(sizes)];
++	ktime_t now, due, pacing;
++	u16 cursor, flow;
++	bool ok = true;
++	int i;
++
++	cake_test_mq_root(test, mq, 1, 1250000, CAKE_DIFFSERV_DIFFSERV4);
++	mq->cfg->flow_mode = CAKE_FLOW_FLOWS;
++	cake_configure_rates(sch, 12500, true);
++	q->synced_rate = 12500;
++	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
++		cake_test_pkts(test, &skb[i], 1, 5 + i, sizes[i]);
++		cake_test_set_dsfield(skb[i], (i == 3 ? 34 : 32) << 2);
++		skb_set_hash(skb[i], 40 + i, PKT_HASH_TYPE_L4);
++	}
++	rcu_read_lock_bh();
++	for (i = 0; i < ARRAY_SIZE(sizes); i++)
++		ok &= cake_test_in(sch, skb[i]);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	cursor = q->cur_tin;
++	flow = q->cur_flow;
++	now = ktime_get();
++	due = ktime_add_ms(now, 100);
++	q->mq_bulk_due = due;
++	q->time_next_packet = due + ((1200 * q->rate_ns) >> q->rate_shft);
++	KUNIT_EXPECT_NULL(test, cake_mq_bulk_ahead(sch, q, now));
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_next, 0);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, cursor);
++	KUNIT_EXPECT_EQ(test, q->cur_flow, flow);
++	KUNIT_ASSERT_TRUE(test, cake_mq_bulk_charge(q, now, 1250000, CAKE_TEST_TXQS, 100));
++
++	q->time_next_packet = due;
++	pacing = now + div64_u64(1200ULL * NSEC_PER_SEC, 1250000 / 4 / CAKE_TEST_TXQS);
++	q->mq_bulk_next = pacing;
++	KUNIT_EXPECT_NULL(test, cake_mq_bulk_ahead(sch, q, now));
++	KUNIT_EXPECT_EQ(test, q->mq_bulk_next, pacing);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, cursor);
++	KUNIT_EXPECT_EQ(test, q->cur_flow, flow);
++	KUNIT_ASSERT_TRUE(test, cake_mq_bulk_charge(q, now, 1250000, CAKE_TEST_TXQS, 100));
++
++	q->mq_bulk_next = 0;
++	KUNIT_EXPECT_PTR_EQ(test, cake_mq_bulk_ahead(sch, q, now), &q->tins[3].flows[41]);
++	KUNIT_EXPECT_EQ(test, q->cur_flow, 41);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, 3);
++	KUNIT_EXPECT_EQ(test, sch->q.qlen, 4);
++}
++
++/* With Bulk still queued, a regular ACK can also leave the shaper
++ * waiting. The frame limit spans both priority tins. Renewing it before
++ * that burst has been paid for must not let the next packet through.
++ */
++static void cake_test_mq_bulk_burst(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *small, *bulk[2], *probe[4], *out;
++	ktime_t now;
++	bool ok = true;
++	int i;
++
++	cake_test_mq_root(test, mq, 1, 1250000, CAKE_DIFFSERV_DIFFSERV4);
++	mq->cfg->sync_time = NSEC_PER_SEC;
++	cake_configure_rates(sch, 12500, true);
++	q->synced_rate = 12500;
++	cake_test_pkts(test, bulk, 2, 5, 1514);
++	cake_test_set_dsfield(bulk[0], 8 << 2);
++	cake_test_set_dsfield(bulk[1], 8 << 2);
++	cake_test_pkts(test, &small, 1, 6, 100);
++	for (i = 0; i < 4; i++) {
++		cake_test_pkts(test, &probe[i], 1, 7 + i, 500);
++		cake_test_set_dsfield(probe[i], (i & 1 ? 34 : 32) << 2);
++	}
++	rcu_read_lock_bh();
++	q->last_checked_active = ktime_get_ns();
++	ok &= cake_test_in(sch, bulk[0]);
++	ok &= cake_test_in(sch, bulk[1]);
++	ok &= cake_test_out(sch, bulk[0]);
++	ok &= cake_test_in(sch, small);
++	q->time_next_packet = q->failsafe_next_packet = ktime_get();
++	ok &= cake_test_out(sch, small);
++	q->mq_sparse_bytes = 0;
++	for (i = 0; i < 4; i++) {
++		ok &= cake_test_in(sch, probe[i]);
++		if (i < 3)
++			ok &= cake_test_out(sch, probe[i]);
++	}
++	out = cake_dequeue(sch);
++	rcu_read_unlock_bh();
++	KUNIT_EXPECT_TRUE(test, ok);
++	KUNIT_EXPECT_NULL(test, out);
++	kfree_skb(out);
++	KUNIT_EXPECT_EQ(test, q->time_next_packet - q->mq_bulk_due,
++			3 * ((500 * q->rate_ns) >> q->rate_shft));
++	KUNIT_EXPECT_EQ(test, q->mq_sparse_bytes, 1500);
++	KUNIT_EXPECT_EQ(test, q->tins[3].sparse_flow_count, 0);
++	KUNIT_EXPECT_EQ(test, q->tins[2].sparse_flow_count, 1);
++
++	/* A new hold with the same budget, at a fixed time. */
++	now = q->mq_bulk_next - div64_u64(1500ULL * NSEC_PER_SEC,
++					    1250000 / 4 / CAKE_TEST_TXQS);
++	q->mq_bulk_due = q->time_next_packet;
++	KUNIT_EXPECT_FALSE(test, cake_mq_bulk_charge(q, now, 1250000, CAKE_TEST_TXQS, 500));
++	now = q->mq_bulk_next;
++	KUNIT_EXPECT_FALSE(test, cake_mq_bulk_charge(q, now, 1, CAKE_TEST_TXQS, 500));
++	KUNIT_EXPECT_TRUE(test, cake_mq_bulk_charge(q, now, 1250000, CAKE_TEST_TXQS, 500));
++}
++
++/* Between Voice bursts the local shaper can be paying for Bulk alone.
++ * The sparse reservation survives an ordinary idle interval only while
++ * mq_bulk_ahead is enabled and Bulk remains queued.
++ */
++static void cake_test_mq_bulk_demand(struct kunit *test)
++{
++	struct cake_test_hosts *h = cake_test_hosts_alloc(test);
++	struct cake_sched_data *q = h->q[0];
++	const u64 now = NSEC_PER_SEC;
++	int i;
++
++	q->tin_cnt = 4;
++	q->tin_order = bulk_order;
++	q->synced_rate = 100000;
++	for (i = 0; i < 3; i++) {
++		WRITE_ONCE(mq_bulk_ahead, i != 0);
++		q->tins[1].tin_backlog = i == 2 ? 0 : 1514;
++		q->mq_bulk_due = now + CAKE_MQ_TAU;
++		q->last_checked_active = now - CAKE_MQ_TAU;
++		q->mq_idle = CAKE_MQ_TAU;
++		q->mq_usage = 100000;
++		q->mq_sparse = 20000;
++		cake_mq_publish(q, now);
++		KUNIT_EXPECT_EQ(test, q->mq_sparse, i == 1 ? 19000 : 0);
++		KUNIT_EXPECT_EQ(test, q->mq_idle, CAKE_MQ_TAU);
++	}
++}
++
 +/* A diffserv4 sub-cake's dequeue notes the tin a packet came from, and a
 + * Bulk packet's sparse flow alone makes it bid a sixteenth of one host's
 + */
@@ -5069,11 +6013,16 @@ index 0000000..a6455c5
 +	struct Qdisc *sch = mq->sch[0];
 +	u64 dur = (1514 * q->rate_ns) >> q->rate_shft, t[3], set[2], next[2], fs[2];
 +	struct sk_buff *skb[40], *out;
-+	u32 qlen, drops;
++	u32 qlen, drops, remaining;
 +	bool queued, sent;
 +	int i;
 +
 +	q->config->rate_flags |= CAKE_FLAG_INGRESS;
++	/* The overflow sets up the clocks. Don't let BLUE randomly take
++	 * one of the three remaining packets: the second send must leave
++	 * a backlog for the watchdog to wake.
++	 */
++	q->tins[0].cparams.p_inc = 0;
 +	cake_test_pkts(test, skb, 40, 5, 1514);
 +	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
 +
@@ -5113,6 +6062,7 @@ index 0000000..a6455c5
 +	next[1] = t[1] + dur;
 +	fs[1] = t[1];
 +	queued = hrtimer_is_queued(timer);
++	remaining = sch->q.qlen;
 +	rcu_read_unlock_bh();
 +
 +	if (t[2] - t[1] >= dur)
@@ -5121,6 +6071,7 @@ index 0000000..a6455c5
 +
 +	KUNIT_EXPECT_EQ(test, qlen, 3);
 +	KUNIT_EXPECT_EQ(test, drops, 37);
++	KUNIT_EXPECT_EQ(test, remaining, 1);
 +	/* the drops left the shaper ahead and the failsafe behind */
 +	KUNIT_EXPECT_GT(test, next[0], t[0]);
 +	KUNIT_EXPECT_LT(test, fs[0] + dur + dur / 2, t[0]);
@@ -5252,6 +6203,361 @@ index 0000000..a6455c5
 +	KUNIT_EXPECT_FALSE(test, wheel);
 +	KUNIT_EXPECT_EQ(test, (int)fz->set, CAKE_SET_NONE);
 +	KUNIT_EXPECT_EQ(test, b->decaying_flow_count, 0);
++}
++
++/* Two sleepers take turns even while neither timer is due. At exactly
++ * drop_next CoDel steps, at exactly target BLUE still waits. Once BLUE
++ * finishes, a flow with a future drop_next moves to the resting list.
++ */
++static void cake_test_decay_rotation(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 12500000,
++							CAKE_DIFFSERV_BESTEFFORT);
++	struct cake_tin_data *b = &q->tins[0];
++	struct cake_flow *a = b->flows, *z = a + 1;
++	const ktime_t at = NSEC_PER_SEC;
++	struct cobalt_vars saved;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		struct cake_flow *f = &b->flows[i];
++
++		list_add_tail(&f->flowchain, &b->new_flows);
++		b->sparse_flow_count++;
++		f->set = CAKE_SET_SPARSE;
++		cobalt_set_count(&f->cvars, 1);
++		f->cvars.drop_next = at + i * NSEC_PER_SEC;
++		f->cvars.dropping = true;
++		f->cvars.ecn_strikes = 3;
++		f->cvars.ecn_ignored = true;
++		if (!i) {
++			f->cvars.blue_timer = at - b->cparams.target;
++			f->cvars.p_drop = b->cparams.p_dec;
++			b->unresponsive_flow_count++;
++		}
++		cake_flow_emptied(q, b, f, at - 2);
++	}
++	KUNIT_ASSERT_EQ(test, b->decaying_flow_count, 2);
++	KUNIT_ASSERT_PTR_EQ(test, b->decaying_flows.next, &a->flowchain);
++	KUNIT_EXPECT_FALSE(test, a->cvars.dropping);
++	saved = a->cvars;
++	cake_decay_flow(q, b, a, at - 1);
++	KUNIT_EXPECT_MEMEQ(test, &saved, &a->cvars, sizeof(saved));
++	KUNIT_ASSERT_PTR_EQ(test, b->decaying_flows.next, &z->flowchain);
++	cake_decay_flow(q, b, z, at);
++	KUNIT_ASSERT_PTR_EQ(test, b->decaying_flows.next, &a->flowchain);
++	cake_decay_flow(q, b, a, at);
++	KUNIT_EXPECT_EQ(test, a->cvars.count, 0);
++	KUNIT_EXPECT_EQ(test, a->cvars.ecn_strikes, 0);
++	KUNIT_EXPECT_FALSE(test, a->cvars.ecn_ignored);
++	KUNIT_EXPECT_EQ(test, a->cvars.p_drop, b->cparams.p_dec);
++	KUNIT_EXPECT_EQ(test, b->unresponsive_flow_count, 1);
++	KUNIT_ASSERT_PTR_EQ(test, b->decaying_flows.next, &z->flowchain);
++	cake_decay_flow(q, b, z, at + 1);
++	cake_decay_flow(q, b, a, at + 1);
++	KUNIT_EXPECT_EQ(test, a->cvars.p_drop, 0);
++	KUNIT_EXPECT_EQ(test, b->unresponsive_flow_count, 0);
++	KUNIT_ASSERT_PTR_EQ(test, b->resting_flows.next, &a->flowchain);
++	KUNIT_ASSERT_TRUE(test, list_is_singular(&b->decaying_flows));
++	saved = z->cvars;
++	cake_decay_flow(q, b, z, at + 2);
++	KUNIT_EXPECT_MEMEQ(test, &saved, &z->cvars, sizeof(saved));
++	KUNIT_EXPECT_PTR_EQ(test, b->decaying_flows.next, &z->flowchain);
++	cake_expire_resting(b, a->cvars.drop_next);
++	KUNIT_EXPECT_EQ(test, b->decaying_flow_count, 1);
++	KUNIT_EXPECT_EQ(test, (int)a->set, CAKE_SET_NONE);
++}
++
++/* A tied Voice and Best Effort schedule. A decaying flow and a stale
++ * sparse entry precede Voice's live packet. Each of the three passes
++ * through the selected tin expires two resting flows. On the following
++ * dequeue the last active Voice flow leaves and Best Effort must win.
++ */
++static void cake_test_shaped_cleanup(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 12500000,
++							CAKE_DIFFSERV_DIFFSERV4);
++	struct cake_tin_data *b = &q->tins[3];
++	struct cake_flow *empty = b->flows, *sleep = empty + 1;
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *voice, *be;
++	ktime_t tie = ktime_add_ms(ktime_get(), 10000);
++	bool ok;
++	int i;
++
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++	q->config->flow_mode = CAKE_FLOW_FLOWS;
++	cake_test_pkts(test, &be, 1, 5, 200);
++	cake_test_pkts(test, &voice, 1, 6, 100);
++	skb_set_hash(voice, 42, PKT_HASH_TYPE_L4);
++	cake_test_set_dsfield(voice, 32 << 2);
++	for (i = 2; i < 9; i++) {
++		b->flows[i].set = CAKE_SET_DECAYING;
++		b->decaying_flow_count++;
++		list_add_tail(&b->flows[i].flowchain, &b->resting_flows);
++	}
++	cobalt_set_count(&sleep->cvars, 1);
++	sleep->cvars.drop_next = tie;
++	sleep->set = CAKE_SET_DECAYING;
++	b->decaying_flow_count++;
++	list_add_tail(&sleep->flowchain, &b->decaying_flows);
++	empty->set = CAKE_SET_SPARSE;
++	empty->deficit = 1;
++	b->sparse_flow_count++;
++	list_add_tail(&empty->flowchain, &b->new_flows);
++
++	rcu_read_lock_bh();
++	ok = cake_test_in(sch, be);
++	ok &= cake_test_in(sch, voice);
++	b->time_next_packet = tie;
++	q->tins[0].time_next_packet = tie;
++	ok &= cake_test_out(sch, voice);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, 3);
++	KUNIT_EXPECT_EQ(test, sch->q.qlen, 1);
++	KUNIT_EXPECT_EQ(test, sch->qstats.backlog, 200);
++	KUNIT_EXPECT_EQ(test, (int)empty->set, CAKE_SET_NONE);
++	KUNIT_EXPECT_EQ(test, b->sparse_flow_count, 1);
++	KUNIT_EXPECT_EQ(test, b->decaying_flow_count, 2);
++	KUNIT_EXPECT_TRUE(test, list_is_singular(&b->resting_flows));
++	KUNIT_EXPECT_PTR_EQ(test, b->resting_flows.next, &b->flows[8].flowchain);
++	KUNIT_EXPECT_EQ(test, sleep->cvars.count, 1);
++
++	rcu_read_lock_bh();
++	q->time_next_packet = 0;
++	q->failsafe_next_packet = 0;
++	b->time_next_packet = 0;
++	q->tins[0].time_next_packet = 0;
++	ok = cake_test_out(sch, be);
++	rcu_read_unlock_bh();
++	KUNIT_EXPECT_TRUE(test, ok);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, 0);
++	KUNIT_EXPECT_EQ(test, b->sparse_flow_count, 0);
++	KUNIT_EXPECT_EQ(test, sch->q.qlen, 0);
++	KUNIT_EXPECT_EQ(test, q->buffer_used, 0);
++}
++
++/* Reference the original visit-by-visit DRR with small debts. Compare
++ * inactive balances too, including the second wrap on an empty queue.
++ */
++static int cake_test_drr_slow(const struct cake_sched_data *q, s32 *balance,
++			      int *cursor)
++{
++	bool wrapped = false, empty = true;
++
++	for (;;) {
++		const struct cake_tin_data *b = &q->tins[*cursor];
++
++		if (b->sparse_flow_count + b->bulk_flow_count) {
++			if (balance[*cursor] >= 0)
++				return *cursor;
++			empty = false;
++		}
++		if (balance[*cursor] <= 0)
++			balance[*cursor] += b->tin_quantum;
++		if (++*cursor >= q->tin_cnt) {
++			*cursor = 0;
++			if (wrapped && empty)
++				return -1;
++			wrapped = true;
++		}
++	}
++}
++
++static void cake_test_drr_matches(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	static const u16 quantum[] = { 1, 64, 137, 256, 1024, 65535 };
++	s32 balance[CAKE_MAX_TINS];
++	struct rnd_state rnd;
++	int n, tin;
++
++	q->tins = cake_test_alloc(test, sizeof(*q->tins) * CAKE_MAX_TINS);
++	prandom_seed_state(&rnd, 0x4d47);
++	for (n = 0; n < 8192; n++) {
++		struct cake_tin_data *chosen;
++		int cursor, winner;
++
++		q->tin_cnt = 1 + n % CAKE_MAX_TINS;
++		cursor = prandom_u32_state(&rnd) % CAKE_MAX_TINS;
++		q->cur_tin = cursor;
++		for (tin = 0; tin < CAKE_MAX_TINS; tin++) {
++			struct cake_tin_data *b = &q->tins[tin];
++			u32 r = prandom_u32_state(&rnd);
++			bool active = tin < q->tin_cnt && n % 11 && (r & 1);
++			s32 laps = (s32)((r >> 8) % 40) - 3;
++
++			b->tin_quantum = quantum[(r >> 16) % ARRAY_SIZE(quantum)];
++			b->bulk_flow_count = active && (r & 2);
++			b->sparse_flow_count = active && !(r & 2);
++			balance[tin] = -laps * b->tin_quantum + (int)((r >> 2) % 3) - 1;
++			b->tin_deficit = balance[tin];
++		}
++		winner = cake_test_drr_slow(q, balance, &cursor);
++		chosen = cake_drr_select(q);
++		KUNIT_ASSERT_EQ_MSG(test, chosen ? (int)(chosen - q->tins) : -1,
++				    winner, "winner in trial %d", n);
++		KUNIT_ASSERT_EQ_MSG(test, (int)q->cur_tin, cursor, "cursor in trial %d", n);
++		for (tin = 0; tin < CAKE_MAX_TINS; tin++)
++			KUNIT_ASSERT_EQ_MSG(test, q->tins[tin].tin_deficit, balance[tin],
++					    "trial %d tin %d", n, tin);
++	}
++}
++
++/* No reference loop here. Unit quantum and S32_MIN would otherwise
++ * take over two billion rounds. Check ties and exact idle ceilings.
++ */
++static void cake_test_drr_limits(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_tin_data *b;
++	int i;
++
++	q->tin_cnt = 4;
++	q->tins = cake_test_alloc(test, sizeof(*b) * q->tin_cnt);
++	b = q->tins;
++	for (i = 0; i < q->tin_cnt; i++) {
++		b[i].tin_quantum = 1;
++		b[i].tin_deficit = S32_MIN;
++	}
++	b[1].sparse_flow_count = 1;
++	b[2].bulk_flow_count = 1;
++	b[3].tin_quantum = U16_MAX;
++	b[3].tin_deficit = -2 * U16_MAX;
++	KUNIT_ASSERT_PTR_EQ(test, cake_drr_select(q), b + 1);
++	KUNIT_EXPECT_EQ(test, b[0].tin_deficit, 1);
++	KUNIT_EXPECT_EQ(test, b[1].tin_deficit, 0);
++	KUNIT_EXPECT_EQ(test, b[2].tin_deficit, 0);
++	KUNIT_EXPECT_EQ(test, b[3].tin_deficit, U16_MAX);
++
++	q->cur_tin = 2;
++	b[0].tin_deficit = -7;
++	b[0].tin_quantum = 5;
++	b[1].tin_deficit = -7;
++	b[2].tin_deficit = -7;
++	KUNIT_ASSERT_PTR_EQ(test, cake_drr_select(q), b + 2);
++	KUNIT_EXPECT_EQ(test, b[0].tin_deficit, 3);
++	KUNIT_EXPECT_EQ(test, b[1].tin_deficit, 0);
++	KUNIT_EXPECT_EQ(test, b[2].tin_deficit, 0);
++}
++
++/* Switch a busy DiffServ4 shaper to unlimited. A previously incurred
++ * wait still gates the first send, then the Bulk tin repays its debt.
++ * A reset and a second enqueue exercise the out-of-range cursor again.
++ */
++static void cake_test_drr_transition(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 12500000,
++							CAKE_DIFFSERV_DIFFSERV4);
++	struct cake_tin_data *b = &q->tins[1];
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *skb, *out;
++	int i;
++	bool ok;
++
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++	for (i = 0; i < 2; i++) {
++		cake_test_pkts(test, &skb, 1, 5, 100);
++		cake_test_set_dsfield(skb, 8 << 2);
++		rcu_read_lock_bh();
++		ok = cake_test_in(sch, skb);
++		rcu_read_unlock_bh();
++		KUNIT_ASSERT_TRUE(test, ok);
++		if (!i) {
++			b->tin_deficit = -(4 << 20);
++			q->time_next_packet = ktime_add_ms(ktime_get(), 10000);
++			q->failsafe_next_packet = q->time_next_packet;
++			q->config->rate_bps = 0;
++			cake_reconfigure(sch);
++			KUNIT_ASSERT_EQ(test, q->rate_ns, 0);
++			rcu_read_lock_bh();
++			out = cake_dequeue(sch);
++			rcu_read_unlock_bh();
++			kfree_skb(out);
++			KUNIT_ASSERT_NULL(test, out);
++			KUNIT_EXPECT_EQ(test, b->tin_deficit, -(4 << 20));
++			KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&q->watchdog.timer));
++			qdisc_watchdog_cancel(&q->watchdog);
++			q->time_next_packet = 0;
++			q->failsafe_next_packet = 0;
++		} else {
++			b->tin_deficit = S32_MIN + 1;
++		}
++		KUNIT_ASSERT_EQ(test, q->cur_tin, CAKE_MAX_TINS - 1);
++		rcu_read_lock_bh();
++		ok = cake_test_out(sch, skb);
++		rcu_read_unlock_bh();
++		KUNIT_ASSERT_TRUE(test, ok);
++		KUNIT_EXPECT_EQ(test, q->cur_tin, 1);
++		KUNIT_EXPECT_EQ(test, b->tin_deficit, i ? -99 : -100);
++		KUNIT_EXPECT_EQ(test, sch->q.qlen, 0);
++		cake_reset(sch);
++	}
++}
++
++/* A deterministic non-ECT ingress drop advances Voice past Best Effort.
++ * The dropped flow runs out of deficit and parks. The empty new flow
++ * behind it must restart tin selection despite Voice still being active.
++ */
++static void cake_test_shaped_cleanup_after_drop(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 4000,
++							CAKE_DIFFSERV_DIFFSERV4);
++	struct cake_tin_data *b = &q->tins[3];
++	struct cake_flow *drop = &b->flows[42], *empty = b->flows;
++	struct Qdisc *sch = mq->sch[0];
++	struct sk_buff *voice[2], *be, *out;
++	ktime_t now;
++	bool ok;
++	int i;
++
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++	q->config->rate_flags |= CAKE_FLAG_INGRESS;
++	q->config->flow_mode = CAKE_FLOW_FLOWS;
++	cake_test_pkts(test, &be, 1, 5, 200);
++	cake_test_pkts(test, voice, 2, 6, 1514);
++	for (i = 0; i < 2; i++) {
++		skb_set_hash(voice[i], 42, PKT_HASH_TYPE_L4);
++		cake_test_set_dsfield(voice[i], 32 << 2);
++	}
++	rcu_read_lock_bh();
++	ok = cake_test_in(sch, be);
++	ok &= cake_test_in(sch, voice[0]);
++	ok &= cake_test_in(sch, voice[1]);
++	rcu_read_unlock_bh();
++	KUNIT_ASSERT_TRUE(test, ok);
++	KUNIT_ASSERT_PTR_EQ(test, drop->head, voice[0]);
++	empty->set = CAKE_SET_SPARSE;
++	empty->deficit = 1;
++	b->sparse_flow_count++;
++	list_add_tail(&empty->flowchain, &b->new_flows);
++	drop->cvars.dropping = true;
++	cobalt_set_count(&drop->cvars, 1);
++	rcu_read_lock_bh();
++	now = ktime_get();
++	cobalt_set_enqueue_time(voice[0], ktime_sub_ms(now, 20000));
++	drop->cvars.drop_next = now;
++	q->time_next_packet = now;
++	q->failsafe_next_packet = now;
++	b->time_next_packet = now;
++	q->tins[0].time_next_packet = now;
++	out = cake_dequeue(sch);
++	rcu_read_unlock_bh();
++	KUNIT_EXPECT_PTR_EQ(test, out, be);
++	kfree_skb(out);
++	KUNIT_EXPECT_EQ(test, b->tin_dropped, 1);
++	KUNIT_EXPECT_EQ(test, (int)empty->set, CAKE_SET_NONE);
++	KUNIT_EXPECT_EQ(test, (int)drop->set, CAKE_SET_BULK);
++	KUNIT_EXPECT_PTR_EQ(test, drop->head, voice[1]);
++	KUNIT_EXPECT_GT(test, b->time_next_packet, now);
++	KUNIT_EXPECT_EQ(test, q->cur_tin, 0);
++	KUNIT_EXPECT_EQ(test, sch->q.qlen, 1);
++	KUNIT_EXPECT_EQ(test, sch->qstats.backlog, 1514);
 +}
 +
 +/* cake_mq: a sparse flow whose packet was larger than its quantum, let go
@@ -5852,12 +7158,14 @@ index 0000000..a6455c5
 +		ref->max_adjlen = q->max_adjlen;
 +		truesize = first->truesize;
 +
++		flow->ack_miss = CAKE_ACK_FILTER;
 +		ret = cake_enqueue(gso, sch, &to_free);
 +		rcu_read_unlock_bh();
 +		KUNIT_ASSERT_EQ(test, ret, NET_XMIT_SUCCESS);
 +		KUNIT_ASSERT_NULL(test, to_free);
 +
 +		KUNIT_EXPECT_PTR_EQ(test, flow->head, first);
++		KUNIT_EXPECT_EQ(test, (int)flow->ack_miss, 0);
 +		for (s = first->next; s; s = s->next, n++) {
 +			KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(in));
 +			in[n] = s;
@@ -6983,8 +8291,7 @@ index 0000000..a6455c5
 +		struct sk_buff *skb = cake_test_tcp_skb(test, &t);
 +
 +		KUNIT_ASSERT_EQ(test, skb->len - ETH_HLEN, 120 + opts[i]);
-+		flow_queue_add(flow, skb);
-+		KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++		KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, skb));
 +		KUNIT_EXPECT_EQ_MSG(test, flow->pure_acks, 1, "%u option bytes", opts[i]);
 +		KUNIT_EXPECT_TRUE(test, get_cobalt_cb(skb)->pure_ack);
 +		t.ack = 2000;
@@ -7008,16 +8315,14 @@ index 0000000..a6455c5
 +	data_big = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK, .ack = 100, .data = 1400,
 +	});
-+	flow_queue_add(flow, data_big);
-+	KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++	KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, data_big));
 +	KUNIT_EXPECT_EQ(test, flow->pure_acks, 0);
 +
 +	gso = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK, .ack = 100, .data = 10,
 +	});
 +	skb_shinfo(gso)->gso_size = 1400;
-+	flow_queue_add(flow, gso);
-+	KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++	KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, gso));
 +	KUNIT_EXPECT_EQ(test, flow->pure_acks, 0);
 +
 +	/* Pure ACK #1, then data packet with ECE set, then pure ACK #2:
@@ -7026,30 +8331,26 @@ index 0000000..a6455c5
 +	a1 = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK, .ack = 100,
 +	});
-+	flow_queue_add(flow, a1);
-+	KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++	KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, a1));
 +	KUNIT_EXPECT_EQ(test, flow->pure_acks, 1);
 +
 +	data_ece = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK | TCP_FLAG_ECE, .ack = 100, .data = 100,
 +	});
-+	flow_queue_add(flow, data_ece);
-+	KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++	KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, data_ece));
 +	KUNIT_EXPECT_EQ(test, flow->pure_acks, 1);
 +
 +	a2 = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK, .ack = 200,
 +	});
-+	flow_queue_add(flow, a2);
-+	KUNIT_EXPECT_NULL(test, cake_ack_filter(q, flow));
++	KUNIT_EXPECT_NULL(test, cake_queue_skb(q, flow, a2));
 +	KUNIT_EXPECT_EQ(test, flow->pure_acks, 2);
 +
 +	/* Consecutive pure ACK #3 with matching ECE drops a2 */
 +	a3 = cake_test_tcp_skb(test, &(struct cake_test_tcp){
 +		.flags = TCP_FLAG_ACK, .ack = 300,
 +	});
-+	flow_queue_add(flow, a3);
-+	dropped = cake_ack_filter(q, flow);
++	dropped = cake_queue_skb(q, flow, a3);
 +	KUNIT_EXPECT_PTR_EQ(test, dropped, a2);
 +	if (dropped)
 +		kfree_skb(dropped);
@@ -13497,12 +14798,18 @@ index 0000000..a6455c5
 +	cake_test_params.l4s_ramp = READ_ONCE(l4s_ramp);
 +	cake_test_params.sparse_ahead_us = READ_ONCE(sparse_ahead_us);
 +	cake_test_params.wake_slack_us = READ_ONCE(wake_slack_us);
++	cake_test_params.priority_wake = READ_ONCE(priority_wake);
 +	cake_test_params.dscp_restore = READ_ONCE(dscp_restore);
++	cake_test_params.mq_bulk_ahead = READ_ONCE(mq_bulk_ahead);
++	cake_test_params.mq_bulk_split = READ_ONCE(mq_bulk_split);
 +	WRITE_ONCE(ecn_fail_count, CAKE_ECN_FAIL_COUNT);
 +	WRITE_ONCE(l4s_ramp, CAKE_L4S_RAMP);
 +	WRITE_ONCE(sparse_ahead_us, 0);
 +	WRITE_ONCE(wake_slack_us, CAKE_WAKE_SLACK_US);
++	WRITE_ONCE(priority_wake, true);
 +	WRITE_ONCE(dscp_restore, false);
++	WRITE_ONCE(mq_bulk_ahead, true);
++	WRITE_ONCE(mq_bulk_split, true);
 +	/* rtt_track off, its table (if the module was loaded with it on) put
 +	 * aside, not freed
 +	 */
@@ -13549,7 +14856,10 @@ index 0000000..a6455c5
 +	WRITE_ONCE(l4s_ramp, cake_test_params.l4s_ramp);
 +	WRITE_ONCE(sparse_ahead_us, cake_test_params.sparse_ahead_us);
 +	WRITE_ONCE(wake_slack_us, cake_test_params.wake_slack_us);
++	WRITE_ONCE(priority_wake, cake_test_params.priority_wake);
 +	WRITE_ONCE(dscp_restore, cake_test_params.dscp_restore);
++	WRITE_ONCE(mq_bulk_ahead, cake_test_params.mq_bulk_ahead);
++	WRITE_ONCE(mq_bulk_split, cake_test_params.mq_bulk_split);
 +	/* before the test's own actions: a table of its own is freed by one */
 +	rcu_assign_pointer(cake_rtt, cake_test_params.rtt_table);
 +	if (cake_test_params.rtt_on)
@@ -13878,6 +15188,19 @@ index 0000000..a6455c5
 +	KUNIT_CASE(cake_test_mq_stopped_holds_little),
 +	KUNIT_CASE(cake_test_mq_bulk_weight),
 +	KUNIT_CASE(cake_test_mq_bulk_yields),
++	KUNIT_CASE(cake_test_mq_bulk_fraction),
++	KUNIT_CASE(cake_test_mq_bulk_split),
++	KUNIT_CASE(cake_test_mq_bulk_reservation),
++	KUNIT_CASE(cake_test_priority_wake_deadline),
++	KUNIT_CASE(cake_test_priority_flow),
++	KUNIT_CASE(cake_test_priority_wake_mq),
++	KUNIT_CASE(cake_test_priority_wake_tins),
++	KUNIT_CASE(cake_test_priority_wake_after_send),
++	KUNIT_CASE(cake_test_mq_bulk_ahead),
++	KUNIT_CASE(cake_test_mq_bulk_bypass),
++	KUNIT_CASE(cake_test_mq_bulk_budget_order),
++	KUNIT_CASE(cake_test_mq_bulk_burst),
++	KUNIT_CASE(cake_test_mq_bulk_demand),
 +	KUNIT_CASE(cake_test_mq_bulk_seen),
 +	KUNIT_CASE(cake_test_mq_host_load_shared),
 +	KUNIT_CASE(cake_test_mq_host_queues),
@@ -13888,6 +15211,12 @@ index 0000000..a6455c5
 +	KUNIT_CASE(cake_test_empty_no_watchdog),
 +	KUNIT_CASE(cake_test_resting_flow),
 +	KUNIT_CASE(cake_test_decaying_steps),
++	KUNIT_CASE(cake_test_decay_rotation),
++	KUNIT_CASE(cake_test_shaped_cleanup),
++	KUNIT_CASE(cake_test_drr_matches),
++	KUNIT_CASE(cake_test_drr_limits),
++	KUNIT_CASE(cake_test_drr_transition),
++	KUNIT_CASE(cake_test_shaped_cleanup_after_drop),
 +	KUNIT_CASE(cake_test_mq_drained_rests),
 +	KUNIT_CASE(cake_test_mq_host_table_matches),
 +	KUNIT_CASE(cake_test_mq_published_line),
@@ -13914,6 +15243,11 @@ index 0000000..a6455c5
 +	KUNIT_CASE(cake_test_ack_filter_counts),
 +	KUNIT_CASE(cake_test_ack_filter_saturates),
 +	KUNIT_CASE(cake_test_ack_filter_matches),
++	KUNIT_CASE(cake_test_ack_pair),
++	KUNIT_CASE(cake_test_ack_repeat),
++	KUNIT_CASE(cake_test_ack_scattered),
++	KUNIT_CASE(cake_test_ack_recovery),
++	KUNIT_CASE(cake_test_ack_equivalence),
 +	KUNIT_CASE(cake_test_ack_filter_live),
 +	KUNIT_CASE(cake_test_ack_filter_shorter_ack),
 +	KUNIT_CASE(cake_test_ack_filter_fast_skip_and_ece),
