@@ -8,7 +8,7 @@ import { InfoIcon, TriangleAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { FormField, SelectField, SwitchField } from '@/components/form';
-import { type Disclosure, MoreSettings } from '@/components/more-settings';
+import { MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -26,6 +26,7 @@ import {
   type SqmErrors,
   type SqmForm,
 } from './model';
+import { LimitCalculator } from './limit-calculator';
 import { RttSettings } from './rtt-settings';
 import { customLinkLabel, linkNearText, linkUnasked, moreSummary } from './surface';
 
@@ -38,7 +39,7 @@ function Speed({ form, id, label }: { form: Form; id: 'downloadMbit' | 'uploadMb
   return (
     <form.Field name={id}>
       {(field) => (
-        <FormField field={field} id={id} label={label}>
+        <FormField field={field} id={id} layout="stacked" label={label}>
           {(control) => (
             <div className="flex items-center gap-2">
               <Input
@@ -73,14 +74,17 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
         <FormField
           field={field}
           id="link"
+          layout="stacked"
           label="Connection type"
-          hint="So shaping counts each packet’s overhead on your line. Not sure? Fibre / Ethernet."
+          hint="If unsure, start with Fibre / Ethernet."
           status={
-            ((!ask && values.link === 'none') || near !== undefined) && (
+            ((values.link === 'none' && (!ask || values.enabled)) || near !== undefined) && (
               <>
-                {!ask && values.link === 'none' && (
+                {values.link === 'none' && (
                   <span className="mt-1 block text-warning">
-                    With no compensation, the queue can build up in your modem instead.
+                    {ask
+                      ? 'Choose your connection type before saving to account for the extra bytes on your line.'
+                      : 'With no compensation, the queue can build up in your modem instead.'}
                   </span>
                 )}
                 {near !== undefined && <span className="mt-1 block">{linkNearText(near, data.form.device)}</span>}
@@ -124,12 +128,11 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
   );
 }
 
-function More({ form, values, data, errors, more }: SettingsProps): ReactElement {
+function More({ form, values, data, errors }: SettingsProps): ReactElement {
   const unusual = moreSummary(values, data);
   return (
     <MoreSettings
-      disclosure={more}
-      summary={unusual.length > 0 ? unusual.join(' · ') : 'Latency target, fairness, interface'}
+      summary={unusual.length > 0 ? unusual.join(' · ') : 'Latency target, interface and round trips'}
       forceOpen={errors.rwndClamp !== undefined}
     >
       <form.Field name="latency">
@@ -138,23 +141,12 @@ function More({ form, values, data, errors, more }: SettingsProps): ReactElement
             field={field}
             id="latency"
             label="Latency target"
-            hint="Calls, games and other small flows go first at any setting."
+            hint="Choose Low for shorter queues at the cost of some speed."
             why="Low asks big downloads and uploads to slow down sooner, so their queues stay shorter, for a little less speed. CAKE’s rtt, in both directions’ options (iqdisc_opts, eqdisc_opts)."
             options={[
               ...Object.entries(latencyTargets).flatMap(([key, t]) => (isLatency(key) ? [{ value: key, label: t.label }] : [])),
               ...(values.latency === 'custom' ? [{ value: 'custom' as const, label: 'Custom: see Advanced' }] : []),
             ]}
-          />
-        )}
-      </form.Field>
-      <form.Field name="perDevice">
-        {(field) => (
-          <SwitchField
-            field={field}
-            id="perDevice"
-            label="Fair share per device"
-            hint="Share bandwidth between devices, even when one opens many connections. This applies with or without traffic priorities."
-            why="CAKE’s per-host isolation behind NAT: nat, dual-dsthost and ingress in the download’s options (iqdisc_opts), nat and dual-srchost in the upload’s (eqdisc_opts)."
           />
         )}
       </form.Field>
@@ -191,22 +183,47 @@ interface SettingsProps {
   values: SqmForm;
   data: SqmData;
   errors: SqmErrors;
-  more?: Disclosure | undefined;
 }
 
-export function SettingsCard({ form, values, data, errors, more }: SettingsProps): ReactElement {
+export function SettingsCard({ form, values, data, errors }: SettingsProps): ReactElement {
   const ackChanged = values.ackFilter !== data.form.ackFilter;
   const suggestAck = values.enabled && values.ackFilter === 'off' && suggestsAckFilter(values.downloadMbit, values.uploadMbit);
   return (
     <Card>
       <CardHeading
         title="Your line"
-        description="Set these to about 90% of your line’s measured speeds, when tested with Smart Queue off."
+        description="Start with 90% of each measured speed to leave room for calls and games."
+        action={
+          <LimitCalculator
+            onUse={(download, upload) => {
+              form.setFieldValue('downloadMbit', download);
+              form.setFieldValue('uploadMbit', upload);
+            }}
+          />
+        }
       />
       <CardContent>
-        <div className="divide-y">
-          <Speed form={form} id="downloadMbit" label="Download speed" />
-          <Speed form={form} id="uploadMbit" label="Upload speed" />
+        <div className="@container divide-y">
+          <div className="grid gap-4 pb-4 @min-[28rem]:grid-cols-2 @min-[48rem]:grid-cols-[1fr_1fr_1.3fr] @min-[48rem]:gap-6">
+            <Speed form={form} id="downloadMbit" label="Download limit" />
+            <Speed form={form} id="uploadMbit" label="Upload limit" />
+            <div className="min-w-0 @min-[28rem]:col-span-2 @min-[48rem]:col-span-1">
+              <ConnectionType form={form} values={values} data={data} />
+            </div>
+          </div>
+          <form.Field name="perDevice">
+            {(field) => (
+              <SwitchField
+                field={field}
+                id="perDevice"
+                layout="toggle"
+                label="Fair share per device"
+                hint="Stop one device taking most of the speed by opening lots of connections."
+                why="CAKE’s per-host isolation behind NAT: nat, dual-dsthost and ingress in the download’s options (iqdisc_opts), nat and dual-srchost in the upload’s (eqdisc_opts)."
+              />
+            )}
+          </form.Field>
+
           {errors.multiQueue !== undefined && (
             <Note tone="destructive" icon={<TriangleAlertIcon />} title="Multi-queue can’t run with this" className="py-3.5">
               <div className="flex flex-col items-start gap-2">
@@ -218,7 +235,7 @@ export function SettingsCard({ form, values, data, errors, more }: SettingsProps
                     form.setFieldValue('multiQueue', 'off');
                   }}
                 >
-                  Use one CAKE
+                  Use one download queue
                 </Button>
               </div>
             </Note>
@@ -251,9 +268,8 @@ export function SettingsCard({ form, values, data, errors, more }: SettingsProps
               )}
             </Note>
           )}
-          <ConnectionType form={form} values={values} data={data} />
         </div>
-        <More form={form} values={values} data={data} errors={errors} more={more} />
+        <More form={form} values={values} data={data} errors={errors} />
       </CardContent>
     </Card>
   );

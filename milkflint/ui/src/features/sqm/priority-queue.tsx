@@ -21,14 +21,32 @@ export function PriorityQueueOptions({
   // they were before priorities, so that's what shows, and they can't be
   // changed in the same save (the form still holds what priorities set)
   const leaving = !managed && (data.form.automatic || data.form.custom) ? queueAfterOff(data) : undefined;
-  const prioritise = leaving?.prioritise ?? values.prioritise;
-  const restoreDscp = leaving?.restoreDscp ?? values.restoreDscp;
+  // Preview the managed settings without overwriting a manual draft. If both
+  // switches go back off before saving, the original controls are intact.
+  const installing = managed && (!(data.form.automatic || data.form.custom) || values.repair);
+  const prioritise = installing || (leaving?.prioritise ?? values.prioritise);
+  const restoreDscp = installing || (leaving?.restoreDscp ?? values.restoreDscp);
   const locked = managed || leaving !== undefined;
-  const downloadsTinned = restoreDscp || data.squash.squash_ingress === '0';
+  // Disabling restoration removes the ingress flag it installed. A manual
+  // setting that used provider marks all along stays in effect.
+  const editingMarks =
+    values.restoreDscp !== data.form.restoreDscp || (values.restoreDscp && values.prioritise !== data.form.prioritise);
+  const sortDownloads =
+    installing || (leaving?.sortDownloads ?? (editingMarks ? restoreDscp : data.squash.squash_ingress === '0'));
+  const downloadsTinned = prioritise && sortDownloads;
   const mode = prioritise ? 'By traffic type' : 'Simple';
-  const downloads = restoreDscp ? 'Download priorities kept' : 'Download priorities off';
+  const downloads = restoreDscp
+    ? downloadsTinned
+      ? 'Download priorities kept'
+      : 'Priorities for Wi-Fi only'
+    : downloadsTinned
+      ? 'Provider’s download priorities'
+      : 'Download priorities off';
   return (
-    <MoreSettings title="Queue settings" summary={mode + ' · ' + downloads}>
+    <MoreSettings
+      title="Queue settings"
+      summary={managed && downloadsTinned && restoreDscp ? 'Managed by traffic priorities' : mode + ' · ' + downloads}
+    >
       {managed && (
         <p className="py-3 text-xs text-muted-foreground">
           Smart Queue manages these settings while either priority switch is on.
@@ -39,84 +57,98 @@ export function PriorityQueueOptions({
           Saving puts these back as they were before traffic priorities were turned on. Change them after you save.
         </p>
       )}
-      <form.Field name="prioritise">
-        {(field) => (
-          <FormField
-            field={field}
-            id="mode"
-            label="Mode"
-            hint={
-              prioritise
-                ? 'Calls and games go ahead of downloads and backups.'
-                : 'One fair queue for everything. Best for most homes.'
-            }
-            why={
-              prioritise
-                ? downloadsTinned
-                  ? 'CAKE uses DSCP marks to group uploads and downloads by priority with layer_cake.qos.'
-                  : 'CAKE uses DSCP marks to group uploads by priority with layer_cake.qos. Turn on Keep devices’ priorities on downloads to apply the same priorities to replies.'
-                : 'CAKE shares the line fairly between connections with piece_of_cake.qos. Small flows such as calls and games still go first.'
-            }
-          >
-            {(control) => (
-              <Select
-                disabled={locked}
-                value={(leaving?.prioritise ?? field.state.value) ? 'layer' : 'simple'}
-                onValueChange={(v) => {
-                  field.handleChange(v === 'layer');
-                }}
+      <div className="@container">
+        <div className="grid gap-4 pt-4 pb-1 @min-[40rem]:grid-cols-2 @min-[40rem]:gap-10">
+          <form.Field name="prioritise">
+            {(field) => (
+              <FormField
+                field={field}
+                id="mode"
+                layout="stacked"
+                label="Mode"
+                hint={
+                  prioritise
+                    ? downloadsTinned
+                      ? restoreDscp
+                        ? 'Use priority marks to put calls and games ahead of file transfers.'
+                        : 'Uploads use device marks. Downloads use your provider’s marks until you turn on device priorities.'
+                      : 'Use priority marks on uploads. Turn on download priorities to cover replies too.'
+                    : 'Share the connection fairly without sorting traffic by priority.'
+                }
+                why={
+                  prioritise
+                    ? downloadsTinned
+                      ? 'CAKE uses DSCP marks to group uploads and downloads by priority with layer_cake.qos.'
+                      : 'CAKE uses DSCP marks to group uploads by priority with layer_cake.qos. Turn on Keep devices’ priorities on downloads to apply the same priorities to replies.'
+                    : 'CAKE shares the line fairly between connections with piece_of_cake.qos. Small flows such as calls and games still go first.'
+                }
               >
-                <SelectTrigger {...control} onBlur={field.handleBlur}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="simple">Simple (piece_of_cake)</SelectItem>
-                  <SelectItem value="layer">Prioritise by traffic type (layer_cake)</SelectItem>
-                </SelectContent>
-              </Select>
-            )}
-          </FormField>
-        )}
-      </form.Field>
-      <form.Field name="restoreDscp">
-        {(field) => (
-          <FormField
-            field={field}
-            id="restoreDscp"
-            label="Keep devices’ priorities on downloads"
-            hint={values.enabled ? 'Downloads get back the priority mark their connection was sent with.' : undefined}
-            status={values.enabled ? undefined : 'Needs Smart Queue on.'}
-            why={
-              <>
-                Devices mark what they send as calls, video or background transfers (DSCP), but the marks don’t survive the way
-                back from the internet. This puts each connection’s mark back on its downloads, so Wi-Fi sends a call’s ahead of
-                other traffic and a backup’s behind it
-                {prioritise ? ', and Prioritise by traffic type applies to downloads as well' : ''}. Sets
-                milkflint.cake.dscp_restore, with sqm’s squash_dscp and squash_ingress.
-                {!restoreDscp && data.squash.squash_dscp === '0' && (
-                  <span className="mt-1 block">
-                    Downloads keep your provider’s marks now (set in LuCI). This needs CAKE to clear them, so they’re cleared, and
-                    stay so if you turn it off again.
-                  </span>
+                {(control) => (
+                  <Select
+                    disabled={locked}
+                    value={prioritise ? 'layer' : 'simple'}
+                    onValueChange={(v) => {
+                      field.handleChange(v === 'layer');
+                    }}
+                  >
+                    <SelectTrigger {...control} onBlur={field.handleBlur}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="simple">Simple</SelectItem>
+                      <SelectItem value="layer">Prioritise by traffic type</SelectItem>
+                    </SelectContent>
+                  </Select>
                 )}
-              </>
-            }
-          >
-            {(control) => (
-              <Switch
-                {...control}
-                name={field.name}
-                checked={leaving?.restoreDscp ?? field.state.value}
-                disabled={!values.enabled || locked}
-                onCheckedChange={(checked) => {
-                  field.handleChange(checked);
-                }}
-                onBlur={field.handleBlur}
-              />
+              </FormField>
             )}
-          </FormField>
-        )}
-      </form.Field>
+          </form.Field>
+          <div className="-my-3.5">
+            <form.Field name="restoreDscp">
+              {(field) => (
+                <FormField
+                  field={field}
+                  id="restoreDscp"
+                  layout="toggle"
+                  label="Keep devices’ priorities on downloads"
+                  hint={
+                    prioritise
+                      ? 'Apply the priority a device requested to the replies it receives.'
+                      : 'Wi-Fi can use the priority a device requested for replies. In Simple mode, Smart Queue treats all priorities equally.'
+                  }
+                  status={values.enabled ? undefined : 'Needs Smart Queue on.'}
+                  why={
+                    <>
+                      A device can mark a call as urgent or a backup as low priority using DSCP. Replies may lose that mark. This
+                      switch copies the outgoing mark back onto replies so Wi-Fi can use it.
+                      {prioritise && ' In traffic type mode, CAKE can use it too.'}
+                      {!restoreDscp && data.squash.squash_dscp === '0' && (
+                        <span className="mt-1 block">
+                          Downloads keep your provider’s marks now (set in LuCI). This needs CAKE to clear them, so they’re
+                          cleared, and stay so if you turn it off again.
+                        </span>
+                      )}
+                    </>
+                  }
+                >
+                  {(control) => (
+                    <Switch
+                      {...control}
+                      name={field.name}
+                      checked={restoreDscp}
+                      disabled={!values.enabled || locked}
+                      onCheckedChange={(checked) => {
+                        field.handleChange(checked);
+                      }}
+                      onBlur={field.handleBlur}
+                    />
+                  )}
+                </FormField>
+              )}
+            </form.Field>
+          </div>
+        </div>
+      </div>
     </MoreSettings>
   );
 }

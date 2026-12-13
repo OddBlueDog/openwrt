@@ -177,7 +177,7 @@ function restoredOption(key: string, current: string | undefined, [old, installe
  * what they were before priorities were turned on, unless changed since
  * (in LuCI). Undefined when nothing was recorded.
  */
-export function queueAfterOff(data: SqmData): { prioritise: boolean; restoreDscp: boolean } | undefined {
+export function queueAfterOff(data: SqmData): { prioritise: boolean; restoreDscp: boolean; sortDownloads: boolean } | undefined {
   const before = readJson(
     str(
       data.milkflint.find((x) => x['.name'] === 'priorities'),
@@ -187,12 +187,15 @@ export function queueAfterOff(data: SqmData): { prioritise: boolean; restoreDscp
   );
   if (before === undefined) return undefined;
   const script = before['script'];
+  const ingress = before['squash_ingress'];
+  const current = data.squash.squash_ingress;
   const restore = before['dscp_restore'];
   return {
     prioritise:
       script === undefined
         ? data.form.prioritise
         : restoredOption('script', str(data.queue, 'script'), script) === 'layer_cake.qos',
+    sortDownloads: (ingress === undefined ? current : restoredOption('squash_ingress', current, ingress)) === '0',
     restoreDscp: restore !== undefined && data.form.restoreDscp ? restore[0] === '1' : data.form.restoreDscp,
   };
 }

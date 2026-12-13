@@ -1,9 +1,3 @@
-// The Smart Queue page: SQM with CAKE on the internet connection. It opens on
-// the answer (whether the line is shaped, at what speeds, and how long
-// packets wait in CAKE, every 2 s), or, while it's off, on what it does and
-// how to set it up. The line's speeds and connection type come next, the
-// less common line options under More settings. Traffic priorities sit
-// below the line and live queues. The advanced sheet exposes CAKE options.
 import { useQuery } from '@tanstack/react-query';
 import { SlidersHorizontalIcon, TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
@@ -36,7 +30,7 @@ import { shapingProblems } from './running';
 import { SettingsCard } from './settings';
 
 const TITLE = 'Smart Queue';
-const DESCRIPTION = 'Keeps latency low when the line is busy, by shaping traffic just below your line’s speed (SQM with CAKE).';
+const DESCRIPTION = 'Keep calls and games responsive when someone else is downloading or uploading.';
 
 /** a problem once it has lasted this long: a save restarts Smart Queue, which takes a few seconds */
 const SETTLE_MS = 10_000;
@@ -105,7 +99,6 @@ export function SqmPage(): ReactElement {
 
 function SqmSettings({ data }: { data: SqmData }): ReactElement {
   // hardware offloading with WED turns Smart Queue off; turning it on here turns WED off
-  const lineSettings = useState(false);
   const wed = useWed();
   const { state, apply } = useApply(wed.reload);
   const schema = useMemo(() => sqmFormSchema(data), [data]);
@@ -206,7 +199,7 @@ function SqmSettings({ data }: { data: SqmData }): ReactElement {
       )}
       <div className="flex flex-col gap-4">
         <ApplyStatus state={state} />
-        <ShapingNow live={live} problems={problems} savedOn={data.form.enabled} />
+        <ShapingNow live={live} problems={problems} savedOn={data.form.enabled} enabled={values.enabled} />
         {!data.installed && (
           <Alert variant="warning">
             <TriangleAlertIcon />
@@ -265,32 +258,22 @@ function SqmSettings({ data }: { data: SqmData }): ReactElement {
             </AlertDescription>
           </Alert>
         )}
-        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,30rem)]">
-          <SettingsCard more={lineSettings} form={form} values={values} data={data} errors={errors} />
-          {live.data !== undefined && (
-            <QueuesCard
-              live={live.data}
-              multiQueue={multiQueueText}
-              spread={spreadBy !== undefined}
-              rssNote={rssNote}
-              advanced={{
-                why: advancedWhy,
-                open: () => {
-                  setAdvanced('down');
-                },
-              }}
-            />
-          )}
-        </div>
-        <PriorityCard
-          showLineSettings={() => {
-            lineSettings[1](true);
-          }}
-          form={form}
-          values={values}
-          data={data}
-          errors={errors}
-        />
+        <SettingsCard form={form} values={values} data={data} errors={errors} />
+        <PriorityCard form={form} values={values} data={data} errors={errors} />
+        {live.data !== undefined && live.data.directions.length > 0 && (
+          <QueuesCard
+            live={live.data}
+            multiQueue={multiQueueText}
+            spread={spreadBy !== undefined}
+            rssNote={rssNote}
+            advanced={{
+              why: advancedWhy,
+              open: () => {
+                setAdvanced('down');
+              },
+            }}
+          />
+        )}
       </div>
       <FormSaveBar settings={{ ...settings, invalid: Object.keys(errors).length > 0 }} busy={state.phase === 'applying'} />
     </>

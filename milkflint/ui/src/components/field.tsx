@@ -27,11 +27,14 @@ export function Field({
   children,
   className,
   labelHidden = false,
+  trailing = false,
 }: {
   id: string;
   label: string;
   /** The label for screen readers only, where a heading right above already says it on screen */
   labelHidden?: boolean;
+  /** Keep a short control such as a switch at the end of its label. */
+  trailing?: boolean;
   hint?: ReactNode;
   /** The longer explanation: what it does, what it costs, which option it writes. */
   why?: ReactNode;
@@ -53,11 +56,14 @@ export function Field({
     <div className="@container">
       <div
         className={cn(
-          'grid gap-2 py-3.5 @min-[40rem]:grid-cols-[minmax(10rem,15rem)_minmax(0,1fr)] @min-[40rem]:gap-8',
+          'grid gap-2 py-3.5',
+          trailing
+            ? 'grid-cols-[minmax(0,1fr)_auto] gap-x-4'
+            : '@min-[40rem]:grid-cols-[minmax(10rem,15rem)_minmax(0,1fr)] @min-[40rem]:gap-8',
           className,
         )}
       >
-        <div className="flex min-w-0 flex-col gap-1 @min-[40rem]:pt-2">
+        <div className={cn('flex min-w-0 flex-col gap-1', !trailing && '@min-[40rem]:pt-2')}>
           {onRequest && explained && !labelHidden ? (
             <div className="flex items-center gap-2">
               <Label htmlFor={id}>{label}</Label>

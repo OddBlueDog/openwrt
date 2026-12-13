@@ -441,7 +441,7 @@ export type SqmErrors = Partial<
 export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
   return sqmFields.superRefine((f, ctx) => {
     const e: SqmErrors = {};
-    if (f.automatic) {
+    if (f.automatic && f.p2p !== 'off') {
       // a swarm's size and pace, checked when changed (as saved, they were the worker's to accept)
       if (f.p2pPeers !== data.form.p2pPeers && swarmPeers(f.p2pPeers) === undefined)
         e.p2pPeers = `A whole number from ${String(SWARM.peers.min)} to ${String(SWARM.peers.max)}.`;

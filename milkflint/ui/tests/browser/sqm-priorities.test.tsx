@@ -1,11 +1,11 @@
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
-import { type ReactElement, useMemo, useState } from 'react';
+import { type ReactElement, useMemo } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type SqmData, type SqmForm, sqmData, sqmFormSchema } from '@/features/sqm/model';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { PriorityCard } from '@/features/sqm/priority-settings';
 import { SettingsCard } from '@/features/sqm/settings';
 import type { Section } from '@/lib/api/uci';
@@ -29,7 +29,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
               ? { neighbors: [] }
               : method === 'priorities'
                 ? {
-                    hits: { teams_audio: 6 },
+                    hits: { teams_audio: 6, rule_0: 23, rule_1: 0, rule_2: 1042, rule_3: 7 },
                     bytes: { teams_audio: 6120 },
                     watch: {
                       unavailable: false,
@@ -74,22 +74,13 @@ const load = (q: Section, cake: Record<string, string> = {}): SqmData =>
   });
 
 function Harness({ data, onSave }: { data: SqmData; onSave: (v: SqmForm) => unknown }): ReactElement {
-  const lineSettings = useState(false);
   const schema = useMemo(() => sqmFormSchema(data), [data]);
   const settings = useSettingsForm({ schema, saved: data.form, onSave });
   const values = useFormValues(settings.form);
   return (
     <TooltipProvider>
-      <SettingsCard more={lineSettings} form={settings.form} values={values} data={data} errors={formErrors(schema, values)} />
-      <PriorityCard
-        showLineSettings={() => {
-          lineSettings[1](true);
-        }}
-        form={settings.form}
-        values={values}
-        data={data}
-        errors={formErrors(schema, values)}
-      />
+      <SettingsCard form={settings.form} values={values} data={data} errors={formErrors(schema, values)} />
+      <PriorityCard form={settings.form} values={values} data={data} errors={formErrors(schema, values)} />
       <button type="button" onClick={settings.save}>
         Save
       </button>
@@ -105,19 +96,15 @@ async function draw(data: SqmData, onSave: (v: SqmForm) => unknown = vi.fn()) {
 }
 
 for (const width of [375, 1280]) {
-  test('Traffic priorities links to the single Fair share setting at ' + String(width) + ' px', async () => {
+  test('Fair sharing is visible and independent of priorities at ' + String(width) + ' px', async () => {
     await page.viewport(width, 850);
     const save = vi.fn();
     const screen = await draw(load(queue()), save);
-    const jump = screen.getByRole('button', { name: 'Edit in Your line' });
     const share = screen.getByRole('switch', { name: 'Fair share per device' });
-    await jump.click();
-    await expect.element(share).toHaveFocus();
+    await expect.element(share).toBeVisible();
     await expect.element(share).not.toBeChecked();
     await share.click();
     await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
-    await expect.element(screen.getByText('On after save', { exact: true })).toBeVisible();
-    await jump.click();
     await expect.element(share).toBeChecked();
     await screen.getByRole('button', { name: 'Save', exact: true }).click();
     await vi.waitFor(() => {
@@ -463,11 +450,11 @@ test('a stock queue shows no conflict the first time priorities are turned on; o
   await expect.element(luci.getByText('Queue options set in LuCI will change')).toBeVisible();
 });
 
-test('Advanced, under the detectors: a swarm’s size and pace, with their limits', async () => {
+test('P2P detection thresholds: a swarm’s size and pace, with their limits', async () => {
   const save = vi.fn();
   const screen = await draw(load(queue()), save);
   await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
-  const fold = screen.getByRole('button', { name: /^Advanced/ });
+  const fold = screen.getByRole('button', { name: /^P2P detection thresholds/ });
   await expect.element(fold).toHaveAttribute('aria-expanded', 'false');
   await fold.click();
   const peers = screen.getByLabelText('Peers that make a swarm');
@@ -492,4 +479,221 @@ test('Advanced, under the detectors: a swarm’s size and pace, with their limit
   await page.getByRole('option', { name: 'Off', exact: true }).click();
   await expect.element(peers).toBeDisabled();
   await expect.element(pace).toBeDisabled();
+});
+
+test('calculate limits stages both measurements once, without saving or scaling existing limits', async () => {
+  const save = vi.fn();
+  const screen = await draw(load(queue()), save);
+  await screen.getByRole('button', { name: 'Calculate limits' }).click();
+  const use = page.getByRole('button', { name: 'Use these limits' });
+  await expect.element(use).toBeDisabled();
+  await page.getByLabelText('Measured download').fill('500');
+  await page.getByLabelText('Measured upload').fill('17.5');
+  await use.click();
+  await expect.element(screen.getByLabelText('Download limit')).toHaveValue('450');
+  await expect.element(screen.getByLabelText('Upload limit')).toHaveValue('15.75');
+  expect(save).not.toHaveBeenCalled();
+});
+
+test('the single queue shortcut is reversible and keeps both Background choices', async () => {
+  const save = vi.fn();
+  const screen = await draw(load(queue({ use_mq: '1' })), save);
+  await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
+  const one = screen.getByRole('button', { name: 'Use one download queue' });
+  await one.click();
+  await screen.getByRole('button', { name: 'Undo queue change' }).click();
+  await one.click();
+  await screen.getByRole('button', { name: 'Save', exact: true }).click();
+  await vi.waitFor(() => {
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ multiQueue: 'off', p2p: 'background', downloads: 'background' }));
+  });
+});
+
+test('Observe transfers leaves a disabled detector and the queue choice alone', async () => {
+  const save = vi.fn();
+  const screen = await draw(load(queue({ use_mq: '1' })), save);
+  await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
+  await screen.getByRole('combobox', { name: 'Large downloads' }).click();
+  await page.getByRole('option', { name: 'Off', exact: true }).click();
+  await screen.getByRole('button', { name: 'Observe transfers' }).click();
+  await expect.element(screen.getByRole('combobox', { name: 'P2P transfers' })).toHaveTextContent('Observe');
+  await expect.element(screen.getByRole('combobox', { name: 'Large downloads' })).toHaveTextContent('Off');
+  expect(screen.getByText('Background transfers can delay games and calls').query()).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+  await screen.getByRole('button', { name: 'Save', exact: true }).click();
+  await vi.waitFor(() => {
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ multiQueue: 'on', p2p: 'observe', downloads: 'off' }));
+  });
+});
+
+test('trying automatic priorities preserves a pending manual Wi-Fi setting', async () => {
+  const screen = await draw(load(queue()));
+  await screen.getByRole('button', { name: /Queue settings/ }).click();
+  const keep = screen.getByRole('switch', { name: 'Keep devices’ priorities on downloads' });
+  await keep.click();
+  const auto = screen.getByRole('switch', { name: 'Automatic traffic priorities' });
+  await auto.click();
+  await auto.click();
+  await expect.element(keep).toBeEnabled();
+  await expect.element(keep).toBeChecked();
+  await expect
+    .element(screen.getByRole('button', { name: /Queue settings/ }).getByText('Simple · Priorities for Wi-Fi only'))
+    .toBeVisible();
+});
+
+for (const width of [375, 900]) {
+  test('search and edit rules in their original order at ' + String(width) + ' px', async () => {
+    await page.viewport(width, 850);
+    const save = vi.fn();
+    const d = load(queue());
+    d.form.custom = true;
+    d.form.rules = ['02:00:00:00:00:50', '02:00:00:00:00:51'].flatMap((device) =>
+      ['5000-5500', '7000-8000'].map((ports) => ({
+        name: 'League of Legends',
+        enabled: true,
+        device,
+        ports,
+        priority: 'gaming' as const,
+        preset: true,
+        protocol: 'udp' as const,
+        subnet: '',
+      })),
+    );
+    const screen = await draw(d, save);
+    const panel = screen.getByRole('region', { name: 'Rules and exceptions' });
+    const search = panel.getByRole('searchbox', { name: 'Search rules' });
+    const third = panel.getByRole('group', { name: /Rule 3/ });
+    const button = third.getByRole('button', { name: /League of Legends.*Gaming/ });
+    await expect.element(button).toHaveAttribute('aria-expanded', 'false');
+    await expect.element(third.getByText('1,042', { exact: false })).toBeVisible();
+    await button.click();
+    await expect.element(button).toHaveAttribute('aria-expanded', 'true');
+    await button.click();
+    await search.fill('league 5200');
+    await expect.element(panel.getByRole('status')).toHaveTextContent('2 of 4 rules match');
+    expect(panel.getByRole('group').elements()).toHaveLength(2);
+    await search.fill('gaming-pc 7300');
+    await expect.element(panel.getByRole('group', { name: /Rule 2/ })).toBeVisible();
+    expect(third.query()).toBeNull();
+    await search.fill('unknown host');
+    await expect.element(panel.getByText('No matching rules')).toBeVisible();
+    await panel.getByRole('button', { name: 'Clear search' }).click();
+    await panel.getByRole('combobox', { name: 'Filter rules by priority' }).click();
+    await page.getByRole('option', { name: 'Normal', exact: true }).click();
+    await expect.element(panel.getByText('No matching rules')).toBeVisible();
+    await panel.getByRole('button', { name: 'Clear filters' }).click();
+    await search.fill('league 00:51 5100');
+    await expect.element(button).toBeVisible();
+    expect(panel.getByRole('group').elements()).toHaveLength(1);
+    await userEvent.keyboard('{Enter}');
+    await expect.element(button).toHaveAttribute('aria-expanded', 'true');
+    await expect.element(button).toHaveFocus();
+    expect(save).not.toHaveBeenCalled();
+    expect(third.getByRole('button', { name: 'Move up' }).query()).toBeNull();
+    await third.getByLabelText('Rule name').fill('Tournament');
+    await expect.element(third.getByLabelText('Rule name')).toHaveValue('Tournament');
+    await panel.getByRole('button', { name: 'Clear filters', exact: true }).click();
+    await expect.element(panel.getByRole('group', { name: /Rule 3.*Tournament/ })).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+    await screen.getByRole('button', { name: 'Save', exact: true }).click();
+    await vi.waitFor(() => {
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rules: d.form.rules.map((r, i) => ({ ...r, name: i === 2 ? 'Tournament' : r.name })),
+        }),
+      );
+    });
+  });
+}
+
+test('filtering preserves original hit counters, enable state, and deletion targets', async () => {
+  await page.viewport(375, 920);
+  const save = vi.fn();
+  const d = load(queue());
+  d.form.custom = true;
+  d.form.rules = ['Office', 'Backups', 'Work calls'].map((name, i) => ({
+    name,
+    enabled: true,
+    device: '192.168.1.' + String(i + 11),
+    ports: '',
+    protocol: 'any',
+    subnet: '',
+    priority: i === 1 ? 'background' : 'normal',
+  }));
+  const screen = await draw(d, save);
+  const panel = screen.getByRole('region', { name: 'Rules and exceptions' });
+  const search = panel.getByRole('searchbox');
+  await panel.getByRole('combobox', { name: 'Filter rules by priority' }).click();
+  await page.getByRole('option', { name: 'Background', exact: true }).click();
+  await expect.element(panel.getByRole('button', { name: /Rule 2.*Backups.*0 LAN hits/ })).toBeVisible();
+  await panel.getByRole('button', { name: 'Clear filters' }).click();
+  await search.fill('#3');
+  await expect.element(panel.getByRole('button', { name: /Rule 3.*Work calls.*1042 LAN hits/ })).toBeVisible();
+  await panel.getByRole('switch', { name: 'Enable rule 3' }).click();
+  await search.fill('backups');
+  await panel.getByRole('button', { name: /Rule 2.*Backups/ }).click();
+  await panel.getByRole('button', { name: 'Delete' }).click();
+  await expect.element(panel.getByText('No matching rules')).toBeVisible();
+  await expect.element(search).toHaveFocus();
+  await userEvent.keyboard('{Escape}');
+  await expect.element(panel.getByRole('switch', { name: 'Enable rule 2' })).not.toBeChecked();
+  await screen.getByRole('button', { name: 'Save', exact: true }).click();
+  await vi.waitFor(() => {
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rules: [
+          expect.objectContaining({ name: 'Office', enabled: true }),
+          expect.objectContaining({ name: 'Work calls', enabled: false }),
+        ],
+      }),
+    );
+  });
+});
+
+test('long names, IPv6 and disabled rules fit a narrow screen and a desktop table', async () => {
+  const d = load(queue());
+  d.form.custom = true;
+  d.form.rules = [
+    {
+      name: 'X'.repeat(64),
+      device: '2001:db8:1234:5678:abcd:cdef:4321:1000',
+      enabled: false,
+      ports: '30000-41000',
+      sourcePorts: '39000-41000',
+      protocol: 'tcp',
+      subnet: '2001:db8::/32',
+      priority: 'background',
+    },
+  ];
+  const screen = await draw(d);
+  const panel = screen.getByRole('region', { name: 'Rules and exceptions' });
+  const toggle = panel.getByRole('button', { name: /Rule 1.*Disabled/ });
+  await toggle.click();
+  for (const width of [320, 768, 985, 1280]) {
+    await page.viewport(width, 850);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+    const row = toggle.element();
+    expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
+  }
+  await panel.getByRole('button', { name: 'Collapse', exact: true }).click();
+  await expect.element(toggle).toHaveFocus();
+  await expect.element(toggle).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('an upload override offers Observe without offering a redundant download change', async () => {
+  const screen = await draw(load(queue({ use_mq: '0', use_mq_egress: '1' })));
+  await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
+  await expect.element(screen.getByText(/Upload multi-queue is on separately/)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Use one download queue' }).query()).toBeNull();
+  await screen.getByRole('button', { name: 'Observe transfers' }).click();
+  expect(screen.getByText('Background transfers can delay games and calls').query()).toBeNull();
+});
+
+test('disabling device mark restoration previews the removal of its download sort flag', async () => {
+  const screen = await draw(load(queue({ script: 'layer_cake.qos', squash_ingress: '0' }), { dscp_restore: '1' }));
+  const fold = screen.getByRole('button', { name: /Queue settings/ });
+  await fold.click();
+  await screen.getByRole('switch', { name: 'Keep devices’ priorities on downloads' }).click();
+  await expect.element(fold.getByText('By traffic type · Download priorities off', { exact: true })).toBeVisible();
+  await expect.element(screen.getByText(/Use priority marks on uploads/)).toBeVisible();
 });

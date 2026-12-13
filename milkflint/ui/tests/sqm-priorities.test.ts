@@ -49,6 +49,24 @@ function save(d: SqmData, automatic: boolean): SqmData {
   return load(result['sqm'], result['milkflint']);
 }
 
+test('the single download queue shortcut keeps Background, enables priorities and leaves the upload override alone', () => {
+  const original = Object.assign({}, q, { use_mq_egress: '1' });
+  const data = load([original]);
+  const draft = { ...data.form, automatic: true, multiQueue: 'off' as const };
+  const result = applied({ sqm: [original], milkflint: data.milkflint }, toChanges(draft, data));
+  const saved = load(result['sqm'], result['milkflint']);
+  assert.equal(saved.queue?.['use_mq'], '0');
+  assert.equal(saved.queue['use_mq_egress'], '1');
+  assert.equal(saved.form.multiQueue, 'off');
+  assert.equal(saved.form.restoreDscp, true);
+  assert.equal(saved.form.prioritise, true);
+  assert.equal(saved.form.downloads, 'background');
+  assert.equal(saved.form.p2p, 'background');
+  assert.equal(priorityConflict(saved), false);
+  assert.deepEqual(toChanges(saved.form, saved), []);
+  assert.equal(save(saved, false).form.multiQueue, 'off');
+});
+
 test('turning Fair share off survives saving priorities and later switching priorities off', () => {
   const on = save(load(), true);
   assert.equal(on.form.perDevice, true);
@@ -622,7 +640,11 @@ test('switching off says what it puts back, and keeps LuCI’s advanced switches
   assert.equal(queueAfterOff(d), undefined);
   const on = save(d, true);
   assert.equal(on.queue?.['qdisc_advanced'], '1');
-  assert.deepEqual(queueAfterOff(on), { prioritise: false, restoreDscp: false });
+  assert.deepEqual(queueAfterOff(on), { prioritise: false, restoreDscp: false, sortDownloads: false });
+  const provider = load([Object.assign({}, plain, { script: 'layer_cake.qos', squash_ingress: '0' })], []);
+  const managed = save(provider, true);
+  assert.deepEqual(queueAfterOff(managed), { prioritise: true, restoreDscp: false, sortDownloads: true });
+  assert.equal(save(managed, false).squash.squash_ingress, '0');
   // off with nothing else changed: the queue exactly as it was, advanced switches gone again
   assert.deepEqual(save(on, false).queue, plain);
   // an option set while on (as the page's latency target, or LuCI): it stays, and so do the switches that show it
@@ -641,7 +663,7 @@ test('switching off says what it puts back, and keeps LuCI’s advanced switches
   assert.equal(save(luci, false).queue?.['script'], 'simplest.qos');
   // a queue that prioritised and kept priorities before: both stay on
   const was = load([Object.assign({}, plain, { script: 'layer_cake.qos' })], [section('cake', 'cake', { dscp_restore: '1' })]);
-  assert.deepEqual(queueAfterOff(save(was, true)), { prioritise: true, restoreDscp: true });
+  assert.deepEqual(queueAfterOff(save(was, true)), { prioritise: true, restoreDscp: true, sortDownloads: false });
   // the worker wants qdisc cake by name: taken away since, it's a conflict to repair
   const unnamed: Section = { ...on.queue };
   Reflect.deleteProperty(unnamed, 'qdisc');
@@ -677,6 +699,10 @@ test('a swarm’s size and pace: the usual ones unwritten, others saved in the w
   assert.deepEqual(errors({ ...on.form, p2pPeers: '10.5' }), ['p2pPeers']);
   assert.deepEqual(errors({ ...on.form, p2pMinMbit: '0' }), ['p2pMinMbit']);
   assert.deepEqual(errors({ ...on.form, p2pMinMbit: 'fast' }), ['p2pMinMbit']);
+  const paused = { ...on.form, p2p: 'off' as const, p2pPeers: '2', p2pMinMbit: 'fast' };
+  assert.deepEqual(errors(paused), []);
+  assert.equal(step(on, paused).form.p2pPeers, on.form.p2pPeers);
+  assert.equal(step(on, paused).form.p2pMinMbit, on.form.p2pMinMbit);
   assert.deepEqual(errors({ ...on.form, p2pPeers: '100', p2pMinMbit: '1000' }), []);
   // a value put in the config by hand that the worker would refuse: said, not replaced
   const broken = load(

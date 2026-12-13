@@ -1,5 +1,5 @@
 import { isMac } from '@/lib/schemas';
-import { anyDevice, deviceKey, deviceFor, type PriorityDevice } from './priority-devices';
+import { anyDevice, deviceKey, deviceFor, matchesDevice, type PriorityDevice } from './priority-devices';
 import { ruleProblem, portSummary, type PriorityRule, type Service } from './priority-presets';
 
 // The kernel's Diffserv4 table and MilkFlint's default AP QoS map.
@@ -50,6 +50,57 @@ export function ruleSummary(rule: PriorityRule, devices: PriorityDevice[]): stri
   const protocol = rule.protocol === 'any' ? '' : rule.protocol.toUpperCase();
   const mark = rule.preset === true ? 'Main LAN unmarked' : rule.matchDscp === undefined ? '' : markingLabel(rule.matchDscp);
   return [device, [protocol, ports].filter(Boolean).join(' '), rule.subnet, mark].filter(Boolean).join(' · ');
+}
+
+/** Each search word can match a different column. A single port can also
+ * find an explicit range, without matching every unrestricted service. */
+export function matchesRule(rule: PriorityRule, index: number, device: PriorityDevice | undefined, search: string): boolean {
+  if (search.trim() === '') return true;
+  const output = priorityMap[rule.priority];
+  const incoming =
+    rule.preset === true
+      ? 'Main LAN unmarked preset'
+      : rule.matchDscp === undefined
+        ? 'Any marking'
+        : markingLabel(rule.matchDscp);
+  const text = [
+    rule.name,
+    rule.device === anyDevice ? 'Any device' : rule.device,
+    rule.protocol,
+    portSummary(rule),
+    rule.subnet,
+    incoming,
+    rule.preset === true ? '' : 'Override',
+    rule.enabled ? 'Enabled' : 'Disabled',
+    rule.priority,
+    output.code,
+    'DSCP ' + String(output.dscp),
+    output.cake,
+  ]
+    .join(' ')
+    .toLowerCase();
+  return search
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .every((word) => {
+      if (word.startsWith('#')) return word === '#' + String(index + 1);
+      if (text.includes(word) || (device !== undefined && matchesDevice(device, word))) return true;
+      if (
+        isMac(rule.device) &&
+        /^[\da-f:-]+$/.test(word) &&
+        /[\da-f]/.test(word) &&
+        rule.device.toLowerCase().replace(/[:-]/g, '').includes(word.replace(/[:-]/g, ''))
+      )
+        return true;
+      if (!/^\d{1,5}$/.test(word)) return false;
+      const port = Number(word);
+      return [rule.sourcePorts, rule.ports, rule.ports6].some((ports) => {
+        if (ports?.includes('-') !== true) return false;
+        const [start, end] = range(ports);
+        return start <= port && port <= end;
+      });
+    });
 }
 
 // hostapd lists DSCP exceptions first, followed by eight inclusive ranges.

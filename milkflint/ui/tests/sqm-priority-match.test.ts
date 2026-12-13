@@ -4,7 +4,7 @@ import { OPENWRT_QOS_MAP } from '../src/features/wifi/qos-map.ts';
 import { priorityMapsOf } from '../src/features/sqm/api.ts';
 import { section } from './uci-fixture.ts';
 import { newRule } from '../src/features/sqm/priority-presets.ts';
-import { markingLabel, priorityMap, shadowedRules, wifiPriority } from '../src/features/sqm/priority-match.ts';
+import { markingLabel, matchesRule, priorityMap, shadowedRules, wifiPriority } from '../src/features/sqm/priority-match.ts';
 
 test('wireless preview keeps only distinct QoS maps of enabled access points', () => {
   const ap = { mode: 'ap', device: 'radio0' };
@@ -95,4 +95,20 @@ test('overrides precede main LAN presets, preserving IPv6 ports, trust resets an
   assert.deepEqual(shadowedRules([preset, { ...both, matchDscp: 0 }]).get(0), [1]);
   assert.deepEqual(shadowedRules([{ ...both, protocol: 'tcp' }, { ...both, protocol: 'udp' }, both]).get(2), [0, 1]);
   assert.equal(shadowedRules([{ ...both, protocol: 'tcp' }, both]).size, 0);
+});
+
+test('rule search combines words, known device aliases, DSCP and explicit port ranges', () => {
+  const pc = { name: 'Studio PC', mac: '02:00:00:00:aa:50', ips: ['192.168.1.50', 'fd00::50'] };
+  const game = { ...newRule(pc.mac, true), name: 'League of Legends', ports: '5000-5500', ports6: '7000-8000' };
+  for (const query of ['  LEAGUE  pc ', '192.168.1.50 UDP', 'fd00::50', 'cs4 #3', '5000', '5201', '5500', '7001', 'main lan']) {
+    assert.equal(matchesRule(game, 2, pc, query), true, query);
+  }
+  for (const query of ['League #2', 'league tcp', '5501', '8001', 'disabled']) {
+    assert.equal(matchesRule(game, 2, pc, query), false, query);
+  }
+  assert.equal(matchesRule(game, 2, undefined, '00-AA-50'), true);
+  assert.equal(matchesRule(game, 2, undefined, '02000000aa50'), true);
+  const rule = { ...newRule('any'), sourcePorts: '30000-31000', matchDscp: 46, subnet: '10.0.0.0/8', enabled: false };
+  assert.equal(matchesRule(rule, 0, undefined, '30532 ef disabled 10.0.'), true);
+  assert.equal(matchesRule(rule, 0, undefined, '443'), false);
 });

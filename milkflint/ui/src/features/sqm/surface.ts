@@ -14,6 +14,7 @@ import {
   type SqmData,
   type SqmForm,
 } from './model';
+import { usesMultiQueue } from './multi-queue';
 import { RWND_AUTO } from './rtt';
 
 /**
@@ -79,7 +80,6 @@ export function moreSummary(form: SqmForm, data: SqmData): string[] {
   const out: string[] = [];
   if (form.latency === 'low') out.push('Low latency target');
   else if (form.latency === 'custom') out.push('Custom latency target');
-  if (form.perDevice) out.push('Fair share per device');
   if (data.wanDevice !== undefined && form.device !== data.wanDevice) out.push(`Shapes ${form.device}`);
   // the round trips: the setting that uses the measurement says it's on
   if (form.rttTrack) {
@@ -120,4 +120,54 @@ export function totalRate(rates: readonly (number | undefined)[]): number | unde
 export function shareOfLimit(rate: number | undefined, limit: number | undefined): number | undefined {
   if (rate === undefined || limit === undefined || limit <= 0) return undefined;
   return Math.min(1, rate / limit);
+}
+
+/** A starting limit from a wired speed test, rounded once to sqm's kbit/s. */
+export function suggestedLimit(measured: string): string | undefined {
+  // 1,000 or 2,500 is a thousands separator (no speed test gives three
+  // decimals); 17,5 is a decimal comma
+  const trimmed = measured.trim();
+  const text = /^[0-9]{1,3}(?:,[0-9]{3})+$/.test(trimmed) ? trimmed.replaceAll(',', '') : trimmed.replace(',', '.');
+  if (!/^(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)$/.test(text)) return undefined;
+  const rate = Number(text);
+  if (rate < 0.001 || rate > 10_000) return undefined;
+  return String(Math.round(rate * 900) / 1000);
+}
+
+/** Downloads follow the main switch. A separate upload override can still
+ * matter on hardware with several transmit queues. */
+export function backgroundRisk(f: SqmForm, pppoe: boolean, uploadOverride = false): boolean {
+  return (
+    f.enabled &&
+    (uploadOverride || usesMultiQueue(Math.round(Number(f.downloadMbit) * 1000), f.multiQueue, pppoe)) &&
+    ((f.automatic && (f.p2p === 'background' || f.downloads === 'background')) ||
+      (f.custom && f.rules.some((r) => r.enabled && r.priority === 'background')))
+  );
+}
+
+/** A quiet class can have the worst wait. Preserve its own reading and
+ * the sub-queue responsible for the peak, even if most bytes are elsewhere.
+ */
+export function classDelays(
+  queues: readonly CakeQdisc[],
+): { bytes: number; avg: number | undefined; peak: number | undefined; queue: number | undefined }[] {
+  const count = Math.max(0, ...queues.map((q) => q.tins?.length ?? 0));
+  return Array.from({ length: count }, (_, i) => {
+    let bytes = 0;
+    let avg: number | undefined;
+    let peak: number | undefined;
+    let queue: number | undefined;
+    for (const q of queues) {
+      const tin = q.tins?.[i];
+      if (tin === undefined || tin.sent_bytes === 0) continue;
+      bytes += tin.sent_bytes ?? 0;
+      if (tin.avg_delay_us !== undefined) avg = Math.max(avg ?? 0, tin.avg_delay_us);
+      if (tin.peak_delay_us !== undefined && (peak === undefined || tin.peak_delay_us > peak)) {
+        peak = tin.peak_delay_us;
+        const id = queueNumber(q);
+        queue = id === 0 ? undefined : id;
+      }
+    }
+    return { bytes, avg, peak, queue };
+  });
 }

@@ -42,6 +42,7 @@ export function DeviceTrust({
         {(field) => (
           <SwitchField
             field={field}
+            layout="toggle"
             id="trust-devices"
             label="Trust device markings by default"
             hint="On the main LAN, explicit rules run first. Ignored markings become Normal before gaming presets and automatic detection. Guest policy stays separate."
@@ -75,6 +76,7 @@ export function DeviceTrust({
         {(field) => (
           <SwitchField
             field={field}
+            layout="toggle"
             id="watch-priority"
             label="High priority alerts"
             hint="Warn when a device sends at least 2 Mbit/s of Gaming or Voice traffic for 12 seconds. Alerts never slow or block traffic."

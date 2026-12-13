@@ -111,7 +111,7 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
   return (
     <dl
       aria-label="Priority preview"
-      className="grid min-w-0 grid-cols-3 gap-2 rounded-lg bg-muted px-3 py-2 text-xs sm:col-span-2"
+      className="grid min-w-0 grid-cols-3 gap-2 rounded-lg bg-muted px-3 py-2 text-xs sm:col-span-2 @min-[45rem]/rules:grid-cols-1 @min-[45rem]/rules:gap-0 @min-[45rem]/rules:divide-y @min-[45rem]/rules:border @min-[45rem]/rules:bg-card @min-[45rem]/rules:py-0 @min-[45rem]/rules:[&_dd]:text-right @min-[45rem]/rules:[&>div]:flex @min-[45rem]/rules:[&>div]:items-center @min-[45rem]/rules:[&>div]:justify-between @min-[45rem]/rules:[&>div]:gap-2 @min-[45rem]/rules:[&>div]:py-2"
     >
       <div>
         <dt className="text-muted-foreground">DSCP</dt>
@@ -131,13 +131,12 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
   );
 }
 
-export function ServiceFields({
-  service: r,
-  change,
-}: {
+interface ServiceProps {
   service: Service;
   change: (patch: Partial<Service>) => void;
-}): ReactElement {
+}
+
+export function TrafficFields({ service: r, change }: ServiceProps): ReactElement {
   const id = useId();
   return (
     <>
@@ -152,17 +151,6 @@ export function ServiceFields({
           }}
         />
       </label>
-      <Choice
-        label="Priority"
-        items={priorities}
-        value={r.priority}
-        change={(priority) => {
-          change({
-            priority,
-            ...(priority === 'gaming' ? { protocol: 'udp' } : { preset: false, ...(r.preset === true ? { matchDscp: 0 } : {}) }),
-          });
-        }}
-      />
       <Choice
         label="Protocol"
         items={r.priority === 'gaming' ? ['udp'] : protocols}
@@ -193,7 +181,6 @@ export function ServiceFields({
           }}
         />
       </label>
-      <ExistingMark service={r} change={change} />
       {(r.preset === true || (r.ports6 ?? '') !== '') && (
         <label htmlFor={`${id}-ports6`} className="grid min-w-0 gap-1 sm:col-start-2">
           IPv6 destination port
@@ -207,6 +194,25 @@ export function ServiceFields({
           />
         </label>
       )}
+    </>
+  );
+}
+
+export function MarkFields({ service: r, change }: ServiceProps): ReactElement {
+  return (
+    <>
+      <Choice
+        label="Priority"
+        items={priorities}
+        value={r.priority}
+        change={(priority) => {
+          change({
+            priority,
+            ...(priority === 'gaming' ? { protocol: 'udp' } : { preset: false, ...(r.preset === true ? { matchDscp: 0 } : {}) }),
+          });
+        }}
+      />
+      <ExistingMark service={r} change={change} />
       <p className="text-xs text-muted-foreground sm:col-span-2">
         {r.preset === true
           ? 'After overrides and device trust, only unmarked packets on the main LAN qualify.'
@@ -217,6 +223,16 @@ export function ServiceFields({
               ' qualify, including guest traffic.'}
       </p>
       <PriorityPreview priority={r.priority} />
+    </>
+  );
+}
+
+export function ServiceFields(props: ServiceProps): ReactElement {
+  return (
+    <>
+      {/* priority first: Gaming limits the protocol to UDP */}
+      <MarkFields {...props} />
+      <TrafficFields {...props} />
     </>
   );
 }

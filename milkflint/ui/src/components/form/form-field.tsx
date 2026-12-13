@@ -8,6 +8,7 @@ import { type ReactElement, type ReactNode, useId, useState } from 'react';
 import { Field } from '@/components/field';
 import { Label } from '@/components/ui/label';
 import { firstError } from '@/lib/form/errors';
+import { shown } from '@/lib/presentation';
 import { cn } from '@/lib/utils';
 import type { FieldOf } from './field-of';
 
@@ -17,12 +18,12 @@ export interface FieldText {
   hint?: ReactNode;
   /** The longer explanation, behind "Why?". */
   why?: ReactNode;
-  /** Live state, a warning, or why it can't be changed: shown in every theme (row layout). */
+  /** Live state, a warning, or why it can't be changed: shown in every theme. */
   status?: ReactNode;
   /** A fixed id, where a test or a link needs one; otherwise one is made. */
   id?: string | undefined;
-  /** 'row' in a settings card (the default), 'stacked' in a sheet. */
-  layout?: 'row' | 'stacked' | undefined;
+  /** 'row' in a settings card (the default), 'stacked' in a sheet, 'toggle' for a trailing switch. */
+  layout?: 'row' | 'stacked' | 'toggle' | undefined;
   /** false keeps the field's error to itself for now (a sheet's empty field isn't wrong yet) */
   showError?: boolean | undefined;
 }
@@ -121,11 +122,12 @@ export function FormField<V>({
     return (
       <Stacked id={id} label={label} hint={hint} why={why} error={error}>
         {control}
+        {shown(status) && <div className="text-xs text-muted-foreground">{status}</div>}
       </Stacked>
     );
   }
   return (
-    <Field id={id} label={label} hint={hint} why={why} status={status} error={error}>
+    <Field trailing={layout === 'toggle'} id={id} label={label} hint={hint} why={why} status={status} error={error}>
       {control}
     </Field>
   );
