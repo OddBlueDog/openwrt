@@ -5,9 +5,11 @@ mod lan;
 mod nft;
 mod policy;
 mod reader;
+mod status;
 mod watch;
 
-use std::collections::BTreeMap;
+pub(crate) use status::counters;
+use status::{Classifier, Detection};
 use std::ffi::OsString;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -16,9 +18,9 @@ use milkflint_sys::{
     Cmd, Root, Runner, SystemRunner,
     uci::{Package, Uci},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use detect::{Detector, Hit};
+use detect::Detector;
 use lan::Layout;
 use policy::{Mode, Policy};
 
@@ -44,59 +46,16 @@ async fn run(prog: &str, args: &[&str], input: Option<&str>) -> Result<String> {
         writeln!(std::io::stderr(), "{prog}: {}", o.stderr_text()).unwrap_or(());
         return Err("Could not apply traffic priorities. Check the system log.");
     }
-    Ok(o.stdout_text())
+    // A successful command can still have exceeded the capture limit.
+    // Never base a network layout or a counter reading on a partial reply.
+    if o.truncated {
+        return Err("Incomplete router state");
+    }
+    String::from_utf8(o.stdout).map_err(|_| "Invalid router state")
 }
 
 async fn apply(batch: &str) -> Result<()> {
     run(NFT, &["-f", "-"], Some(batch)).await.map(drop)
-}
-
-fn status(
-    root: &Root,
-    message: Option<&str>,
-    warning: Option<&str>,
-    hits: &[Hit],
-    watch: Option<&watch::Report>,
-) {
-    let mut devices = BTreeMap::new();
-    for hit in hits {
-        let d = devices
-            .entry(hit.flow.src)
-            .or_insert((0_usize, 0_usize, 0_usize, 0_usize, 0_u64));
-        d.0 = d.0.saturating_add(1);
-        d.1 = d.1.saturating_add(usize::from(hit.p2p));
-        d.2 = d.2.saturating_add(usize::from(hit.download));
-        d.3 = d.3.saturating_add(usize::from(hit.background));
-        d.4 = d.4.saturating_add(hit.bytes);
-    }
-    let rows: Vec<_> = devices.iter().take(128).map(|(ip,(count,p2p,downloads,background,bytes))|
-        json!({"device":ip,"count":count,"p2p":p2p,"downloads":downloads,"background":background,"bytes":bytes})).collect();
-    let data = json!({"message":message,"warning":warning,"devices":rows,"total":hits.len(),"more":devices.len().saturating_sub(rows.len()),"watch":watch});
-    root.write_json(STATUS, &data, 0o600).unwrap_or(());
-}
-
-pub(crate) fn counters(text: &str) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
-    let mut counts = BTreeMap::new();
-    let mut bytes = BTreeMap::new();
-    let mut tokens = text.split_ascii_whitespace();
-    while let Some(word) = tokens.next() {
-        if word == "counter"
-            && let (Some(name), Some("{"), Some("packets"), Some(n), Some("bytes"), Some(b)) = (
-                tokens.next(),
-                tokens.next(),
-                tokens.next(),
-                tokens.next(),
-                tokens.next(),
-                tokens.next(),
-            )
-            && let Ok(packets) = n.parse::<u64>()
-            && let Ok(size) = b.parse::<u64>()
-        {
-            let _old = counts.insert(name.to_owned(), packets);
-            let _previous = bytes.insert(name.to_owned(), size);
-        }
-    }
-    (counts, bytes)
 }
 
 fn active_rate(sqm: &Package, milk: &Package) -> Result<u64> {
@@ -164,7 +123,9 @@ async fn monitor(
     p: &Policy,
     software: bool,
     watch_available: bool,
+    generation: &str,
 ) -> Result<()> {
+    let installed = Classifier::Installed(generation);
     let mut watch = watch::Watch::default();
     watch.report.unavailable = !watch_available;
     let transfers = p.p2p != Mode::Off || p.downloads != Mode::Off;
@@ -181,11 +142,17 @@ async fn monitor(
         let _tick = timer.tick().await;
         // Stopping the firewall (`fw4 flush`) deletes every table, this one
         // too, and starting it again reloads nothing here; so does a flush
-        // by hand. Leaving with an error has the caller put the rules back.
+        // by hand. The kernel also takes one network's hook away with its
+        // device (a bridge or VLAN set up again), and the device comes back
+        // under the same name, so the plan a reload compares is unchanged.
+        // Leaving with an error has the caller put the rules back.
         if seen.elapsed() >= Duration::from_secs(10) {
-            let _table = run(NFT, &["-t", "list", "table", "inet", "mf_priorities"], None)
+            let table = run(NFT, &["-t", "list", "table", "inet", "mf_priorities"], None)
                 .await
                 .map_err(|_| "The priority rules were removed. Putting them back.")?;
+            if !status::hooked(&table, layout.lans.keys()) {
+                return Err("A network's priority rules went with its device. Putting them back.");
+            }
             seen = Instant::now();
         }
         let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -194,10 +161,21 @@ async fn monitor(
             watch.sample(ms).await;
         }
         let report = p.watch.then_some(&watch.report);
+        let publish = |state, message, hits: &[detect::Hit]| {
+            status::publish(
+                installed,
+                state,
+                root,
+                message,
+                layout.warning,
+                hits,
+                report,
+            );
+        };
         if !transfers {
             // Nothing to report again when neither transfers nor alerts are sampled.
             if watching || !written {
-                status(root, None, layout.warning, &[], report);
+                publish(Detection::Off, None, &[]);
                 written = true;
             }
             continue;
@@ -211,7 +189,7 @@ async fn monitor(
         let (hits, message) = match read {
             Err(e) => {
                 detector = Detector::default();
-                status(root, Some(e), layout.warning, &[], report);
+                publish(Detection::Unavailable, Some(e), &[]);
                 continue; // stop refreshing, let kernel timeouts run
             }
             Ok(samples) => {
@@ -239,13 +217,19 @@ async fn monitor(
             apply(&nft::refresh(&eligible)).await?;
         }
         published = !eligible.is_empty();
-        status(root, message, layout.warning, &hits, report);
+        let state = if message.is_some() {
+            Detection::Waiting
+        } else {
+            Detection::Active
+        };
+        publish(state, message, &hits);
     }
 }
 
 async fn clear(root: &Root, reason: Option<&str>) -> Result<()> {
+    status::stopped(root, Classifier::Uncertain, None);
     apply(nft::CLEAR).await?;
-    status(root, reason, None, &[], None);
+    status::stopped(root, Classifier::Off, reason);
     Ok(())
 }
 
@@ -319,6 +303,9 @@ async fn start(root: &Root, dry: bool) -> Result<()> {
         .unwrap_or(());
         return Ok(());
     }
+    // A read racing the atomic replacement must never pair new counters
+    // with the previous installation. A failed batch can leave it intact.
+    status::stopped(root, Classifier::Uncertain, None);
     let watch_available = match apply(&batch).await {
         Ok(()) => true,
         Err(_) if p.watch => {
@@ -331,7 +318,12 @@ async fn start(root: &Root, dry: bool) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    monitor(root, &layout, &p, software, watch_available).await
+    let installed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let generation = format!("{installed:x}-{:x}", std::process::id());
+    monitor(root, &layout, &p, software, watch_available, &generation).await
 }
 
 /// The procd worker, its read-only preview, and the service's stop action.
@@ -359,7 +351,7 @@ pub fn main(args: &[OsString]) -> u8 {
                     if cmd == "plan" {
                         return 1;
                     }
-                    status(&root, Some(e), None, &[], None);
+                    status::stopped(&root, Classifier::Uncertain, Some(e));
                     tokio::time::sleep(Duration::from_secs(15)).await;
                 }
             }

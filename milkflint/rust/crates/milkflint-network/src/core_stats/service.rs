@@ -553,15 +553,88 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         })
     }
 
+    // A command can fail after printing valid-looking output.
+    async fn checked(&self, program: &str, args: &[&str]) -> Option<String> {
+        let cmd = Cmd::new(program)
+            .args(args.iter().copied())
+            .timeout(Duration::from_secs(10));
+        let out = self.runner.run(cmd).await.ok()?;
+        if !out.success() || out.truncated {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+
+    fn kernel_flag(&self, module: &str, name: &str) -> Option<bool> {
+        match self
+            .read(&format!("/sys/module/{module}/parameters/{name}"))?
+            .trim()
+        {
+            "1" | "Y" | "y" => Some(true),
+            "0" | "N" | "n" => Some(false),
+            _ => None,
+        }
+    }
+
+    async fn priority_status(&self) -> Value {
+        use crate::priorities::{NFT, STATUS, counters};
+        let read = || {
+            self.root
+                .read_json(STATUS)
+                .filter(Value::is_object)
+                .unwrap_or_else(|| {
+                    json!({
+                        "message": "Waiting for traffic priorities.",
+                        "classifier_state": "uncertain"
+                    })
+                })
+        };
+        let state = read();
+        let text = self
+            .checked(NFT, &["list", "counters", "table", "inet", "mf_priorities"])
+            .await;
+        // The table can be replaced during the nft read. Ignore unrelated
+        // detector updates, which never change its generation.
+        let after = read();
+        let same = same_installation(&state, &after);
+        let sample = text.as_deref().and_then(counters).filter(|_| same);
+        let mut out = if same { state } else { after };
+        if let Some(obj) = out.as_object_mut() {
+            let ok = sample.is_some();
+            let (hits, bytes) = sample.unwrap_or_default();
+            obj.extend([
+                ("counters_ok".to_owned(), json!(ok)),
+                ("hits".to_owned(), json!(hits)),
+                ("bytes".to_owned(), json!(bytes)),
+                (
+                    "dscp_learn".to_owned(),
+                    json!(self.kernel_flag("nf_conntrack", "dscp_learn")),
+                ),
+                (
+                    "dscp_restore".to_owned(),
+                    json!(self.kernel_flag("sch_cake", "dscp_restore")),
+                ),
+            ]);
+        }
+        out
+    }
+
     /// The CAKE queues installed, with tc's statistics, and the WAN port's
     /// steering.
     pub async fn sqm_status(&self) -> Value {
-        let text = self.run("/sbin/tc", &["-s", "-j", "qdisc", "show"]).await;
-        let parsed: Vec<Value> = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
+        let parsed = self
+            .checked("/sbin/tc", &["-s", "-j", "qdisc", "show"])
+            .await
+            .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+            .filter(|rows| {
+                rows.iter().all(|q| {
+                    q.get("kind").is_some_and(Value::is_string)
+                        && q.get("dev").is_some_and(Value::is_string)
+                })
+            });
+        let ok = parsed.is_some();
         let qdiscs: Vec<Value> = parsed
+            .unwrap_or_default()
             .into_iter()
             .filter(|q| {
                 matches!(
@@ -581,7 +654,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             .and_then(|q| q.get("dev").and_then(Value::as_str))
             .map(str::to_owned);
         let port = self.session_port(wan.as_deref());
-        json!({ "qdiscs": qdiscs, "steering": self.steering(port.as_deref()) })
+        json!({ "qdiscs_ok": ok, "qdiscs": qdiscs, "steering": self.steering(port.as_deref()) })
     }
 
     /// What `sch_cake`'s round-trip measurement and the settings that use it
@@ -589,6 +662,12 @@ impl<R: Runner, C: Clock> Sys<R, C> {
     pub fn cake_rtt(&self) -> Value {
         model::cake_rtt(|p| self.read(&format!("/sys/module/sch_cake/parameters/{p}")))
     }
+}
+
+fn same_installation(before: &Value, after: &Value) -> bool {
+    ["generation", "classifier_state"]
+        .iter()
+        .all(|k| before.get(*k) == after.get(*k))
 }
 
 /// m°C as °C (a double, as ucode's `t / 1000.0`).
@@ -623,22 +702,7 @@ pub fn objects<R: Runner + 'static, C: Clock + 'static>(sys: Sys<R, C>) -> Vec<O
             })
             .method("priorities", NO_ARGS, move |_: Call, (): ()| {
                 let s = Arc::clone(&for_priorities);
-                async move {
-                    use crate::priorities::{NFT, STATUS, counters};
-                    let mut state = s
-                        .root
-                        .read_json(STATUS)
-                        .unwrap_or_else(|| json!({"message":"Waiting for traffic priorities."}));
-                    let text = s
-                        .run(NFT, &["list", "counters", "table", "inet", "mf_priorities"])
-                        .await;
-                    if let Some(obj) = state.as_object_mut() {
-                        let (packets, bytes) = counters(&text);
-                        drop(obj.insert("hits".to_owned(), json!(packets)));
-                        drop(obj.insert("bytes".to_owned(), json!(bytes)));
-                    }
-                    Ok::<_, HandlerError>(state)
-                }
+                async move { Ok::<_, HandlerError>(s.priority_status().await) }
             })
             .method("cake_rtt", NO_ARGS, move |_: Call, (): ()| {
                 let s = Arc::clone(&for_rtt);
@@ -654,3 +718,6 @@ pub fn objects<R: Runner + 'static, C: Clock + 'static>(sys: Sys<R, C>) -> Vec<O
             }),
     ]
 }
+
+#[cfg(test)]
+mod status_tests;

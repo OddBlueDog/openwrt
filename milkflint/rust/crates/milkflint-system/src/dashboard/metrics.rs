@@ -3,7 +3,7 @@
 //! and per-radio Wi-Fi bands).
 //!
 //! Designed for embedded routers:
-//! - Fixed-size `[MetricSample; 64]` ring buffer (~5.5 KiB total RAM, L1-cache
+//! - Fixed-size `[MetricSample; 64]` ring buffer (~6 KiB total RAM, L1-cache
 //!   resident, zero heap allocations per tick, O(1) push, O(log N + k) `since`
 //!   query via binary search).
 //! - Direct `/proc` reads into stack or reused buffers, zero subprocesses, and
@@ -38,6 +38,9 @@ const MASK: usize = CAPACITY - 1;
 /// Maximum Wi-Fi radios tracked for per-band sparklines.
 pub const MAX_RADIOS: usize = 4;
 
+/// The Flint 2's four cores, indexed by their `cpuN` suffix in `/proc/stat`.
+pub const MAX_CORES: usize = 4;
+
 /// Ticks between wired neighbour table refreshes (5 * 2 s = 10 s).
 const NEIGHBOR_REFRESH_TICKS: u32 = 5;
 
@@ -57,7 +60,7 @@ const NONE_U16: u16 = u16::MAX;
 const NONE_U32: u32 = u32::MAX;
 const NONE_U64: u64 = u64::MAX;
 
-/// One 2-second snapshot kept in RAM (~88 bytes, `Copy`, zero heap pointers).
+/// One 2-second snapshot kept in RAM (~96 bytes, `Copy`, zero heap pointers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetricSample {
     /// Epoch seconds (router clock).
@@ -76,6 +79,8 @@ pub struct MetricSample {
     pub conntrack: u32,
     /// Overall CPU usage in basis points `0..=10_000` (`u16::MAX` = absent).
     pub cpu_bp: u16,
+    /// Per-core usage in the same units as `cpu_bp`.
+    pub core_bp: [u16; MAX_CORES],
     /// Memory in-use share in basis points `0..=10_000` (`u16::MAX` = absent).
     pub mem_bp: u16,
     /// Online devices (Wi-Fi + reachable wired LAN devices).
@@ -86,23 +91,26 @@ pub struct MetricSample {
 
 impl Default for MetricSample {
     fn default() -> Self {
-        Self {
-            t: 0,
-            wan_down: NONE_U64,
-            wan_up: NONE_U64,
-            wifi_down: NONE_U64,
-            wifi_up: NONE_U64,
-            radio_bps: [NONE_U64; MAX_RADIOS],
-            conntrack: NONE_U32,
-            cpu_bp: NONE_U16,
-            mem_bp: NONE_U16,
-            devices: 0,
-            wifi_clients: 0,
-        }
+        Self::EMPTY
     }
 }
 
 impl MetricSample {
+    const EMPTY: Self = Self {
+        t: 0,
+        wan_down: NONE_U64,
+        wan_up: NONE_U64,
+        wifi_down: NONE_U64,
+        wifi_up: NONE_U64,
+        radio_bps: [NONE_U64; MAX_RADIOS],
+        conntrack: NONE_U32,
+        cpu_bp: NONE_U16,
+        core_bp: [NONE_U16; MAX_CORES],
+        mem_bp: NONE_U16,
+        devices: 0,
+        wifi_clients: 0,
+    };
+
     /// Converts this compact sample into its ubus wire representation.
     pub fn to_wire(self, radio_count: usize) -> HomeHistorySample {
         let count = radio_count.min(MAX_RADIOS);
@@ -113,10 +121,22 @@ impl MetricSample {
             .iter()
             .map(|&v| (v != NONE_U64).then_some(v))
             .collect();
+        let share = |bp: u16| (bp != NONE_U16).then(|| f64::from(bp) / 10_000.0);
+        let core_count = self
+            .core_bp
+            .iter()
+            .rposition(|&v| v != NONE_U16)
+            .map_or(0, |i| i.saturating_add(1));
         HomeHistorySample {
             t: self.t,
-            cpu: (self.cpu_bp != NONE_U16).then(|| f64::from(self.cpu_bp) / 10_000.0),
-            memory: (self.mem_bp != NONE_U16).then(|| f64::from(self.mem_bp) / 10_000.0),
+            cpu: share(self.cpu_bp),
+            cores: self
+                .core_bp
+                .into_iter()
+                .take(core_count)
+                .map(share)
+                .collect(),
+            memory: share(self.mem_bp),
             wan_down: (self.wan_down != NONE_U64).then_some(self.wan_down),
             wan_up: (self.wan_up != NONE_U64).then_some(self.wan_up),
             wifi_down: (self.wifi_down != NONE_U64).then_some(self.wifi_down),
@@ -144,22 +164,10 @@ impl Default for RingBuffer {
 }
 
 impl RingBuffer {
-    /// Creates an empty ring buffer (~5.5 KiB).
+    /// Creates an empty ring buffer (~6 KiB).
     pub const fn new() -> Self {
         Self {
-            samples: [MetricSample {
-                t: 0,
-                wan_down: NONE_U64,
-                wan_up: NONE_U64,
-                wifi_down: NONE_U64,
-                wifi_up: NONE_U64,
-                radio_bps: [NONE_U64; MAX_RADIOS],
-                conntrack: NONE_U32,
-                cpu_bp: NONE_U16,
-                mem_bp: NONE_U16,
-                devices: 0,
-                wifi_clients: 0,
-            }; CAPACITY],
+            samples: [MetricSample::EMPTY; CAPACITY],
             head: 0,
             len: 0,
             radios: Vec::new(),
@@ -258,7 +266,7 @@ impl RingBuffer {
     }
 }
 
-/// Cumulative CPU jiffies from the aggregate `cpu` line of `/proc/stat`.
+/// Cumulative CPU jiffies from a `cpu` or `cpuN` line of `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuCounters {
     /// Sum of `user..=steal` (fields 1..=8).
@@ -291,6 +299,34 @@ pub fn parse_proc_stat_cpu(buf: &[u8]) -> Option<CpuCounters> {
     let rest = line
         .strip_prefix(b"cpu ")
         .or_else(|| line.strip_prefix(b"cpu\t"))?;
+    parse_cpu_fields(rest)
+}
+
+/// Keep a missing core's slot empty, so its neighbours never change identity.
+fn parse_proc_stat_cores(buf: &[u8]) -> [Option<CpuCounters>; MAX_CORES] {
+    let mut cores = [None; MAX_CORES];
+    for line in buf.split_inclusive(|&b| b == b'\n').skip(1).take(MAX_CORES) {
+        // The last line of a bounded read can be incomplete.
+        let Some(row) = line
+            .strip_suffix(b"\n")
+            .and_then(|s| s.strip_prefix(b"cpu"))
+        else {
+            break;
+        };
+        let mut parts = row.splitn(2, u8::is_ascii_whitespace);
+        if let Some(i) = parts
+            .next()
+            .and_then(parse_u64_ascii)
+            .and_then(|n| usize::try_from(n).ok())
+            && let Some(slot) = cores.get_mut(i)
+        {
+            *slot = parts.next().and_then(parse_cpu_fields);
+        }
+    }
+    cores
+}
+
+fn parse_cpu_fields(rest: &[u8]) -> Option<CpuCounters> {
     let mut fields = [0_u64; 8];
     let mut count = 0_usize;
     for tok in rest
@@ -300,7 +336,7 @@ pub fn parse_proc_stat_cpu(buf: &[u8]) -> Option<CpuCounters> {
         let Some(slot) = fields.get_mut(count) else {
             break;
         };
-        *slot = parse_u64_ascii(tok).unwrap_or(0);
+        *slot = parse_u64_ascii(tok)?;
         count = count.saturating_add(1);
     }
     if count < 4 {
@@ -667,6 +703,7 @@ pub struct Sampler<K> {
     ring: Arc<Mutex<RingBuffer>>,
     topo: Topology,
     prev_cpu: Option<CpuCounters>,
+    prev_cores: [Option<CpuCounters>; MAX_CORES],
     prev_mono_ms: Option<u64>,
     ticks_since_topo: u32,
     ticks_since_neigh: u32,
@@ -691,6 +728,7 @@ impl<K: KernelSource> Sampler<K> {
             ring,
             topo: Topology::default(),
             prev_cpu: None,
+            prev_cores: [None; MAX_CORES],
             prev_mono_ms: None,
             // Force topology & neighbour discovery on the first tick.
             ticks_since_topo: TOPO_REFRESH_TICKS,
@@ -982,18 +1020,22 @@ impl<K: KernelSource> Sampler<K> {
             ..MetricSample::default()
         };
 
-        // 1. CPU (/proc/stat, first 256 B on stack)
-        let mut stat_buf = [0_u8; 256];
-        if let Some(cur) =
-            read_prefix(&self.root, "/proc/stat", &mut stat_buf).and_then(parse_proc_stat_cpu)
-        {
-            if let Some(prev) = self.prev_cpu
-                && let Some(bp) = compute_cpu_bp(prev, cur)
-            {
-                sample.cpu_bp = bp;
-            }
-            self.prev_cpu = Some(cur);
+        // 1. CPU: one read covers the aggregate and all four cores.
+        let mut stat_buf = [0_u8; 1024];
+        let stat = read_prefix(&self.root, "/proc/stat", &mut stat_buf).unwrap_or_default();
+        let cpu = parse_proc_stat_cpu(stat);
+        let cores = parse_proc_stat_cores(stat);
+        let usage = |prev: Option<CpuCounters>, cur| {
+            prev.zip(cur)
+                .and_then(|(a, b)| compute_cpu_bp(a, b))
+                .unwrap_or(NONE_U16)
+        };
+        sample.cpu_bp = usage(self.prev_cpu, cpu);
+        for ((bp, prev), cur) in sample.core_bp.iter_mut().zip(self.prev_cores).zip(cores) {
+            *bp = usage(prev, cur);
         }
+        self.prev_cpu = cpu;
+        self.prev_cores = cores;
 
         // 2. Memory (/proc/meminfo, first 512 B on stack)
         let mut mem_buf = [0_u8; 512];
@@ -1151,6 +1193,20 @@ mod tests {
         });
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.since(0).first().map(|s| s.t), Some(500));
+    }
+
+    #[test]
+    fn core_slots_survive_a_missing_cpu_and_a_truncated_read() {
+        let stat = b"cpu 1 0 0 3\ncpu0 2 0 0 6\ncpu2 4 0 0 8\ncpu3 1 2 3 4";
+        assert_eq!(
+            parse_proc_stat_cores(stat),
+            [
+                Some(CpuCounters { total: 8, idle: 6 }),
+                None,
+                Some(CpuCounters { total: 12, idle: 8 }),
+                None,
+            ]
+        );
     }
 
     #[test]
@@ -1367,7 +1423,15 @@ mod tests {
              eth1\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
         )
         .unwrap();
-        std::fs::write(root.path("/proc/stat"), "cpu  100 0 0 900 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(
+            root.path("/proc/stat"),
+            "cpu  100 0 0 900 0 0 0 0 0 0\n\
+             cpu0 25 0 0 225 0 0 0 0 0 0\n\
+             cpu1 25 0 0 225 0 0 0 0 0 0\n\
+             cpu2 25 0 0 225 0 0 0 0 0 0\n\
+             cpu3 25 0 0 225 0 0 0 0 0 0\n",
+        )
+        .unwrap();
         std::fs::write(
             root.path("/proc/meminfo"),
             "MemTotal:        1000000 kB\nMemFree:          150000 kB\nMemAvailable:     600000 kB\n",
@@ -1393,7 +1457,15 @@ mod tests {
         runner.tick(1_700_000_000, 10_000);
 
         // Advance counters by 2 s
-        std::fs::write(root.path("/proc/stat"), "cpu  125 0 0 975 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(
+            root.path("/proc/stat"),
+            "cpu  125 0 0 975 0 0 0 0 0 0\n\
+             cpu0 25 0 0 250 0 0 0 0 0 0\n\
+             cpu1 30 0 0 245 0 0 0 0 0 0\n\
+             cpu2 33 0 0 242 0 0 0 0 0 0\n\
+             cpu3 37 0 0 238 0 0 0 0 0 0\n",
+        )
+        .unwrap();
         std::fs::write(
             root.path("/proc/net/dev"),
             "Inter-|\n face |\n\
@@ -1417,9 +1489,14 @@ mod tests {
         assert_eq!(radios, vec!["phy1".to_owned()]);
         assert_eq!(recorded.len(), 2);
 
+        assert_eq!(
+            recorded[0].to_wire(radios.len()).cores,
+            Vec::<Option<f64>>::new()
+        );
         let s2 = recorded[1].to_wire(radios.len());
         assert_eq!(s2.t, 1_700_000_002);
         assert_eq!(s2.cpu, Some(0.25));
+        assert_eq!(s2.cores, vec![Some(0.0), Some(0.2), Some(0.32), Some(0.48)]);
         assert_eq!(s2.memory, Some(0.4));
         assert_eq!(s2.wan_down, Some(400_000));
         assert_eq!(s2.wan_up, Some(120_000));

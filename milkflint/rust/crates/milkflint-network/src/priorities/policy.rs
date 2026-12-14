@@ -336,9 +336,15 @@ pub(super) struct Policy {
 
 impl Policy {
     pub(super) fn read(milk: &Package, kbit: u64) -> Result<Self, &'static str> {
-        let get = |k| milk.get_str("priorities", k);
+        // Only absent options inherit defaults. A list in place of a scalar
+        // must not silently enable a switch or discard trust exceptions.
+        let get = |key| {
+            milk.get("priorities", key)
+                .map(|v| v.as_str().ok_or("Expected a single priority option value"))
+                .transpose()
+        };
         // Existing configurations have only the service switch and run both.
-        let enabled = |key| match get(key) {
+        let enabled = |key| match get(key)? {
             Some("0") => Ok(false),
             Some("1") | None => Ok(true),
             _ => Err("Unknown priority switch"),
@@ -349,7 +355,7 @@ impl Policy {
             return Err("Both priority switches are off");
         }
         let raw = if custom {
-            get("rules").unwrap_or("[]")
+            get("rules")?.unwrap_or("[]")
         } else {
             "[]"
         };
@@ -360,7 +366,7 @@ impl Policy {
         if rules.len() > 64 || !rules.iter().all(Rule::valid) {
             return Err("Check the devices, services and port ranges in priority rules");
         }
-        let devices = get("trust_exceptions").unwrap_or("[]");
+        let devices = get("trust_exceptions")?.unwrap_or("[]");
         if devices.len() > 4096 {
             return Err("Device trust list too long");
         }
@@ -373,11 +379,14 @@ impl Policy {
         {
             return Err("Choose up to 64 individual IP or MAC addresses for device trust");
         }
+        // A paused detector's saved options cannot affect custom rules.
+        let detector = |key| if automatic { get(key) } else { Ok(None) };
         let swarm = "Check the peers and the pace that make a swarm (p2p_min_peers, p2p_min_kbit)";
-        let swarm_peers = whole(get("p2p_min_peers"), SWARM_PEERS, 3..=100)
+        let swarm_peers = whole(detector("p2p_min_peers")?, SWARM_PEERS, 3..=100)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(swarm)?;
-        let swarm_kbit = whole(get("p2p_min_kbit"), SWARM_KBIT, 100..=1_000_000).ok_or(swarm)?;
+        let swarm_kbit =
+            whole(detector("p2p_min_kbit")?, SWARM_KBIT, 100..=1_000_000).ok_or(swarm)?;
         Ok(Self {
             rules,
             automatic,
@@ -389,12 +398,12 @@ impl Policy {
             },
             watch: enabled("watch_priority")?,
             p2p: if automatic {
-                Mode::parse(get("p2p"))?
+                Mode::parse(get("p2p")?)?
             } else {
                 Mode::Off
             },
             downloads: if automatic {
-                Mode::parse(get("downloads"))?
+                Mode::parse(get("downloads")?)?
             } else {
                 Mode::Off
             },

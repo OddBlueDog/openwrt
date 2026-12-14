@@ -83,6 +83,9 @@ pub struct HomeHistorySample {
     /// Overall CPU utilization in `[0, 1]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<f64>,
+    /// CPU utilization in `[0, 1]` by core number, null where no delta was available.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cores: Vec<Option<f64>>,
     /// Memory in-use share in `[0, 1]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<f64>,

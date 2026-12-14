@@ -285,6 +285,7 @@ mod tests {
             guard.push(metrics::MetricSample {
                 t: 1_700_000_000,
                 cpu_bp: 1250,
+                core_bp: [0, 1250, u16::MAX, 2500],
                 mem_bp: 4500,
                 wan_down: 500_000,
                 wan_up: 100_000,
@@ -298,6 +299,7 @@ mod tests {
             guard.push(metrics::MetricSample {
                 t: 1_700_000_002,
                 cpu_bp: 2500,
+                core_bp: [1000, 2000, 3000, 4000],
                 mem_bp: 4600,
                 wan_down: 800_000,
                 wan_up: 150_000,
@@ -327,6 +329,7 @@ mod tests {
         assert_eq!(all["radios"], json!(["phy0", "phy1"]));
         assert_eq!(all["samples"].as_array().unwrap().len(), 2);
         assert_eq!(all["samples"][0]["cpu"], 0.125);
+        assert_eq!(all["samples"][0]["cores"], json!([0.0, 0.125, null, 0.25]));
         assert_eq!(all["samples"][0]["devices"], 6);
 
         let delta: Value = client
@@ -340,6 +343,7 @@ mod tests {
         assert_eq!(delta["samples"].as_array().unwrap().len(), 1);
         assert_eq!(delta["samples"][0]["t"], 1_700_000_002);
         assert_eq!(delta["samples"][0]["conntrack"], 220);
+        assert_eq!(delta["samples"][0]["cores"], json!([0.1, 0.2, 0.3, 0.4]));
         assert_eq!(delta["samples"][0]["radios"], json!([220_000, 480_000]));
     }
 }

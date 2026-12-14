@@ -6,7 +6,8 @@
     reason = "test fixtures"
 )]
 use super::*;
-use detect::{Flow, Sample};
+use detect::{Flow, Hit, Sample};
+use serde_json::json;
 use std::collections::HashMap;
 
 fn policy(rules: &str) -> Policy {
@@ -69,6 +70,46 @@ fn off_is_not_an_implicit_policy() {
     let p = Policy::read(&choices, 20000).unwrap();
     assert_eq!((p.p2p, p.downloads), (Mode::Off, Mode::Observe));
     assert_eq!(nft::CLEAR, "destroy table inet mf_priorities\n");
+}
+
+#[test]
+fn list_options_are_never_implicit_defaults_for_an_active_policy() {
+    for key in [
+        "automatic",
+        "custom",
+        "trust_devices",
+        "trust_exceptions",
+        "watch_priority",
+        "rules",
+        "p2p",
+        "downloads",
+        "p2p_min_peers",
+        "p2p_min_kbit",
+    ] {
+        let config = Package::parse(
+            "milkflint",
+            &format!("config priorities 'priorities'\n option enabled '1'\n list {key} '0'\n"),
+        )
+        .unwrap();
+        assert!(Policy::read(&config, 20_000).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn paused_policy_fields_cannot_change_the_active_policy() {
+    let manual = Package::parse(
+        "milkflint",
+        "config priorities 'priorities'\n option automatic '0'\n option custom '1'\n list p2p 'off'\n option p2p_min_peers 'invalid'\n",
+    )
+    .unwrap();
+    let p = Policy::read(&manual, 20_000).unwrap();
+    assert_eq!((p.p2p, p.downloads), (Mode::Off, Mode::Off));
+    let auto = Package::parse(
+        "milkflint",
+        "config priorities 'priorities'\n option automatic '1'\n option custom '0'\n list rules 'invalid'\n",
+    )
+    .unwrap();
+    assert!(Policy::read(&auto, 20_000).unwrap().rules.is_empty());
 }
 
 #[test]
@@ -540,7 +581,8 @@ fn same_device_mixed_traffic_and_independent_modes() {
     p.p2p = Mode::Off;
     p.downloads = Mode::Off;
     assert!(replay(&p, &flows, 7_000_000).is_empty());
-    let (packets, bytes) = counters("counter rule_1 { packets 404 bytes 500 }");
+    let (packets, bytes) =
+        counters("table inet mf_priorities { counter rule_1 { packets 404 bytes 500 } }").unwrap();
     assert_eq!(packets["rule_1"], 404);
     assert_eq!(bytes["rule_1"], 500);
 }
@@ -1403,4 +1445,90 @@ fn one_missed_sample_is_not_a_close() {
     assert_eq!(d.sample(&p, 12_000, HashMap::new()).len(), 1);
     assert_eq!(d.sample(&p, 14_000, HashMap::new()).len(), 0);
     assert_eq!(lone(&mut d, 8), 0);
+}
+
+#[test]
+fn reject_partial_or_ambiguous_named_counters() {
+    let valid = "counter rule_1 { packets 12 bytes 90 }";
+    for invalid in [
+        "",
+        "garbage",
+        "table inet mf_priorities { counter rule_1 { packets 1 bytes 22 }",
+        "table inet mf_priorities { counter rule_1 { packets -1 bytes 0 } }",
+        "table inet mf_priorities { counter rule_1 { packets 18446744073709551616 bytes 0 } }",
+        &format!("table inet mf_priorities {{ {valid} {valid} }}"),
+        &format!("table inet mf_priorities {{ {valid} counter bad {{ packets 1 }} }}"),
+    ] {
+        assert!(counters(invalid).is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn a_network_whose_hook_went_with_its_device_is_missed() {
+    // The test layout sorts the guest bridge first: the main LAN is lan_1.
+    let layout = layout();
+    let devices = || layout.lans.keys();
+    assert_eq!(devices().collect::<Vec<_>>(), ["br-guest", "br-lan.21"]);
+    // As nft lists them on the router's kernel.
+    let hook = |i: usize, device: &str| {
+        format!(
+            "\tchain lan_{i} {{\n\t\ttype filter hook ingress {device}priority filter - 10; policy accept;\n\t\tmeta pkttype != host return\n\t\tether saddr != {{ 02:00:00:00:00:44 }} return\n\t}}\n"
+        )
+    };
+    let table = |chains: &str| {
+        format!(
+            "table inet mf_priorities {{\n\tcounter rule_0 {{\n\t\tpackets 0 bytes 0\n\t}}\n\tchain home4 {{\n\t\tip dscp != 0 return\n\t}}\n{chains}}}\n"
+        )
+    };
+    let guest = hook(0, "device \"br-guest\" ");
+    let home = hook(1, "device \"br-lan.21\" ");
+    assert!(status::hooked(&table(&(guest.clone() + &home)), devices()));
+    // Our own batch reads the same way.
+    assert!(status::hooked(
+        &nft::render(&layout, &policy("[]")),
+        devices()
+    ));
+    for missing in [
+        // What the kernel leaves when the device is set up again: the chain
+        // with its rules, on no device.
+        table(&(guest.clone() + &hook(1, ""))),
+        table(&(hook(0, "") + &home)),
+        table(&guest),
+        table(&home),
+        table(""),
+        // Another network's hook cannot stand in for it.
+        table(&(guest.clone() + &hook(1, "device \"br-guest\" "))),
+        table(&(hook(1, "") + &guest + &hook(2, "device \"br-lan.21\" "))),
+        String::new(),
+    ] {
+        assert!(!status::hooked(&missing, devices()), "{missing}");
+    }
+    assert!(status::hooked("", std::iter::empty()));
+}
+
+#[test]
+fn installation_identity_and_detector_status_have_separate_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path());
+    for detector in [Detection::Active, Detection::Unavailable, Detection::Off] {
+        status::publish(
+            Classifier::Installed("sample"),
+            detector,
+            &root,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let reply = root.read_json(STATUS).unwrap();
+        assert_eq!(reply["generation"], "sample");
+        assert_eq!(reply["classifier_state"], "active");
+        assert_eq!(reply["detector_state"], json!(detector));
+    }
+    for state in [Classifier::Uncertain, Classifier::Off] {
+        status::stopped(&root, state, Some("Stopped"));
+        let reply = root.read_json(STATUS).unwrap();
+        assert_eq!(reply.get("generation"), Some(&Value::Null));
+        assert_ne!(reply["classifier_state"], "active");
+    }
 }
