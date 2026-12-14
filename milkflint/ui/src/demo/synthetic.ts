@@ -3,6 +3,89 @@
 // says more about that Mac's line than about a router: Network Quality's
 // history is drawn here instead, as a steady line with the odd blip, and
 // grows as the demo stays open.
+import { connSearchText } from '@/features/lan/connections';
+import type { Conn, Connections } from '@/features/lan/connections-api';
+
+/** The old demo recording has only the average. Vary the four cores in
+ * balanced pairs so their mean stays exactly the recorded value. */
+export function demoCores(cpu: number, t: number): number[] {
+  const range = Math.min(cpu, 1 - cpu);
+  const a = range * (0.6 + 0.3 * Math.sin(t / 6));
+  const b = range * 0.65 * Math.cos(t / 4);
+  return [cpu + a, cpu + b, cpu - a, cpu - b];
+}
+
+/** Filter the demo VM's detailed sample as the Connections reader does.
+ * Give the demo ThinkPad a small game stream so a port hint and a second
+ * snapshot can be tried without sending any traffic. */
+export function demoConnections(table: Connections, args: Record<string, unknown>, elapsed: number): Connections {
+  const owner = '192.168.1.159';
+  const laptop = table.devices.find((d) => d.addr === owner);
+  const rows = [...table.rows];
+  if (laptop) {
+    const seconds = Math.floor(elapsed / 1000);
+    const game: Conn = {
+      owner,
+      l3: 'ipv4',
+      l4: 'udp',
+      inbound: false,
+      state: null,
+      offloaded: false,
+      remote: '198.51.100.8',
+      rport: 19132,
+      lport: 53012,
+      out_bytes: 32000 + 2000 * seconds,
+      in_bytes: 96200 + 5700 * seconds,
+    };
+    rows.push(game);
+    rows.sort((a, b) => b.in_bytes + b.out_bytes - a.in_bytes - a.out_bytes);
+    const devices = table.devices
+      .map((d) =>
+        d !== laptop
+          ? d
+          : {
+              ...d,
+              n: d.n + 1,
+              out: d.out + game.out_bytes,
+              in: d.in + game.in_bytes,
+              bytes: d.bytes + game.in_bytes + game.out_bytes,
+            },
+      )
+      .sort((a, b) => b.bytes - a.bytes);
+    table = {
+      ...table,
+      devices,
+      total: table.total + 1,
+      count: table.count + 1,
+      family: { ...table.family, ipv4: table.family.ipv4 + 1 },
+      proto: { ...table.proto, udp: table.proto.udp + 1 },
+    };
+  }
+  const family = args['family'];
+  const owners = Array.isArray(args['addrs']) ? new Set<unknown>(args['addrs']) : undefined;
+  const terms: unknown[] = Array.isArray(args['search']) ? args['search'] : [];
+  const filtered = rows.filter((c) => {
+    if ((family === 'ipv4' || family === 'ipv6') && c.l3 !== family) return false;
+    if (owners && !owners.has(c.owner)) return false;
+    if (terms.length === 0) return true;
+    const text = connSearchText(c, undefined);
+    return terms.every(
+      (term) =>
+        typeof term === 'object' &&
+        term !== null &&
+        'text' in term &&
+        typeof term.text === 'string' &&
+        (text.includes(term.text) || ('owners' in term && Array.isArray(term.owners) && term.owners.includes(c.owner))),
+    );
+  });
+  const limit = typeof args['rows'] === 'number' ? Math.max(0, Math.min(500, args['rows'])) : 200;
+  return {
+    ...table,
+    rows: filtered.slice(0, limit),
+    cut: Math.max(0, filtered.length - limit),
+    partial: table.partial || table.cut > 0,
+  };
+}
 
 /** A number in [0, 1) that is always the same for `n`: the same moment draws the same way on every call. */
 function noise(n: number): number {

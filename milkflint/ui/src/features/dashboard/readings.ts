@@ -16,7 +16,7 @@ import {
   type getNeighbors,
   type NetworkInterface,
 } from '@/lib/api/network';
-import { getSqmStatus, getStats, type Stats } from '@/lib/api/stats';
+import { getSqmStatus, getStats, queuesConfirmed, type Stats } from '@/lib/api/stats';
 import { mergeSeries } from '@/lib/merge-series';
 import { rate } from '@/lib/rates';
 import { getBoard, getInfo, memoryInUse, type Board, type SystemInfo } from '@/lib/api/system';
@@ -41,6 +41,8 @@ export interface Sample {
   /** When it was taken, epoch seconds (this browser's clock). */
   t: number;
   cpu: number | undefined;
+  /** Busy share by CPU number. Older routers recorded only the overall share. */
+  cores?: readonly (number | null)[] | undefined;
   memory: number;
   wanDown: number | undefined;
   wanUp: number | undefined;
@@ -58,6 +60,7 @@ export function seedSamples(history: HomeHistory, receivedAtSec: number): Sample
   return history.samples.slice(-HISTORY).map((s): Sample => ({
     t: s.t + offset,
     cpu: s.cpu ?? undefined,
+    cores: s.cores,
     memory: s.memory ?? 0,
     wanDown: s.wan_down ?? undefined,
     wanUp: s.wan_up ?? undefined,
@@ -73,6 +76,7 @@ const MERGE_TOLERANCE_S = (POLL_MS / 1000) * 0.75;
 function sampleCompleteness(s: Sample): number {
   return (
     (s.cpu !== undefined ? 1 : 0) +
+    (s.cores?.some((v) => v !== null) === true ? 1 : 0) +
     (s.wanDown !== undefined ? 1 : 0) +
     (s.wifiDown !== undefined ? 1 : 0) +
     (s.conntrack !== undefined ? 1 : 0)
@@ -177,7 +181,7 @@ export interface Dashboard {
   info: SystemInfo;
   stats: Stats;
   cpu: number | undefined;
-  cores: number[];
+  cores: (number | null)[];
   wan: NetworkInterface | undefined;
   wan6: NetworkInterface | undefined;
   lan: NetworkInterface | undefined;
@@ -187,7 +191,9 @@ export interface Dashboard {
   wired: number | undefined;
   /** The router's Ethernet ports: the WAN port first. */
   ports: Port[];
-  /** The internet line's Smart Queue, download first; empty while it isn't shaping. */
+  /** A failed or ambiguous read says nothing about whether shaping is on. */
+  queuesOk: boolean;
+  /** The internet line's Smart Queue, download first. */
   cake: CakeDirection[];
   /** What else CAKE shapes: devices' and networks' speed limits, VPN tunnels' queues. */
   shapers: OtherShapers;
@@ -414,13 +420,10 @@ export function nextDashboard(
 
   const ports = portsOf(portList(builtin, devices, wan), devices, interfaces, rateOf);
 
-  const cpuPrev = new Map(prev?.cpu.map((c) => [c.name, c]));
-  const overall = stats.cpu.find((c) => c.name === 'cpu');
-  const cpu = overall === undefined ? undefined : cpuUse(cpuPrev.get('cpu'), overall);
-  const cores = stats.cpu.filter((c) => c.name !== 'cpu').map((c) => cpuUse(cpuPrev.get(c.name), c) ?? 0);
   // the internet line's: the queue on the WAN's device, a PPPoE session's or its port
+  const queuesOk = queuesConfirmed(sqm);
   const shaping = shapersOf(
-    sqm?.qdiscs ?? [],
+    queuesOk ? (sqm?.qdiscs ?? []) : [],
     [wan?.l3_device, wan?.device].filter((dev): dev is string => dev !== undefined),
   );
   const cake = shaping.line.map((d): CakeDirection => {
@@ -442,10 +445,23 @@ export function nextDashboard(
   // a null notch at "Now" before poll 2 computes live browser deltas.
   const seededTail = prev === undefined && carry.history.length > 0 ? carry.history[carry.history.length - 1] : undefined;
   const freshSeed = seededTail !== undefined && r.t - seededTail.t <= (POLL_MS / 1000) * 3 ? seededTail : undefined;
-  const effectiveCpu = cpu ?? freshSeed?.cpu;
+  const cpuPrev = new Map(prev?.cpu.map((c) => [c.name, c]));
+  const overall = stats.cpu.find((c) => c.name === 'cpu');
+  const cpu = (overall === undefined ? undefined : cpuUse(cpuPrev.get('cpu'), overall)) ?? freshSeed?.cpu;
+  // Match the recorder's cpuN slots even if a core is missing. An unavailable
+  // delta leaves a gap, whereas a measured 0% is a real point.
+  const cores: (number | null)[] = [];
+  for (const c of stats.cpu) {
+    const id = /^cpu(\d{1,3})$/.exec(c.name)?.[1];
+    if (id === undefined) continue;
+    const i = Number(id);
+    while (cores.length <= i) cores.push(null);
+    cores[i] = cpuUse(cpuPrev.get(c.name), c) ?? freshSeed?.cores?.[i] ?? null;
+  }
   const sample: Sample = {
     t: r.t,
-    cpu: effectiveCpu,
+    cpu,
+    cores,
     memory,
     // The router's WAN rx is the household's download.
     wanDown: rateOf(wanDev, 'rx') ?? freshSeed?.wanDown,
@@ -463,7 +479,7 @@ export function nextDashboard(
       board,
       info,
       stats,
-      cpu: effectiveCpu,
+      cpu,
       cores,
       wan,
       wan6,
@@ -473,6 +489,7 @@ export function nextDashboard(
       wired,
       ports,
       cake,
+      queuesOk,
       shapers: shaping.others,
       history,
     },

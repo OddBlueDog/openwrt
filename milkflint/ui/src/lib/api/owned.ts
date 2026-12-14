@@ -31,6 +31,16 @@ function same(a: string | string[] | undefined, b: string | string[]): boolean {
 }
 
 /**
+ * A firewall section's `enabled` of '1' is what one left unset means: fw4
+ * takes it as on. LuCI's Firewall page writes '1', and so does an upgrade
+ * (features/luci/uci-defaults fills it into every rule), so a page that
+ * leaves it unset mustn't count it as changed elsewhere.
+ */
+function onByDefault(config: string, option: string, value: string | string[] | undefined): boolean {
+  return config === 'firewall' && option === 'enabled' && value === '1';
+}
+
+/**
  * Changes that make `section` hold `values` (an add when it's missing). An
  * empty string is no value: uci deletes an option set to '' rather than
  * keeping it, so wanting one would show as a change after every save.
@@ -40,7 +50,8 @@ export function sectionChanges(w: Wanted, section: Section | undefined): Change[
   const unset: string[] = [];
   for (const [option, value] of Object.entries(w.values)) {
     if (value === undefined || value === '' || (Array.isArray(value) && value.length === 0)) {
-      if (section?.[option] !== undefined) unset.push(option);
+      const now = section?.[option];
+      if (now !== undefined && !onByDefault(w.config, option, now)) unset.push(option);
     } else if (!same(section?.[option], value)) {
       set[option] = value;
     }

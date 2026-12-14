@@ -31,6 +31,8 @@ export interface ChartLine {
   color: string;
   /** [time, value] in time order; null where there was no value. */
   points: readonly TimePoint[];
+  /** Emphasise the summary over individual traces, both in the plot and in the tooltip. */
+  primary?: boolean;
   /** Shade the area under the line. */
   area?: boolean | undefined;
   /** Dashed, whatever the theme says: a line that means something else (a peak against an average). */
@@ -57,6 +59,7 @@ export interface ChartBand {
 
 export function TimeChart({
   lines,
+  highlight,
   from,
   to,
   min = 0,
@@ -75,12 +78,15 @@ export function TimeChart({
   bare = false,
   fill = false,
   hover = true,
+  portalTooltip = bare,
   cursor,
   left,
   xGrid = false,
   cuts = [],
 }: {
   lines: readonly ChartLine[];
+  /** Index of a line picked outside the chart, for example by hovering its key. */
+  highlight?: number | undefined;
   /** The time axis, in the points' own unit (epoch seconds unless `timeText` says otherwise). */
   from: number;
   to: number;
@@ -115,6 +121,8 @@ export function TimeChart({
   fill?: boolean | undefined;
   /** Hovering (and the keyboard) reads the values; off for a glance that only decorates. */
   hover?: boolean | undefined;
+  /** Let a tall tooltip escape a short chart's clipping card. */
+  portalTooltip?: boolean;
   /** Shared with other charts of the same times, so hovering one shows the same moment in all. */
   cursor?: ChartCursorController<number, number> | undefined;
   /** Where the plot starts, px from the box's left (the scale's labels in that room), and it runs to the box's right edge: charts one above another, and HTML over them, line up. Default: as wide as the labels. */
@@ -128,7 +136,11 @@ export function TimeChart({
   const [box, height] = useHeight();
   const definition = useMemo(() => {
     const gap = step * 2.5;
-    const rows = lines.map((l) => chartRows(l, from, to, max, gap, min));
+    const hasPrimary = lines.some((l) => l.primary === true);
+    // Paint the picked line on top, without changing the tooltip order or the mark IDs.
+    const picked = highlight === undefined ? undefined : lines[highlight];
+    const layers = lines.map((l, i) => ({ l, i }));
+    if (picked !== undefined) layers.sort((a, b) => Number(a.l === picked) - Number(b.l === picked));
     const dashOf = (l: ChartLine): string | undefined =>
       l.dashed === true
         ? '4 3'
@@ -166,8 +178,10 @@ export function TimeChart({
             },
           ),
         ),
-        ...lines.flatMap((l, i) => {
-          const data = rows[i] ?? [];
+        ...layers.flatMap(({ l, i }) => {
+          const data = chartRows(l, from, to, max, gap, min);
+          const opacity = picked === undefined || l === picked ? 1 : 0.25;
+          const strong = picked === undefined ? l.primary === true : l === picked;
           const upper = l.upper === undefined ? undefined : new Map(l.upper);
           const dash = dashOf(l);
           return [
@@ -180,7 +194,7 @@ export function TimeChart({
                       y1: min,
                       y2: 'v',
                       fill: `url(#area-${String(i)})`,
-                      fillOpacity: 1,
+                      fillOpacity: opacity,
                     }),
                   ),
                 ]
@@ -191,7 +205,7 @@ export function TimeChart({
                   decorative(
                     areaY(
                       data.map((r) => ({ ...r, u: upper.get(r.t) ?? null })),
-                      { x: 't', y1: 'v', y2: 'u', fill: l.color, fillOpacity: 0.12 },
+                      { x: 't', y1: 'v', y2: 'u', fill: l.color, fillOpacity: 0.12 * opacity },
                     ),
                   ),
                 ]),
@@ -202,7 +216,8 @@ export function TimeChart({
               y: 'v',
               z: 'line',
               stroke: l.color,
-              strokeWidth: 1.75,
+              strokeOpacity: opacity,
+              strokeWidth: strong ? 2.25 : hasPrimary ? 1.25 : 1.75,
               ...(dash === undefined ? {} : { strokeDasharray: dash }),
             }),
             // an isolated point (e.g. first reading after boot, or one sample between gaps) draws a visible dot;
@@ -211,7 +226,11 @@ export function TimeChart({
               const shown = l.dots === true ? data.filter((r) => r.v !== null) : isolatedPoints(data);
               return shown.length === 0
                 ? []
-                : [decorative(dot(shown, { x: 't', y: 'v', r: l.dots === true ? 3.5 : 2.5, fill: l.color }))];
+                : [
+                    decorative(
+                      dot(shown, { x: 't', y: 'v', r: l.dots === true ? 3.5 : 2.5, fill: l.color, fillOpacity: opacity }),
+                    ),
+                  ];
             })(),
             whenFocused(dot(data, { x: 't', y: 'v', z: 'line', r: 4, fill: l.color, stroke: 'var(--card)', strokeWidth: 2 }), {
               match: 'x',
@@ -290,7 +309,7 @@ export function TimeChart({
         className: 'mf-chart-tooltip',
         sticky: false,
         placement: bare ? ['top', 'bottom'] : ['right', 'left'],
-        ...(bare ? { use: tooltip, portal } : {}),
+        ...(portalTooltip ? { use: tooltip, portal } : {}),
         content: (points) => ({
           title: timeText(points[0]?.xValue ?? from),
           rows: lines.map((l) => {
@@ -299,13 +318,14 @@ export function TimeChart({
             const note = p === undefined ? undefined : l.notes?.get(p.datum.t);
             const value =
               v === null || v === undefined ? (note ?? '—') : `${hoverFormat(v)}${note === undefined ? '' : ` · ${note}`}`;
-            return { label: l.label, value, color: l.color };
+            return { label: l.label, value, color: l.color, active: l.primary === true };
           }),
         }),
       },
     });
   }, [
     lines,
+    highlight,
     from,
     to,
     min,
@@ -320,6 +340,7 @@ export function TimeChart({
     bands,
     bare,
     hover,
+    portalTooltip,
     cursor,
     left,
     xGrid,

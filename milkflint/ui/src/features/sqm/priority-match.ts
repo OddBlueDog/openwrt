@@ -4,11 +4,11 @@ import { ruleProblem, portSummary, type PriorityRule, type Service } from './pri
 
 // The kernel's Diffserv4 table and MilkFlint's default AP QoS map.
 export const priorityMap = {
-  normal: { code: 'CS0', dscp: 0, cake: 'Best effort', up: 0 },
-  background: { code: 'LE', dscp: 1, cake: 'Bulk', up: 1 },
-  gaming: { code: 'CS4', dscp: 32, cake: 'Voice', up: 4 },
-  video: { code: 'AF41', dscp: 34, cake: 'Video', up: 4 },
-  voice: { code: 'EF', dscp: 46, cake: 'Voice', up: 6 },
+  normal: { tin: 1, code: 'CS0', dscp: 0, cake: 'Best effort', up: 0 },
+  background: { tin: 0, code: 'LE', dscp: 1, cake: 'Bulk', up: 1 },
+  gaming: { tin: 3, code: 'CS4', dscp: 32, cake: 'Voice', up: 4 },
+  video: { tin: 2, code: 'AF41', dscp: 34, cake: 'Video', up: 4 },
+  voice: { tin: 3, code: 'EF', dscp: 46, cake: 'Voice', up: 6 },
 } as const;
 
 const codepoints: Record<number, string> = {
@@ -103,30 +103,81 @@ export function matchesRule(rule: PriorityRule, index: number, device: PriorityD
     });
 }
 
+// CAKE's diffserv4 table after the kernel's bulk_order export permutation.
+export function diffserv4(dscp: number): 0 | 1 | 2 | 3 {
+  if (dscp === 1 || dscp === 8) return 0;
+  if ([32, 40, 44, 46, 48, 56].includes(dscp)) return 3;
+  return dscp === 4 || (dscp >= 16 && dscp <= 38 && dscp % 2 === 0) ? 2 : 1;
+}
+
+export function parseMark(text: string): number | undefined {
+  const mark = text.trim().toUpperCase();
+  if (/^\d{1,2}$/.test(mark) && Number(mark) <= 63) return Number(mark);
+  const match = Object.entries(codepoints).find(([, name]) => name === mark);
+  return match ? Number(match[0]) : undefined;
+}
+
+// MilkFlint image default in wifi-scripts, including NQB at user priority 3.
+const edge: Record<number, number> = {
+  1: 1,
+  8: 1,
+  18: 3,
+  20: 3,
+  22: 3,
+  24: 4,
+  26: 4,
+  28: 4,
+  30: 4,
+  32: 4,
+  34: 4,
+  36: 4,
+  38: 4,
+  40: 5,
+  44: 6,
+  45: 3,
+  46: 6,
+};
+
 // hostapd lists DSCP exceptions first, followed by eight inclusive ranges.
-// A custom map can also leave a codepoint unspecified.
-function userPriority(priority: Service['priority'], map: string): number | undefined {
-  const { dscp, up } = priorityMap[priority];
-  if (map === '') return up;
+// Reject malformed exceptions, overlapping ranges and unspecified marks.
+export function userPriority(dscp: number, map: string): number | undefined {
+  if (!Number.isInteger(dscp) || dscp < 0 || dscp > 63) return undefined;
+  if (map === '') return edge[dscp] ?? 0;
   const parts = map.split(',');
   const ranges = parts.length - 16;
   if (ranges < 0 || ranges > 42 || ranges % 2 !== 0 || parts.some((s) => !/^\d{1,3}$/.test(s))) return undefined;
   const numbers = parts.map(Number);
+  const exceptions = new Map<number, number>();
   for (let i = 0; i < ranges; i += 2) {
-    if (numbers[i] === dscp) return numbers[i + 1];
+    const code = numbers[i] ?? 255,
+      up = numbers[i + 1] ?? 255;
+    if (code > 63 || up > 7 || exceptions.has(code)) return undefined;
+    exceptions.set(code, up);
   }
+  const bands: [number, number][] = [];
+  let result: number | undefined;
   for (let i = 0; i < 8; i++) {
     const j = ranges + i * 2;
-    if ((numbers[j] ?? 255) <= dscp && (numbers[j + 1] ?? -1) >= dscp) return i;
+    const lo = numbers[j] ?? -1,
+      hi = numbers[j + 1] ?? -1;
+    if (lo === 255 && hi === 255) continue;
+    if (lo > hi || hi > 63 || bands.some(([a, b]) => a <= hi && b >= lo)) return undefined;
+    bands.push([lo, hi]);
+    if (lo <= dscp && dscp <= hi) result = i;
   }
-  return undefined;
+  return exceptions.get(dscp) ?? result;
+}
+
+export const categories = ['Best effort', 'Background', 'Background', 'Best effort', 'Video', 'Video', 'Voice', 'Voice'] as const;
+export type WifiQueue = (typeof categories)[number] | 'Custom map';
+
+export function wifiQueues(priority: Service['priority'], maps: string[] | undefined): WifiQueue[] {
+  const queue = (s: string): WifiQueue => categories[userPriority(priorityMap[priority].dscp, s) ?? -1] ?? 'Custom map';
+  return [...new Set((maps === undefined || maps.length === 0 ? [''] : maps).map(queue))];
 }
 
 export function wifiPriority(priority: Service['priority'], maps: string[] | undefined): string {
-  const categories = ['Best effort', 'Background', 'Background', 'Best effort', 'Video', 'Video', 'Voice', 'Voice'];
-  const queue = (s: string): string => categories[userPriority(priority, s) ?? -1] ?? 'Custom map';
-  const results = new Set((maps === undefined || maps.length === 0 ? [''] : maps).map(queue));
-  return [...results].join(' / ');
+  return wifiQueues(priority, maps).join(' / ');
 }
 
 interface Address {
@@ -147,6 +198,28 @@ function includes(outer: Address, inner: Address): boolean {
   if (outer.bits === 0 || outer.value === inner.value) return true;
   if (outer.family === undefined || outer.family !== inner.family || outer.bits >= inner.bits) return false;
   return deviceKey((inner.value.split('/')[0] ?? '') + '/' + String(outer.bits)) === outer.value;
+}
+
+/** The addresses a device is known by now, by its MAC (as deviceKey gives both). */
+export type Owners = (mac: string) => readonly string[];
+const isFrame = (a: Address) => a.family === undefined && a.bits === 48;
+
+// A source by MAC and a source by address can be the same device. With the
+// device's current addresses known, an earlier rule on its address (or on a
+// subnet holding every address it has in this family) covers a later rule
+// on its MAC, and an earlier rule on its MAC covers a later one on its address.
+function covered(outer: Address, inner: Address, family: number, owners: Owners | undefined): boolean {
+  if (includes(outer, inner)) return true;
+  if (owners === undefined) return false;
+  if (isFrame(inner) && outer.family === family) {
+    const held = owners(inner.value)
+      .map(address)
+      .filter((a) => a.family === family);
+    return held.length > 0 && held.every((a) => includes(outer, a));
+  }
+  if (isFrame(outer) && inner.family === family && inner.bits === (family === 6 ? 128 : 32))
+    return owners(outer.value).some((ip) => deviceKey(ip) === inner.value);
+  return false;
 }
 
 function range(text: string): [number, number] {
@@ -180,7 +253,7 @@ function covers(outer: [number, number], inner: [number, number]): boolean {
 
 // Only report a shadow when all applicable address families are covered.
 // Explicit overrides always run before the unmarked main LAN presets.
-export function shadowedRules(rules: PriorityRule[], ignoresMarks = false): Map<number, number[]> {
+export function shadowedRules(rules: PriorityRule[], ignoresMarks = false, owners?: Owners): Map<number, number[]> {
   const result = new Map<number, number[]>();
   const enabled = rules.flatMap((r, i) => (r.enabled && ruleProblem(r) === undefined ? [shape(r, i)] : []));
   const prior: Shape[] = [];
@@ -198,7 +271,7 @@ export function shadowedRules(rules: PriorityRule[], ignoresMarks = false): Map<
             (p.mark === undefined || (p.mark === r.mark && !(ignoresMarks && r.preset && !p.preset))) &&
             covers(p.sport, r.sport) &&
             covers(p[key], r[key]) &&
-            includes(p.src, r.src) &&
+            covered(p.src, r.src, family, owners) &&
             includes(p.dst, r.dst),
         );
         if (match === undefined) return false;

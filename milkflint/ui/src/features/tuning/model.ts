@@ -46,7 +46,7 @@ import { type WedConfig, wedOffChanges, wedOn, wedOnChanges } from './wed';
 //   Automatic is plain GRO up to 16 KB when the download CAKE takes GRO
 //   packets whole, fraglist GRO otherwise;
 // - the latency settings in ./knobs.ts: milkflint.steering.wifi_all,
-//   .rings_rt and .rx_delay, the experimental .lan_rps, .pdma_stag, .dsa_gro
+//   .rings_rt, .lan_rps and .rx_delay, the experimental .pdma_stag, .dsa_gro
 //   (these two packet-steering.sh applies), .rx_dim_per_ring and
 //   .qdma_tx_dim, milkflint.cake.ecn_drop and .l4s, milkflint.wifi.retries;
 // - firewall's defaults flow_offloading: software flow offloading, as the
@@ -162,7 +162,7 @@ export const steeringOptions: Record<Steering, { label: string; description: str
   rss: {
     label: 'RSS: hardware receive rings',
     description:
-      'The Ethernet hardware spreads flows over three receive rings, each with its own CPU (1–3), and nothing is handed between CPUs in software. With multi-queue Smart Queue, each ring feeds its own CAKE queue on the same CPU. The lightest on the CPUs. It can’t spread PPPoE, which all arrives on ring 0.',
+      'The Ethernet hardware spreads downloads over three receive rings, each with its own CPU (1–3). With multi-queue Smart Queue, each ring feeds its own CAKE queue on the same CPU. By default, software spreads traffic from the LAN ports over CPUs 1–3. PPPoE downloads arrive on ring 0 and also use software steering.',
   },
   rps: {
     label: 'RPS: software steering',
@@ -380,8 +380,14 @@ export function toChanges(f: TuningForm, data: TuningData): Change[] {
     );
   }
   if (f.steering !== was.steering || knobsChanged.has('steering')) {
+    // Older images saved "1" for LAN spreading. Leave it in place on unrelated saves.
+    const { lan_rps, ...other } = knobs.steering;
     changes.push(
-      ...sectionChanges('milkflint', data.milkflint, 'steering', { ...steeringValues(f.steering), ...knobs.steering }),
+      ...sectionChanges('milkflint', data.milkflint, 'steering', {
+        ...steeringValues(f.steering),
+        ...other,
+        ...(f.lanRps === was.lanRps ? {} : { lan_rps }),
+      }),
     );
   }
   // Smart Queue's multi-queue CAKE goes with the steering: back to following

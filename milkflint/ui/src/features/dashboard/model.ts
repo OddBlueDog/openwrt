@@ -415,6 +415,7 @@ export interface PathInput {
    * which some providers' gateways never answer.
    */
   probe: { internet: number | undefined; gateway: number | undefined; gatewaySilent: boolean } | undefined;
+  queuesOk: boolean;
   cake: readonly {
     download: boolean;
     rate: number | undefined;
@@ -423,7 +424,7 @@ export interface PathInput {
     peakDelayUs: number | undefined;
   }[];
   cpu: number | undefined;
-  cores: readonly number[];
+  cores: readonly (number | null)[];
   radios: readonly {
     name: string;
     band: string | undefined;
@@ -506,10 +507,10 @@ export function pathSteps(p: PathInput): { shared: PathStep[]; last: PathStep[] 
             name: 'Smart Queue',
             route: 'sqm',
             state: 'off',
-            status: 'Off',
+            status: p.queuesOk ? 'Off' : 'Unknown',
             delays: [],
             figure: undefined,
-            lines: ['Keeps latency low when the line is busy'],
+            lines: [p.queuesOk ? 'Keeps latency low when the line is busy' : 'Unable to confirm queue state'],
           }
         : {
             key: 'sqm',
@@ -531,8 +532,8 @@ export function pathSteps(p: PathInput): { shared: PathStep[]; last: PathStep[] 
     );
   }
 
-  const busiest = p.cores.reduce((m, c) => Math.max(m, c), 0);
-  const coreBusy = p.cores.length > 0 && busiest >= CORE_BUSY;
+  const busiest = p.cores.reduce<number | null>((m, c) => (c === null ? m : Math.max(m ?? 0, c)), null);
+  const coreBusy = busiest !== null && busiest >= CORE_BUSY;
   shared.push({
     key: 'router',
     name: 'Router',
@@ -543,7 +544,7 @@ export function pathSteps(p: PathInput): { shared: PathStep[]; last: PathStep[] 
     figure: p.cpu === undefined ? undefined : { label: 'CPU', value: formatPercent(p.cpu) },
     lines: [
       ...(p.cores.length > 0 ? [`${formatNumber(p.cores.length)} core${p.cores.length === 1 ? '' : 's'}`] : []),
-      ...(p.cores.length > 1 ? [`Busiest core ${formatPercent(busiest)}`] : []),
+      ...(p.cores.length > 1 && busiest !== null ? [`Busiest core ${formatPercent(busiest)}`] : []),
     ],
   });
 

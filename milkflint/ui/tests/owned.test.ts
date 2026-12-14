@@ -25,6 +25,19 @@ test('an empty value is no value: uci deletes an option set to an empty string',
   ]);
 });
 
+test('a firewall section’s enabled 1 is what unset means; elsewhere, and 0, it isn’t', () => {
+  const rule = { config: 'firewall', type: 'rule', name: 'r', values: { target: 'DROP', enabled: undefined } };
+  assert.deepEqual(sectionChanges(rule, section('rule', 'r', { target: 'DROP', enabled: '1' })), []);
+  assert.deepEqual(sectionChanges(rule, section('rule', 'r', { target: 'DROP', enabled: '0' })), [
+    { op: 'unset', config: 'firewall', section: 'r', options: ['enabled'] },
+  ]);
+  // another config's enabled can default to off (sqm's queues do)
+  const queue = { config: 'sqm', type: 'queue', name: 'q', values: { enabled: undefined } };
+  assert.deepEqual(sectionChanges(queue, section('queue', 'q', { enabled: '1' })), [
+    { op: 'unset', config: 'sqm', section: 'q', options: ['enabled'] },
+  ]);
+});
+
 test('a section owned twice is deleted once: uci refuses the second delete', () => {
   const present = { wireless: [section('wifi-iface', 'net1_radio0'), section('wifi-iface', 'net1_radio1')] };
   const owned = [

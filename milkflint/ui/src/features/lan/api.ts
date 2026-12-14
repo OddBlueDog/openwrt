@@ -3,16 +3,26 @@
 import { getInterfaces, liveRanges, type NamedRange, prefixLength } from '@/lib/api/network';
 import { bool, getConfig, str } from '@/lib/api/uci';
 import { extraLabels, isExtraNetwork } from '../networks';
+import { type EndpointContext, endpointContext } from '../sqm/priority-context';
 import type { LanForm } from './model';
 
 /** Every other network's range as it is now, a guest network or subnet by what its page calls it: the LAN's address stays clear of them. */
-export async function loadTaken(): Promise<NamedRange[]> {
+export async function loadLanNetworks(): Promise<{ taken: NamedRange[]; endpoints: EndpointContext }> {
   const [interfaces, milkflint] = await Promise.all([getInterfaces().catch(() => []), getConfig('milkflint').catch(() => [])]);
   const labels = extraLabels(milkflint);
-  return liveRanges(interfaces, (name) => name === 'lan' || name === 'loopback').map((r) => ({
+  const taken = liveRanges(interfaces, (name) => name === 'lan' || name === 'loopback').map((r) => ({
     ...r,
     name: isExtraNetwork(r.name) ? labels[r.name] : r.name,
   }));
+  // Without the firewall's zones this page can't tell every network the
+  // priority rules cover (one made by hand in an inside zone is covered too),
+  // so the covered networks are left open here: the finder, which has the
+  // zones, checks the address again before a rule is drafted.
+  return { taken, endpoints: { ...endpointContext(interfaces, isExtraNetwork), sourceNetworks: [] } };
+}
+
+export async function loadTaken(): Promise<NamedRange[]> {
+  return (await loadLanNetworks()).taken;
 }
 
 export async function loadLan(): Promise<LanForm> {

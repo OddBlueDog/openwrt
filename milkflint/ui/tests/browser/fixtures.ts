@@ -277,6 +277,7 @@ export function dashboard(s: Scenario): Dashboard {
           },
         ]
       : [],
+    queuesOk: true,
     shapers: busy ? { devices: 3, networks: 1, tunnels: 1, other: 0 } : NO_OTHER_SHAPERS,
     history: history(busy),
   };

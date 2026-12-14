@@ -5,8 +5,8 @@
 //   CPUs 1-3 (unset: every CPU);
 // - steering.rings_rt "0": the RSS rings' receive threads at normal priority
 //   (unset: real-time);
-// - steering.lan_rps "1": with RSS, what the LAN ports receive (all on the
-//   switch port's ring 0) is handed on to CPUs 1-3 (unset: it isn't);
+// - steering.lan_rps "0": with RSS, the switch port's ring 0 stays on
+//   CPU 0 (unset or an older image's "1": handed on to CPUs 1-3);
 // - steering.pdma_stag "1": the frame engine reads the switch's tag (its
 //   CDMP special tag), so RSS may spread what the LAN ports receive over the
 //   rings too (mtk_eth's pdma_stag; unset: off);
@@ -40,7 +40,7 @@ import { z } from 'zod';
 export const knobFields = z.object({
   wifiAll: z.boolean(),
   ringsRt: z.boolean(),
-  /** experimental: with RSS, the LAN ports' packets handed on to CPUs 1-3 */
+  /** With RSS, the LAN ports' packets handed on to CPUs 1-3 */
   lanRps: z.boolean(),
   /** experimental: the frame engine reads the switch's tag, so RSS may spread the LAN ports */
   pdmaStag: z.boolean(),
@@ -67,7 +67,7 @@ export type Knobs = z.infer<typeof knobFields>;
 export const knobDefaults: Knobs = {
   wifiAll: true,
   ringsRt: true,
-  lanRps: false,
+  lanRps: true,
   pdmaStag: false,
   dsaGro: false,
   rxDimPerRing: false,
@@ -144,8 +144,8 @@ export function readKnobs(get: Get): Knobs {
   return {
     wifiAll: get('steering', 'wifi_all') !== '0',
     ringsRt: get('steering', 'rings_rt') !== '0',
+    lanRps: get('steering', 'lan_rps') !== '0',
     // only "1", as packet-steering.sh and eth-dim take them
-    lanRps: get('steering', 'lan_rps') === '1',
     pdmaStag: get('steering', 'pdma_stag') === '1',
     dsaGro: get('steering', 'dsa_gro') === '1',
     rxDimPerRing: get('steering', 'rx_dim_per_ring') === '1',
@@ -179,7 +179,7 @@ export function knobOptions(k: Knobs): KnobOptions {
     steering: {
       wifi_all: k.wifiAll ? undefined : '0',
       rings_rt: k.ringsRt ? undefined : '0',
-      lan_rps: k.lanRps ? '1' : undefined,
+      lan_rps: k.lanRps ? undefined : '0',
       pdma_stag: k.pdmaStag ? '1' : undefined,
       dsa_gro: k.dsaGro ? '1' : undefined,
       rx_delay: k.rxDelay === '' ? undefined : k.rxDelay,

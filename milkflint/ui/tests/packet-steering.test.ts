@@ -251,8 +251,10 @@ esac`,
 }
 
 const NO_RPS = { 'eth0/0': '0', 'eth0/1': '0', 'eth1/0': '0', 'eth1/3': '0', 'lan1/0': '0', 'phy1-ap0/0': '0' };
+// RSS can't hash the switch's packets. Only its first receive queue needs RPS.
+const LAN_ONLY = { ...NO_RPS, 'eth0/0': 'e' };
 
-test('with four rings: flows on rings 1-3, each ring on its own CPU, no RPS', () => {
+test('with four rings by default: WAN flows on rings 1-3, each on its own CPU, and RPS on LAN ring 0', () => {
   const r = run();
   assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
   assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
@@ -261,7 +263,7 @@ test('with four rings: flows on rings 1-3, each ring on its own CPU, no RPS', ()
   assert.equal(r.mask[RING1], '2');
   assert.equal(r.mask[RING2], '4');
   assert.equal(r.mask[RING3], '8');
-  assert.deepEqual(r.rps, NO_RPS);
+  assert.deepEqual(r.rps, LAN_ONLY);
   assert.equal(r.openwrt, undefined);
 });
 
@@ -341,30 +343,25 @@ const PPPOE = { 'network.wan.proto': 'pppoe', 'network.wan.device': 'eth1' };
 // RSS chosen on the page, whatever the line
 const RSS = { 'milkflint.steering.rss': '1' };
 
-// the switch's packets aren't hashed by RSS: all of them land on eth0's ring 0
-const LAN_RPS = { 'milkflint.steering.lan_rps': '1' };
+const LAN_RPS_OFF = { 'milkflint.steering.lan_rps': '0' };
 
-test('LAN ports’ RPS with RSS: the switch port’s ring 0 is handed on to CPUs 1-3, nothing else', () => {
-  const r = run({ uci: LAN_RPS });
+test('LAN ports’ RPS with RSS: an upgrade keeps an explicit on or off without changing WAN steering', () => {
+  assert.deepEqual(run({ uci: { 'milkflint.steering.lan_rps': '1' } }).rps, LAN_ONLY);
+  const r = run({ uci: LAN_RPS_OFF });
   assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
   assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth0/0': 'e' });
+  assert.deepEqual(r.rps, NO_RPS);
   assert.deepEqual(r.rtprio, [`${RING1} fifo 1`, `${RING2} fifo 1`, `${RING3} fifo 1`]);
 });
 
-test('LAN ports’ RPS: only "1" turns it on, as the page writes it', () => {
-  for (const v of ['0', 'yes', 'on', '']) assert.deepEqual(run({ uci: { 'milkflint.steering.lan_rps': v } }).rps, NO_RPS, v);
+test('turning LAN spreading off for RSS leaves the RPS layout alone', () => {
+  assertRpsLayout(run({ uci: { ...LAN_RPS_OFF, 'milkflint.steering.rss': '0' } }));
+  assertRpsLayout(run({ uci: LAN_RPS_OFF, rings: false }));
 });
 
-test('LAN ports’ RPS without RSS: the RPS layout as before, and off is off', () => {
-  assertRpsLayout(run({ uci: { ...LAN_RPS, 'milkflint.steering.rss': '0' } }));
-  assertRpsLayout(run({ uci: LAN_RPS, rings: false }));
-  assert.deepEqual(run({ uci: LAN_RPS, arg: '0' }).rps, NO_RPS);
-});
-
-test('LAN ports’ RPS with RSS chosen on a PPPoE WAN: the switch port’s ring 0 and the PPPoE port’s', () => {
-  const r = run({ uci: { ...PPPOE, ...RSS, ...LAN_RPS } });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth0/0': 'e', 'eth1/0': 'e' });
+test('turning LAN spreading off with RSS leaves PPPoE’s ring 0 spread', () => {
+  const r = run({ uci: { ...PPPOE, ...RSS, ...LAN_RPS_OFF } });
+  assert.deepEqual(r.rps, { ...NO_RPS, 'eth1/0': 'e' });
 });
 
 // the Ethernet driver's experimental switches (990-18, 990-19), set by the script
@@ -391,20 +388,20 @@ test('the Ethernet driver’s switches: on only with "1", as the page writes it,
 });
 
 test('an image without the Ethernet driver’s switches: nothing made, the LAN ports’ RPS as before', () => {
-  const r = run({ dsa: true, ethParams: { pdma_stag: 'N' }, uci: { ...LAN_RPS, ...DSA_GRO } });
+  const r = run({ dsa: true, ethParams: { pdma_stag: 'N' }, uci: DSA_GRO });
   assert.deepEqual(r.ethParams, { pdma_stag: 'N' });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth0/0': 'e' });
+  assert.deepEqual(r.rps, LAN_ONLY);
 });
 
 test('one-pass LAN receive (dsa_gro) with the LAN ports’ RPS: the LAN port’s rx-0 is handed on, not the switch port’s', () => {
-  const r = run({ dsa: true, ethParams: ETH_PARAMS, uci: { ...LAN_RPS, ...DSA_GRO } });
+  const r = run({ dsa: true, ethParams: ETH_PARAMS, uci: DSA_GRO });
   assert.deepEqual(r.rps, { ...NO_RPS, 'lan1/0': 'e' });
   // off, as before
-  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS, uci: LAN_RPS }).rps, { ...NO_RPS, 'eth0/0': 'e' });
+  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS }).rps, LAN_ONLY);
 });
 
-test('one-pass LAN receive with RSS alone: nothing handed on, as without it', () => {
-  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS, uci: DSA_GRO }).rps, NO_RPS);
+test('one-pass LAN receive respects the LAN spreading opt-out with RSS', () => {
+  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS, uci: { ...DSA_GRO, ...LAN_RPS_OFF } }).rps, NO_RPS);
 });
 
 test('one-pass LAN receive in the RPS layout: the LAN port gets the switch port’s rx-0 mask, which gets none', () => {
@@ -433,7 +430,7 @@ test('a DHCP WAN, automatic or RSS chosen: RSS', () => {
   for (const uci of [{ 'network.wan.proto': 'dhcp', 'network.wan.device': 'eth1' }, RSS]) {
     const r = run({ uci });
     assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
-    assert.deepEqual(r.rps, NO_RPS);
+    assert.deepEqual(r.rps, LAN_ONLY);
   }
 });
 
@@ -441,7 +438,7 @@ test('RSS chosen on a PPPoE WAN: RSS, with its port’s ring 0 spread over CPUs 
   const r = run({ uci: { ...PPPOE, ...RSS } });
   assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
   assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth1/0': 'e' });
+  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
 });
 
 test('RSS chosen on a PPPoE WAN on a VLAN: the port under the VLAN', () => {
@@ -450,14 +447,14 @@ test('RSS chosen on a PPPoE WAN on a VLAN: the port under the VLAN', () => {
 
 test('RSS chosen on a PPPoE WAN on a VLAN device with a name of its own: the port under it', () => {
   const r = run({ uci: { ...PPPOE, ...RSS, 'network.wan.device': 'wan_vlan' }, vlans: { wan_vlan: 'eth1' } });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth1/0': 'e' });
+  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
 });
 
 test('RSS chosen, a PPPoE interface by another name than wan: its port too', () => {
   const r = run({
     uci: { 'network.fttp.proto': 'pppoe', 'network.fttp.device': 'eth1', 'network.wan.proto': 'dhcp', ...RSS },
   });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth1/0': 'e' });
+  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
 });
 
 /** an ifb's four queues' xps_cpus: a sub-queue per CPU, or each "0" (the kernel's choice by receive queue) */

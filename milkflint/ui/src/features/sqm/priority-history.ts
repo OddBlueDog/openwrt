@@ -1,8 +1,10 @@
 // The router returns cumulative, named LAN packet and byte counters. Keep only the
-// latest two minutes in this page. A reading is not an individual packet.
-export const historySeconds = 120;
+// latest five minutes in this page. A reading is not an individual packet.
+import { counter, delta, historySeconds, intervalSeconds, windowOf } from './priority-samples';
+export { historySeconds } from './priority-samples';
 type Counts = Record<string, number>;
-interface Interval {
+export interface MatchInterval {
+  at: number;
   time: number;
   seconds: number;
   packets: Counts;
@@ -12,38 +14,53 @@ export interface MatchHistory {
   at: number;
   hits: Counts;
   bytes: Counts | undefined;
-  intervals: Interval[];
+  intervals: MatchInterval[];
+  seen: Counts;
+  latest: MatchInterval | undefined;
 }
 
 export function recordMatches(previous: MatchHistory | undefined, at: number, hits: Counts, bytes?: Counts): MatchHistory {
   if (previous?.at === at) return previous;
-  const start = { at, hits, bytes, intervals: [] };
+  const start: MatchHistory = { at, hits, bytes, intervals: [], seen: {}, latest: undefined };
   if (previous === undefined || at < previous.at) return start;
-  const seconds = (at - previous.at) / 1000;
+  const seconds = intervalSeconds(at, previous.at);
   const names = Object.keys(hits);
-  // Counter names are assigned by position. Start afresh on reload or reset.
-  if (names.length !== Object.keys(previous.hits).length) return start;
+  if (names.length === 0 || names.length !== Object.keys(previous.hits).length) return start;
   const packets: Counts = {};
   const amounts: Counts | undefined = bytes === undefined ? undefined : {};
-  if ((bytes === undefined) !== (previous.bytes === undefined)) return start;
   for (const key of names) {
-    const before = previous.hits[key];
-    const current = hits[key];
-    if (before === undefined || current === undefined || current < before) return start;
-    if (current > before) packets[key] = current - before;
-    if (amounts !== undefined) {
-      const b = bytes?.[key];
-      const prev = previous.bytes?.[key];
-      if (b === undefined || prev === undefined || b < prev) return start;
-      if (b > prev) amounts[key] = b - prev;
-    }
+    const change = delta(hits[key], previous.hits[key]);
+    if (change === undefined) return start;
+    if (change > 0) packets[key] = change;
+    const amount = delta(bytes?.[key], previous.bytes?.[key]);
+    if (amount !== undefined && amounts !== undefined) amounts[key] = amount;
+    const last = change > 0 && seconds !== undefined ? at : previous.seen[key];
+    if (last !== undefined && at - last < 1000 * historySeconds) start.seen[key] = last;
   }
-  const time = at / 1000;
-  const intervals = previous.intervals.filter((r) => r.time > time - historySeconds);
-  // Focus changes and failed reads can leave a gap. Do not attribute a
-  // hidden tab's traffic to the instant the user returned.
-  if (seconds <= 5 && seconds >= 0.5 && names.length > 0) intervals.push({ time, seconds, packets, bytes: amounts });
-  return { at, hits, bytes, intervals: intervals.slice(-60) };
+  if (seconds !== undefined) start.latest = { at, time: at / 1000, seconds, packets, bytes: amounts };
+  start.intervals = windowOf(start.latest === undefined ? previous.intervals : [...previous.intervals, start.latest], at);
+  return start;
+}
+
+export function ruleActivity(history: MatchHistory, index: number): RuleActivity | undefined {
+  const key = 'rule_' + String(index);
+  const hits = history.hits[key];
+  const bytes = history.bytes?.[key];
+  if (!counter(hits)) return undefined;
+  const last = history.seen[key];
+  const row = history.latest;
+  return {
+    hits,
+    bytes: counter(bytes) ? bytes : undefined,
+    rate: row === undefined ? undefined : (row.packets[key] ?? 0) / row.seconds,
+    age: last === undefined ? undefined : (history.at - last) / 1000,
+  };
+}
+export interface RuleActivity {
+  hits: number;
+  bytes: number | undefined;
+  rate: number | undefined;
+  age: number | undefined;
 }
 
 interface Activity {
@@ -59,7 +76,9 @@ export function matchActivity(history: MatchHistory, selected: string): Activity
   const recent: Activity['recent'] = [];
   const points: [number, number][] = [];
   const bandwidth: [number, number][] = [];
+  const keys = Object.keys(history.hits).filter((key) => (selected === 'all' ? key !== 'ignored_client' : key === selected));
   for (const interval of history.intervals) {
+    if (keys.length === 0) break;
     let count = 0;
     for (const [key, value] of Object.entries(interval.packets)) {
       // A trust reset can be followed by a classification of the same packet.
@@ -68,11 +87,9 @@ export function matchActivity(history: MatchHistory, selected: string): Activity
       recent.push({ time: interval.time, key, count: value });
     }
     points.push([interval.time, count / interval.seconds]);
-    if (interval.bytes !== undefined) {
-      const amount =
-        selected === 'all'
-          ? Object.entries(interval.bytes).reduce((a, [key, b]) => (key === 'ignored_client' ? a : a + b), 0)
-          : (interval.bytes[selected] ?? 0);
+    const amounts = interval.bytes;
+    if (amounts !== undefined && keys.every((k) => amounts[k] !== undefined)) {
+      const amount = keys.reduce((a, key) => a + (amounts[key] ?? 0), 0);
       bandwidth.push([interval.time, (8 * amount) / interval.seconds]);
     }
   }

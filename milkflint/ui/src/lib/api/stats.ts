@@ -65,6 +65,7 @@ const cakeQdisc = z
       .object({
         bandwidth: z.union([z.number(), z.string()]).optional(),
         diffserv: z.string().optional(),
+        wash: z.boolean().optional(),
         overhead: z.number().optional(),
       })
       .loose()
@@ -81,6 +82,7 @@ export type CakeQdisc = z.output<typeof cakeQdisc>;
 
 export const sqmStatusSchema = z.object({
   qdiscs: z.array(cakeQdisc),
+  qdiscs_ok: z.boolean().optional(),
   /** which CPUs handle the WAN port's packets (MilkFlint's packet steering) */
   steering: z
     .object({
@@ -93,6 +95,11 @@ export const sqmStatusSchema = z.object({
     .optional(),
 });
 export type SqmStatus = z.output<typeof sqmStatusSchema>;
+
+/** Older builds returned [] for both a failed read and an empty list. */
+export function queuesConfirmed(status: SqmStatus | undefined): boolean {
+  return status !== undefined && (status.qdiscs_ok ?? status.qdiscs.length > 0);
+}
 
 export function getSqmStatus(): Promise<SqmStatus> {
   return call('milkflint', 'sqm_status', {}, sqmStatusSchema);

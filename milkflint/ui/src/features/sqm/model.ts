@@ -2,6 +2,7 @@
 // port, and the UCI changes a save makes. Only what changed is written: a
 // setting left as it was keeps what the router has, set in LuCI or not.
 import { z } from 'zod';
+import type { NetworkInterface } from '@/lib/api/network';
 import { bool, type Change, list, type Section, sectionChanges, str } from '@/lib/api/uci';
 import { isDeviceShaper } from '../speed-limit';
 import { isVpnShaper } from '../vpn-client/sections';
@@ -13,6 +14,7 @@ import { cakeRttMs, cakeTargetMs, GSO, optValue, takesWhole, type Whole, wholeOf
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
 import { prioritiesOf, priorityChanges, priorityFields, SWARM, swarmKbit, swarmPeers, trustProblem } from './priorities';
 import { libraryProblem, rulesProblem } from './priority-presets';
+import { isLineQueue, priorityContext, type PriorityContext } from './priority-context';
 import { rttOf, rttOptions, rwndTooHigh } from './rtt';
 
 // Link-layer presets: how much each packet grows on the wire, so CAKE's
@@ -178,6 +180,7 @@ export type SqmForm = z.infer<typeof sqmFields>;
 
 export interface SqmData {
   form: SqmForm;
+  priorityContext: PriorityContext;
   devices: string[];
   /** the internet connection's device: with PPPoE, its session's */
   wanDevice: string | undefined;
@@ -278,7 +281,7 @@ export interface SqmSources {
 }
 
 /** An interface as netifd reports it (network.interface dump) */
-export interface NetIf {
+export interface NetIf extends Pick<NetworkInterface, 'ipv4-address' | 'ipv6-address' | 'ipv6-prefix-assignment'> {
   interface: string;
   proto: string;
   device?: string | undefined;
@@ -330,11 +333,12 @@ export function rttWan(firewall: readonly Section[], network: { config: Section[
 
 /** The internet's queue in sqm's config: Guest Wi-Fi's speed limits and the VPN's queue are queues too. */
 export function internetQueue(sqm: readonly Section[] | undefined): Section | undefined {
-  return sqm?.find((s) => s['.type'] === 'queue' && !isSubnetShaper(str(s, 'interface')) && !isVpnShaper(str(s, 'interface')));
+  return sqm?.find(isLineQueue);
 }
 
 /** The page's data from the router's configs. */
-export function sqmData({ sqm, firewall, milkflint, wanDevice, wanProto, devices, network }: SqmSources): SqmData {
+export function sqmData(sources: SqmSources): SqmData {
+  const { sqm, firewall, milkflint, wanDevice, wanProto, devices, network } = sources;
   const queue = internetQueue(sqm);
   const defaults = firewall.find((s) => s['.type'] === 'defaults');
   const cake = milkflint?.find((s) => s['.name'] === 'cake');
@@ -378,6 +382,7 @@ export function sqmData({ sqm, firewall, milkflint, wanDevice, wanProto, devices
   };
   return {
     form,
+    priorityContext: priorityContext(sources),
     // not the VPN's tunnel nor a guest network's: a queue there is theirs; nor a device's speed limit's ifb
     devices: devices.filter(
       (d) =>
@@ -453,7 +458,7 @@ export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
       const edited = f.rules !== data.form.rules && JSON.stringify(f.rules) !== JSON.stringify(data.form.rules);
       const checkCustom = f.custom || edited || JSON.stringify(f.presets) !== JSON.stringify(data.form.presets);
       const trustError = trustProblem(f.trustExceptions);
-      if (invalid.trust || (f.automatic && invalid.automatic) || (checkCustom && invalid.custom))
+      if (invalid.shared || (f.automatic && invalid.automatic) || (checkCustom && invalid.custom))
         e.rules = 'Invalid saved priorities. Check milkflint.priorities before saving.';
       else if (trustError !== undefined) e.rules = trustError;
       else if (checkCustom) {

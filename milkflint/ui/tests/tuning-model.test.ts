@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { GroPort } from '../src/features/tuning/api.ts';
 import { changedSettings, defaults, groNow, toChanges, tuningData } from '../src/features/tuning/model.ts';
-import { section } from './uci-fixture.ts';
+import { applied, section } from './uci-fixture.ts';
 
 const firewall = { firewall: { section: 'cfg01', hardware: false } };
 
@@ -59,8 +59,26 @@ test('a written AQL limit or total counts, even at the default figures', () => {
   );
 });
 
-test('the experimental CPU settings are named in the expert tier, in the page’s order', () => {
-  const f = { ...defaults, lanRps: true, rxDimPerRing: true, qdmaTxDim: true, rxDelay: '20' };
+test('LAN spreading stays off after saving and reloading until the default is restored', () => {
+  const base = { network: [], sqm: [], firewall: [] };
+  for (const milkflint of [[], [section('steering', 'steering', { lan_rps: '1' })]]) {
+    const initial = tuningData({ ...base, milkflint });
+    assert.equal(initial.form.lanRps, true);
+    assert.deepEqual(toChanges(initial.form, initial), []);
+    const changes = toChanges({ ...initial.form, lanRps: false }, initial);
+    const saved = applied({ milkflint }, changes);
+    assert.deepEqual(saved['milkflint'], [section('steering', 'steering', { lan_rps: '0' })]);
+    const off = tuningData({ ...base, milkflint: saved['milkflint'] });
+    assert.equal(off.form.lanRps, false);
+    assert.deepEqual(toChanges({ ...off.form, wifiAll: false }, off), [
+      { op: 'set', config: 'milkflint', section: 'steering', values: { wifi_all: '0' } },
+    ]);
+    assert.deepEqual(applied(saved, toChanges(defaults, off))['milkflint'], []);
+  }
+});
+
+test('the CPU settings are named in the expert tier, in the page’s order', () => {
+  const f = { ...defaults, lanRps: false, rxDimPerRing: true, qdmaTxDim: true, rxDelay: '20' };
   assert.deepEqual(changedSettings(f, firewall), [
     { tier: 'expert', label: 'Spread what the LAN ports receive' },
     { tier: 'expert', label: 'Receive interrupt delay' },
@@ -70,7 +88,7 @@ test('the experimental CPU settings are named in the expert tier, in the page’
 });
 
 test('the switch tag and one-pass grouping are named in the expert tier, after the LAN ports’ RPS, as on the page', () => {
-  const f = { ...defaults, lanRps: true, pdmaStag: true, dsaGro: true, rxDimPerRing: true };
+  const f = { ...defaults, lanRps: false, pdmaStag: true, dsaGro: true, rxDimPerRing: true };
   assert.deepEqual(changedSettings(f, firewall), [
     { tier: 'expert', label: 'Spread what the LAN ports receive' },
     { tier: 'expert', label: 'Let RSS spread what the LAN ports receive' },

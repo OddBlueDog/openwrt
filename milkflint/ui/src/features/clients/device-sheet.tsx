@@ -22,6 +22,7 @@ import { formErrors } from '@/lib/form/errors';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { pageLink } from '@/lib/router';
 import { SwitchRow } from '../firewall/parts';
+import { PriorityShortcut } from '../priority-shortcut';
 import { GoLink } from '@/components/page-kit';
 import type { ClientsData, Device, LimitsData } from './api';
 import { FixedAddresses } from './fixed-addresses';
@@ -254,6 +255,24 @@ export function DeviceSheet({
           <h3 id="dev-more" className="text-sm font-medium">
             More for this device
           </h3>
+          <div className="flex flex-col gap-1">
+            <PriorityShortcut
+              dirty={settings.dirty}
+              label="Prioritise traffic"
+              entry={{
+                kind: 'device',
+                name: device.name,
+                mac: device.mac,
+                confirmedMac: device.now !== undefined || device.leases.length > 0 || device.wifi !== undefined,
+                // Tracked connections can outlast a neighbour's reachable
+                // state. The finder cross-checks these with the frame MAC.
+                ips: [...(device.now === undefined ? [] : [device.now]), ...device.ipv6],
+              }}
+            />
+            <p className="text-xs text-muted-foreground">
+              Find this device’s connections or choose an application preset in Smart Queue.
+            </p>
+          </div>
           <div className="flex flex-col gap-1">
             <GoLink to={pageLink('data-statistics', device.mac)}>Its data usage</GoLink>
             <p className="text-xs text-muted-foreground">What it has downloaded and uploaded this period.</p>

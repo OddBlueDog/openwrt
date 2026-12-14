@@ -67,6 +67,13 @@ export function SqmCard({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
       </Widget>
     );
   }
+  if (!d.queuesOk) {
+    return (
+      <Widget>
+        <OffNote action={<WidgetLink to={pageLink('sqm')}>Details</WidgetLink>}>Unable to confirm queue state.</OffNote>
+      </Widget>
+    );
+  }
   if (d.cake.length === 0) {
     return (
       <Widget

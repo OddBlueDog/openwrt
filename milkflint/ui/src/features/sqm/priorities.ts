@@ -2,7 +2,7 @@
 // exactly what enabling installed so switching off can respect later edits.
 import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
-import { presetSchema, rule } from './priority-presets';
+import { maxRuleBytes, presetSchema, rule } from './priority-presets';
 import { deviceKey, isSourceAddress } from './priority-devices';
 export { newRule, ruleProblem, type PriorityRule } from './priority-presets';
 import { withOpts, words } from './gso';
@@ -25,8 +25,10 @@ export const priorityFields = {
   repair: z.boolean(),
 };
 
-function readJson<T>(value: string | undefined, schema: z.ZodType<T>): T | undefined {
+function readJson<T>(value: string | undefined, schema: z.ZodType<T>, maxBytes?: number): T | undefined {
   if (value === undefined) return undefined;
+  // The worker checks the stored UTF-8 bytes, before JSON parsing.
+  if (maxBytes !== undefined && (value.length > maxBytes || new TextEncoder().encode(value).length > maxBytes)) return undefined;
   try {
     return schema.safeParse(JSON.parse(value)).data;
   } catch {
@@ -61,9 +63,9 @@ export function swarmKbit(text: string): number | undefined {
 
 /** A saved whole number of an option, as text: its usual value when unset, undefined when it isn't one in range. */
 function savedWhole(s: Section | undefined, of: (typeof SWARM)[keyof typeof SWARM]): number | undefined {
-  const text = str(s, of.option);
+  const text = s?.[of.option];
   if (text === undefined) return of.usual;
-  if (!/^\d{1,7}$/.test(text)) return undefined;
+  if (typeof text !== 'string' || !/^\d{1,7}$/.test(text)) return undefined;
   const n = Number(text);
   return n >= of.min && n <= of.max ? n : undefined;
 }
@@ -78,14 +80,18 @@ export function trustProblem(values: string[]): string | undefined {
 
 export function prioritiesOf(milk: Section[] | undefined): {
   fields: Pick<SqmForm, keyof typeof priorityFields>;
-  invalid: { automatic: boolean; custom: boolean; trust: boolean };
+  invalid: { automatic: boolean; custom: boolean; shared: boolean };
 } {
   const s = milk?.find((x) => x['.name'] === 'priorities');
   const enabled = bool(s, 'enabled');
   const automatic = enabled && bool(s, 'automatic', true);
-  const rules = readJson(s?.['rules'] === undefined ? '[]' : str(s, 'rules'), z.array(rule));
+  const rules = readJson(s?.['rules'] === undefined ? '[]' : str(s, 'rules'), z.array(rule), maxRuleBytes);
   const presets = readJson(s?.['presets'] === undefined ? '[]' : str(s, 'presets'), z.array(presetSchema));
-  const exceptions = readJson(s?.['trust_exceptions'] === undefined ? '[]' : str(s, 'trust_exceptions'), z.array(z.string()));
+  const exceptions = readJson(
+    s?.['trust_exceptions'] === undefined ? '[]' : str(s, 'trust_exceptions'),
+    z.array(z.string()),
+    4096,
+  );
   return {
     fields: {
       automatic,
@@ -104,11 +110,14 @@ export function prioritiesOf(milk: Section[] | undefined): {
     },
     invalid: {
       custom: presets === undefined || rules === undefined,
-      trust:
+      // Match the worker's scalar options. Only omission permits a default.
+      shared:
         exceptions === undefined ||
-        ['trust_devices', 'watch_priority'].some((k) => s?.[k] !== undefined && !['0', '1'].includes(str(s, k) ?? '')),
+        ['enabled', 'automatic', 'custom', 'trust_devices', 'watch_priority'].some(
+          (k) => s?.[k] !== undefined && s[k] !== '0' && s[k] !== '1',
+        ),
       automatic:
-        ['p2p', 'downloads'].some((k) => !mode.safeParse(str(s, k) ?? defaultMode).success) ||
+        ['p2p', 'downloads'].some((k) => !mode.safeParse(s?.[k] ?? defaultMode).success) ||
         savedWhole(s, SWARM.peers) === undefined ||
         savedWhole(s, SWARM.kbit) === undefined,
     },
@@ -316,4 +325,8 @@ export function priorityChanges(
       cake['dscp_restore'] = restore[0] ?? undefined;
   }
   return sectionChanges('milkflint', data.milkflint, 'priorities', options);
+}
+
+export function prioritiesField(key: string): boolean {
+  return key in priorityFields || key === 'prioritise' || key === 'restoreDscp';
 }

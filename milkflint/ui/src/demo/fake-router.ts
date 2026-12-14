@@ -4,9 +4,10 @@
 // so a save shows on every page until the page is reloaded. Nothing leaves
 // the browser: other router addresses answer that the demo doesn't have them.
 import { z } from 'zod';
+import { connectionsSchema } from '@/features/lan/connections-api';
 import type { Recording, Section } from './recording';
 import { answerAt } from './replay';
-import { netqualityStatus, WifiScans } from './synthetic';
+import { demoConnections, demoCores, netqualityStatus, WifiScans } from './synthetic';
 
 type Config = Section[];
 type Reply = [number, unknown?];
@@ -242,6 +243,19 @@ export class FakeRouter {
     if (name === 'milkflint.wifiscan.start') return [OK, this.scans.start(args['phys'], Date.now() / 1000)];
     if (name === 'milkflint.wifiscan.results') return [OK, this.scans.results(Date.now() / 1000)];
     const entries = this.recording.calls[name];
+    // The recorder samples the summary first. A finder request with a
+    // different row count or owner must start from the full table instead.
+    if (name === 'milkflint.connections.list') {
+      const table = entries?.find((e) => isRecord(e.params) && e.params['rows'] === 500);
+      if (table !== undefined) {
+        const elapsed = Date.now() - this.started;
+        const sample = answerAt(table, elapsed, this.shift);
+        if (Array.isArray(sample) && sample[0] === OK) {
+          const data = connectionsSchema.safeParse(sample[1]);
+          if (data.success) return [OK, demoConnections(data.data, args, elapsed)];
+        }
+      }
+    }
     if (name === 'milkflint.netquality.status') {
       const template = entries?.find((e) => stable(e.params) === '{"since":0}')?.samples.at(-1)?.r;
       if (Array.isArray(template) && template[0] === OK && isRecord(template[1]))
@@ -259,11 +273,25 @@ export class FakeRouter {
         // what the router reports from its settings follows a save of them
         const [code, data] = r;
         if (name === 'system.board' && isRecord(data)) data['hostname'] = this.uci.hostname() ?? data['hostname'];
+        if (name === 'milkflint.home.history' && isRecord(data) && Array.isArray(data['samples'])) {
+          for (const s of data['samples']) {
+            if (isRecord(s) && s['cores'] === undefined && typeof s['cpu'] === 'number' && typeof s['t'] === 'number')
+              s['cores'] = demoCores(s['cpu'], s['t']);
+          }
+        }
         return [code, data];
       }
     }
-    // Smart Queue's traffic priorities, turned on in the demo: a worker with nothing matched yet
-    if (name === 'milkflint.priorities') return [OK, { message: null, warning: null, devices: [], total: 0, more: 0, hits: {} }];
+    // UCI changes in the demo have no classifier behind them.
+    if (name === 'milkflint.priorities')
+      return [
+        OK,
+        {
+          classifier_state: 'off',
+          message: 'The demo keeps your settings in this tab. A router is needed to prioritise traffic and count rule matches.',
+          hits: {},
+        },
+      ];
     if (object === 'file' && method === 'exec') return [OK, { code: 0, stdout: '', stderr: '' }];
     if (object === 'file' && method === 'read') return [NOT_FOUND];
     // done, in the words the app's replies use for it

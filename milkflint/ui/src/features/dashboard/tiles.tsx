@@ -5,7 +5,7 @@
 // instead, as many as fit.
 import { Link } from '@tanstack/react-router';
 import { ChevronRightIcon } from 'lucide-react';
-import type { ReactElement, ReactNode } from 'react';
+import { isValidElement, type ReactElement, type ReactNode, useState } from 'react';
 import { CopyButton } from '@/components/copy-button';
 import { Sparkline } from '@/components/charts/sparkline';
 import { ipv4, wanIpv6 } from '@/lib/api/network';
@@ -18,6 +18,7 @@ import type { Live } from '../network-quality/live';
 import { deviceLabel } from '../clients/model';
 import { delayMs, othersText } from '../sqm/cake';
 import { CoreRings } from './core-rings';
+import { CpuHistory } from './resources-cards';
 import { useFit, WIDGET_CLIP, WIDGET_ROOT } from './fit';
 import { headroom, ms, pingScale, responsiveness, SHAPING_BUSY, shapingShare, temperatureLevel, type Tone } from './model';
 import { useBusyDevices } from './busy';
@@ -63,7 +64,7 @@ export function Tile({
   value: ReactNode;
   lines: readonly ReactNode[];
   /** the last minutes along the tile's foot */
-  spark?: Spark | undefined;
+  spark?: Spark | ReactElement | undefined;
   /** how many samples the graph's width holds: the dashboard's two minutes unless said */
   slots?: number;
   /** seconds between adjacent slots (defaults to the dashboard's 2 s poll interval) */
@@ -141,17 +142,21 @@ export function Tile({
         // grows into the cell's spare height and follows the tile's rounded foot (its hover card rises above the
         // page, not cut by the tile's clip); short of room, it goes before the figures and addresses do
         <div data-fit="2" className="mt-auto flex min-h-6 flex-1 flex-col">
-          <Sparkline
-            values={spark.values}
-            max={spark.max}
-            slots={slots}
-            step={step}
-            color={spark.color}
-            className="h-auto min-h-6 flex-1 overflow-hidden rounded-b-[calc(var(--mf-radius-xl)-1px)]"
-            label={spark.label}
-            format={spark.format}
-            timeOf={(slot) => times[slot - (slots - times.length)]}
-          />
+          {isValidElement(spark) ? (
+            spark
+          ) : (
+            <Sparkline
+              values={spark.values}
+              max={spark.max}
+              slots={slots}
+              step={step}
+              color={spark.color}
+              className="h-auto min-h-6 flex-1 overflow-hidden rounded-b-[calc(var(--mf-radius-xl)-1px)]"
+              label={spark.label}
+              format={spark.format}
+              timeOf={(slot) => times[slot - (slots - times.length)]}
+            />
+          )}
         </div>
       )}
     </div>
@@ -345,6 +350,7 @@ export function ResponsivenessTile({ live }: { live: Polled<Live> }): ReactEleme
 
 /** The processor: its use now, each core's as a ring, the load, and its last two minutes. */
 export function CpuTile({ d }: { d: Dashboard }): ReactElement {
+  const [core, setCore] = useState<number>();
   const load = d.info.load.map((l) => (l / 65536).toFixed(2));
   return (
     <Tile
@@ -352,15 +358,16 @@ export function CpuTile({ d }: { d: Dashboard }): ReactElement {
       tone={undefined}
       value={d.cpu === undefined ? '—' : formatPercent(d.cpu)}
       lines={[`Load ${load.join(' · ')}`]}
-      graphic={d.cores.length > 1 ? <CoreRings cores={d.cores} /> : undefined}
-      spark={{
-        values: d.history.map((s) => s.cpu),
-        max: 1,
-        color: 'var(--chart-1)',
-        label: 'CPU',
-        format: formatPercent,
-      }}
-      times={d.history.map((s) => s.t)}
+      graphic={
+        d.cores.length > 1 ? (
+          // Above the tile's stretched link so the rings receive hover, with the same destination on click.
+          <Link {...pageLink('system-overview')} className="relative block" tabIndex={-1}>
+            <CoreRings cores={d.cores} onHighlight={setCore} />
+          </Link>
+        ) : undefined
+      }
+      spark={<CpuHistory d={d} core={core} bare />}
+      times={[]}
     />
   );
 }
@@ -450,13 +457,14 @@ function Shaping({ c }: { c: CakeDirection }): ReactElement {
 export function SqmTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement {
   const down = d.cake.find((c) => c.download);
   const up = d.cake.find((c) => !c.download);
+  const unknown = !ap && !d.queuesOk;
   const on = !ap && d.cake.length > 0;
   const others = othersText(d.shapers);
   return (
     <Tile
       route={ap ? 'mode' : 'sqm'}
       tone={on ? 'success' : 'off'}
-      value={on ? 'On' : 'Off'}
+      value={unknown ? 'Unknown' : on ? 'On' : 'Off'}
       lines={
         ap
           ? ['Your main router shapes the internet']
@@ -468,7 +476,7 @@ export function SqmTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
                 // before that: devices' and networks' speed limits, also CAKE
                 ...(others === undefined ? [] : [others]),
               ]
-            : ['Keeps latency low on a busy line']
+            : [unknown ? 'Unable to confirm queue state' : 'Keeps latency low on a busy line']
       }
       graphic={
         on ? (

@@ -56,6 +56,7 @@ test('each setting read back as set', () => {
     getter({
       'steering.wifi_all': '0',
       'steering.rings_rt': '0',
+      'steering.lan_rps': '0',
       'steering.rx_delay': '100',
       'cake.ecn_drop': '0',
       'cake.l4s': '0',
@@ -66,6 +67,7 @@ test('each setting read back as set', () => {
     ...knobDefaults,
     wifiAll: false,
     ringsRt: false,
+    lanRps: false,
     rxDelay: '100',
     ecnDrop: '0',
     l4s: '0',
@@ -75,7 +77,7 @@ test('each setting read back as set', () => {
     steering: {
       wifi_all: '0',
       rings_rt: '0',
-      lan_rps: undefined,
+      lan_rps: '0',
       pdma_stag: undefined,
       dsa_gro: undefined,
       rx_delay: '100',
@@ -238,30 +240,39 @@ test('voice queue aggregation: the choices and their labels', () => {
   assert.equal(voAggrLabel('0'), 'Off, as stock OpenWrt');
 });
 
+test('LAN spreading defaults on, keeps an old "1" on and saves an opt-out as "0"', () => {
+  assert.equal(knobDefaults.lanRps, true);
+  assert.deepEqual(readKnobs(getter({ 'steering.lan_rps': '1' })), knobDefaults);
+  const off = readKnobs(getter({ 'steering.lan_rps': '0' }));
+  assert.deepEqual(off, { ...knobDefaults, lanRps: false });
+  assert.equal(knobOptions(off).steering.lan_rps, '0');
+  assert.deepEqual([...knobSectionsChanged(off, knobDefaults)], ['steering']);
+});
+
 test('the experimental Ethernet switches: unset is off, only "1" is on, and on writes "1"', () => {
-  assert.equal(knobDefaults.lanRps || knobDefaults.rxDimPerRing || knobDefaults.qdmaTxDim, false);
-  const k = readKnobs(getter({ 'steering.lan_rps': '1', 'steering.rx_dim_per_ring': '1', 'steering.qdma_tx_dim': '1' }));
-  assert.deepEqual([k.lanRps, k.rxDimPerRing, k.qdmaTxDim], [true, true, true]);
+  assert.equal(knobDefaults.rxDimPerRing || knobDefaults.qdmaTxDim, false);
+  const k = readKnobs(getter({ 'steering.rx_dim_per_ring': '1', 'steering.qdma_tx_dim': '1' }));
+  assert.deepEqual([k.rxDimPerRing, k.qdmaTxDim], [true, true]);
   const o = knobOptions(k).steering;
-  assert.deepEqual([o.lan_rps, o.rx_dim_per_ring, o.qdma_tx_dim], ['1', '1', '1']);
-  // as packet-steering.sh and eth-dim take them: anything but "1" is off
+  assert.deepEqual([o.rx_dim_per_ring, o.qdma_tx_dim], ['1', '1']);
+  // as eth-dim takes them: anything but "1" is off
   for (const v of ['0', 'Y', 'yes', 'on', '01', '1 ', '']) {
-    const j = readKnobs(getter({ 'steering.lan_rps': v, 'steering.rx_dim_per_ring': v, 'steering.qdma_tx_dim': v }));
-    assert.deepEqual([j.lanRps, j.rxDimPerRing, j.qdmaTxDim], [false, false, false], v);
+    const j = readKnobs(getter({ 'steering.rx_dim_per_ring': v, 'steering.qdma_tx_dim': v }));
+    assert.deepEqual([j.rxDimPerRing, j.qdmaTxDim], [false, false], v);
   }
   // off is unset, not "0"
   const off = knobOptions(knobDefaults).steering;
-  assert.deepEqual([off.lan_rps, off.rx_dim_per_ring, off.qdma_tx_dim], [undefined, undefined, undefined]);
+  assert.deepEqual([off.rx_dim_per_ring, off.qdma_tx_dim], [undefined, undefined]);
 });
 
 test('the experimental Ethernet switches change the steering section only', () => {
-  for (const key of ['lanRps', 'rxDimPerRing', 'qdmaTxDim'] as const) {
+  for (const key of ['rxDimPerRing', 'qdmaTxDim'] as const) {
     assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, [key]: true })], ['steering'], key);
     assert.deepEqual([...knobSectionsChanged({ ...knobDefaults, [key]: true }, { ...knobDefaults, [key]: true })], [], key);
   }
 });
 
-test('the experimental settings’ live readings', () => {
+test('the Ethernet settings’ live readings', () => {
   assert.equal(switchNow(null), 'Not in this image');
   assert.equal(switchNow(true), 'On');
   assert.equal(switchNow(false), 'Off');
@@ -334,7 +345,7 @@ test('the switch tag and one-pass grouping change the steering section only', ()
   }
   // nor does one stand in for the other, or for the LAN ports' RPS
   const both = { ...knobDefaults, pdmaStag: true, dsaGro: true };
-  assert.deepEqual([...knobSectionsChanged(both, { ...both, lanRps: true })], ['steering']);
+  assert.deepEqual([...knobSectionsChanged(both, { ...both, lanRps: false })], ['steering']);
   assert.deepEqual(
     [...knobSectionsChanged({ ...knobDefaults, pdmaStag: true }, { ...knobDefaults, dsaGro: true })],
     ['steering'],

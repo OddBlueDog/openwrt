@@ -1,167 +1,221 @@
-import { ChevronsDownUpIcon, ChevronsUpDownIcon, Gamepad2Icon, LayoutGridIcon, PlusIcon, SearchIcon, XIcon } from 'lucide-react';
-import { type ReactElement, useId, useMemo, useRef, useState } from 'react';
+import { ArrowDownIcon, ChevronsDownUpIcon, ChevronsUpDownIcon, Gamepad2Icon, SearchIcon, XIcon } from 'lucide-react';
+import { memo, type ReactElement, useCallback, useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { SettingsFormApi } from '@/lib/form/use-settings-form';
 import { cn } from '@/lib/utils';
 import type { SqmForm } from './model';
-import { PresetDialog, type LibraryView } from './preset-dialog';
-import { deviceFor, type PriorityDevice } from './priority-devices';
+import { focusAfterRender, type useRuleWorkspace } from './use-rule-workspace';
+import { deviceKey, ownersOf, type PriorityDevice } from './priority-devices';
+import type { PriorityContext } from './priority-context';
 import { matchesRule, shadowedRules } from './priority-match';
-import { type AppPreset, fromRule, maxRules, newRule, priorities, type PriorityRule, ruleProblem } from './priority-presets';
-import { ruleColumns, RuleRow } from './priority-rule-row';
+import { silentReason } from './priority-reasons';
+import { fromRule, maxRules, newRule, priorities, type PriorityRule, ruleProblem } from './priority-presets';
+import { ruleActivity } from './priority-history';
+import type { LanRead } from './priority-readings';
+import { ruleColumns, RuleRow, type RuleRowActions } from './priority-rule-row';
 
 const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 interface RulesProps {
   form: SettingsFormApi<SqmForm>;
   rules: PriorityRule[];
   devices: PriorityDevice[];
-  presets: AppPreset[];
-  hits: Record<string, number> | undefined;
+  /** the device list has been read: a device missing from it isn't seen by the router */
+  known: boolean;
+  context: PriorityContext;
+  lan: LanRead;
+  check: (index: number, trigger: HTMLButtonElement, covered: boolean) => void;
+  inspect: (key: string) => void;
   ignoresMarks: boolean;
-  showFirst: boolean;
+  list: ReturnType<typeof useRuleWorkspace>['list'];
+  add: (rules: PriorityRule[]) => void;
 }
 
-export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showFirst }: RulesProps): ReactElement {
-  const id = useId();
-  const input = useRef<HTMLInputElement>(null);
-  const [view, show] = useState<LibraryView>();
-  const [search, setSearch] = useState('');
-  const [priority, setPriority] = useState('all');
-  const [expanded, expand] = useState<Set<number>>(() => new Set(showFirst ? [0] : []));
-  // Keep edited rows in place when their new name, priority or address
-  // stops matching. A fresh search or folding the editor releases them.
-  const [editing, setEditing] = useState<Set<number>>(new Set());
+export const Rules = memo(function Rules({
+  form,
+  rules,
+  devices,
+  known,
+  context,
+  lan,
+  check,
+  inspect,
+  ignoresMarks,
+  list,
+  add,
+}: RulesProps): ReactElement {
+  const { id, input, show, search, setSearch, priority, setPriority, expanded, expand, editing, setEditing } = list;
+  // Keep edited rows visible until the user folds them or searches again.
   const filtering = search.trim() !== '' || priority !== 'all';
-  const blocked = useMemo(() => shadowedRules(rules, ignoresMarks), [rules, ignoresMarks]);
+  const blocked = useMemo(() => shadowedRules(rules, ignoresMarks, ownersOf(devices)), [rules, ignoresMarks, devices]);
+  // Index known devices once so scanning 64 rules is O(rules + devices).
+  const deviceByKey = useMemo(() => {
+    const map = new Map<string, PriorityDevice>();
+    for (const d of devices) {
+      map.set(d.mac, d);
+      for (const ip of d.ips) if (!map.has(ip)) map.set(ip, d);
+    }
+    return map;
+  }, [devices]);
   // Keep original indices for hit counters, precedence, validation and edits.
   const rows = useMemo(
     () =>
       rules.map((rule, i) => {
-        const device = deviceFor(devices, rule.device);
+        const device = deviceByKey.get(deviceKey(rule.device));
         const error = ruleProblem(rule);
         const matches = (priority === 'all' || rule.priority === priority) && matchesRule(rule, i, device, search);
-        return { rule, i, device, error, matches };
+        const reason = rule.enabled && error === undefined ? silentReason(rule, device, known, context) : undefined;
+        return { rule, i, device, error, matches, reason };
       }),
-    [rules, devices, search, priority],
+    [rules, deviceByKey, search, priority, known, context],
   );
-  const visible = rows.filter(({ matches, i }) => matches || editing.has(i));
+  const activity = useMemo(
+    () => rules.map((_, i) => (lan.history === undefined ? undefined : ruleActivity(lan.history, i))),
+    [rules, lan.history],
+  );
+  const visible = useMemo(() => rows.filter(({ matches, i }) => matches || editing.has(i)), [rows, editing]);
   const hiddenError = rows.find(({ error, matches, i }) => error !== undefined && !matches && !editing.has(i));
   const allOpen = visible.length > 0 && visible.every(({ i }) => expanded.has(i));
   const full = rules.length >= maxRules;
-  const clear = (): void => {
+  const clear = useCallback((): void => {
     setSearch('');
     setPriority('all');
     setEditing(new Set());
     input.current?.focus();
-  };
-  const focusRule = (index: number): void => {
-    requestAnimationFrame(() => {
-      (document.getElementById(id + '-' + String(index) + '-toggle') ?? input.current)?.focus();
-    });
-  };
-  const update = (next: PriorityRule[]): void => {
-    form.setFieldValue('rules', next);
-  };
-  const add = (extra: PriorityRule[]): void => {
-    if (extra.length === 0) return;
-    setSearch('');
-    setPriority('all');
-    setEditing(new Set());
-    // A batch is easier to review as rows. A single addition opens for editing.
-    expand(extra.length === 1 ? new Set(expanded).add(rules.length) : new Set());
-    update([...rules, ...extra]);
-    const first = id + '-' + String(rules.length);
-    requestAnimationFrame(() => {
-      document.getElementById(first + (extra.length === 1 ? '-name' : '-toggle'))?.focus();
-    });
-  };
-  const move = (i: number, by: -1 | 1): void => {
-    const to = i + by;
-    const copy = [...rules];
-    const [item] = copy.splice(i, 1);
-    if (filtering || item === undefined || to < 0 || to >= rules.length) return;
-    copy.splice(to, 0, item);
-    expand(new Set([...expanded].map((n) => (n === i ? to : n === to ? i : n))));
-    update(copy);
-    const up = to === rules.length - 1 || (to !== 0 && by < 0);
-    requestAnimationFrame(() => {
-      document.getElementById(id + '-' + String(to) + (up ? '-up' : '-down'))?.focus();
-    });
-  };
-  const remove = (i: number): void => {
-    const shift = (set: Set<number>): Set<number> => new Set([...set].filter((n) => n !== i).map((n) => (n > i ? n - 1 : n)));
-    expand(shift(expanded));
-    setEditing(shift(editing));
-    update(rules.filter((_, j) => j !== i));
-    const other = visible.find((row) => row.i > i) ?? visible.findLast((row) => row.i < i);
-    requestAnimationFrame(() => {
-      const target =
-        other === undefined
-          ? input.current
-          : document.getElementById(id + '-' + String(other.i > i ? other.i - 1 : other.i) + '-toggle');
-      (target ?? document.getElementById(id + '-add'))?.focus();
-    });
-  };
-  const toggle = (indices: number[], open: boolean): void => {
-    const next = new Set(expanded);
-    const pinned = new Set(editing);
-    for (const i of indices) {
-      if (open) next.add(i);
-      else {
-        next.delete(i);
-        pinned.delete(i);
+  }, [input, setEditing, setPriority, setSearch]);
+  const focusRule = useCallback(
+    (index: number): void => {
+      requestAnimationFrame(() => {
+        (document.getElementById(id + '-' + String(index) + '-toggle') ?? input.current)?.focus();
+      });
+    },
+    [id, input],
+  );
+  const toggle = useCallback(
+    (indices: number[], open: boolean): void => {
+      const next = new Set(expanded);
+      const pinned = new Set(editing);
+      for (const i of indices) {
+        if (open) next.add(i);
+        else {
+          next.delete(i);
+          pinned.delete(i);
+        }
       }
-    }
-    expand(next);
-    setEditing(pinned);
-  };
+      expand(next);
+      setEditing(pinned);
+    },
+    [editing, expand, expanded, setEditing],
+  );
+  // Keep row action references independent of live counter ticks so idle
+  // rows and expanded editors do not re-render every two seconds.
+  const actions = useMemo<RuleRowActions>(
+    () => ({
+      check,
+      inspect: (i) => {
+        inspect('rule_' + String(i));
+      },
+      showBlocker: (index) => {
+        clear();
+        expand(new Set(expanded).add(index));
+        focusRule(index);
+      },
+      change: (i, patch) => {
+        if (filtering) setEditing((prev) => new Set(prev).add(i));
+        form.setFieldValue(
+          'rules',
+          rules.map((item, j) => (i === j ? { ...item, ...patch } : item)),
+        );
+      },
+      toggle: (i, open) => {
+        toggle([i], open);
+      },
+      reveal: (i) => {
+        clear();
+        focusRule(i);
+      },
+      collapse: (i) => {
+        toggle([i], false);
+        focusRule(i);
+      },
+      savePreset: (rule) => {
+        show({ page: 'edit', draft: fromRule(rule) });
+      },
+      move: (i, by) => {
+        const to = i + by;
+        const copy = [...rules];
+        const [item] = copy.splice(i, 1);
+        if (filtering || item === undefined || to < 0 || to >= rules.length) return;
+        copy.splice(to, 0, item);
+        expand(new Set([...expanded].map((n) => (n === i ? to : n === to ? i : n))));
+        form.setFieldValue('rules', copy);
+        const up = to === rules.length - 1 || (to !== 0 && by < 0);
+        requestAnimationFrame(() => {
+          document.getElementById(id + '-' + String(to) + (up ? '-up' : '-down'))?.focus();
+        });
+      },
+      remove: (i) => {
+        const shift = (set: Set<number>): Set<number> => new Set([...set].filter((n) => n !== i).map((n) => (n > i ? n - 1 : n)));
+        expand(shift(expanded));
+        setEditing(shift(editing));
+        form.setFieldValue(
+          'rules',
+          rules.filter((_, j) => j !== i),
+        );
+        const other = visible.find((row) => row.i > i) ?? visible.findLast((row) => row.i < i);
+        requestAnimationFrame(() => {
+          const target =
+            other === undefined
+              ? input.current
+              : document.getElementById(id + '-' + String(other.i > i ? other.i - 1 : other.i) + '-toggle');
+          (target ?? document.getElementById('priority-find'))?.focus();
+        });
+      },
+    }),
+    [
+      check,
+      clear,
+      editing,
+      expand,
+      expanded,
+      filtering,
+      focusRule,
+      form,
+      id,
+      input,
+      inspect,
+      rules,
+      setEditing,
+      show,
+      toggle,
+      visible,
+    ],
+  );
   return (
     <section aria-labelledby={id + '-title'} className="@container/rules grid min-w-0 gap-3 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 id={id + '-title'} className="font-semibold">
-          Rules and exceptions
-        </h4>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            type="button"
-            variant="outline"
-            onClick={() => {
-              show({ page: 'list' });
-            }}
-          >
-            <LayoutGridIcon aria-hidden />
-            Application presets
-          </Button>
-          <Button
-            size="sm"
-            type="button"
-            id={id + '-add'}
-            disabled={full}
-            onClick={() => {
-              add([newRule()]);
-            }}
-          >
-            <PlusIcon aria-hidden />
-            Add rule
-          </Button>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <h2 tabIndex={-1} id={id + '-title'} className="text-base font-semibold">
+            Rules and exceptions
+          </h2>
+          <span className="text-xs text-muted-foreground tabular">
+            {rules.length} of {maxRules} rules
+          </span>
         </div>
+        {rules.length > 0 && (
+          <Button
+            type="button"
+            variant="link"
+            className="h-auto min-h-8 gap-1 px-0 text-xs"
+            onClick={() => {
+              focusAfterRender(() => document.querySelector('#priority-details [role="tab"][aria-selected="true"]'));
+            }}
+          >
+            Priority details <ArrowDownIcon aria-hidden />
+          </Button>
+        )}
       </div>
-      {view !== undefined && (
-        <PresetDialog
-          view={view}
-          show={show}
-          rules={rules}
-          presets={presets}
-          devices={devices}
-          setPresets={(next) => {
-            form.setFieldValue('presets', next);
-          }}
-          addRules={add}
-        />
-      )}
       {rules.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-full min-w-0 @min-[34rem]/rules:flex-1">
@@ -275,7 +329,7 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
                 focusRule(hiddenError.i);
               }}
             >
-              Check rule {hiddenError.i + 1}
+              Fix rule #{hiddenError.i + 1}
             </Button>
           )}
           <Button type="button" variant="link" className="text-xs" onClick={clear}>
@@ -284,11 +338,11 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
         </div>
       )}
       {rules.length === 0 || visible.length === 0 ? (
-        <div className="grid justify-items-center gap-1 rounded-lg border border-dashed bg-muted/30 px-4 py-6 text-center">
+        <div className="flex flex-wrap items-baseline gap-x-2 border-y py-4">
           <p className="font-medium">{rules.length === 0 ? 'No custom rules yet' : 'No matching rules'}</p>
           <p className="text-xs text-muted-foreground">
             {rules.length === 0
-              ? 'Add a rule or choose an application preset to get started.'
+              ? 'Start with Find traffic, a preset or Add rule.'
               : 'Try a device name, an address or a port number.'}
           </p>
         </div>
@@ -305,7 +359,7 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
               <span>Source</span>
               <span>Traffic</span>
               <span>Priority</span>
-              <span className="text-right">LAN hits</span>
+              <span className="text-right">Outgoing matches</span>
             </div>
             <span className="w-12 text-center">Enabled</span>
           </div>
@@ -322,33 +376,11 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
                   open={open}
                   last={i === rules.length - 1}
                   filtering={filtering}
-                  count={hits?.['rule_' + String(i)]}
+                  activity={activity[i]}
+                  state={lan.state}
                   blockers={blockers}
                   presetBlocked={rule.preset === true && blockers?.some((n) => rules[n]?.preset !== true) === true}
-                  change={(patch) => {
-                    if (filtering) setEditing((prev) => new Set(prev).add(i));
-                    update(rules.map((item, j) => (i === j ? { ...item, ...patch } : item)));
-                  }}
-                  toggle={(on) => {
-                    toggle([i], on);
-                  }}
-                  reveal={() => {
-                    clear();
-                    focusRule(i);
-                  }}
-                  collapse={() => {
-                    toggle([i], false);
-                    focusRule(i);
-                  }}
-                  savePreset={() => {
-                    show({ page: 'edit', draft: fromRule(rule) });
-                  }}
-                  move={(by) => {
-                    move(i, by);
-                  }}
-                  remove={() => {
-                    remove(i);
-                  }}
+                  actions={actions}
                 />
               );
             })}
@@ -356,9 +388,7 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
-        <span>
-          {rules.length} of {maxRules} rules · First matching override wins. Main LAN presets run last.
-        </span>
+        <span>First matching override wins. Main LAN presets run last.</span>
         <Button
           type="button"
           size="sm"
@@ -375,4 +405,4 @@ export function Rules({ form, rules, devices, presets, hits, ignoresMarks, showF
       </div>
     </section>
   );
-}
+});

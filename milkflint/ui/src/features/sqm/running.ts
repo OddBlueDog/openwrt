@@ -9,10 +9,8 @@ import { bool, type Section, str } from '@/lib/api/uci';
 import { formatBitrate } from '@/lib/format';
 import { words } from './gso';
 
-/** sqm-scripts' name for a device's download ifb */
-export function ifbOf(device: string): string {
-  return `ifb4${device}`.slice(0, 15);
-}
+import { ifbOf } from './cake';
+export { ifbOf } from './cake';
 
 /** A device's CAKE: a plain one at its root, or multi-queue CAKE's root. */
 function rootCake(qdiscs: readonly CakeQdisc[], device: string): CakeQdisc | undefined {
@@ -67,7 +65,7 @@ export function shapingProblems(queue: Section | undefined, qdiscs: readonly Cak
         problems.push(`${d.name} run ${kindName(cake.kind)}, not ${kindName(d.kind)} as saved.`);
       const bandwidth = cake.options?.bandwidth;
       const bits = typeof bandwidth === 'number' ? bandwidth * 8 : 0;
-      if (!d.autorate && Math.round(bits / 1000) !== d.kbit) {
+      if (!d.autorate && (typeof bandwidth === 'number' || bandwidth === 'unlimited') && Math.round(bits / 1000) !== d.kbit) {
         problems.push(
           `${d.name} are shaped at ${bits === 0 ? 'no limit' : formatBitrate(bits)}, not the ${formatBitrate(d.kbit * 1000)} saved.`,
         );

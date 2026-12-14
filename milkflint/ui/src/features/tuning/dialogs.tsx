@@ -228,12 +228,12 @@ export function RestoreDialog({
             />
             <RestoreItem label="Wi-Fi threads on every CPU" to="On" from={data.form.wifiAll ? undefined : 'Off'} />
             <RestoreItem label="Internet receive threads first" to="On" from={data.form.ringsRt ? undefined : 'Off'} />
+            <RestoreItem label="Spread what the LAN ports receive" to="On" from={data.form.lanRps ? undefined : 'Off'} />
             <RestoreItem
               label="Longest receive interrupt delay"
               to={rxDelayLabel(defaults.rxDelay)}
               from={data.form.rxDelay === defaults.rxDelay ? undefined : rxDelayLabel(data.form.rxDelay)}
             />
-            {data.form.lanRps && <RestoreItem label="Spread what the LAN ports receive" to="Off" from="On" />}
             {data.form.pdmaStag && <RestoreItem label="Let RSS spread what the LAN ports receive" to="Off" from="On" />}
             {data.form.dsaGro && <RestoreItem label="Group what the LAN ports receive in one pass" to="Off" from="On" />}
             {data.form.rxDimPerRing && <RestoreItem label="Each receive ring picks its own interrupt delay" to="Off" from="On" />}

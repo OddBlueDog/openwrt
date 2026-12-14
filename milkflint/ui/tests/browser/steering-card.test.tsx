@@ -3,10 +3,13 @@
 // RSS is chosen on a PPPoE line, whose packets RSS can't spread.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
+import { page } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { RestoreDialog } from '@/features/tuning/dialogs';
 import { SteeringCard } from '@/features/tuning/essentials';
+import { CpuCard } from '@/features/tuning/expert';
 import { defaults, type Steering, type TuningData } from '@/features/tuning/model';
 import type { NetworkLive } from '@/hooks/use-network-live';
 import { renderWithProviders } from './render';
@@ -66,6 +69,30 @@ test('Automatic on a PPPoE line uses RPS, says why, and that each CPU gets its o
 test('Automatic on another line uses RSS', async () => {
   const screen = await card('auto', false);
   await expect.element(screen.getByText('RSS', { exact: true })).toBeVisible();
+});
+
+test('RSS spreads LAN traffic in software by default, with hardware LAN hashing still off', async () => {
+  const set = vi.fn();
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <CpuCard form={defaults} saved={defaults} status={undefined} rss set={set} />
+    </TooltipProvider>,
+  );
+  const lan = screen.getByRole('switch', { name: 'Spread what the LAN ports receive', exact: true });
+  await expect.element(lan).toBeChecked();
+  await expect.element(screen.getByRole('switch', { name: 'Let RSS spread what the LAN ports receive' })).not.toBeChecked();
+  await lan.click();
+  expect(set).toHaveBeenCalledWith('lanRps', false);
+});
+
+test('Restore defaults shows that LAN spreading will go back on', async () => {
+  const saved = data('auto', false);
+  saved.form.lanRps = false;
+  await renderWithProviders(
+    <RestoreDialog open data={saved} dirty={false} onCancel={() => undefined} onRestore={() => undefined} />,
+  );
+  const row = page.getByRole('listitem').filter({ hasText: /^Spread what the LAN ports receive: On/ });
+  await expect.element(row.getByText('now Off')).toBeVisible();
 });
 
 test('RSS chosen on a PPPoE line: a warning that it spreads nothing, and what Automatic does', async () => {

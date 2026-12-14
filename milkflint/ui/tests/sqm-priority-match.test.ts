@@ -6,7 +6,7 @@ import { section } from './uci-fixture.ts';
 import { newRule } from '../src/features/sqm/priority-presets.ts';
 import { markingLabel, matchesRule, priorityMap, shadowedRules, wifiPriority } from '../src/features/sqm/priority-match.ts';
 
-test('wireless preview keeps only distinct QoS maps of enabled access points', () => {
+test('wireless preview retains separate identities for each enabled access point', () => {
   const ap = { mode: 'ap', device: 'radio0' };
   assert.deepEqual(
     priorityMapsOf([
@@ -18,8 +18,12 @@ test('wireless preview keeps only distinct QoS maps of enabled access points', (
       section('wifi-iface', 'main', ap),
       section('wifi-iface', 'guest', { ...ap, qos_map_set: OPENWRT_QOS_MAP }),
       section('wifi-iface', 'iot', { ...ap, qos_map_set: OPENWRT_QOS_MAP }),
-    ]),
-    ['', OPENWRT_QOS_MAP],
+    ]).map((ap) => [ap.iface, ap.map, ap.editable]),
+    [
+      ['main', '', false],
+      ['guest', OPENWRT_QOS_MAP, false],
+      ['iot', OPENWRT_QOS_MAP, false],
+    ],
   );
 });
 
@@ -83,6 +87,41 @@ test('a conflict must cover source, destination, ports, protocol, family and inc
   assert.equal(shadowedRules([v6, newRule('any')]).size, 0);
   assert.equal(shadowedRules([{ ...broad, enabled: false }, specific]).size, 0);
   assert.equal(shadowedRules([newRule(), specific]).size, 0);
+});
+
+test('a rule on a device’s MAC and a rule on its address are the same device once its addresses are known', () => {
+  const mac = '02:00:00:00:00:50';
+  const owners = (m: string) => (m === mac ? ['192.168.1.50', 'fd00::50'] : []);
+  const byAddress = { ...newRule('192.168.1.50'), protocol: 'udp' as const, ports: '3074', priority: 'normal' as const };
+  const finder = { ...byAddress, device: mac, subnet: '203.0.113.9/32', priority: 'video' as const };
+  // An earlier rule on the address takes the packets the MAC rule would: nft's first match returns.
+  assert.equal(shadowedRules([byAddress, finder]).size, 0, 'unknown without the addresses');
+  assert.deepEqual(shadowedRules([byAddress, finder], false, owners).get(1), [0]);
+  assert.deepEqual(shadowedRules([{ ...byAddress, device: '192.168.1.0/24' }, finder], false, owners).get(1), [0]);
+  // The other way round: the MAC first, then one of its addresses.
+  assert.deepEqual(shadowedRules([{ ...finder, subnet: '' }, byAddress], false, owners).get(1), [0]);
+  // Not covered: another device’s address, a subnet without it, or only one of two families.
+  assert.equal(shadowedRules([{ ...byAddress, device: '192.168.1.51' }, finder], false, owners).size, 0);
+  assert.equal(shadowedRules([{ ...byAddress, device: '192.168.2.0/24' }, finder], false, owners).size, 0);
+  assert.equal(shadowedRules([byAddress, { ...finder, subnet: '' }], false, owners).size, 0, 'IPv6 from the MAC still matches');
+  assert.deepEqual(
+    shadowedRules([byAddress, { ...byAddress, device: 'fd00::/64' }, { ...finder, subnet: '' }], false, owners).get(2),
+    [0, 1],
+  );
+  // A MAC with no known address in the family is not assumed covered.
+  assert.equal(shadowedRules([byAddress, { ...finder, device: '02:00:00:00:00:99' }], false, owners).size, 0);
+  // An address rule after the MAC rule is only covered for a single host.
+  assert.equal(
+    shadowedRules(
+      [
+        { ...finder, subnet: '' },
+        { ...byAddress, device: '192.168.1.0/24' },
+      ],
+      false,
+      owners,
+    ).size,
+    0,
+  );
 });
 
 test('overrides precede main LAN presets, preserving IPv6 ports, trust resets and both transports', () => {

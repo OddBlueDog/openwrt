@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { isMac } from '@/lib/schemas';
 import { anyDevice, deviceKey, isSourceAddress, isSubnet } from './priority-devices';
 
-export const priorities = ['normal', 'background', 'gaming', 'voice', 'video'] as const;
+// Highest CAKE queue first, breaking ties by the default Wi-Fi queue.
+export const priorities = ['voice', 'gaming', 'video', 'normal', 'background'] as const;
 export const protocols = ['any', 'tcp', 'udp'] as const;
 const service = z.strictObject({
   priority: z.enum(priorities),
@@ -85,12 +86,13 @@ export function serviceProblem(r: Service): string | undefined {
 
 const size = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
 export const maxRules = 64;
+export const maxRuleBytes = 16384;
 export const maxImportBytes = 65536;
 export const maxServices = 16;
 
 export function rulesProblem(rules: PriorityRule[]): string | undefined {
   if (rules.length > maxRules) return 'Use up to 64 rules.';
-  if (size(rules) > 16384) return 'These rules exceed 16 KiB. Shorten names or remove some rules.';
+  if (size(rules) > maxRuleBytes) return 'These rules exceed 16 KiB. Shorten names or remove some rules.';
   for (const r of rules) {
     const error = ruleProblem(r);
     if (error !== undefined) return error;
@@ -116,7 +118,9 @@ export const league: AppPreset = {
   services: ['5000-5500', '7000-8000'].map((ports) => ({ priority: 'gaming', protocol: 'udp', ports, subnet: '', preset: true })),
 };
 export const bedrock: AppPreset = { ...fromRule(newRule('', true)), name: 'Minecraft Bedrock' };
-export const builtIns = [league, bedrock];
+// These two names were reserved in the original transfer format. New
+// catalogue entries must never invalidate existing personal libraries.
+const reserved = [league, bedrock];
 const key = (name: string): string => name.normalize('NFC').trim().toLowerCase();
 function serviceKey(s: Service): string {
   return JSON.stringify([
@@ -134,7 +138,7 @@ function serviceKey(s: Service): string {
 export function libraryProblem(items: AppPreset[]): string | undefined {
   if (items.length > 64) return 'Keep up to 64 personal presets.';
   if (size(items) > 16384) return 'The preset library exceeds 16 KiB. Remove some services or presets.';
-  const names = new Set(builtIns.map((b) => key(b.name)));
+  const names = new Set(reserved.map((b) => key(b.name)));
   for (const item of items) {
     if (!validName(item.name) || item.name.trim() === '') return 'Give the preset a name of up to 64 characters.';
     if (names.has(key(item.name))) return 'That preset name is already in use.';

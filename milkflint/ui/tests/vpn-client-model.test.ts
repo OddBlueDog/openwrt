@@ -856,6 +856,22 @@ test('what someone changed in LuCI shows as drift; options the page doesn’t ma
   assert.deepEqual(drift(data([])), [], 'nothing to put back without a tunnel');
 });
 
+test('an upgrade’s enabled 1 on every firewall rule is no drift; a rule turned off elsewhere is', () => {
+  // features/luci/uci-defaults fills enabled '1' into every rule after an upgrade, as LuCI's Firewall page saves it
+  const t = wg();
+  const present = onRouter([t], ['bbc.co.uk']);
+  const rules = present.firewall.filter((s) => s['.type'] === 'rule');
+  assert.deepEqual(rules.map((s) => s['.name']).sort(), ['wg_out_leak_lan', 'wg_out_mark6_lan', 'wg_out_mark_lan']);
+  for (const r of rules) r['enabled'] = '1';
+  const d = data([t], { direct: ['bbc.co.uk'], present });
+  assert.deepEqual(drift(d), []);
+  assert.deepEqual(toChanges([t], ['bbc.co.uk'], d), []);
+  const leak = rules.find((s) => s['.name'] === 'wg_out_leak_lan');
+  assert.ok(leak !== undefined);
+  leak['enabled'] = '0';
+  assert.deepEqual(drift(d), [{ op: 'unset', config: 'firewall', section: 'wg_out_leak_lan', options: ['enabled'] }]);
+});
+
 test('a tunnel saved before its DNS forwarder had a rule of its own gets it on the next save', () => {
   const tunnels = [
     wg('wg_out', 1, { addresses: ['10.64.12.7/32', 'fd00::7/128'] }),

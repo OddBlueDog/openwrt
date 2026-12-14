@@ -80,6 +80,28 @@ test('turning Fair share off survives saving priorities and later switching prio
   assert.equal(save(changed, false).form.perDevice, false);
 });
 
+test('either switch alone installs Diffserv4 for uploads and downloads without manual queue edits', () => {
+  const data = load();
+  for (const automatic of [true, false]) {
+    const draft = { ...data.form, automatic, custom: !automatic };
+    const changes = toChanges(sqmFormSchema(data).parse(draft), data);
+    const updated = applied({ sqm: [q], milkflint: [milk] }, changes);
+    const active = load(updated['sqm'], updated['milkflint']);
+    assert.equal(active.queue?.['script'], 'layer_cake.qos');
+    assert.equal(active.iqdiscOpts, 'nat dual-dsthost ingress rtt 85ms diffserv4 wash');
+    assert.equal(active.eqdiscOpts, 'nat dual-srchost ack-filter no-split-gso diffserv4');
+    assert.equal(active.form.restoreDscp, true);
+    assert.equal(priorityConflict(active), false);
+    const off = toChanges({ ...active.form, automatic: false, custom: false }, active);
+    const restored = applied(updated, off);
+    assert.deepEqual(restored['sqm'], [q]);
+    assert.deepEqual(
+      restored['milkflint']?.find((s) => s['.name'] === 'cake'),
+      milk,
+    );
+  }
+});
+
 test('default off, one save, no drift and exact rollback including LuCI overrides', () => {
   const d = load();
   assert.equal(d.form.automatic, false);
@@ -148,6 +170,41 @@ test('invalid settings are never silently replaced by a blank rule list', () => 
   const d = load([q], [milk, section('priorities', 'priorities', { enabled: '1', rules: 'broken' })]);
   assert.equal(sqmFormSchema(d).safeParse(d.form).success, false);
   assert.equal(sqmFormSchema(d).safeParse({ ...d.form, automatic: false, custom: false }).success, true);
+});
+
+test('malformed priority options cannot be applied as if absent, and pausing both remains possible', () => {
+  for (const option of [
+    'automatic',
+    'custom',
+    'trust_devices',
+    'trust_exceptions',
+    'watch_priority',
+    'rules',
+    'p2p',
+    'downloads',
+    'p2p_min_peers',
+    'p2p_min_kbit',
+  ]) {
+    const s = section('priorities', 'priorities', { enabled: '1', automatic: '1', custom: '1', [option]: ['0'] });
+    const data = load([q], [milk, s]);
+    const schema = sqmFormSchema(data);
+    assert.equal(schema.safeParse({ ...data.form, automatic: true, custom: true }).success, false, option);
+    assert.equal(schema.safeParse({ ...data.form, automatic: false, custom: false }).success, true, option);
+  }
+});
+
+test('saved rule and trust JSON must fit the worker limits before any whitespace is removed', () => {
+  for (const [key, limit] of [
+    ['rules', 16384],
+    ['trust_exceptions', 4096],
+  ] as const) {
+    for (const excess of [0, 1]) {
+      const raw = '[]'.padEnd(limit + excess);
+      const s = section('priorities', 'priorities', { enabled: '1', automatic: '1', custom: '1', [key]: raw });
+      const data = load([q], [milk, s]);
+      assert.equal(sqmFormSchema(data).safeParse(data.form).success, excess === 0, key);
+    }
+  }
 });
 
 test('source addresses and ports are independent filters with explicit Any device selection', () => {

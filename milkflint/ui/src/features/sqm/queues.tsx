@@ -14,36 +14,33 @@ import { pathSentence } from '@/lib/network-text';
 import { cn } from '@/lib/utils';
 import { delayMs } from './cake';
 import type { LiveDirection, SqmLive } from './live';
+import { classNames } from './priority-classes';
 import { classDelays, queueNumber } from './surface';
 
 const tinNames: Record<string, string[]> = {
   besteffort: ['All traffic'],
   diffserv3: ['Background', 'Normal', 'Voice'],
-  diffserv4: ['Background', 'Normal', 'Video', 'Voice & games'],
+  diffserv4: [...classNames],
   diffserv8: ['Tin 0', 'Tin 1', 'Tin 2', 'Tin 3', 'Tin 4', 'Tin 5', 'Tin 6', 'Tin 7'],
 };
 
-/** a queue's busiest tin: its delay is the queue's */
-function busiestDelay(d: LiveDirection, i: number): number | undefined {
-  const tins = d.queues[i]?.tins ?? [];
-  return tins.reduce<(typeof tins)[number] | undefined>(
-    (best, t) => ((t.sent_bytes ?? 0) > (best?.sent_bytes ?? -1) ? t : best),
-    undefined,
-  )?.avg_delay_us;
-}
-
 function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
   const multi = d.root.kind === 'cake_mq';
-  const known = d.rates.some((r) => r !== undefined);
+  const known = d.rates.length > 0 && d.rates.every((r) => r !== undefined);
   const inUse = d.rates.filter((r) => r !== undefined && r > 0).length;
   const fill = d.download ? 'bg-chart-2' : 'bg-chart-1';
   const share = (rate: number | undefined): number =>
     rate === undefined || d.rate === undefined || d.rate <= 0 ? 0 : (rate / d.rate) * 100;
   const tins = classDelays(d.queues);
-  const names = tinNames[d.root.options?.diffserv ?? d.queues[0]?.options?.diffserv ?? 'diffserv' + String(tins.length)] ?? [];
+  const names = tinNames[d.history.mode ?? ''] ?? [];
   const stats = d.summary;
   return (
-    <section className="flex min-w-0 flex-col gap-3" aria-label={d.download ? 'Download queues' : 'Upload queues'}>
+    <section
+      id={d.download ? 'queues-Download' : 'queues-Upload'}
+      tabIndex={-1}
+      className="flex min-w-0 flex-col gap-3"
+      aria-label={d.download ? 'Download queues' : 'Upload queues'}
+    >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
         <h3 className="font-medium">
           {d.download ? 'Download' : 'Upload'} <span className="font-mono text-xs text-muted-foreground">{d.dev}</span>
@@ -53,13 +50,19 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
           {d.rate === undefined ? '—' : formatBitrate(d.rate)}
         </span>
       </div>
-      {multi && d.queues.length <= 8 ? (
-        <div className="flex flex-col gap-1.5">
+      {multi ? (
+        <div className="flex max-h-80 flex-col gap-1.5 overflow-y-auto">
           {d.queues.map((q, i) => {
             const rate = d.rates[i];
             const cpu = d.cpus[i];
+            const child = d.history.children[i];
             return (
-              <div key={queueKey(q)} className="grid grid-cols-[5.5rem_minmax(0,1fr)_5.5rem] items-center gap-x-3 text-xs">
+              <div
+                key={queueKey(q)}
+                id={'queues-' + (d.download ? 'Download' : 'Upload') + '-' + String(queueNumber(q))}
+                tabIndex={-1}
+                className="grid grid-cols-[5.5rem_minmax(0,1fr)_5.5rem] items-center gap-x-3 text-xs"
+              >
                 <span className="flex flex-col leading-tight">
                   <span>Queue {queueNumber(q)}</span>
                   <span className="text-muted-foreground">{cpu === undefined ? 'any CPU' : `CPU ${String(cpu)}`}</span>
@@ -72,31 +75,18 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
                 </div>
                 <span className="flex flex-col text-right leading-tight tabular">
                   <span>{rate === undefined ? '—' : formatBitrate(rate)}</span>
-                  <span className="text-muted-foreground">{delayMs(busiestDelay(d, i))}</span>
+                  <span className="text-muted-foreground">Wait {delayMs(child?.avg)}</span>
                 </span>
-              </div>
-            );
-          })}
-        </div>
-      ) : multi ? (
-        <div className="flex gap-1">
-          {d.queues.map((q, i) => {
-            const rate = d.rates[i];
-            const label = `Queue ${String(queueNumber(q))}`;
-            return (
-              <div
-                key={queueKey(q)}
-                title={`${label}: ${rate === undefined ? '—' : formatBitrate(rate)}`}
-                className="h-2 flex-1 overflow-hidden rounded-full bg-muted"
-              >
-                <div className={cn('h-full rounded-full', fill)} style={{ width: `${String(share(rate))}%` }} />
+                {child?.backlog !== undefined && child.backlog > 0 && (
+                  <span className="col-span-3 text-xs text-muted-foreground">Backlog · {formatBytes(child.backlog)}</span>
+                )}
               </div>
             );
           })}
         </div>
       ) : null}
       {tins.length > 1 && (
-        <table className="w-full text-right text-xs tabular">
+        <table className="w-full table-fixed text-right text-xs wrap-anywhere tabular">
           <caption className="sr-only">{d.download ? 'Download' : 'Upload'} bytes and queue delay by priority</caption>
           <thead className="text-muted-foreground">
             <tr className="border-b [&>th]:pb-1.5 [&>th]:font-normal">
@@ -104,8 +94,8 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
                 Priority
               </th>
               <th scope="col">Arrived</th>
-              <th scope="col">Avg wait</th>
-              <th scope="col">Peak wait</th>
+              <th scope="col">Last avg</th>
+              <th scope="col">Last peak</th>
             </tr>
           </thead>
           <tbody className="divide-y">
@@ -114,7 +104,7 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
                 <th scope="row" className="text-left font-medium">
                   {names[i] ?? 'Tin ' + String(i)}
                 </th>
-                <td>{formatBytes(t.bytes)}</td>
+                <td>{d.queues.every((q) => q.tins?.[i]?.sent_bytes !== undefined) ? formatBytes(t.bytes) : '—'}</td>
                 <td>{delayMs(t.avg)}</td>
                 <td>
                   {delayMs(t.peak)}
@@ -166,7 +156,7 @@ export function QueuesCard({
   const mqDownload = download?.root.kind === 'cake_mq';
   return (
     <Card className="py-0">
-      <details className="group/queues">
+      <details id="sqm-queues" className="group/queues">
         <summary className="flex min-h-14 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 px-5 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
           <ChevronDownIcon
             aria-hidden
@@ -174,7 +164,13 @@ export function QueuesCard({
           />
           Queues and processors
           <span className="ml-auto text-xs font-normal text-muted-foreground">
-            {download === undefined ? 'Upload only' : mqDownload ? 'Multi-queue download' : 'One download queue'}
+            {live.directions.length === 0
+              ? 'Queue readings unavailable'
+              : download === undefined
+                ? 'Upload only'
+                : mqDownload
+                  ? 'Multi-queue download'
+                  : 'One download queue'}
             {net.cpus.some((c) => c.network !== undefined) && (
               <>
                 {' '}
@@ -193,7 +189,7 @@ export function QueuesCard({
             <p className="text-xs text-muted-foreground">
               Arrived counts bytes entering each priority since the queue started, including packets later dropped. Waits show the
               highest average and peak across queues. Q identifies the queue with the peak. Idle queues can keep their last
-              reading.
+              reading. Priority activity shows current averages only for active queues.
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t pt-4 text-sm">

@@ -1,46 +1,79 @@
-import { useQuery } from '@tanstack/react-query';
-import { InfoIcon, TriangleAlertIcon } from 'lucide-react';
-import { type ReactElement, useState } from 'react';
-import { CardHeading } from '@/components/card-heading';
+import { evaluate } from '@tanstack/react-form';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ChevronRightIcon, InfoIcon, LayoutGridIcon, PlusIcon, SearchIcon, TriangleAlertIcon } from 'lucide-react';
+import {
+  lazy,
+  Suspense,
+  type ReactElement,
+  type Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useState,
+} from 'react';
 import { FormField, SelectField } from '@/components/form';
 import { MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import { Card, CardContent, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import type { SettingsFormApi } from '@/lib/form/use-settings-form';
-import { formatBytes } from '@/lib/format';
-import { useLive } from '@/lib/query/use-live';
-import type { PriorityStatus } from './api';
+import { priorityIssue } from './priority-diagnostics';
+import type { PriorityReadings } from './priority-readings';
+import { Diagnostic, PriorityDashboard } from './priority-dashboard';
+import type { Selection } from './priority-check';
+import type { SavedRun } from './priority-comparison';
 import type { SqmData, SqmForm, SqmErrors } from './model';
 import { modes, newRule, priorityConflict, SWARM } from './priorities';
-import { MatchActivity } from './priority-activity';
+import { MatchActivity, TransferActivity } from './priority-activity';
 import { Rules } from './priority-rules';
 import { DeviceTrust, PriorityAlerts } from './priority-trust';
-import { deviceFor, type PriorityDevice } from './priority-devices';
-import { maxRules } from './priority-presets';
+import { anyDevice, type PriorityDevice } from './priority-devices';
+import { libraryProblem, maxRules, type PriorityRule, ruleProblem, serviceProblem, type Service } from './priority-presets';
+import { PrioritySheet } from './priority-sheet';
 import { PriorityQueueOptions } from './priority-queue';
 import { backgroundRisk } from './surface';
 import { sqmQueries } from './queries';
+import { type PriorityEntry, usePriorityEntry } from '../priority-entry';
+import { readPrioritySnapshot } from '../lan/queries';
+import type { ClassIndex, Side } from './priority-classes';
+import type { Entry } from './preset-catalogue';
+import type { FinderStart } from './priority-finder';
+import type { Review } from './priority-rule-review';
+import { PriorityOverview, type PriorityView } from './priority-overview';
+import { MapContext } from './priority-map-context';
+import { focusAfterRender, useRuleWorkspace } from './use-rule-workspace';
+import { shadowedRules } from './priority-match';
+import { trustProblem } from './priorities';
+
+const PresetDialog = lazy(async () => ({ default: (await import('./preset-dialog')).PresetDialog }));
+const PriorityFinder = lazy(() => import('./priority-finder'));
+const PriorityCheck = lazy(async () => ({ default: (await import('./priority-check')).PriorityCheck }));
+const noDevices: PriorityDevice[] = [];
+
+// Keep the consumed ticket only for the initial handoff. In particular a
+// connection copied from LAN is released when its review is closed.
+function Arrival({ receive }: { receive: (entry: PriorityEntry | undefined) => void }): null {
+  const entry = usePriorityEntry();
+  useEffect(() => {
+    receive(entry);
+  }, [entry, receive]);
+  return null;
+}
 
 type Form = SettingsFormApi<SqmForm>;
 const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 const options = modes.map((value) => ({ value, label: title(value) }));
 
-/** "10 or more, moving 2 Mbit/s or more between them", from the form's two boxes */
-function swarmText(values: SqmForm): string {
-  return `${values.p2pPeers} or more, moving ${values.p2pMinMbit} Mbit/s or more between them`;
-}
-
-/** What makes a swarm, under the two detectors: rarely changed, so folded away. */
 function SwarmSettings({ form, values, errors }: { form: Form; values: SqmForm; errors: SqmErrors }): ReactElement {
-  const usual = values.p2pPeers === String(SWARM.peers.usual) && values.p2pMinMbit === String(SWARM.kbit.usual / 1000);
   const off = values.p2p === 'off';
   return (
     <MoreSettings
       title="P2P detection thresholds"
-      summary={usual ? 'Default' : swarmText(values)}
+      summary={`${values.p2pPeers} peers · ${values.p2pMinMbit} Mbit/s`}
       forceOpen={errors.p2pPeers !== undefined || errors.p2pMinMbit !== undefined}
     >
       {(
@@ -50,8 +83,8 @@ function SwarmSettings({ form, values, errors }: { form: Form; values: SqmForm; 
             label: 'Peers that make a swarm',
             unit: 'peers',
             mode: 'numeric',
-            hint: `Count distinct remote IPs reached from the same source IP and port. Usually ${String(SWARM.peers.usual)}.`,
-            why: 'TCP and UDP count separately. Each remote IP counts once, even across several ports. Peers must exchange data in both directions. Lowering this number can include game lobbies.',
+            hint: `Remote IPs on one local port. Default ${String(SWARM.peers.usual)}.`,
+            why: 'Peers must send and receive data. Each IP counts once per protocol. Lower thresholds may include game lobbies.',
           },
           {
             id: 'p2pMinMbit',
@@ -59,7 +92,7 @@ function SwarmSettings({ form, values, errors }: { form: Form; values: SqmForm; 
             unit: 'Mbit/s',
             mode: 'decimal',
             hint: `Sustained upload or download speed across active peers. Usually ${String(SWARM.kbit.usual / 1000)}.`,
-            why: 'Traffic must be spread across peers. One busy peer cannot carry the group. The router normally checks ten seconds of traffic. At twice this speed it can recognise a swarm in about four seconds. A swarm already in Background is kept there down to a quarter of this speed. Raise the threshold if a multiplayer game is being matched.',
+            why: 'Several peers must share the traffic for about ten seconds, or four at twice the speed. Background treatment continues down to a quarter of this speed.',
           },
         ] as const
       ).map((box) => (
@@ -100,172 +133,6 @@ function SwarmSettings({ form, values, errors }: { form: Form; values: SqmForm; 
   );
 }
 
-function Activity({
-  live,
-  custom,
-  full,
-  devices,
-  keep,
-}: {
-  live: PriorityStatus | undefined;
-  custom: boolean;
-  full: boolean;
-  devices: PriorityDevice[];
-  keep: (ip: string) => void;
-}): ReactElement {
-  if (live === undefined) return <p className="text-sm text-muted-foreground">Waiting for the router’s counters.</p>;
-  return (
-    <div className="grid min-w-0 gap-2 text-sm">
-      <h4 className="font-medium">
-        Likely transfers · {live.total} {live.total === 1 ? 'connection' : 'connections'}
-      </h4>
-      {live.warning !== null && live.warning !== undefined && (
-        <Note tone="warning" icon={<TriangleAlertIcon />}>
-          {live.warning}
-        </Note>
-      )}
-      {live.message !== null && live.message !== undefined && (
-        <Note tone="info" icon={<InfoIcon />}>
-          {live.message}
-        </Note>
-      )}
-      {live.devices.length > 0 && (
-        <p className="text-xs text-muted-foreground">
-          {custom && full
-            ? 'Remove a rule before adding another exception.'
-            : custom
-              ? 'Keep Normal adds a rule for the whole address. Narrow it to a service in the editor before saving.'
-              : 'Turn on Custom rules and presets to add a Keep Normal exception.'}
-        </p>
-      )}
-      {live.devices.map((d) => (
-        <div key={d.device} className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <p className="font-medium wrap-anywhere">
-              {[deviceFor(devices, d.device)?.name, d.device].filter(Boolean).join(' · ')}
-            </p>
-            <p className="text-xs text-muted-foreground">
-              {[
-                d.p2p > 0 ? String(d.p2p) + ' P2P' : '',
-                d.downloads > 0 ? String(d.downloads) + (d.downloads === 1 ? ' large download' : ' large downloads') : '',
-              ]
-                .filter(Boolean)
-                .join(' · ')}{' '}
-              · {d.count} total · {formatBytes(d.bytes)} in the last sample · {d.background} Background
-            </p>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!custom || full}
-            variant="outline"
-            onClick={() => {
-              keep(d.device);
-            }}
-          >
-            Keep Normal
-          </Button>
-        </div>
-      ))}
-      {live.more > 0 && <p>And {live.more} more devices</p>}
-      <p className="text-xs text-muted-foreground">
-        LAN hits since rules loaded · Teams audio {live.hits['teams_audio'] ?? 0} · Teams video {live.hits['teams_video'] ?? 0} ·
-        Zoom {live.hits['zoom_media'] ?? 0} · Automatic Background {live.hits['transfers'] ?? 0}
-      </p>
-      <p className="text-xs text-muted-foreground">
-        One outgoing packet can set the priority of many replies. See bytes by priority under Queues and processors.
-      </p>
-    </div>
-  );
-}
-
-function Editor({ form, values, data }: { form: Form; values: SqmForm; data: SqmData }): ReactElement {
-  const devices = useQuery(sqmQueries.devices()).data ?? [];
-  // Keep Normal prepends a rule. Reset the index-based view so the new
-  // exception is visible even when the old list was filtered.
-  const [kept, setKept] = useState(0);
-  const saved = data.form.automatic || data.form.custom;
-  const { data: live, at, error } = useLive({ ...sqmQueries.priorities(), enabled: saved });
-  const same =
-    values.custom === data.form.custom &&
-    values.p2p === data.form.p2p &&
-    values.downloads === data.form.downloads &&
-    values.p2pPeers === data.form.p2pPeers &&
-    values.p2pMinMbit === data.form.p2pMinMbit &&
-    values.automatic === data.form.automatic &&
-    values.trustDevices === data.form.trustDevices &&
-    JSON.stringify(values.trustExceptions) === JSON.stringify(data.form.trustExceptions) &&
-    JSON.stringify(values.rules) === JSON.stringify(data.form.rules);
-  return (
-    <>
-      {values.custom && (
-        <Rules
-          key={kept}
-          showFirst={kept > 0}
-          form={form}
-          devices={devices}
-          presets={values.presets}
-          rules={values.rules}
-          hits={data.form.custom && same ? live?.hits : undefined}
-          ignoresMarks={!values.trustDevices || values.trustExceptions.length > 0}
-        />
-      )}
-      <DeviceTrust form={form} values={values} devices={devices} />
-      {saved && !same && (
-        <p className="text-xs text-muted-foreground">Activity reflects the saved priorities until you save your changes.</p>
-      )}
-      {saved && data.form.watchPriority && <PriorityAlerts live={live} devices={devices} stale={error !== undefined} />}
-      {values.automatic && data.form.automatic ? (
-        <Activity
-          custom={values.custom}
-          full={values.rules.length >= maxRules}
-          devices={devices}
-          live={live}
-          keep={(device) => {
-            form.setFieldValue('rules', [newRule(device), ...values.rules]);
-            setKept((n) => n + 1);
-          }}
-        />
-      ) : (
-        saved && (
-          <>
-            {live?.warning !== undefined && live.warning !== null && (
-              <Note tone="warning" icon={<TriangleAlertIcon />}>
-                {live.warning}
-              </Note>
-            )}
-            {live?.message !== undefined && live.message !== null && (
-              <Note tone="info" icon={<InfoIcon />}>
-                {live.message}
-              </Note>
-            )}
-          </>
-        )
-      )}
-      {saved && live !== undefined && at !== undefined && Object.keys(live.hits).length > 0 && (
-        <MatchActivity
-          key={JSON.stringify([
-            data.form.automatic,
-            data.form.custom,
-            data.form.rules,
-            data.form.p2p,
-            data.form.downloads,
-            data.form.trustDevices,
-            data.form.trustExceptions,
-            data.form.watchPriority,
-          ])}
-          at={at}
-          hits={live.hits}
-          bytes={live.bytes}
-          rules={data.form.rules}
-          devices={devices}
-          stale={error !== undefined}
-        />
-      )}
-    </>
-  );
-}
-
 function QueueAdvice({ form, values, data, errors }: PriorityProps): ReactElement | null {
   const pppoe = data.pppoe !== undefined;
   const uploadOverride = data.queue?.['use_mq_egress'] === '1';
@@ -298,11 +165,9 @@ function QueueAdvice({ form, values, data, errors }: PriorityProps): ReactElemen
     <Note tone="warning" icon={<TriangleAlertIcon />} title="Background transfers can delay games and calls">
       <div className="flex flex-col items-start gap-2">
         <p>
-          With multi-queue on, a call or game can wait behind a transfer on the same queue.
-          {downloadRisk && ' One download queue can reduce that delay but may limit top speed on fast lines.'}
-          {uploadOverride &&
-            ' Upload multi-queue is on separately. If your router uses several upload queues, check Advanced → Queue.'}
-          {!customBackground && ' To keep multi-queue, you can switch Background transfers to Observe.'}
+          {downloadRisk && 'One download queue can cut delays on a busy line, but may reduce top speed. '}
+          {uploadOverride && 'Upload multi-queue is on separately. Check Advanced → Queue. '}
+          {!customBackground && 'Observe keeps multi-queue and leaves transfers at their usual priority.'}
         </p>
         {(downloadRisk || !customBackground) && (
           <div className="flex flex-wrap gap-2">
@@ -345,21 +210,363 @@ interface PriorityProps {
   errors: SqmErrors;
 }
 
-export function PriorityCard({ form, values, data, errors }: PriorityProps): ReactElement {
-  const conflict = priorityConflict(data);
+interface WorkspaceProps extends PriorityProps {
+  readings: PriorityReadings;
+  refresh: () => void;
+  advanced?: (() => void) | undefined;
+  visible?: boolean;
+  setup?: () => void;
+  viewQueues?: (side: Side, queue?: number) => void;
+  ref?: Ref<{ reveal: (field: keyof SqmErrors) => void; discard: () => void; forget: () => void }>;
+}
+
+export function PriorityCard({
+  form,
+  values,
+  data,
+  errors,
+  readings,
+  refresh,
+  advanced,
+  visible = true,
+  setup = () => undefined,
+  viewQueues = () => undefined,
+  ref,
+}: WorkspaceProps): ReactElement | null {
+  const [panel, setPanel] = useState<'trust' | 'queue'>();
+  const { lan, queues } = readings;
+  const status = lan.status;
+  const client = useQueryClient();
+  const [arriving, arrive] = useState(true);
+  const [iface, pick] = useState('');
+  const [priority, selectPriority] = useState<Service['priority']>('gaming');
+  const [finder, setFinder] = useState<FinderStart>();
+  const receive = useCallback((entry: PriorityEntry | undefined) => {
+    if (entry?.kind === 'wifi') {
+      pick(entry.iface);
+      focusAfterRender(() => document.getElementById('priority-network'));
+    } else if (entry) setFinder(entry);
+    arrive(false);
+  }, []);
+  const [intent, ask] = useState<{ action: 'manual' | 'review'; device?: string; index?: number }>();
+  const [view, setView] = useState<PriorityView>('map');
+  const [tin, setTin] = useState<ClassIndex>(3);
+  const [selected, select] = useState<Selection>();
+  const [savedRun, keepRun] = useState<SavedRun>();
+  const [filter, choose] = useState('all');
+  const workspace = useRuleWorkspace(form, values, readings.saving);
+  // Keep a projection for this visit. Re-entering the tab should not read
+  // wireless again. Explicit settings invalidation still refreshes it.
+  const [entered] = useState(Date.now);
+  const mapRead = useQuery({
+    ...sqmQueries.priorityMaps(),
+    enabled: visible,
+    staleTime: (query) => (query.state.dataUpdatedAt >= entered ? Infinity : 0),
+  });
+  const deviceRead = useQuery({ ...sqmQueries.devices(), enabled: visible });
+  const devices = deviceRead.data ?? noDevices;
+  const mapIssue = mapRead.isError
+    ? 'Read failed'
+    : !mapRead.data
+      ? 'Loading…'
+      : mapRead.data.length === 0
+        ? 'No enabled networks'
+        : undefined;
+  const aps = mapRead.isError ? undefined : mapRead.data;
+  const mapping = useMemo(() => {
+    const network = aps?.find((ap) => ap.iface === iface);
+    const maps = network ? [network.map] : aps && [...new Set(aps.map((ap) => ap.map))];
+    return { maps, ethernet: iface === 'ethernet' };
+  }, [aps, iface]);
   const active = values.automatic || values.custom;
-  const wasActive = data.form.automatic || data.form.custom;
+  const saved = data.form;
+  const wasActive = saved.automatic || saved.custom;
   const preview = active && (!wasActive || values.repair);
-  const advice = <QueueAdvice form={form} values={values} data={data} errors={errors} />;
+  const live = lan.changed || lan.state === 'Paused' ? undefined : status;
+  const ignoresMarks = !values.trustDevices || values.trustExceptions.length > 0;
+  const check = useCallback(
+    (index: number, trigger: HTMLButtonElement, covered: boolean) => {
+      const rule = saved.rules[index];
+      if (rule) select({ index, trigger, rule, version: readings.version, covered });
+    },
+    [saved.rules, readings.version],
+  );
+  const inspect = useCallback((key: string) => {
+    choose(key);
+    setView('matches');
+    focusAfterRender(() => document.getElementById('priority-tab-matches'));
+  }, []);
+  const releaseInitial = useCallback(() => {
+    setFinder((state) => (state?.kind === 'find' ? { kind: 'find', guide: state.guide } : state));
+  }, []);
+  const { insert, reveal: revealRule, list: ruleList } = workspace;
+  const openAction = useCallback(
+    (action: { action: 'manual' | 'review'; device?: string; index?: number }, confirmed = false) => {
+      setFinder(undefined);
+      if (!values.enabled) {
+        setup();
+        return;
+      }
+      if (!values.custom && !confirmed) {
+        ask(action);
+        focusAfterRender(() => document.getElementById('priority-enable'));
+        return;
+      }
+      ask(undefined);
+      if (action.action === 'manual') insert([newRule(action.device)]);
+      else {
+        if (!values.custom) form.setFieldValue('custom', true);
+        revealRule(action.index ?? 0);
+      }
+    },
+    [form, insert, revealRule, setup, values.custom, values.enabled],
+  );
+  const closeFinder = useCallback(() => {
+    setFinder(undefined);
+  }, []);
+  const addFromFinder = useCallback(
+    (rules: PriorityRule[], start?: number) => {
+      setFinder(undefined);
+      insert(rules, start);
+    },
+    [insert],
+  );
+  const setupFromFinder = useCallback(
+    (review?: Review) => {
+      setFinder(review ? { kind: 'resume', review } : undefined);
+      setup();
+    },
+    [setup],
+  );
+  const manualFromFinder = useCallback(
+    (device: string) => {
+      openAction({ action: 'manual', device });
+    },
+    [openAction],
+  );
+  const earlierFromFinder = useCallback(
+    (index: number) => {
+      openAction({ action: 'review', index });
+    },
+    [openAction],
+  );
+  useImperativeHandle(ref, () => ({
+    discard: () => {
+      workspace.forget();
+      ask(undefined);
+      setFinder(undefined);
+    },
+    // the rule list alone went back to the saved one
+    forget: workspace.forget,
+    reveal: (field) => {
+      if (field === 'rules') {
+        if (trustProblem(values.trustExceptions) !== undefined) {
+          setPanel('trust');
+          focusAfterRender(() => document.getElementById('trust-devices'));
+          return;
+        }
+        const index = values.rules.findIndex((rule) => ruleProblem(rule) !== undefined);
+        const rule = values.rules[index];
+        if (rule && values.custom) {
+          const problem = ruleProblem(rule) ?? '';
+          const portField =
+            (rule.sourcePorts ?? '') !== '' && serviceProblem({ ...rule, sourcePorts: '' }) === undefined
+              ? 'source-ports'
+              : (rule.ports6 ?? '') !== '' && serviceProblem({ ...rule, ports6: '' }) === undefined
+                ? 'ports6'
+                : 'ports';
+          const part =
+            problem.includes('device') && rule.device !== anyDevice
+              ? 'device'
+              : problem.includes('destination subnet') || problem.includes('IP version')
+                ? 'subnet'
+                : problem.includes('port')
+                  ? portField
+                  : 'name';
+          workspace.reveal(index, part);
+        } else if (libraryProblem(values.presets) !== undefined) {
+          ruleList.show({ page: 'list' });
+        } else {
+          focusAfterRender(() => document.getElementById(values.custom ? ruleList.id + '-title' : 'custom'));
+        }
+        return;
+      }
+      focusAfterRender(() => document.getElementById(field));
+    },
+  }));
+  if (!visible) {
+    if (selected) select(undefined);
+    if (finder && finder.kind !== 'resume') setFinder(undefined);
+    if (workspace.list.view) workspace.list.show(undefined);
+    if (intent) ask(undefined);
+    if (panel !== undefined) setPanel(undefined);
+    return null;
+  }
+  const showQueue = () => {
+    setPanel('queue');
+  };
+  const issue = wasActive && saved.enabled ? priorityIssue(lan.changed, queues, status) : undefined;
+  const viewActivity = (index?: ClassIndex) => {
+    setView('activity');
+    if (index !== undefined) setTin(index);
+    focusAfterRender(
+      () =>
+        (index !== undefined ? document.getElementById('priority-tin-' + String(index)) : null) ??
+        document.getElementById('priority-tab-activity'),
+    );
+  };
+  const conflict = priorityConflict(data);
+  const find = (guide?: Entry) => {
+    if (finder) return;
+    ask(undefined);
+    workspace.list.show(undefined);
+    const initial = readPrioritySnapshot(client, { rows: 100 }).then(
+      (data) => ({ data, at: Date.now() }),
+      (error: unknown) => ({ error: error instanceof Error ? error.message : 'Could not read connections.' }),
+    );
+    setFinder({ kind: 'find', initial, guide });
+  };
+  const activeCount = values.rules.filter((r) => r.enabled).length;
+  const last = workspace.last;
+  const checked =
+    last &&
+    saved.custom &&
+    lan.state === 'Ready' &&
+    lan.history !== undefined &&
+    lan.history.intervals.length > 0 &&
+    lan.history.hits['rule_' + String(last.index)] !== undefined &&
+    evaluate(saved.rules[last.index], last.rule);
   return (
-    <Card aria-label="Traffic priorities (DSCP)">
-      <CardHeading
-        title="Traffic priorities (DSCP)"
-        description="Optional. Choose what goes first when the line is busy. You can use either option or both."
-      />
-      <CardContent>
-        <div className="@container">
-          <div className="grid divide-y border-t @min-[40rem]:grid-cols-2 @min-[40rem]:divide-x @min-[40rem]:divide-y-0 @min-[40rem]:[&>*:first-child]:pr-6 @min-[40rem]:[&>*:last-child]:pl-6">
+    <MapContext value={mapping}>
+      {arriving && <Arrival receive={receive} />}
+      {queues.state === 'Unavailable' && (
+        <Note tone="warning" icon={<TriangleAlertIcon />}>
+          Unable to confirm queue state. Waiting for a new internet queue reading.
+        </Note>
+      )}
+      {issue && (
+        <Diagnostic
+          issue={issue}
+          last={lan.changed ? lan.good : queues.good}
+          settings={showQueue}
+          advanced={advanced}
+          refresh={refresh}
+          viewQueues={viewQueues}
+          activity={viewActivity}
+        />
+      )}
+      {wasActive && (
+        <>
+          {status?.message !== undefined && status.message !== null && (
+            <Note tone={status.classifier_state === 'uncertain' ? 'warning' : 'info'} icon={<InfoIcon />}>
+              {status.message}
+            </Note>
+          )}
+          {status?.classifier_state === 'uncertain' && (
+            <Note tone="warning" icon={<TriangleAlertIcon />}>
+              The saved classifier could not be confirmed. Rule matches are paused.{' '}
+              <Button variant="link" type="button" onClick={refresh}>
+                Refresh saved settings
+              </Button>
+            </Note>
+          )}
+          {((status?.warning ?? '') !== '' || data.priorityContext.hasMarkRules) && (
+            <Note tone="warning" icon={<TriangleAlertIcon />}>
+              VPN or routing policy may skip this device, even for sites that go direct. Check Eligible networks.
+            </Note>
+          )}
+          {saved.watchPriority && <PriorityAlerts live={live} devices={devices} stale={lan.state === 'Updates paused'} />}
+        </>
+      )}
+      {(data.priorityContext.hasDscpRules ||
+        /\bfwmark\s+(?!0(?:x0+)?(?:\s|$))/.test([data.iqdiscOpts, data.eqdiscOpts].join(' '))) && (
+        <Note tone="warning" icon={<TriangleAlertIcon />}>
+          A firewall DSCP rule or a CAKE mark mask may change which class is used.
+        </Note>
+      )}
+      <Card aria-labelledby="priority-title" className="@container/config gap-0 pb-1">
+        <CardContent className="min-w-0 px-4 @min-[32rem]/config:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4">
+            <CardTitle id="priority-title">Traffic priorities (DSCP)</CardTitle>
+            <div className="grid w-full grid-cols-2 gap-2 @min-[32rem]/config:flex @min-[32rem]/config:w-auto @min-[32rem]/config:flex-wrap @max-[32rem]/config:[&>button]:h-11 @max-[32rem]/config:[&>button]:px-2">
+              <Button
+                type="button"
+                id="priority-find"
+                className="col-span-2"
+                onClick={() => {
+                  find();
+                }}
+              >
+                <SearchIcon aria-hidden /> Find traffic
+              </Button>
+              <Button
+                variant="outline"
+                type="button"
+                aria-label="Application presets"
+                onClick={() => {
+                  ask(undefined);
+                  workspace.list.show({ page: 'list' });
+                }}
+              >
+                <LayoutGridIcon aria-hidden />
+                <span className="@min-[32rem]/config:hidden">Presets</span>
+                <span className="hidden @min-[32rem]/config:inline">Application presets</span>
+              </Button>
+              <Button
+                variant="outline"
+                type="button"
+                disabled={values.rules.length >= maxRules}
+                onClick={() => {
+                  openAction({ action: 'manual' });
+                }}
+              >
+                <PlusIcon aria-hidden /> Add rule
+              </Button>
+            </div>
+          </div>
+          {intent && (
+            <Note tone="info" className="pb-4" icon={<InfoIcon />} title="Custom rules and presets are paused">
+              <p>
+                {activeCount === 0 ? (
+                  'Turn on custom rules to add a rule to your draft.'
+                ) : (
+                  <>
+                    Saving will also resume {activeCount} enabled {activeCount === 1 ? 'rule' : 'rules'}.
+                  </>
+                )}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  id="priority-enable"
+                  type="button"
+                  onClick={() => {
+                    openAction(intent, true);
+                  }}
+                >
+                  Turn on custom rules
+                </Button>
+                <Button
+                  variant="ghost"
+                  type="button"
+                  onClick={() => {
+                    ask(undefined);
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </Note>
+          )}
+
+          {!values.enabled && (
+            <div className="flex flex-wrap items-center gap-x-3 pb-3 text-sm">
+              Turn on Smart Queue to use priorities.
+              <Button variant="link" type="button" className="px-0" onClick={setup}>
+                Set up your line <ChevronRightIcon />
+              </Button>
+            </div>
+          )}
+          <div className="grid divide-y border-t @min-[40rem]/config:grid-cols-2 @min-[40rem]/config:divide-x @min-[40rem]/config:divide-y-0 @min-[40rem]/config:[&>*:first-child]:pr-6 @min-[40rem]/config:[&>*:last-child]:pl-6">
             {(['automatic', 'custom'] as const).map((key) => (
               <form.Field key={key} name={key}>
                 {(field) => (
@@ -368,16 +575,15 @@ export function PriorityCard({ form, values, data, errors }: PriorityProps): Rea
                     id={key}
                     layout="toggle"
                     label={key === 'automatic' ? 'Automatic traffic priorities' : 'Custom rules and presets'}
-                    status={values.enabled ? undefined : 'Needs Smart Queue on.'}
+                    status={
+                      key === 'custom' && !values.custom && saved.custom && active && saved.rules.length > 0
+                        ? 'Saving pauses these rules and keeps them for later.'
+                        : undefined
+                    }
                     hint={
                       key === 'automatic'
-                        ? 'Recognise Teams and Zoom calls, file sharing and large downloads.'
-                        : 'Set priorities for specific devices, games or services.'
-                    }
-                    why={
-                      key === 'automatic'
-                        ? 'Uses service addresses, ports and connection counters. Packet contents stay private. Devices routed through a VPN may be skipped.'
-                        : 'Create rules or choose an application preset. Turning this off pauses your rules and keeps them saved. Either switch uses Diffserv4 and restores priorities on downloads.'
+                        ? 'Prioritise Teams and Zoom calls and manage file transfers.'
+                        : 'Set priorities by device, game or service.'
                     }
                   >
                     {(control) => (
@@ -388,6 +594,7 @@ export function PriorityCard({ form, values, data, errors }: PriorityProps): Rea
                         onBlur={field.handleBlur}
                         onCheckedChange={(on) => {
                           field.handleChange(on);
+                          if (key === 'custom') ask(undefined);
                           const next = on || (key === 'custom' ? values.automatic : values.custom);
                           if (!next) form.setFieldValue('repair', false);
                         }}
@@ -398,10 +605,50 @@ export function PriorityCard({ form, values, data, errors }: PriorityProps): Rea
               </form.Field>
             ))}
           </div>
-        </div>
-        {active && (
-          <div className="grid min-w-0 gap-4 border-t pt-4">
-            {conflict && (
+
+          {values.automatic && (
+            <div className="grid min-w-0 grid-cols-1 gap-3 border-t pt-4">
+              <div className="grid gap-3 @min-[34rem]/config:grid-cols-2 @min-[34rem]/config:gap-12">
+                {(['p2p', 'downloads'] as const).map((name) => (
+                  <form.Field key={name} name={name}>
+                    {(field) => (
+                      <SelectField
+                        field={field}
+                        id={name}
+                        layout="stacked"
+                        label={name === 'p2p' ? 'P2P transfers' : 'Large downloads'}
+                        options={options}
+                        hint={
+                          name === 'p2p'
+                            ? 'File sharing across several peers on one local port.'
+                            : 'Only sustained TCP downloads can move to Background.'
+                        }
+                      />
+                    )}
+                  </form.Field>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <p>Observe counts matches. Background lets other traffic go first.</p>
+                {saved.enabled && saved.automatic && (
+                  <Button
+                    type="button"
+                    variant="link"
+                    className="h-auto min-h-7 gap-0.5 px-0 text-xs"
+                    onClick={() => {
+                      setView('matches');
+                      focusAfterRender(() => document.getElementById('priority-transfers'));
+                    }}
+                  >
+                    Calls and transfers <ChevronRightIcon />
+                  </Button>
+                )}
+              </div>
+              <SwarmSettings form={form} values={values} errors={errors} />
+            </div>
+          )}
+          <div className="grid min-w-0 grid-cols-1 gap-3 not-empty:border-t not-empty:pt-3 not-empty:pb-3">
+            {(active || wasActive) && conflict && (
               <Note
                 tone="warning"
                 icon={<TriangleAlertIcon />}
@@ -425,55 +672,213 @@ export function PriorityCard({ form, values, data, errors }: PriorityProps): Rea
             )}
             {preview && (
               <Note tone="info" icon={<InfoIcon />} title="Changes on save">
-                Smart Queue will prioritise traffic in both directions and apply each connection’s priority to its replies.
-                Turning both switches off restores your previous queue settings.
+                Smart Queue will use the same priorities for uploads and replies. Turn both switches off to restore your previous
+                settings.
               </Note>
             )}
-            {values.automatic && (
+            {wasActive && (
               <>
-                <div className="@container">
-                  <div className="grid gap-4 @min-[36rem]:grid-cols-2 @min-[36rem]:gap-12">
-                    {(['p2p', 'downloads'] as const).map((name) => (
-                      <form.Field key={name} name={name}>
-                        {(field) => (
-                          <SelectField
-                            field={field}
-                            id={name}
-                            layout="stacked"
-                            label={name === 'p2p' ? 'P2P transfers' : 'Large downloads'}
-                            options={options}
-                            hint={
-                              name === 'p2p'
-                                ? `Many active peers on one local port: ${swarmText(values)}.`
-                                : 'Detect sustained downloads over TCP. UDP downloads stay in Observe.'
-                            }
-                          />
-                        )}
-                      </form.Field>
-                    ))}
-                  </div>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  <strong>Observe</strong> shows matches without changing priority. <strong>Background</strong> lets other traffic
-                  go first when the connection is busy.
-                </p>
-                <SwarmSettings form={form} values={values} errors={errors} />
+                {lan.state === 'Unsaved changes' && (
+                  <p className="text-xs">Showing saved queues. Save or discard to resume rule activity.</p>
+                )}
+                {lan.state === 'Unavailable' && (
+                  <p className="text-xs">Outgoing matches unavailable. Waiting for the next counter reading.</p>
+                )}
+                {lan.state === 'Updates paused' && (
+                  <p role="status" className="text-xs">
+                    Outgoing matches · Updates paused
+                  </p>
+                )}
               </>
             )}
-            {advice}
-            <Editor form={form} values={values} data={data} />
+
+            {!active && wasActive && (
+              <Note tone="info" icon={<InfoIcon />}>
+                Saving pauses detection and restores unchanged queue settings. Rules and presets stay saved.
+              </Note>
+            )}
+            <QueueAdvice form={form} values={values} data={data} errors={errors} />
             {errors.rules !== undefined && <p className="text-sm text-destructive">{errors.rules}</p>}
           </div>
-        )}
-        {!active && wasActive && (
-          <Note tone="info" icon={<InfoIcon />}>
-            Saving pauses all rules and detection and restores the queue settings you haven’t changed. Your rules and presets stay
-            saved.
-          </Note>
-        )}
-        {!active && advice}
-        <PriorityQueueOptions form={form} values={values} data={data} />
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+      {values.custom && (
+        <Card>
+          <CardContent className="grid min-w-0 grid-cols-1 gap-3">
+            {workspace.addition && (
+              <div role="status" className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>
+                  Added{' '}
+                  {workspace.addition.count === 1
+                    ? 'rule #' + String(workspace.addition.start + 1)
+                    : String(workspace.addition.count) + ' rules'}{' '}
+                  to the draft.
+                </span>
+                <Button variant="link" type="button" onClick={workspace.undo}>
+                  Undo addition
+                </Button>
+              </div>
+            )}
+            {last && checked === true && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>{['Saved rule #' + String(last.index + 1), last.rule.name?.trim()].filter(Boolean).join(' · ')}</span>
+                <Button
+                  variant="link"
+                  type="button"
+                  onClick={(e) => {
+                    const savedIgnores = !saved.trustDevices || saved.trustExceptions.length > 0;
+                    check(last.index, e.currentTarget, shadowedRules(saved.rules, savedIgnores).has(last.index));
+                  }}
+                >
+                  Check saved rule
+                </Button>
+              </div>
+            )}
+
+            <Rules
+              form={form}
+              rules={values.rules}
+              devices={devices}
+              known={deviceRead.isSuccess && devices.length > 0}
+              context={data.priorityContext}
+              lan={lan}
+              check={check}
+              inspect={inspect}
+              ignoresMarks={ignoresMarks}
+              list={workspace.list}
+              add={workspace.insert}
+            />
+          </CardContent>
+        </Card>
+      )}
+      <PriorityOverview
+        data={data}
+        values={values}
+        readings={readings}
+        aps={aps ?? []}
+        mapIssue={mapIssue}
+        iface={iface}
+        pick={pick}
+        priority={priority}
+        select={selectPriority}
+        filter={workspace.filter}
+        activity={viewActivity}
+        setup={setup}
+        view={view}
+        changeView={setView}
+        settings={showQueue}
+        trust={() => {
+          setPanel('trust');
+        }}
+        dashboard={
+          <PriorityDashboard
+            visible={view === 'activity'}
+            data={data}
+            readings={readings}
+            viewQueues={viewQueues}
+            tin={tin}
+            select={setTin}
+          />
+        }
+        matches={
+          <div className="grid min-w-0 grid-cols-1 gap-5">
+            {lan.history ? (
+              <MatchActivity current={lan.history} rules={saved.rules} devices={devices} filter={filter} choose={choose} />
+            ) : (
+              <p role="status">Outgoing matches · {lan.state}</p>
+            )}
+            {saved.automatic && (
+              <section tabIndex={-1} id="priority-transfers" className="grid min-w-0 gap-3 border-t pt-4">
+                <h3 className="font-semibold">Calls and transfers</h3>
+                <TransferActivity
+                  custom={values.custom}
+                  saved={saved}
+                  full={values.rules.length >= maxRules}
+                  devices={devices}
+                  live={live}
+                  keep={(device) => {
+                    workspace.insert([newRule(device)], 0);
+                  }}
+                />
+              </section>
+            )}
+          </div>
+        }
+      />
+      {panel !== undefined && (
+        <PrioritySheet
+          draft
+          close={() => {
+            setPanel(undefined);
+          }}
+        >
+          <header className="grid gap-1">
+            <SheetTitle>{panel === 'queue' ? 'Queue settings' : 'Device trust and alerts'}</SheetTitle>
+            <SheetDescription>Changes stay in your draft until you save Smart Queue.</SheetDescription>
+          </header>
+          {panel === 'queue' ? (
+            <PriorityQueueOptions form={form} values={values} data={data} />
+          ) : (
+            <DeviceTrust form={form} values={values} devices={devices} />
+          )}
+        </PrioritySheet>
+      )}
+      {workspace.list.view && (
+        <Suspense fallback={<p role="status">Opening application presets…</p>}>
+          <PresetDialog
+            view={workspace.list.view}
+            show={workspace.list.show}
+            rules={values.rules}
+            presets={values.presets}
+            devices={devices}
+            custom={values.custom}
+            enabled={values.enabled}
+            ignoresMarks={ignoresMarks}
+            context={data.priorityContext}
+            guide={find}
+            setup={() => {
+              workspace.list.show(undefined);
+              setup();
+            }}
+            setPresets={(next) => {
+              form.setFieldValue('presets', next);
+            }}
+            addRules={workspace.insert}
+          />
+        </Suspense>
+      )}
+      {selected && (
+        <Suspense fallback={<p role="status">Opening Check rule…</p>}>
+          <PriorityCheck
+            data={data}
+            readings={readings}
+            selected={selected}
+            close={() => {
+              select(undefined);
+            }}
+            saved={savedRun}
+            keep={keepRun}
+          />
+        </Suspense>
+      )}
+      {finder && (
+        <Suspense fallback={<p role="status">Opening Find traffic…</p>}>
+          <PriorityFinder
+            start={finder}
+            releaseInitial={releaseInitial}
+            data={data}
+            values={values}
+            devices={devices}
+            loading={deviceRead.isFetching}
+            saving={readings.saving}
+            close={closeFinder}
+            add={addFromFinder}
+            setup={setupFromFinder}
+            manual={manualFromFinder}
+            earlier={earlierFromFinder}
+          />
+        </Suspense>
+      )}
+    </MapContext>
   );
 }

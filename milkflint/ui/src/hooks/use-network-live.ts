@@ -128,7 +128,7 @@ function threadRoles(p: Pipeline): Map<string, string> {
   }
   return roles;
 }
-export const queueKey = (q: CakeQdisc): string => `${q.dev} ${q.parent ?? q.handle ?? ''}`;
+export const queueKey = (q: CakeQdisc): string => `${q.dev} ${q.parent ?? ''} ${q.handle ?? ''}`;
 
 /** the busiest tin of a cake: its delays are the queue's */
 function busiest(q: CakeQdisc): CakeTin | undefined {
@@ -305,21 +305,36 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
 /**
  * Asks every `intervalMs`; rates need two samples, so the first result has
  * none. Each answer is paired with the one before it once, by when it came.
+ * While not `enabled` it stops asking and keeps what it last had.
  */
-export function useNetworkLive(intervalMs = 2000): { data: NetworkLive | undefined; error: unknown } {
-  const { data, error, at } = useLive(hookQueries.networkSample(intervalMs));
-  const [pair, setPair] = useState<{ at: number | undefined; sample: Sample | undefined; live: NetworkLive | undefined }>({
+export function useNetworkLive(
+  intervalMs = 2000,
+  enabled = true,
+): {
+  data: (NetworkLive & { at: number; queuesOk: boolean }) | undefined;
+  error: unknown;
+} {
+  const { data, error } = useLive({ ...hookQueries.networkSample(intervalMs), enabled });
+  const [pair, setPair] = useState<{
+    at: number | undefined;
+    sample: Sample | undefined;
+    live: (NetworkLive & { at: number; queuesOk: boolean }) | undefined;
+  }>({
     at: undefined,
     sample: undefined,
     live: undefined,
   });
-  if (data !== undefined && at !== pair.at) {
+  if (data !== undefined && data.at !== pair.at) {
     const sample: Sample = {
       at: data.at,
       pipeline: data.pipeline,
-      bytes: new Map(data.qdiscs.map((q) => [queueKey(q), q.bytes ?? 0])),
+      bytes: new Map(data.qdiscs.flatMap((q) => (q.bytes === undefined ? [] : [[queueKey(q), q.bytes] as const]))),
     };
-    setPair({ at, sample, live: compute(sample, pair.sample, data.qdiscs) });
+    setPair({
+      at: data.at,
+      sample,
+      live: { ...compute(sample, pair.sample, data.qdiscs), at: data.at, queuesOk: data.queuesOk },
+    });
   }
   return { data: pair.live, error };
 }

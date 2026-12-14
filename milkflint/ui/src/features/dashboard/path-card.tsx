@@ -154,6 +154,7 @@ export function PathCard({ d, ap, live }: { d: Dashboard; ap: boolean; live: Pol
         ? undefined
         : { internet: nq.probes.internet.typical, gateway: nq.probes.gateway.typical, gatewaySilent: nq.gatewaySilent },
     cake: d.cake,
+    queuesOk: d.queuesOk,
     cpu: d.cpu,
     cores: d.cores,
     radios: d.radios,

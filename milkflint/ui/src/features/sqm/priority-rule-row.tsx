@@ -7,21 +7,27 @@ import {
   Trash2Icon,
   TriangleAlertIcon,
 } from 'lucide-react';
-import type { ReactElement } from 'react';
+import { Link } from '@tanstack/react-router';
+import { memo, type ReactElement, useCallback } from 'react';
 import { Note } from '@/components/note';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { formatBytes, formatNumber } from '@/lib/format';
+import { pageLink } from '@/lib/router';
+import type { RuleActivity } from './priority-history';
+import type { ReadState } from './priority-readings';
 import { cn } from '@/lib/utils';
 import { anyDevice, deviceKey, isSubnet, type PriorityDevice } from './priority-devices';
 import { markingLabel, priorityMap, ruleSummary } from './priority-match';
 import { portSummary, type PriorityRule } from './priority-presets';
+import type { SilentReason } from './priority-reasons';
 import { MarkFields, SourceChoice, TrafficFields } from './priority-service';
 
 const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 export const ruleColumns =
-  '@min-[45rem]/rules:grid-cols-[1rem_1.5rem_minmax(0,1.25fr)_minmax(0,1.2fr)_minmax(0,1.15fr)_8rem_4rem] @min-[45rem]/rules:gap-x-3';
+  '@min-[45rem]/rules:grid-cols-[1rem_1.5rem_minmax(0,1.25fr)_minmax(0,1.2fr)_minmax(0,1.15fr)_7.25rem_7.5rem] @min-[45rem]/rules:gap-x-3';
 
 interface RuleFieldsProps {
   id: string;
@@ -31,7 +37,7 @@ interface RuleFieldsProps {
   change: (patch: Partial<PriorityRule>) => void;
 }
 
-function RuleFields({ id, list, rule, device, change }: RuleFieldsProps): ReactElement {
+const RuleFields = memo(function RuleFields({ id, list, rule, device, change }: RuleFieldsProps): ReactElement {
   return (
     <div className="grid min-w-0 gap-4 @min-[45rem]/rules:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] @min-[45rem]/rules:gap-6">
       <div className="grid min-w-0 content-start gap-3 sm:grid-cols-2">
@@ -79,7 +85,7 @@ function RuleFields({ id, list, rule, device, change }: RuleFieldsProps): ReactE
             />
           </label>
         )}
-        <TrafficFields service={rule} change={change} />
+        <TrafficFields idPrefix={id} service={rule} change={change} />
         <p className="text-xs text-muted-foreground sm:col-span-2">
           Source is the LAN client. Destination is the remote service. Leave a port blank to match any port.
         </p>
@@ -91,43 +97,106 @@ function RuleFields({ id, list, rule, device, change }: RuleFieldsProps): ReactE
       </div>
     </div>
   );
+});
+
+export interface RuleRowActions {
+  check: (index: number, trigger: HTMLButtonElement, covered: boolean) => void;
+  inspect: (index: number) => void;
+  showBlocker: (index: number) => void;
+  change: (index: number, patch: Partial<PriorityRule>) => void;
+  toggle: (index: number, open: boolean) => void;
+  reveal: (index: number) => void;
+  collapse: (index: number) => void;
+  savePreset: (rule: PriorityRule) => void;
+  move: (index: number, direction: -1 | 1) => void;
+  remove: (index: number) => void;
 }
 
 interface RuleRowProps {
   list: string;
-  row: { rule: PriorityRule; i: number; device: PriorityDevice | undefined; error: string | undefined; matches: boolean };
+  row: {
+    rule: PriorityRule;
+    i: number;
+    device: PriorityDevice | undefined;
+    error: string | undefined;
+    matches: boolean;
+    /** why it can't match, or isn't likely to, as far as the saved settings tell */
+    reason?: SilentReason | undefined;
+  };
   open: boolean;
   last: boolean;
   filtering: boolean;
-  count: number | undefined;
+  activity: RuleActivity | undefined;
+  state: ReadState;
   blockers: number[] | undefined;
   presetBlocked: boolean;
-  change: RuleFieldsProps['change'];
-  toggle: (open: boolean) => void;
-  reveal: () => void;
-  collapse: () => void;
-  savePreset: () => void;
-  move: (direction: -1 | 1) => void;
-  remove: () => void;
+  actions: RuleRowActions;
 }
 
-export function RuleRow({
+function sameActivity(a: RuleActivity | undefined, b: RuleActivity | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    a.hits === b.hits &&
+    a.bytes === b.bytes &&
+    a.rate === b.rate &&
+    (a.age === undefined ? undefined : Math.round(a.age)) === (b.age === undefined ? undefined : Math.round(b.age))
+  );
+}
+
+function sameRow(a: RuleRowProps, b: RuleRowProps): boolean {
+  return (
+    a.list === b.list &&
+    a.row === b.row &&
+    a.open === b.open &&
+    a.last === b.last &&
+    a.filtering === b.filtering &&
+    a.state === b.state &&
+    a.blockers === b.blockers &&
+    a.presetBlocked === b.presetBlocked &&
+    a.actions === b.actions &&
+    sameActivity(a.activity, b.activity)
+  );
+}
+
+function matchText(state: ReadState, a: RuleActivity | undefined): string {
+  if (state !== 'Ready') return state;
+  if (!a) return 'Unavailable';
+  if (a.rate !== undefined && a.rate > 0) return 'Active · ' + formatNumber(a.rate, 1) + ' packets/s';
+  if (a.age !== undefined) return 'Seen ' + String(Math.round(a.age)) + ' s ago';
+  if (a.hits > 0) return 'Previously matched';
+  return a.rate === undefined ? 'Waiting for readings' : 'No matches seen';
+}
+
+export const RuleRow = memo(function RuleRow({
   list: id,
-  row: { rule: r, i, device, error, matches },
+  row: { rule: r, i, device, error, matches, reason },
   open,
   last,
   filtering,
-  count,
+  activity,
+  state,
   blockers,
   presetBlocked,
-  change,
-  toggle,
-  reveal,
-  collapse,
-  savePreset,
-  move,
-  remove,
+  actions,
 }: RuleRowProps): ReactElement {
+  const change = useCallback(
+    (patch: Partial<PriorityRule>) => {
+      actions.change(i, patch);
+    },
+    [actions, i],
+  );
+  // nothing has matched since the rules loaded, and the saved settings say why
+  const silent = reason !== undefined && blockers === undefined && (activity?.hits ?? 0) === 0 ? reason : undefined;
+  const matched = matchText(state, activity);
+  const text = !r.enabled
+    ? 'Disabled'
+    : blockers !== undefined
+      ? 'Covered by rule ' + blockers.map((n) => '#' + String(n + 1)).join(', ')
+      : // a device that is off is ordinary: said where the matches are, without a note under each of its rules
+        silent?.kind === 'absent' && matched === 'No matches seen'
+        ? 'Device not seen now'
+        : matched;
   const rowId = id + '-' + String(i);
   const name = r.name?.trim() ?? '';
   const label = title(r.priority) + ' · ' + priorityMap[r.priority].code;
@@ -152,7 +221,7 @@ export function RuleRow({
             aria-controls={open ? rowId + '-editor' : undefined}
             id={rowId + '-toggle'}
             onClick={() => {
-              toggle(!open);
+              actions.toggle(i, !open);
             }}
             aria-label={[
               'Rule ' + String(i + 1),
@@ -160,7 +229,7 @@ export function RuleRow({
               ruleSummary(r, device === undefined ? [] : [device]),
               label,
               r.enabled ? 'Enabled' : 'Disabled',
-              count === undefined ? '' : String(count) + ' LAN hits',
+              text,
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -207,9 +276,9 @@ export function RuleRow({
                 {label}
               </Badge>
             </span>
-            <span className="text-right text-xs tabular @min-[45rem]/rules:text-sm">
-              {count?.toLocaleString() ?? '—'}
-              <span className="text-muted-foreground @min-[45rem]/rules:hidden"> LAN hits</span>
+            <span className="col-span-2 col-start-2 text-xs tabular @min-[45rem]/rules:col-auto @min-[45rem]/rules:text-right">
+              <span className="text-muted-foreground @min-[45rem]/rules:hidden">Outgoing matches · </span>
+              <span className={(activity?.rate ?? 0) > 0 ? 'font-medium text-primary' : undefined}>{text}</span>
             </span>
           </button>
           <div className="absolute top-3 right-3 flex w-12 justify-center @min-[45rem]/rules:static">
@@ -226,11 +295,59 @@ export function RuleRow({
         {blockers !== undefined && (
           <Note tone="warning" icon={<TriangleAlertIcon />} title="This rule can’t match">
             {blockers.length === 1 ? 'Rule ' : 'Rules '}
-            {blockers.map((n) => String(n + 1)).join(', ')}
+            {blockers.map((n) => (
+              <Button
+                key={n}
+                type="button"
+                variant="link"
+                className="mx-1"
+                onClick={() => {
+                  actions.showBlocker(n);
+                }}
+              >
+                #{n + 1}
+              </Button>
+            ))}
             {blockers.length === 1 ? ' already covers' : ' already cover'} all of this traffic.
             {presetBlocked
               ? ' Overrides run before main LAN presets. Narrow the override or change Existing DSCP.'
               : ' Move this rule above the broader match or narrow the earlier rule.'}
+          </Note>
+        )}
+        {silent !== undefined && silent.kind !== 'absent' && (
+          <Note tone="warning" icon={<TriangleAlertIcon />} title={silent.title}>
+            {silent.text}{' '}
+            {silent.kind === 'route' && (
+              <>
+                See{' '}
+                <Link className="link" {...pageLink('vpn-client')}>
+                  Send through a VPN
+                </Link>
+                .
+              </>
+            )}
+            {silent.kind === 'guest' && (
+              <Button
+                type="button"
+                variant="link"
+                onClick={() => {
+                  change({ preset: false, matchDscp: 0 });
+                }}
+              >
+                Make it an explicit rule
+              </Button>
+            )}
+            {silent.kind === 'mark' && (
+              <Button
+                type="button"
+                variant="link"
+                onClick={() => {
+                  change({ matchDscp: undefined });
+                }}
+              >
+                Match any marking
+              </Button>
+            )}
           </Note>
         )}
         {open && (
@@ -243,6 +360,44 @@ export function RuleRow({
                 This edit no longer matches your filters. Collapse the rule to hide it.
               </p>
             )}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular">
+              {r.enabled && activity !== undefined && (
+                <span>
+                  Since rules loaded · {formatNumber(activity.hits)} packets ·{' '}
+                  {activity.bytes === undefined ? '—' : formatBytes(activity.bytes)}
+                </span>
+              )}
+              {!r.enabled ? (
+                <span>Enable this rule and save to check it.</span>
+              ) : state === 'Unsaved changes' ? (
+                <span>Save or Revert to check this rule.</span>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={state === 'Paused'}
+                    onClick={(e) => {
+                      actions.check(i, e.currentTarget, blockers !== undefined);
+                    }}
+                  >
+                    Check rule
+                  </Button>
+                  {activity !== undefined && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      onClick={() => {
+                        actions.inspect(i);
+                      }}
+                    >
+                      View matches
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
             <RuleFields id={rowId} list={id} rule={r} device={device} change={change} />
             <div className="flex flex-wrap items-center gap-2 border-t pt-3">
               {filtering ? (
@@ -251,7 +406,9 @@ export function RuleRow({
                   type="button"
                   variant="link"
                   className="mr-auto w-full text-xs @min-[38rem]/rules:w-auto"
-                  onClick={reveal}
+                  onClick={() => {
+                    actions.reveal(i);
+                  }}
                 >
                   Clear filters to reorder
                 </Button>
@@ -264,7 +421,7 @@ export function RuleRow({
                     id={rowId + '-up'}
                     disabled={i === 0}
                     onClick={() => {
-                      move(-1);
+                      actions.move(i, -1);
                     }}
                   >
                     <ArrowUpIcon aria-hidden />
@@ -277,7 +434,7 @@ export function RuleRow({
                     id={rowId + '-down'}
                     disabled={last}
                     onClick={() => {
-                      move(1);
+                      actions.move(i, 1);
                     }}
                   >
                     <ArrowDownIcon aria-hidden />
@@ -285,15 +442,38 @@ export function RuleRow({
                   </Button>
                 </div>
               )}
-              <Button type="button" size="sm" variant="ghost" onClick={savePreset}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  actions.savePreset(r);
+                }}
+              >
                 <BookmarkPlusIcon aria-hidden />
                 Save as preset
               </Button>
-              <Button type="button" size="sm" variant="ghost" className="ml-auto @min-[38rem]/rules:ml-0" onClick={remove}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="ml-auto @min-[38rem]/rules:ml-0"
+                onClick={() => {
+                  actions.remove(i);
+                }}
+              >
                 <Trash2Icon aria-hidden />
                 Delete
               </Button>
-              <Button type="button" size="sm" variant="outline" className="w-full @min-[38rem]/rules:w-auto" onClick={collapse}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full @min-[38rem]/rules:w-auto"
+                onClick={() => {
+                  actions.collapse(i);
+                }}
+              >
                 <ChevronUpIcon aria-hidden />
                 Collapse
               </Button>
@@ -303,4 +483,4 @@ export function RuleRow({
       </fieldset>
     </li>
   );
-}
+}, sameRow);

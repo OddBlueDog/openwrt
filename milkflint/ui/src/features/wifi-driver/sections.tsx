@@ -1,15 +1,18 @@
 // The Wi-Fi driver page's cards: each of the driver's settings for every band,
 // side by side, with what it's doing now where the router can tell.
-import { pageLink } from '@/lib/router';
+import { pageLink, useSubPath } from '@/lib/router';
+import { useRouterMode } from '@/lib/router-mode';
 import { Link } from '@tanstack/react-router';
 import { TriangleAlertIcon } from 'lucide-react';
-import type { ReactElement } from 'react';
+import { type ReactElement, useEffect } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { Field } from '@/components/field';
 import { Note } from '@/components/note';
 import { Card, CardContent } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { usePriorityEntry } from '../priority-entry';
+import { PriorityShortcut } from '../priority-shortcut';
 import { AIRTIME_COST_NOTE, airtimeMeasuring } from '../wifi/airtime';
 import { AirtimeBandsTable } from '../wifi/airtime-bands';
 import { AirtimeLive } from '../wifi/airtime-card';
@@ -596,9 +599,20 @@ export function MuruSection({ forms, options, set }: SectionProps): ReactElement
   );
 }
 
-export function GroupSection({ forms, set }: Omit<SectionProps, 'options'>): ReactElement {
+export function GroupSection({ forms, set, dirty }: Omit<SectionProps, 'options'> & { dirty: boolean }): ReactElement {
+  const entry = usePriorityEntry();
+  const sub = useSubPath();
+  const router = useRouterMode() === 'router';
+  const target = entry?.kind === 'wifi' ? forms.find((f) => f.iface === entry.iface)?.radio : undefined;
+  useEffect(() => {
+    if (sub !== 'priorities') return;
+    const field = target === undefined ? null : document.getElementById(target + '-qosMap');
+    const el = field ?? document.getElementById('wifi-priority-maps');
+    el?.focus({ preventScroll: true });
+    el?.scrollIntoView({ block: 'center' });
+  }, [sub, target]);
   return (
-    <Card>
+    <Card id="wifi-priority-maps" tabIndex={-1}>
       <CardHeading
         title="Group traffic and priorities"
         description="How multicast reaches devices, and what each DSCP mark gets on Wi-Fi."
@@ -648,6 +662,11 @@ export function GroupSection({ forms, set }: Omit<SectionProps, 'options'>): Rea
                     </SelectContent>
                   </Select>
                 </Field>
+                {router && f.enabled && (
+                  <div className="py-2">
+                    <PriorityShortcut entry={{ kind: 'wifi', iface: f.iface }} dirty={dirty} label="Compare traffic priorities" />
+                  </div>
+                )}
               </>
             );
           }}

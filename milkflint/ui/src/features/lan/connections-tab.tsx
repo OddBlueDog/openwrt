@@ -9,24 +9,31 @@
 import { SearchIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
 import { LoadError } from '@/components/page-states';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useQuery } from '@tanstack/react-query';
 import { useLive } from '@/lib/query/use-live';
 import type { AddressName } from '@/lib/api/names';
+import { overlaps, parseNet } from '@/lib/ip-prefix';
+import { type PriorityEntry, useOpenPriorities } from '../priority-entry';
+import { LeaveForPriorities } from '../priority-shortcut';
+import { connectionProblem } from '../sqm/priority-eligibility';
 import type { getConnections } from './connections-api';
 import { ConnectionsGraph } from './connections-graph';
 import { recordSample } from './connections-history';
 import { lanQueries } from './queries';
-import { DataTable } from '@/components/data-table';
+import { type Column, DataTable } from '@/components/data-table';
 import {
   connColumns,
   connRows,
   connSearchText,
+  type ConnRow,
   cutText,
   type DeviceSum,
   foldDevices,
   matchesWords,
+  remoteText,
   searchTerms,
   searchWords,
 } from './connections';
@@ -46,7 +53,12 @@ function Stat({ label, value }: { label: string; value: number }): ReactElement 
   );
 }
 
-export function ConnectionsTab(): ReactElement {
+export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactElement {
+  const open = useOpenPriorities();
+  const [pending, setPending] = useState<PriorityEntry>();
+  // The settings panel already loads this. Don't add a settings read.
+  const saved = useQuery({ ...lanQueries.settings(), enabled: false }).data;
+  const endpoints = useQuery({ ...lanQueries.networks(), enabled: false }).data?.endpoints;
   const [device, setDevice] = useState('all');
   const [family, setFamily] = useState<Family>('all');
   const [query, setQuery] = useState('');
@@ -93,13 +105,47 @@ export function ConnectionsTab(): ReactElement {
     return words.length === 0 ? all : all.filter((r) => matchesWords(connSearchText(r.c, names.get(r.c.owner)), words));
   }, [shown, names, words]);
 
+  // The rows for the previous filter stay on screen while waiting. Never
+  // send one of them to the editor as if it were from a newer reading.
+  const searched = data !== undefined && words.join(' ') === askedWords.join(' ');
+  const ready = searched && data === shown && error === undefined;
+  const columns = useMemo<Column<ConnRow>[]>(() => {
+    const main = saved && parseNet(saved.ipaddr + '/' + saved.prefix);
+    return [
+      ...connColumns,
+      {
+        label: 'Traffic priority',
+        hidden: true,
+        cell: ({ c, label }) => {
+          if (connectionProblem(c, endpoints) !== undefined || (main && overlaps(main, parseNet(c.remote)))) return null;
+          return (
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="px-0"
+              aria-label={`Create priority rule for ${label}, ${c.l4.toUpperCase()} to ${remoteText(c)}`}
+              disabled={!ready || at === undefined}
+              onClick={() => {
+                if (!ready || at === undefined) return;
+                const entry: PriorityEntry = { kind: 'connection', connection: c, at };
+                if (dirty) setPending(entry);
+                else open(entry);
+              }}
+            >
+              Create priority rule
+            </Button>
+          );
+        },
+      },
+    ];
+  }, [saved, endpoints, ready, at, dirty, open]);
+
   if (shown === undefined) {
     return loading ? <p className="text-sm text-muted-foreground">Reading…</p> : <LoadError error={error} retry={refresh} />;
   }
   const router = devices.find((d) => d.key === 'router');
   const others = devices.filter((d) => d.key !== 'router');
-  // the router has searched for these very words when the last answer is for them
-  const searched = data !== undefined && words.join(' ') === askedWords.join(' ');
   const matching = rows.length + (searched ? shown.cut : 0);
   const cut = words.length > 0 ? '' : cutText(shown.rows.length, shown.cut);
   return (
@@ -181,13 +227,24 @@ export function ConnectionsTab(): ReactElement {
       )}
       <DataTable
         label="Connections"
-        columns={connColumns}
+        columns={columns}
+        wide="lg"
         rows={rows}
         rowKey={(r) => r.id}
         empty={words.length > 0 ? 'No connections match the search.' : 'No connections match.'}
         defaultOrder="Busiest first"
         pageSize={100}
       />
+      {pending && (
+        <LeaveForPriorities
+          onClose={() => {
+            setPending(undefined);
+          }}
+          onConfirm={() => {
+            open(pending);
+          }}
+        />
+      )}
       {cut !== '' && (
         <p className="text-sm text-muted-foreground">{cut}. A sort orders these; the search looks through every connection.</p>
       )}

@@ -187,7 +187,7 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
           <Row label="Smart Queue">
             {d.cake.length === 0 ? (
               <Link {...pageLink('sqm')} className="link">
-                Off: set it up
+                {d.queuesOk ? 'Off: set it up' : 'Unable to confirm queue state'}
               </Link>
             ) : (
               <>

@@ -78,6 +78,12 @@ export function priorityDevices(addresses: ReadonlyMap<string, AddressName>): Pr
   );
 }
 
+/** Each known device's addresses by its MAC, for telling a rule on a MAC from a rule on that device's address. */
+export function ownersOf(devices: readonly Pick<PriorityDevice, 'mac' | 'ips'>[]): (mac: string) => readonly string[] {
+  const held = new Map(devices.map((d) => [deviceKey(d.mac), d.ips]));
+  return (mac) => held.get(mac) ?? [];
+}
+
 export function deviceFor(devices: PriorityDevice[], address: string): PriorityDevice | undefined {
   const key = deviceKey(address);
   return devices.find((d) => d.mac === key || d.ips.includes(key));

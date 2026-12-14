@@ -1,26 +1,33 @@
 import { type ReactElement, useId, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { use } from 'react';
 import { Input } from '@/components/ui/input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select';
 import { markingLabel, priorityMap, wifiPriority } from './priority-match';
-import { sqmQueries } from './queries';
+import { PriorityOrder } from './priority-order';
+import { MarkLookup } from './priority-overview';
+import { MapContext } from './priority-map-context';
 import { priorities, protocols, type Service } from './priority-presets';
 
 const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 function Choice<T extends string>({
   label,
+  help,
   value,
   items,
   change,
 }: {
   label: string;
+  help?: ReactElement;
   value: T;
   items: readonly T[];
   change: (v: T) => void;
 }): ReactElement {
   return (
     <div className="grid min-w-0 gap-1">
-      <span>{label}</span>
+      <span className="flex items-center gap-0.5">
+        {label}
+        {help}
+      </span>
       <Select
         value={value}
         onValueChange={(v) => {
@@ -68,7 +75,15 @@ export function SourceChoice({
 const commonMarks = [0, 1, 8, 32, 34, 46, 48, 56];
 const allMarks = [...commonMarks, ...Array.from({ length: 64 }, (_, i) => i).filter((i) => !commonMarks.includes(i))];
 
-function ExistingMark({ service, change }: { service: Service; change: (patch: Partial<Service>) => void }): ReactElement {
+export function ExistingMark({
+  service,
+  change,
+  explicit = false,
+}: {
+  service: Service;
+  change: (patch: Partial<Service>) => void;
+  explicit?: boolean;
+}): ReactElement {
   const [open, setOpen] = useState(false);
   const main = 'Unmarked · main LAN only';
   const value = service.preset === true ? 'main' : String(service.matchDscp ?? 'any');
@@ -91,7 +106,7 @@ function ExistingMark({ service, change }: { service: Service; change: (patch: P
         {open && (
           <SelectContent className="max-h-72">
             <SelectItem value="any">Any marking</SelectItem>
-            {service.priority === 'gaming' && <SelectItem value="main">{main}</SelectItem>}
+            {!explicit && service.priority === 'gaming' && <SelectItem value="main">{main}</SelectItem>}
             {allMarks.map((n) => (
               <SelectItem key={n} value={String(n)}>
                 {markingLabel(n)}
@@ -105,7 +120,7 @@ function ExistingMark({ service, change }: { service: Service; change: (patch: P
 }
 
 export function PriorityPreview({ priority }: { priority: Service['priority'] }): ReactElement {
-  const { data: maps } = useQuery(sqmQueries.priorityMaps());
+  const { ethernet, maps } = use(MapContext);
   const output = priorityMap[priority];
   const wifi = wifiPriority(priority, maps);
   return (
@@ -124,8 +139,8 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
         <dd className="font-medium">{output.cake}</dd>
       </div>
       <div>
-        <dt className="text-muted-foreground">{(maps?.length ?? 0) > 0 ? 'Wi-Fi' : 'Wi-Fi default'}</dt>
-        <dd className="font-medium wrap-anywhere">{wifi}</dd>
+        <dt className="text-muted-foreground">{ethernet ? 'Ethernet' : (maps?.length ?? 0) > 0 ? 'Wi-Fi' : 'Wi-Fi default'}</dt>
+        <dd className="font-medium wrap-anywhere">{ethernet ? 'No Wi-Fi queue' : wifi}</dd>
       </div>
     </dl>
   );
@@ -134,10 +149,12 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
 interface ServiceProps {
   service: Service;
   change: (patch: Partial<Service>) => void;
+  idPrefix?: string | undefined;
 }
 
-export function TrafficFields({ service: r, change }: ServiceProps): ReactElement {
-  const id = useId();
+export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): ReactElement {
+  const generated = useId();
+  const id = idPrefix ?? generated;
   return (
     <>
       <label htmlFor={`${id}-subnet`} className={'device' in r ? 'grid min-w-0 gap-1' : 'grid min-w-0 gap-1 sm:col-span-2'}>
@@ -199,10 +216,12 @@ export function TrafficFields({ service: r, change }: ServiceProps): ReactElemen
 }
 
 export function MarkFields({ service: r, change }: ServiceProps): ReactElement {
+  const { maps, ethernet } = use(MapContext);
   return (
     <>
       <Choice
         label="Priority"
+        help={<PriorityOrder priority={r.priority} ethernet={ethernet} maps={maps} />}
         items={priorities}
         value={r.priority}
         change={(priority) => {
@@ -223,6 +242,11 @@ export function MarkFields({ service: r, change }: ServiceProps): ReactElement {
               ' qualify, including guest traffic.'}
       </p>
       <PriorityPreview priority={r.priority} />
+      <MarkLookup
+        apply={(mark) => {
+          change({ preset: false, matchDscp: mark });
+        }}
+      />
     </>
   );
 }

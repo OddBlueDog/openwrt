@@ -6,7 +6,7 @@
 // page on to the new address.
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { type ReactElement, useMemo } from 'react';
+import { type ReactElement, useEffect, useMemo, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { explain } from '@/components/explain';
@@ -80,6 +80,7 @@ function LanAnswer({ saved }: { saved: LanForm }): ReactElement {
 
 export function LanPage(): ReactElement {
   const navigate = useNavigate();
+  const [dirty, setDirty] = useState(false);
   const goTo = (t: LanTab): void => {
     void navigate(tabLink('lan', t, 'settings'));
   };
@@ -93,20 +94,22 @@ export function LanPage(): ReactElement {
         {tab === 'addresses' && <AddressesTab />}
       </TabPanel>
       <TabPanel prefix="lan" id="connections" value={tab}>
-        {tab === 'connections' && <ConnectionsTab />}
+        {tab === 'connections' && <ConnectionsTab dirty={dirty} />}
       </TabPanel>
       <TabPanel prefix="lan" id="settings" value={tab}>
         <PageBoundary>
-          <LanSettings />
+          <LanSettings onDirty={setDirty} />
         </PageBoundary>
       </TabPanel>
     </>
   );
 }
 
-function LanSettings(): ReactElement {
+function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactElement {
   const { data: saved } = useSuspenseQuery(lanQueries.settings());
-  const { data: taken } = useSuspenseQuery(lanQueries.taken());
+  const {
+    data: { taken },
+  } = useSuspenseQuery(lanQueries.networks());
   const schema = useMemo(() => lanSchema(saved, taken), [saved, taken]);
   const { state, apply, applyAndMove } = useApply();
   const settings = useSettingsForm({
@@ -116,6 +119,9 @@ function LanSettings(): ReactElement {
       moves(values, saved) ? applyAndMove(toChanges(values, saved), routerUrl(values.ipaddr)) : apply(toChanges(values, saved)),
   });
   const { form } = settings;
+  useEffect(() => {
+    onDirty(settings.dirty);
+  }, [onDirty, settings.dirty]);
   const values = useFormValues(form);
   const moving = moves(values, saved);
   const r = range(values);

@@ -146,9 +146,8 @@ function MakeKeyCard(): ReactElement {
         <div className="flex flex-col gap-1 border-t pt-3">
           <p className="font-medium">Post-quantum keys?</p>
           <p className="text-muted-foreground">
-            OpenSSH 10.6 added them (ML-DSA), but no Dropbear release takes them yet, the router’s 2026.94 included: add one and
-            it waits here until one does. What matters most is already post-quantum: each session’s encryption, so a recording of
-            it stays private. A key only has to hold at the moment you sign in, so Ed25519 is a sound choice today.
+            You can save an ML-DSA key here, but this version of Dropbear can’t use it to sign you in. Use an Ed25519 key for
+            sign-in. Dropbear can still use a hybrid post-quantum key exchange when your SSH client supports it.
           </p>
         </div>
       </CardContent>

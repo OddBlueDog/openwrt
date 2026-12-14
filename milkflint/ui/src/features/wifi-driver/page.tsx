@@ -97,7 +97,7 @@ function WifiDriver(): ReactElement {
         <TwtSection forms={forms} options={data.options} set={set} />
         <SharingSection forms={forms} options={data.options} set={set} />
         <MuruSection forms={forms} options={data.options} set={set} />
-        <GroupSection forms={forms} set={set} />
+        <GroupSection forms={forms} set={set} dirty={settings.dirty} />
         <BeamformingCard />
       </div>
       <SaveArea

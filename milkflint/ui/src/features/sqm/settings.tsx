@@ -231,6 +231,7 @@ export function SettingsCard({ form, values, data, errors }: SettingsProps): Rea
                 <Button
                   size="sm"
                   variant="outline"
+                  id="multiQueue"
                   onClick={() => {
                     form.setFieldValue('multiQueue', 'off');
                   }}

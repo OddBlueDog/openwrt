@@ -1,7 +1,6 @@
 import { TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { SwitchField } from '@/components/form';
-import { MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -34,10 +33,10 @@ export function DeviceTrust({
   const title = trustDevices ? 'Ignore markings from' : 'Trust markings from';
   const names = trustExceptions.map((address) => deviceFor(devices, address)?.name ?? address);
   return (
-    <MoreSettings
-      title="Device trust and alerts"
-      summary={summary(trustDevices, names.length) + (watchPriority ? ' · Alerts on' : ' · Alerts off')}
-    >
+    <div className="divide-y">
+      <p className="pb-4 font-medium">
+        {summary(trustDevices, names.length)} · Alerts {watchPriority ? 'on' : 'off'}
+      </p>
       <form.Field name="trustDevices">
         {(field) => (
           <SwitchField
@@ -45,8 +44,8 @@ export function DeviceTrust({
             layout="toggle"
             id="trust-devices"
             label="Trust device markings by default"
-            hint="On the main LAN, explicit rules run first. Ignored markings become Normal before gaming presets and automatic detection. Guest policy stays separate."
-            why="Trust lets a device request priority with DSCP. Automatic priorities still clear network control marks. Changing the default reverses what happens to the selected exceptions."
+            hint="Let devices on the main LAN request priority after explicit rules run."
+            why="Ignored marks become Normal before gaming presets and automatic detection. Automatic priorities clear network control marks. Guest policy stays separate."
           />
         )}
       </form.Field>
@@ -56,7 +55,9 @@ export function DeviceTrust({
           <p className="text-xs wrap-anywhere text-muted-foreground">{names.length === 0 ? 'No exceptions' : names.join(', ')}</p>
           {names.length > 0 && (
             <p className="mt-1 text-xs text-muted-foreground">
-              {trustDevices ? 'All other main LAN devices are trusted.' : 'All other main LAN markings are ignored.'}
+              {trustDevices
+                ? 'Switching the default will trust only these devices.'
+                : 'Switching the default will ignore only these devices.'}
             </p>
           )}
         </div>
@@ -79,8 +80,8 @@ export function DeviceTrust({
             layout="toggle"
             id="watch-priority"
             label="High priority alerts"
-            hint="Warn when a device sends at least 2 Mbit/s of Gaming or Voice traffic for 12 seconds. Alerts never slow or block traffic."
-            why="Checks outgoing LAN bytes by MAC address every four seconds, including marks assigned by rules. A busy call can trigger an alert. Review the device and matching rules before changing trust."
+            hint="Warn after 12 seconds of Gaming or Voice traffic at 2 Mbit/s or more."
+            why="The router checks each device every four seconds, including marks set by rules. A busy call can trigger an alert. Alerts never slow or block traffic."
           />
         )}
       </form.Field>
@@ -138,7 +139,7 @@ export function DeviceTrust({
           </DialogContent>
         </Dialog>
       )}
-    </MoreSettings>
+    </div>
   );
 }
 
@@ -156,22 +157,23 @@ export function PriorityAlerts({
   if (watch.unavailable || stale)
     return (
       <Note tone="warning" icon={<TriangleAlertIcon />}>
-        High priority alerts aren’t available now: the router couldn’t read its per-device counters. Priorities themselves still
-        apply.
+        High priority alerts are unavailable. The router couldn’t read device counters. Priorities still apply.
       </Note>
     );
   if (!watch.full && watch.alerts.length === 0) return null;
   return (
     <Note tone="warning" icon={<TriangleAlertIcon />} title="High priority usage">
-      {watch.alerts.map((a) => {
-        const name = deviceFor(devices, a.device)?.name;
-        return (
-          <p key={a.device + a.priority} className="wrap-anywhere tabular">
-            {name === undefined ? a.device : name + ' (' + a.device + ')'} · {a.priority === 'voice' ? 'Voice' : 'Gaming'} ·{' '}
-            {formatBitrate(a.bps)} · {a.seconds} s
-          </p>
-        );
-      })}
+      <ul aria-label="High priority alerts" className="grid max-h-28 gap-1 overflow-y-auto pr-2">
+        {watch.alerts.map((a) => {
+          const name = deviceFor(devices, a.device)?.name;
+          return (
+            <li key={a.device + a.priority} className="wrap-anywhere tabular">
+              {name === undefined ? a.device : name + ' (' + a.device + ')'} · {a.priority === 'voice' ? 'Voice' : 'Gaming'} ·{' '}
+              {formatBitrate(a.bps)} · {a.seconds} s
+            </li>
+          );
+        })}
+      </ul>
       {watch.alerts.length > 0 && (
         <p className="mt-1 text-xs">Check matching rules and device trust. Traffic continues unchanged.</p>
       )}

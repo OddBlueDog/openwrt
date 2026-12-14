@@ -1,27 +1,31 @@
 import { DownloadIcon, PlusIcon, UploadIcon } from 'lucide-react';
-import { type ReactElement, useId, useRef, useState } from 'react';
+import { type ReactElement, useId, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Sheet, SheetContent } from '@/components/ui/sheet';
+import { cn } from '@/lib/utils';
+import { Accuracy, PresetMenu } from './preset-menu';
+import { descriptionFor, type Entry, initialMenu, type MenuState } from './preset-catalogue';
 import { Input } from '@/components/ui/input';
 import { PriorityDevicePicker } from './priority-device-picker';
-import { anyDevice, type PriorityDevice } from './priority-devices';
+import { anyDevice, ownersOf, type PriorityDevice } from './priority-devices';
 import {
   type AppPreset,
   type PriorityRule,
   type Service,
-  builtIns,
   expandPreset,
   exportPresets,
   importPresets,
-  league,
   libraryProblem,
   maxImportBytes,
   maxServices,
   portSummary,
   serviceProblem,
 } from './priority-presets';
-import { ServiceFields, SourceChoice } from './priority-service';
-import { markingLabel } from './priority-match';
+import { PriorityPreview, ServiceFields, SourceChoice } from './priority-service';
+import { markingLabel, shadowedRules } from './priority-match';
+import { usableOwner } from './priority-eligibility';
+import type { EndpointContext } from './priority-context';
 
 export type LibraryView =
   | { page: 'list' }
@@ -38,6 +42,12 @@ interface Props {
   devices: PriorityDevice[];
   setPresets: (items: AppPreset[]) => void;
   addRules: (rules: PriorityRule[]) => void;
+  guide: (entry: Entry) => void;
+  enabled: boolean;
+  custom: boolean;
+  ignoresMarks: boolean;
+  context: EndpointContext;
+  setup: () => void;
 }
 
 const emptyService: Service = { priority: 'normal', protocol: 'any', ports: '', subnet: '' };
@@ -62,9 +72,14 @@ function Summary({ item }: { item: AppPreset }): ReactElement {
   );
 }
 
-function Library({ presets, show }: Pick<Props, 'presets' | 'show'>): ReactElement {
+function Library({
+  presets,
+  show,
+  guide,
+  state,
+  change,
+}: Pick<Props, 'presets' | 'show' | 'guide'> & { state: MenuState; change: (next: MenuState) => void }): ReactElement {
   const file = useRef<HTMLInputElement>(null);
-  const [search, filter] = useState('');
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
   const id = useId();
@@ -100,157 +115,130 @@ function Library({ presets, show }: Pick<Props, 'presets' | 'show'>): ReactEleme
       setLoading(false);
     }
   };
-  const matches = (item: AppPreset): boolean => item.name.toLowerCase().includes(search.trim().toLowerCase());
-  const group = (items: AppPreset[], builtin: boolean): ReactElement | null => {
-    const visible = items.filter(matches);
-    if (visible.length === 0) return null;
-    return (
-      <section className="grid min-w-0 gap-1">
-        <h4 className="text-xs font-medium text-muted-foreground">{builtin ? 'Built in' : 'My presets'}</h4>
-        <div className="divide-y">
-          {visible.map((item) => (
-            <div key={item.name} className="flex flex-wrap items-center justify-between gap-2 py-3">
-              <Summary item={item} />
-              <div className="flex flex-wrap items-center gap-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    show({ page: 'apply', item });
-                  }}
-                >
-                  Apply
-                </Button>
-                {builtin ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      show({ page: 'edit', draft: { ...item, name: item.name + ' copy' } });
-                    }}
-                  >
-                    Customise
-                  </Button>
-                ) : (
-                  <>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        show({ page: 'edit', draft: item, original: item.name });
-                      }}
-                    >
-                      Edit
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        download([item]);
-                      }}
-                    >
-                      Export
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        show({ page: 'remove', item });
-                      }}
-                    >
-                      Delete
-                    </Button>
-                  </>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
-    );
-  };
   return (
     <>
-      <DialogHeader>
+      <DialogHeader className="gap-1">
         <DialogTitle>Application presets</DialogTitle>
-        <DialogDescription>
-          Apply a preset to create editable rules. Save Smart Queue to keep library changes on this router.
-        </DialogDescription>
+        <DialogDescription>Choose a game or app, then review the match for your devices.</DialogDescription>
       </DialogHeader>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => {
-            show({ page: 'edit', draft: { name: '', services: [emptyService] } });
-          }}
-        >
-          <PlusIcon />
-          New preset
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={loading}
-          onClick={() => {
-            file.current?.click();
-          }}
-        >
-          <UploadIcon />
-          Import
-        </Button>
-        <input
-          ref={file}
-          type="file"
-          id={id}
-          aria-label="Import preset file"
-          accept=".json,application/json"
-          hidden
-          onChange={(event) => {
-            const input = event.currentTarget.files?.[0];
-            event.currentTarget.value = '';
-            if (input !== undefined) void read(input);
-          }}
-        />
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={presets.length === 0}
-          onClick={() => {
-            download(presets);
-          }}
-        >
-          <DownloadIcon />
-          Export all
-        </Button>
-      </div>
-      {error !== undefined && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      <Input
-        type="search"
-        aria-label="Search presets"
-        placeholder="Search presets"
-        value={search}
-        onChange={(e) => {
-          filter(e.target.value);
+      <Accuracy />
+      <PresetMenu
+        presets={presets}
+        state={state}
+        change={change}
+        guide={guide}
+        choose={(item) => {
+          show({ page: 'apply', item });
         }}
+        manage={(item, personal) =>
+          personal ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  show({ page: 'edit', draft: item, original: item.name });
+                }}
+              >
+                Edit
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  download([item]);
+                }}
+              >
+                Export
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  show({ page: 'remove', item });
+                }}
+              >
+                Delete
+              </Button>
+            </>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                show({ page: 'edit', draft: { ...item, name: item.name + ' copy' } });
+              }}
+            >
+              Customise
+            </Button>
+          )
+        }
       />
-      {group(presets, false)}
-      {group(builtIns, true)}
-      {![...presets, ...builtIns].some(matches) && <p>No matching presets.</p>}
-      <p className="text-xs text-muted-foreground">
-        Exports include personal preset names, ports and destination subnets. Source addresses stay on this router.
-      </p>
+      <div className="grid gap-2 border-t pt-3">
+        <div className="flex flex-wrap items-center gap-1">
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              show({ page: 'edit', draft: { name: '', services: [emptyService] } });
+            }}
+          >
+            <PlusIcon />
+            New preset
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={loading}
+            onClick={() => {
+              file.current?.click();
+            }}
+          >
+            <UploadIcon />
+            Import
+          </Button>
+          <input
+            ref={file}
+            type="file"
+            id={id}
+            aria-label="Import preset file"
+            accept=".json,application/json"
+            hidden
+            onChange={(event) => {
+              const input = event.currentTarget.files?.[0];
+              event.currentTarget.value = '';
+              if (input !== undefined) void read(input);
+            }}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={presets.length === 0}
+            onClick={() => {
+              download(presets);
+            }}
+          >
+            <DownloadIcon />
+            Export all
+          </Button>
+        </div>
+        {error !== undefined && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        {presets.length > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Exports include personal names, ports and server subnets. Source addresses stay here.
+          </p>
+        )}
+      </div>
     </>
   );
 }
@@ -261,46 +249,98 @@ function Apply({
   rules,
   addRules,
   show,
-}: Pick<Props, 'devices' | 'rules' | 'addRules' | 'show'> & { item: AppPreset }): ReactElement {
+  enabled,
+  custom,
+  ignoresMarks,
+  context,
+  setup,
+  guide,
+}: Pick<
+  Props,
+  'devices' | 'rules' | 'addRules' | 'show' | 'enabled' | 'custom' | 'setup' | 'guide' | 'ignoresMarks' | 'context'
+> & {
+  item: AppPreset;
+}): ReactElement {
   const [addresses, setAddresses] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [any, setAny] = useState(false);
-  const sources = any ? [anyDevice] : selected;
-  const result = expandPreset(item, sources, rules);
+  const sources = useMemo(() => (any ? [anyDevice] : selected), [any, selected]);
+  const known = useMemo(() => devices.filter((d) => d.ips.some((ip) => usableOwner(ip, context))), [devices, context]);
+  const result = useMemo(() => expandPreset(item, sources, rules), [item, sources, rules]);
+  const blocked = useMemo(() => {
+    if (!result.value) return [];
+    const shadows = shadowedRules([...rules, ...result.value], ignoresMarks, ownersOf(devices));
+    return [...new Set(result.value.flatMap((_, i) => shadows.get(rules.length + i) ?? []))];
+  }, [rules, result, ignoresMarks, devices]);
+  const priority = item.services[0]?.priority;
+  const details = descriptionFor(item);
+  const resumed = rules.filter((r) => r.enabled).length;
   return (
     <>
       <DialogHeader>
         <DialogTitle>Apply preset</DialogTitle>
-        <DialogDescription>Each service adds one rule per source. Existing copies are skipped.</DialogDescription>
+        <DialogDescription>Each service adds one rule per source to your draft. Existing copies are skipped.</DialogDescription>
       </DialogHeader>
-      <Summary item={item} />
-      {item === league && (
-        <p className="text-xs text-muted-foreground">
-          Uses Riot’s game client ports. Other applications using these UDP ports can match too.
+      <div className="rounded-lg border bg-card p-3">
+        <Summary item={item} />
+        {priority !== undefined && item.services.every((s) => s.priority === priority) && (
+          <div className="mt-3">
+            <PriorityPreview priority={priority} />
+          </div>
+        )}
+      </div>
+      <Accuracy item={item} />
+      {details && (
+        <Button
+          type="button"
+          variant="link"
+          className="h-auto justify-self-start px-0 text-left whitespace-normal"
+          onClick={() => {
+            guide(details);
+          }}
+        >
+          Find this traffic on a device instead
+        </Button>
+      )}
+      {!custom && enabled && resumed > 0 && (
+        <p className="text-xs">
+          Adding a rule turns on custom rules in your draft. Saving will resume {resumed} existing enabled{' '}
+          {resumed === 1 ? 'rule' : 'rules'}.
         </p>
       )}
-      <SourceChoice any={any} change={setAny} multiple />
-      {any ? (
-        <p className="text-xs text-muted-foreground">
-          {item.services.every((s) => s.preset === true)
-            ? 'Applies to unmarked traffic from every device on the main LAN, including new devices.'
-            : 'Applies to all eligible devices, including new devices. Explicit overrides also cover guests.'}
-        </p>
-      ) : (
-        <PriorityDevicePicker
-          devices={devices}
-          selected={selected}
-          onSelect={setSelected}
-          input={addresses}
-          onInput={setAddresses}
-        />
+      {enabled && (
+        <>
+          <SourceChoice any={any} change={setAny} multiple />
+          {any ? (
+            <p className="text-xs text-muted-foreground">
+              {item.services.every((s) => s.preset === true)
+                ? 'Applies to unmarked traffic from every device on the main LAN, including new devices.'
+                : 'Applies to all eligible devices, including new devices. Explicit overrides also cover guests.'}
+            </p>
+          ) : (
+            <PriorityDevicePicker
+              devices={known}
+              selected={selected}
+              onSelect={setSelected}
+              input={addresses}
+              onInput={setAddresses}
+            />
+          )}
+          {result.error !== undefined && sources.length > 0 && (
+            <p role="alert" className="text-destructive">
+              {result.error}
+            </p>
+          )}
+          {blocked.length > 0 && (
+            <p role="status" className="text-warning">
+              An earlier rule already covers some or all of this selection. Review{' '}
+              {blocked.map((n) => '#' + String(n + 1)).join(', ')} in the draft before saving.
+            </p>
+          )}
+        </>
       )}
-      {result.error !== undefined && sources.length > 0 && (
-        <p role="alert" className="text-destructive">
-          {result.error}
-        </p>
-      )}
-      <DialogFooter>
+      {!enabled && <p>Turn on Smart Queue and check your line speeds before adding a rule.</p>}
+      <DialogFooter className="sticky -bottom-4 border-t bg-popover py-3">
         <Button
           type="button"
           variant="outline"
@@ -310,20 +350,30 @@ function Apply({
         >
           Back
         </Button>
-        <Button
-          type="button"
-          disabled={result.value === undefined || (!any && addresses.trim() !== '')}
-          onClick={() => {
-            if (result.value !== undefined) {
-              addRules(result.value);
-              show(undefined);
-            }
-          }}
-        >
-          {result.value === undefined
-            ? 'Add rules'
-            : 'Add ' + String(result.value.length) + (result.value.length === 1 ? ' rule' : ' rules')}
-        </Button>
+        {enabled ? (
+          <Button
+            type="button"
+            className="h-auto min-h-10 whitespace-normal"
+            disabled={result.value === undefined || (!any && addresses.trim() !== '')}
+            onClick={() => {
+              if (result.value !== undefined) {
+                addRules(result.value);
+                show(undefined);
+              }
+            }}
+          >
+            {custom
+              ? result.value === undefined
+                ? 'Add rules'
+                : 'Add ' + String(result.value.length) + (result.value.length === 1 ? ' rule' : ' rules')
+              : 'Turn on custom rules and add' +
+                (result.value ? ' ' + String(result.value.length) + (result.value.length === 1 ? ' rule' : ' rules') : '')}
+          </Button>
+        ) : (
+          <Button type="button" onClick={setup}>
+            Set up your line
+          </Button>
+        )}
       </DialogFooter>
     </>
   );
@@ -433,75 +483,80 @@ function Edit({
 
 export function PresetDialog(props: Props): ReactElement {
   const { view, show, presets, setPresets } = props;
+  const [state, change] = useState(initialMenu);
   const back = (): void => {
     show({ page: 'list' });
   };
   return (
-    <Dialog
+    <Sheet
       open
       onOpenChange={(open) => {
         if (!open) show(undefined);
       }}
     >
-      <DialogContent
-        key={view.page}
-        className="max-h-[88dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto p-4 text-sm sm:max-w-xl sm:p-6"
-      >
-        {view.page === 'list' && <Library presets={presets} show={show} />}
-        {view.page === 'edit' && <Edit {...props} view={view} />}
-        {view.page === 'apply' && <Apply {...props} item={view.item} />}
-        {view.page === 'remove' && (
-          <>
-            <DialogHeader>
-              <DialogTitle className="wrap-anywhere">Delete {view.item.name}?</DialogTitle>
-              <DialogDescription>Rules created from this preset will keep working.</DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={back}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                onClick={() => {
-                  setPresets(presets.filter((p) => p.name !== view.item.name));
-                  back();
-                }}
-              >
-                Delete preset
-              </Button>
-            </DialogFooter>
-          </>
-        )}
-        {view.page === 'import' && (
-          <>
-            <DialogHeader>
-              <DialogTitle>Review imported presets</DialogTitle>
-              <DialogDescription>
-                Existing presets stay unchanged. Identical copies are skipped and name conflicts get a number. Importing adds no
-                device rules.
-              </DialogDescription>
-            </DialogHeader>
-            {view.items.map((p) => (
-              <Summary key={p.name} item={p} />
-            ))}
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={back}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                onClick={() => {
-                  setPresets([...presets, ...view.items]);
-                  back();
-                }}
-              >
-                Import {view.items.length === 1 ? 'preset' : 'presets'}
-              </Button>
-            </DialogFooter>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
+      <SheetContent key={view.page} className={cn('min-w-0 text-sm', view.page === 'list' && 'sm:max-w-3xl')}>
+        <div
+          className={cn(
+            'min-h-0 min-w-0 gap-3 overflow-y-auto p-4 sm:p-5',
+            view.page === 'list' ? 'flex flex-1 flex-col' : 'grid auto-rows-max grid-cols-[minmax(0,1fr)]',
+          )}
+        >
+          {view.page === 'list' && <Library presets={presets} show={show} guide={props.guide} state={state} change={change} />}
+          {view.page === 'edit' && <Edit {...props} view={view} />}
+          {view.page === 'apply' && <Apply {...props} item={view.item} />}
+          {view.page === 'remove' && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="wrap-anywhere">Delete {view.item.name}?</DialogTitle>
+                <DialogDescription>Rules created from this preset will keep working.</DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={back}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  onClick={() => {
+                    setPresets(presets.filter((p) => p.name !== view.item.name));
+                    back();
+                  }}
+                >
+                  Delete preset
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+          {view.page === 'import' && (
+            <>
+              <DialogHeader>
+                <DialogTitle>Review imported presets</DialogTitle>
+                <DialogDescription>
+                  Existing presets stay unchanged. Identical copies are skipped and name conflicts get a number. Importing adds no
+                  device rules.
+                </DialogDescription>
+              </DialogHeader>
+              {view.items.map((p) => (
+                <Summary key={p.name} item={p} />
+              ))}
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={back}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setPresets([...presets, ...view.items]);
+                    back();
+                  }}
+                >
+                  Import {view.items.length === 1 ? 'preset' : 'presets'}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </div>
+      </SheetContent>
+    </Sheet>
   );
 }

@@ -137,6 +137,7 @@ const base: PathInput = {
   wanUp: 5e5,
   probe: { internet: 9, gateway: 1.5, gatewaySilent: false },
   cake: [],
+  queuesOk: true,
   cpu: 0.1,
   cores: [0.1, 0.2],
   radios: [
@@ -367,4 +368,9 @@ test("one bogus sample can't set the bar for a busy line", () => {
   assert.equal(lineBusyNow(history, undefined, undefined), true);
   assert.equal(highRate([1, 2, 3, 4, 5, 6, 7, 8, 9, 1000]), 9);
   assert.equal(highRate([]), 0);
+});
+
+test('the path distinguishes a failed queue read from a confirmed empty list', () => {
+  const { shared } = pathSteps({ ...base, queuesOk: false });
+  assert.equal(shared.find((step) => step.key === 'sqm')?.status, 'Unknown');
 });

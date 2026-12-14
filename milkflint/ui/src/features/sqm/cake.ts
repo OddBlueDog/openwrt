@@ -21,8 +21,10 @@ function rootsOf(qdiscs: readonly CakeQdisc[]): Direction[] {
   const out: Direction[] = [];
   for (const root of qdiscs) {
     if (root.kind === 'cake_mq') {
-      const major = root.handle ?? '';
-      const queues = qdiscs.filter((q) => q.kind === 'cake' && q.dev === root.dev && q.parent?.startsWith(major) === true);
+      const major = root.handle;
+      const queues = qdiscs.filter(
+        (q) => q.kind === 'cake' && q.dev === root.dev && major !== undefined && q.parent?.startsWith(major) === true,
+      );
       out.push({ dev: root.dev, download: root.dev.startsWith('ifb'), root, queues });
     } else if (root.parent === undefined) {
       out.push({ dev: root.dev, download: root.dev.startsWith('ifb'), root, queues: [root] });
@@ -92,6 +94,16 @@ export function shapersOf(
     line,
     others: { devices: devices.size, networks: networks.size, tunnels: tunnels.size, other: other.size },
   };
+}
+
+/** Diagnostics must never fall back to a different WAN or a tunnel. */
+export function savedDirections(qdiscs: readonly CakeQdisc[], device: string): Direction[] {
+  if (device === '' || isDeviceShaper(device) || isVpnShaper(device) || isSubnetShaper(device)) return [];
+  const roots = rootsOf(qdiscs.filter((q) => q.dev === device || q.dev === ifbOf(device)));
+  return [ifbOf(device), device].flatMap((dev) => {
+    const matches = roots.filter((d) => d.dev === dev);
+    return matches.length === 1 ? matches : [];
+  });
 }
 
 /** The internet line's directions, download first (shapersOf). */

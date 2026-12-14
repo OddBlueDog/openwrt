@@ -386,3 +386,13 @@
   --ts-chart-tooltip-font: var(--mf-text-xs) / var(--mf-text-xs-leading) var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
+
+/* Put a rule above a chart's summary, with room for a percentage to grow
+   without moving the tooltip as the pointer crosses the plot. */
+.mf-chart-tooltip .ts-chart-tooltip__row[data-active='true'] {
+  --ts-chart-tooltip-active-row-background: transparent;
+  --ts-chart-tooltip-active-row-shadow: none;
+  --ts-chart-tooltip-active-row-border-radius: 0;
+  --ts-chart-tooltip-active-row-font-weight: 600;
+  @apply mt-1 min-w-28 border-t pt-1;
+}

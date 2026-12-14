@@ -115,6 +115,8 @@ export const milkflintSchemas = {
             t: z.number(),
             /** Overall CPU utilization in `[0, 1]`. */
             cpu: z.number().nullable().optional(),
+            /** CPU utilization in `[0, 1]` by core number, null where no delta was available. */
+            cores: z.array(z.number().nullable()).optional(),
             /** Memory in-use share in `[0, 1]`. */
             memory: z.number().nullable().optional(),
             /** WAN download rate, bit/s. */

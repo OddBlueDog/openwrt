@@ -148,15 +148,14 @@ export function CpuCard({
               id="lanRps"
               label="Spread what the LAN ports receive"
               {...explain(
-                'With RSS, everything the LAN ports receive arrives on one receive ring, on CPU 0: the hardware spreads only the internet port. On, CPU 0 hands each of those connections on to CPUs 1–3 in software (packet steering, RPS), as without RSS, so a wired device’s upload, or what it sends to Wi-Fi, isn’t all handled on CPU 0. Costs CPU 0 a little for the handing on; downloads from the internet aren’t affected.',
+                'By default, CPU 0 shares wired uploads and traffic from wired devices to Wi-Fi across CPUs 1–3. With RSS, traffic from the LAN ports normally arrives on CPU 0. Software steering (RPS) hands each connection to one of the other CPUs. Turning this off keeps that work on CPU 0. Internet downloads are unaffected.',
                 [mf('steering', 'lan_rps')],
               )}
             >
-              <ExperimentalSwitch
+              <Switch
                 id="lanRps"
                 checked={form.lanRps}
-                missing={false}
-                onChange={(v) => {
+                onCheckedChange={(v) => {
                   set('lanRps', v);
                 }}
               />

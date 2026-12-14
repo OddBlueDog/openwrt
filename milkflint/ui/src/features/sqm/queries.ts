@@ -4,13 +4,16 @@
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
 import { loadFrameAddressNames } from '@/lib/api/names';
 import { priorityDevices, type PriorityDevice } from './priority-devices';
-import { type PriorityStatus, getCakeRtt, getPriorities, getPriorityMaps, loadSqm } from './api';
+import { type PriorityStatus, type PriorityAp, getCakeRtt, getPriorities, getPriorityMaps, loadSqm } from './api';
 import type { SqmData } from './model';
 import type { RttLive } from './rtt';
 
+export type PrioritySample = PriorityStatus & { at: number };
+
 export const sqmQueries = {
-  priorityMaps: (): RouterQuery<string[]> => settingsQuery(['sqm', 'priority-maps'], getPriorityMaps),
-  priorities: (): LiveQuery<PriorityStatus> => liveQuery(['sqm', 'priorities'], getPriorities, 2000),
+  priorityMaps: (): RouterQuery<PriorityAp[]> => settingsQuery(['sqm', 'priority-maps'], getPriorityMaps),
+  priorities: (): LiveQuery<PrioritySample> =>
+    liveQuery(['sqm', 'priorities'], async () => ({ ...(await getPriorities()), at: performance.now() }), 2000),
   devices: (): RouterQuery<PriorityDevice[]> =>
     settingsQuery(['sqm', 'priority-devices'], async () => priorityDevices(await loadFrameAddressNames())),
   settings: (): RouterQuery<SqmData> => settingsQuery(['sqm', 'settings'], loadSqm),

@@ -27,7 +27,7 @@ export interface SshKey {
 }
 
 /**
- * How well a key suits signing in to the router (Dropbear 2026.94): the one
+ * How well a key suits signing in to the router with Dropbear: the one
  * to make, one that works, one that signs in but is short enough to break,
  * or one Dropbear can't use (yet).
  */

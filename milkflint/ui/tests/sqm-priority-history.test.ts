@@ -59,9 +59,11 @@ test('counter reset, replaced rules, time reversal and gaps do not produce a spi
 });
 test('history and recent matches stay bounded', () => {
   let h = recordMatches(undefined, 0, { rule_0: 0 });
-  for (let i = 1; i <= 125; i++) h = recordMatches(h, i * 2000, { rule_0: i });
-  assert.equal(h.intervals.length, 60);
+  for (let i = 1; i <= 325; i++) h = recordMatches(h, i * 2000, { rule_0: i });
+  // five minutes of two-second readings
+  assert.equal(h.intervals.length, 150);
+  assert.equal(h.intervals[0]?.time, 352);
   assert.equal(matchActivity(h, 'all').recent.length, 30);
-  assert.equal(matchActivity(h, 'all').recent[0]?.time, 250);
-  assert.equal(matchActivity(recordMatches(h, 500000, { rule_0: 9999 }), 'all').recent.length, 0);
+  assert.equal(matchActivity(h, 'all').recent[0]?.time, 650);
+  assert.equal(matchActivity(recordMatches(h, 1000000, { rule_0: 9999 }), 'all').recent.length, 0);
 });

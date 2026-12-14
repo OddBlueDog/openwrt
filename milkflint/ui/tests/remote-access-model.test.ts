@@ -286,6 +286,22 @@ test('the DNS page’s intercept comes along while it’s on, and goes with the 
   ]);
 });
 
+test('an upgrade’s enabled 1 on every firewall rule is no drift; a rule turned off elsewhere is', () => {
+  // features/luci/uci-defaults fills enabled '1' into every rule after an upgrade, as LuCI's Firewall page saves it
+  const f = form();
+  const present = onRouter(f);
+  const rules = present.firewall.filter((s) => s['.type'] === 'rule');
+  assert.ok(rules.some((s) => s['.name'] === 'wg_in_port'));
+  for (const r of rules) r['enabled'] = '1';
+  const d = data(f, { present, exists: true });
+  assert.deepEqual(drift(d), []);
+  assert.deepEqual(toChanges(f, d), []);
+  const port = rules.find((s) => s['.name'] === 'wg_in_port');
+  assert.ok(port !== undefined);
+  port['enabled'] = '0';
+  assert.deepEqual(drift(d), [{ op: 'unset', config: 'firewall', section: 'wg_in_port', options: ['enabled'] }]);
+});
+
 test('the hostname devices connect to is kept beside it, and removed when cleared', () => {
   const named = form({ endpoint: ' home.example.com ' });
   const present = onRouter(named);

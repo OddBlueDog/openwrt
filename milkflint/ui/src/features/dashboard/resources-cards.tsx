@@ -1,7 +1,10 @@
 // The router's processor and memory: each core's use now, the load average
 // and the last two minutes, with the process list a click away; memory in
 // use with its buffers and cache beside it.
-import type { ReactElement } from 'react';
+import { type ReactElement, useState } from 'react';
+import { seriesDash } from '@/components/charts/series';
+import { SeriesSwatch } from '@/components/charts/series-swatch';
+import { TimeChart } from '@/components/charts/time-chart';
 import { ProcessesButton } from '@/components/processes/processes-sheet';
 import { Progress } from '@/components/ui/progress';
 import { memoryInUse } from '@/lib/api/system';
@@ -9,76 +12,125 @@ import { formatBytes, formatPercent } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { agoLabels, CORE_BUSY } from './model';
 import { CoreRings } from './core-rings';
-import { TimeChart } from '@/components/charts/time-chart';
+import { AVERAGE_COLOR, coreColor, cpuLines, cpuScale } from './cpu';
 import { type Dashboard, HISTORY, POLL_MS } from './use-dashboard';
 import { Widget } from './widget';
 import { useWidgetInfo } from './widget-info';
 
 const SPAN_S = (HISTORY * POLL_MS) / 1000;
 
+/** The card and the compact tile share the same readings and hover. */
+export function CpuHistory({ d, bare = false, core }: { d: Dashboard; bare?: boolean; core: number | undefined }): ReactElement {
+  const to = d.history.at(-1)?.t ?? 0;
+  const from = to - SPAN_S + POLL_MS / 1000;
+  const lines = cpuLines(d);
+  return (
+    <TimeChart
+      fill
+      bare={bare}
+      portalTooltip
+      lines={lines}
+      highlight={core}
+      from={from}
+      to={to}
+      max={cpuScale(lines)}
+      step={POLL_MS / 1000}
+      format={formatPercent}
+      hoverFormat={(v) => `${String(Math.round(v * 1000) / 10)}%`}
+      label={`CPU use over the last ${String(SPAN_S / 60)} minutes${lines.length > 1 ? ', average and each core' : ''}`}
+      xLabels={agoLabels(from, to, `${String(SPAN_S / 60)} min`)}
+      className={bare ? 'min-h-6 overflow-hidden rounded-b-[calc(var(--mf-radius-xl)-1px)]' : 'min-h-24 @sm:min-h-16'}
+    />
+  );
+}
+
 export function CpuCard({ d }: { d: Dashboard }): ReactElement {
+  const [core, setCore] = useState<number>();
   // one row tall: the figures, each core as a ring, and the graph; each core's bar needs two
   const tall = useWidgetInfo().size.h === 2;
   const load = d.info.load.map((l) => (l / 65536).toFixed(2));
-  // the newest sample is the one this poll took
-  const to = d.history[d.history.length - 1]?.t ?? 0;
-  const from = to - SPAN_S + POLL_MS / 1000;
+  const multi = d.cores.length > 1;
 
   return (
-    <Widget status={d.cores.length > 1 ? `${String(d.cores.length)} cores` : undefined} aside={<ProcessesButton look="widget" />}>
-      <div className="flex flex-1 flex-col gap-4 px-5">
-        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+    <Widget
+      status={multi ? `${String(d.cores.length)} cores` : undefined}
+      aside={<ProcessesButton look="widget" />}
+      className={cn(!tall && 'gap-3 py-4')}
+    >
+      <div className={cn('flex flex-1 flex-col px-5', tall ? 'gap-4' : 'gap-2')}>
+        <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-2">
           <div className="flex flex-col">
-            <span className="text-xs text-muted-foreground">In use now</span>
+            <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              {multi ? (
+                <>
+                  <SeriesSwatch color={AVERAGE_COLOR} />
+                  Average now
+                </>
+              ) : (
+                'In use now'
+              )}
+            </span>
             <span className="text-3xl font-semibold tracking-tight tabular">
               {d.cpu === undefined ? '—' : formatPercent(d.cpu)}
             </span>
           </div>
-          {tall || d.cores.length < 2 ? (
+          {tall || !multi ? (
             <dl className="flex flex-col @xs:items-end @xs:text-right">
               <dt className="text-xs text-muted-foreground">Load, 1 · 5 · 15 min</dt>
               <dd className="text-sm font-medium tabular">{load.join(' · ')}</dd>
             </dl>
           ) : (
             // one row tall: each core as a ring beside the total, the load on a line under them
-            <CoreRings cores={d.cores} />
+            <CoreRings cores={d.cores} onHighlight={setCore} />
           )}
         </div>
-        {!tall && d.cores.length > 1 && (
-          <p data-fit className="-mt-2 text-xs text-muted-foreground tabular">
+        {!tall && multi && (
+          <p data-fit className="text-xs text-muted-foreground tabular">
             Load {load.join(' · ')} (1, 5 and 15 min)
           </p>
         )}
-        {tall && d.cores.length > 1 && (
+        {tall && multi && (
           <ul className="flex flex-col gap-1.5" aria-label="Each core">
             {d.cores.map((c, i) => {
               const name = `Core ${String(i + 1)}`;
+              const color = coreColor(i);
+              const busy = c !== null && c >= CORE_BUSY;
               return (
-                <li key={i} className="grid grid-cols-[3.5rem_minmax(0,1fr)_2.75rem] items-center gap-3 text-sm">
-                  <span className="text-muted-foreground">{name}</span>
-                  <Progress value={c * 100} aria-label={name} indicatorClassName={c >= CORE_BUSY ? 'bg-warning' : 'bg-chart-1'} />
-                  <span className={cn('text-right font-medium tabular', c >= CORE_BUSY && 'text-warning')}>
-                    {formatPercent(c)}
+                <li
+                  key={i}
+                  className="grid grid-cols-[auto_minmax(0,1fr)_2.75rem] items-center gap-2 text-sm tabular"
+                  onPointerEnter={() => {
+                    setCore(i);
+                  }}
+                  onPointerLeave={() => {
+                    setCore(undefined);
+                  }}
+                >
+                  <span className="flex items-center gap-1 whitespace-nowrap text-muted-foreground" aria-hidden="true">
+                    <SeriesSwatch color={color} dash={seriesDash(color, 2)} />
+                    {name}
+                  </span>
+                  {c === null ? (
+                    <span className="h-2 rounded-full bg-muted">
+                      <span className="sr-only">{name} has no reading</span>
+                    </span>
+                  ) : (
+                    <Progress
+                      value={c * 100}
+                      aria-label={name}
+                      style={{ color }}
+                      indicatorClassName={busy ? 'bg-warning' : 'bg-current'}
+                    />
+                  )}
+                  <span className={cn('text-right font-medium', busy && 'text-warning')}>
+                    {c === null ? '—' : formatPercent(c)}
                   </span>
                 </li>
               );
             })}
           </ul>
         )}
-        <TimeChart
-          fill
-          lines={[
-            { label: 'CPU', color: 'var(--chart-1)', points: d.history.map((s) => [s.t, s.cpu ?? null] as const), area: true },
-          ]}
-          from={from}
-          to={to}
-          max={1}
-          step={POLL_MS / 1000}
-          format={formatPercent}
-          label={`CPU use over the last ${String(SPAN_S / 60)} minutes`}
-          xLabels={agoLabels(from, to, `${String(SPAN_S / 60)} min`)}
-          className={tall ? 'min-h-20' : 'min-h-12'}
-        />
+        <CpuHistory d={d} core={core} />
       </div>
     </Widget>
   );

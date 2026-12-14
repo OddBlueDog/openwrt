@@ -13,6 +13,13 @@ export interface Section {
 }
 
 export const sections: readonly Section[] = [
+  {
+    page: 'sqm',
+    id: 'priorities',
+    title: 'Traffic priorities',
+    keywords:
+      'prioritisation prioritization prioritise prioritize dscp qos wmm gaming calls games find traffic connections presets wi-fi lan',
+  },
   // Nearby networks' tabs (wifi-scan/page.tsx)
   { page: 'wifi-scan', id: 'radar', title: 'Radar scan', keywords: 'radar dfs weather channel check listen 5 ghz' },
   // Logs' tabs (logs/page.tsx)
