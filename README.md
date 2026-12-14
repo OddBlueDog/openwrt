@@ -60,10 +60,12 @@ drivers aren't in the feed.
 
 ## This branch
 
-`milkflint-25.12` is the OpenWrt release `v25.12.6` with MilkFlint's
-changes as commits on top, so `git log v25.12.6..` lists all of them. Each
-update is a new commit, OpenWrt's 25.12 point releases are merged in, and
-each MilkFlint release is a tag on the branch (`milkflint-0.11a`), with its
+`milkflint-25.12` uses OpenWrt 25.12-SNAPSHOT
+[`r33513-2781973f34`](https://github.com/openwrt/openwrt/commit/2781973f34246c3ec4a06977e5f974c200c397b4)
+with Linux 6.12.121. The file `version` records this revision and
+`feeds.conf.default` pins the five feeds from the 14 December 2026 Filogic
+build. Use `git diff 2781973f34..HEAD` to see MilkFlint's changes. Updates
+preserve the branch history and each MilkFlint release has a tag and
 images on the Releases page.
 
 | Where | What |
