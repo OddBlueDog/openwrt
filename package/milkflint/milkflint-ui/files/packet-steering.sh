@@ -17,12 +17,11 @@
 # Wi-Fi netdevs get no RPS: mt76's threaded NAPI already does their RX.
 #
 # With RSS (an image whose Ethernet has four RX rings),
-# the hardware spreads flows instead of RPS: the RSS table puts them on
-# rings 1-3, ring N's interrupt and NAPI thread run on CPU N, and nothing is
-# steered on, so a flow stays on its ring's CPU. With cake_mq (Smart Queue's
-# Multi-queue) ring N also feeds sub-queue N. Ring 0 gets no flows: CPU0
-# keeps the TX NAPI and its interrupts, which with ring 0 too would leave it
-# nearly full. Rate and latency as with RPS, with less CPU in all.
+# the hardware spreads WAN flows over rings 1-3. Ring N's interrupt and
+# NAPI thread run on CPU N, so a hashed flow stays on its ring's CPU.
+# With cake_mq (Smart Queue's Multi-queue) ring N also feeds sub-queue N.
+# Ring 0 gets no hashed flows because CPU0 already handles the TX NAPI
+# and its interrupts. Rate and latency as with RPS, with less CPU in all.
 # With RSS the Wi-Fi threads may run on any CPU, CPU0 included, and the
 # rings' NAPI threads run SCHED_FIFO, as mt76-tx does: a ring's thread that
 # wakes runs at once instead of waiting behind a Wi-Fi thread on its CPU,
@@ -34,12 +33,11 @@
 # The MT7986 hashes either the switch's tagged packets or the untagged
 # MAC's, not both (the CDMP special tag, mtk_eth_soc 990-06), and the image
 # hashes eth1's, the WAN. Everything the LAN ports receive (eth0) lands on
-# ring 0 unhashed, on CPU0. milkflint.steering.lan_rps=1 (the page's
-# experimental switch) keeps the RPS hand-off to CPUs 1-3 on the switch
-# port's ring 0 with RSS too, so a wired upload, or a wired device sending
-# to Wi-Fi, is spread as before RSS instead of all handled on CPU0. Unset,
-# nothing is handed on with RSS.
-# Two more experimental switches of the page are the Ethernet driver's, set
+# ring 0 unhashed, on CPU0. By default RPS hands those flows to CPUs 1-3
+# for wired uploads and traffic from wired devices to Wi-Fi. Setting
+# milkflint.steering.lan_rps=0 leaves them on CPU0. Older versions deleted
+# the option on switch-off, so upgrades with no value get the new default.
+# Two experimental switches of the page are the Ethernet driver's, set
 # here (each "1" on, unset or anything else off) because the RPS below
 # depends on the second, in every layout:
 # - milkflint.steering.pdma_stag turns the CDMP special tag on, so RSS may
@@ -60,7 +58,7 @@
 # the switch receives does anyway (the switch's tag keeps it from the hash).
 # Unset (Automatic on the page) is RSS, but the RPS layout when any
 # interface is PPPoE; milkflint.steering.rss=1 is RSS whatever the line,
-# and then the PPPoE port's ring 0 alone gets RPS. Either way sqm-scripts
+# and then the PPPoE port also gets RPS on ring 0. Either way sqm-scripts
 # gives the PPP device's download ifb a sub-queue per CPU (its patch 109),
 # and an Ethernet port's when RPS spreads it (110: the RPS layout,
 # OpenWrt's).
@@ -271,18 +269,16 @@ for p in /proc/[0-9]*; do
 	taskset -p "$m" "${p#/proc/}" > /dev/null
 done
 
-# RPS: the Ethernet's ports in the RPS layout, nothing with RSS, and with
-# RSS chosen on a PPPoE line, the PPPoE port's ring 0, where the session's
-# packets arrive (the kernel's own flow hash reads PPPoE); rings 1-3 stay as
-# RSS has them. Other drivers' ports (a VM's) get it as a PPPoE port only.
-# With RSS and lan_rps=1, the switch port's ring 0 too, where everything the
-# LAN ports receive lands. Not RSS_DEV's: what Smart Queue's ifb hands back
-# to it from its tx queue N comes in as rx queue N-1, so ring 1's downloads
-# would be steered again after CAKE.
+# RPS covers all Ethernet queues in the RPS layout. With RSS it covers the
+# switch port's ring 0 by default and any PPPoE port's ring 0 independently
+# (the kernel's own flow hash reads PPPoE). Other drivers' ports (a VM's)
+# get it as a PPPoE port only. Keep LAN spreading off RSS_DEV itself.
+# Smart Queue's ifb hands packets from tx queue N back to rx queue N-1,
+# so ring 1's downloads would be steered again after CAKE.
 # With dsa_gro, a LAN port's rx-0 takes what its switch port's would, and
 # the switch port's what's left: none.
 lan_rps=
-[ -n "$rss" ] && [ "$(uci -q get milkflint.steering.lan_rps)" = 1 ] && lan_rps=1
+[ -n "$rss" ] && [ "$(uci -q get milkflint.steering.lan_rps)" != 0 ] && lan_rps=1
 # <device> <rx-N>: that queue's mask
 rps_mask() {
 	local m p

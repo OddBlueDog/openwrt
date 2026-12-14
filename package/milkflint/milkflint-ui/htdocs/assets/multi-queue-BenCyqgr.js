@@ -1,0 +1,1 @@
+function e(e){return e?5e5:1e6}function t(e){return e===`1`?`on`:e===`0`?`off`:`auto`}function n(e){return e===`on`?`1`:e===`off`?`0`:void 0}function r(t,n,r){return n===`auto`?t>=e(r):n===`on`}function i(e,n,i,a){let o=t(e);return n===void 0||r(i,o,a)===n?o:n?`on`:`off`}export{r as i,e as n,n as r,i as t};

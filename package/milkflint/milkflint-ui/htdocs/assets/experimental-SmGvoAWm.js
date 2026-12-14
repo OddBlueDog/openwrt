@@ -1,0 +1,1 @@
+import{i as e}from"./utils-BbP_anYS.js";import{t}from"./badge-XSXM-wzL.js";var n=e();function r(){return(0,n.jsx)(t,{variant:`outline`,className:`shrink-0 font-normal`,children:`Experimental`})}function i(){return(0,n.jsx)(t,{variant:`outline`,className:`shrink-0 font-normal`,children:`Alpha`})}export{r as n,i as t};

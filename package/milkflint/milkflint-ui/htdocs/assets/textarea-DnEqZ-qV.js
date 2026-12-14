@@ -1,0 +1,1 @@
+import{i as e,t}from"./utils-BbP_anYS.js";import{g as n}from"./index-r1ca9IWX.js";var r=e();function i({className:e,...i}){return(0,r.jsx)(`textarea`,{"data-slot":`textarea`,className:t(n,`h-auto py-2`,e),...i})}export{i as t};

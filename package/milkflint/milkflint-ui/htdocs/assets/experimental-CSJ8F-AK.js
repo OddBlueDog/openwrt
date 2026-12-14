@@ -1,1 +1,0 @@
-import{u as e}from"./button-C_35-Vnt.js";import{t}from"./badge-DoX5qRrx.js";var n=e();function r(){return(0,n.jsx)(t,{variant:`outline`,className:`shrink-0 font-normal`,children:`Experimental`})}function i(){return(0,n.jsx)(t,{variant:`outline`,className:`shrink-0 font-normal`,children:`Alpha`})}export{r as n,i as t};

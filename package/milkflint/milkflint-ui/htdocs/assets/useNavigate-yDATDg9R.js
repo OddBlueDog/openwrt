@@ -1,0 +1,1 @@
+import{i as e,t}from"./react-DB-4Zxce.js";import{m as n}from"./router-DPN4mz_P.js";var r=e(t(),1);function i(e){let t=n();return r.useCallback(n=>t.navigate({...n,from:n.from??e?.from}),[e?.from,t])}export{i as t};

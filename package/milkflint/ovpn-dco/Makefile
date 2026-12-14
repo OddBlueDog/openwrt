@@ -9,14 +9,14 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=ovpn-backports
-PKG_VERSION:=7.2.0.2026082800
+PKG_VERSION:=7.3.0.2026111400
 PKG_RELEASE:=2
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL= \
 	https://build.openvpn.net/downloads/releases \
 	https://swupdate.openvpn.net/community/releases
-PKG_HASH:=81443f40d1d825e7d2bcb08b34f4f3269d288e4558f04543e4a56f7f697c7c4d
+PKG_HASH:=8e7e719d7f24c841722420133a218ab763250a8cc24945159c67f58d8b4afb67
 PKG_BUILD_PARALLEL:=1
 
 PKG_MAINTAINER:=Jianhui Zhao <zhaojh329@gmail.com>

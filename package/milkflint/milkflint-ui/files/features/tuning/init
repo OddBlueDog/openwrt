@@ -15,8 +15,8 @@
 #   milkflint.steering.wifi_all "0" keeps the Wi-Fi driver's threads on the
 #   RSS rings' CPUs, and milkflint.steering.rings_rt "0" runs the rings'
 #   receive threads at normal priority (packet-steering.sh too), and
-#   milkflint.steering.lan_rps "1" hands what the LAN ports receive on to
-#   CPUs 1-3 with RSS (packet-steering.sh again), and the experimental
+#   milkflint.steering.lan_rps "0" disables the default RPS hand-off from
+#   the LAN ports to CPUs 1-3 with RSS. The experimental settings
 #   milkflint.steering.pdma_stag and .dsa_gro, "1" on, are the Ethernet
 #   driver's (packet-steering.sh sets them, as the LAN ports' RPS follows
 #   dsa_gro);
