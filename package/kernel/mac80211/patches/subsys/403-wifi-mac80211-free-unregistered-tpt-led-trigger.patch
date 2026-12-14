@@ -12,8 +12,7 @@ allocation from __ieee80211_create_tpt_led_trigger in debug KUnit.
 ---
 --- a/net/mac80211/led.c
 +++ b/net/mac80211/led.c
-@@ -46,6 +46,8 @@ void ieee80211_free_led_names(struct ieee80211_local *local)
- 	kfree(local->rx_led.name);
+@@ -47,6 +47,8 @@ void ieee80211_free_led_names(struct ieee80211_local *local)
  	kfree(local->tx_led.name);
  	kfree(local->assoc_led.name);
  	kfree(local->radio_led.name);
@@ -21,6 +20,7 @@ allocation from __ieee80211_create_tpt_led_trigger in debug KUnit.
 +	kfree(local->tpt_led_trigger);
  }
  
+ static int ieee80211_tx_led_activate(struct led_classdev *led_cdev)
 @@ -208,6 +210,7 @@ void ieee80211_led_exit(struct ieee80211_local *local)
  	if (local->tpt_led_trigger) {
  		led_trigger_unregister(&local->tpt_led);

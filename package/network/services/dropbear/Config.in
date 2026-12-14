@@ -1022,7 +1022,7 @@ menu "Encryption options"
 
 			Post-quantum KEM can avoid harvest-now-decrypt-later style attacks.
 
-			Default: disabled.
+			Default: enabled, except devices with very small flash.
 
 	config DROPBEAR_SNTRUP761
 		bool "sntrup761 [POST-QUANTUM]"
@@ -1061,6 +1061,7 @@ menu "Encryption options"
 
 	config DROPBEAR_ECC_384
 		bool "384-bit curve"
+		default y
 		help
 			This enables the following key exchange algorithm:
 			 * ecdh-sha2-nistp384
@@ -1068,7 +1069,7 @@ menu "Encryption options"
 			This enables the following public key algorithm:
 			 * ecdsa-sha2-nistp384
 
-			Default: disabled.
+			Default: enabled.
 
 	config DROPBEAR_ECC_521
 		bool "521-bit curve"

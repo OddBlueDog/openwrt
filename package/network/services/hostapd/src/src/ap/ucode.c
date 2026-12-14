@@ -509,8 +509,6 @@ uc_hostapd_iface_set_bss_order(uc_vm_t *vm, size_t nargs)
 		struct hostapd_data *bss;
 
 		bss = ucv_resource_data(ucv_array_get(bss_list, i), "hostapd.bss");
-		/* a handle of a BSS whose data hostapd freed, e.g. at its own
-		 * interface restart after radar, has no data any more */
 		if (!bss || bss->iface != iface)
 			goto free;
 

@@ -1,3 +1,4 @@
+From a4b5bc20d7ab4b6efeafd985e889eeac27116940 Mon Sep 17 00:00:00 2001
 From: Felix Fietkau <nbd@nbd.name>
 Date: Fri, 27 Aug 2021 12:22:32 +0200
 Subject: [PATCH] bridge: add knob for filtering rx/tx BPDU packets on a port
@@ -53,7 +54,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  			if (!(p->flags & BR_BCAST_FLOOD) && skb->dev != br->dev)
 --- a/net/bridge/br_input.c
 +++ b/net/bridge/br_input.c
-@@ -376,6 +376,8 @@ static rx_handler_result_t br_handle_fra
+@@ -381,6 +381,8 @@ static rx_handler_result_t br_handle_fra
  		fwd_mask |= p->group_fwd_mask;
  		switch (dest[5]) {
  		case 0x00:	/* Bridge Group Address */

@@ -26,14 +26,15 @@ PKG_CONFIG_DEPENDS += \
 
 sanitize = $(call tolower,$(subst _,-,$(subst $(space),-,$(1))))
 
+VERSION_OPENWRT:=25.12-SNAPSHOT
 VERSION_NUMBER:=$(call qstrip,$(CONFIG_VERSION_NUMBER))
-VERSION_NUMBER:=$(if $(VERSION_NUMBER),$(VERSION_NUMBER),25.12.6)
+VERSION_NUMBER:=$(if $(VERSION_NUMBER),$(VERSION_NUMBER),$(VERSION_OPENWRT))
 
 VERSION_CODE:=$(call qstrip,$(CONFIG_VERSION_CODE))
-VERSION_CODE:=$(if $(VERSION_CODE),$(VERSION_CODE),r33311-981c978eff)
+VERSION_CODE:=$(if $(VERSION_CODE),$(VERSION_CODE),$(REVISION))
 
 VERSION_REPO:=$(call qstrip,$(CONFIG_VERSION_REPO))
-VERSION_REPO:=$(if $(VERSION_REPO),$(VERSION_REPO),https://downloads.openwrt.org/releases/25.12.6)
+VERSION_REPO:=$(if $(VERSION_REPO),$(VERSION_REPO),https://downloads.openwrt.org/releases/25.12-SNAPSHOT)
 
 VERSION_DIST:=$(call qstrip,$(CONFIG_VERSION_DIST))
 VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),OpenWrt)
@@ -115,9 +116,6 @@ VERSION_SED_SCRIPT:=$(SED) 's,%U,$(call sed_escape,$(VERSION_REPO)),g' \
 	-e 's,%h,$(call sed_escape,$(VERSION_HWREV)),g' \
 	-e 's,%B,$(call sed_escape,$(SOURCE_DATE_EPOCH)),g'
 
-# MilkFlint: %O is " (OpenWrt 25.12.6)", the OpenWrt release under a build
-# with its own CONFIG_VERSION_NUMBER, read from the tree's release tag. It's
-# empty when the build keeps OpenWrt's version number.
-VERSION_OPENWRT:=$(patsubst v%,%,$(shell git -C "$(TOPDIR)" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null))
+# Include the OpenWrt base when the image has its own version number.
 VERSION_BASE:=$(if $(VERSION_OPENWRT),$(if $(filter-out $(VERSION_OPENWRT),$(VERSION_NUMBER)),$(space)(OpenWrt $(VERSION_OPENWRT))))
 VERSION_SED_SCRIPT += -e 's,%O,$(call sed_escape,$(VERSION_BASE)),g'
