@@ -4,10 +4,11 @@
 		"read": {
 			"ubus": {
 				"milkflint.adminpassword": [ "status" ],
-				"file": [ "read", "list" ]
+				"file": [ "read", "list", "exec" ]
 			},
 			"uci": [ "dropbear" ],
 			"file": {
+				"/usr/bin/dropbearkey -h": [ "exec" ],
 				"/etc/dropbear/authorized_keys": [ "read" ],
 				"/etc/apk/keys": [ "list" ],
 				"/etc/apk/keys/*": [ "read" ]
