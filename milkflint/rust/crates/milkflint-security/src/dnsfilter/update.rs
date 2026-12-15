@@ -378,9 +378,15 @@ async fn build<R: Runner>(
     drop(std::fs::remove_file(env.root.path(job)));
     let report = model::report(&text);
     let complete = if mode == BuildMode::Trial {
-        text.lines().last().is_some_and(|line| {
-            line.starts_with("index file=--dry-run ") && line.ends_with(" checksum=none")
-        })
+        // ujail writes its own exit message to stdout after the builder's
+        // summary. Still require the summary and the single list's result.
+        report.lists.len() == lists.len()
+            && text
+                .lines()
+                .rfind(|line| !line.starts_with("jail: "))
+                .is_some_and(|line| {
+                    line.starts_with("index file=--dry-run ") && line.ends_with(" checksum=none")
+                })
     } else {
         report.checksum.is_some()
     };
@@ -569,7 +575,7 @@ impl State {
 ///
 /// # Errors
 /// Why it could not be tried: `busy` (a round is running), `memory` (not
-/// enough of it), `failed` (the builder wrote no index).
+/// enough of it), `failed` (the builder did not finish its report).
 pub async fn trial<R: Runner>(
     env: &Env<R>,
     list: &model::Wanted,
@@ -803,7 +809,20 @@ mod tests {
             "list name=l0 source=1 lines=4 rules=2 exceptions=1 disabled=0 protected=0 over-limit=0 not-taken=1",
             "index file=--dry-run bytes=0 lists=1 rules=2 entries=3 peak=100 checksum=none",
         ];
-        for output in [&lines[..], &lines[..1]] {
+        let jailed = [
+            "jail: exec-ing /usr/bin/milkflint-dns",
+            lines[0],
+            lines[1],
+            "jail: jail (1234) exited with exit: 0",
+        ];
+        let incomplete = [lines[0], jailed[3]];
+        for (output, complete) in [
+            (&lines[..], true),
+            (&jailed[..], true),
+            (&lines[..1], false),
+            (&lines[1..], false),
+            (&incomplete[..], false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let env = router(
                 &dir,
@@ -815,7 +834,7 @@ mod tests {
             env.mkdir(BUILD_DIR);
             env.root.write_atomic(BUILT, b"untouched", 0o600).unwrap();
             let report = trial(&env, &wanted[0]).await;
-            assert_eq!(report.is_ok(), output.len() == 2);
+            assert_eq!(report.is_ok(), complete, "{output:?}");
             if let Ok(report) = report {
                 assert_eq!(
                     (report.entries, report.rules, report.checksum),
