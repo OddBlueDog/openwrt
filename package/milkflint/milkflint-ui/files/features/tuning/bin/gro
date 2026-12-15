@@ -121,19 +121,25 @@ onoff() { [ "$1" = 1 ] && echo on || echo off; }
 
 # <dev> <mode> <udp> <max>
 set_port() {
-	local dev=$1 mode=$2 udp=$3 max=$4 list=on gro=on
+	local dev=$1 mode=$2 udp=$3 max=$4 list=on gro=on missed=
 	case "$mode" in
 	plain) list=off ;;
 	off) gro=off ;;
 	esac
 	# one feature per call: a driver refusing one mustn't stop the others
 	if command -v ethtool > /dev/null; then
-		ethtool -K "$dev" gro "$gro" 2> /dev/null
-		ethtool -K "$dev" rx-gro-list "$list" 2> /dev/null
-		ethtool -K "$dev" rx-udp-gro-forwarding "$(onoff "$udp")" 2> /dev/null
+		ethtool -K "$dev" gro "$gro" 2> /dev/null || missed=" gro"
+		ethtool -K "$dev" rx-gro-list "$list" 2> /dev/null || missed="$missed rx-gro-list"
+		ethtool -K "$dev" rx-udp-gro-forwarding "$(onoff "$udp")" 2> /dev/null ||
+			missed="$missed rx-udp-gro-forwarding"
+	else
+		missed=" ethtool"
 	fi
-	ip link set dev "$dev" gro_max_size "$max" gro_ipv4_max_size "$max" 2> /dev/null
-	return 0
+	ip link set dev "$dev" gro_max_size "$max" gro_ipv4_max_size "$max" 2> /dev/null ||
+		missed="$missed GRO size"
+	[ -z "$missed" ] && return 0
+	logger -t milkflint-tuning -p user.warn "GRO on $dev could not apply$missed. Will retry on the next reload."
+	return 1
 }
 
 if [ "$1" = show ]; then
@@ -143,16 +149,23 @@ if [ "$1" = show ]; then
 fi
 
 set -- $(resolve)
-# a port that's no longer the internet's gets OpenWrt's defaults back
+# Keep any port whose defaults we couldn't restore for the next reload.
+ports=
+rc=0
 for old in $(cat "$STATE" 2> /dev/null); do
-	[ "$old" = "$1" ] || [ ! -d "/sys/class/net/$old" ] || set_port "$old" fraglist 0 $MAX
+	[ "$old" = "$1" ] || [ ! -d "/sys/class/net/$old" ] || set_port "$old" fraglist 0 $MAX || {
+		ports="${ports:+$ports }$old"
+		rc=1
+	}
 done
-mkdir -p "${STATE%/*}"
 if [ $# -eq 7 ]; then
-	set_port "$1" "$2" "$4" "$5"
-	echo "$1" > "$STATE"
-	logger -t milkflint-tuning "GRO on $1: $2 (automatic: $3), UDP GRO forwarding $(onoff "$4"), up to $5 bytes"
-else
-	: > "$STATE"
+	# Even a partial change needs undoing if the WAN moves.
+	ports="${ports:+$ports }$1"
+	if set_port "$1" "$2" "$4" "$5"; then
+		logger -t milkflint-tuning "GRO on $1: $2 (automatic: $3), UDP GRO forwarding $(onoff "$4"), up to $5 bytes"
+	else
+		rc=1
+	fi
 fi
-exit 0
+mkdir -p "${STATE%/*}" && echo "$ports" > "$STATE" || exit 1
+exit "$rc"

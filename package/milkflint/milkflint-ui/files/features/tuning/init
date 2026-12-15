@@ -131,7 +131,7 @@ apply() {
 	put muru "$(uci -q show milkflint.wifi | grep '\.muru_')" /usr/libexec/milkflint/wifi-muru
 	put retries "$(uci -q get milkflint.wifi.retries)" /usr/libexec/milkflint/wifi-retries
 	# what the GRO settings resolve to: sqm and firewall changes count too
-	put gro "$(/usr/libexec/milkflint/gro show)" /usr/libexec/milkflint/gro
+	put_done gro "$(/usr/libexec/milkflint/gro show)" /usr/libexec/milkflint/gro
 }
 
 # at boot the hotplug and packet_steering have just done the same; after an

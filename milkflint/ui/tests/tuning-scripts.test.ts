@@ -890,7 +890,7 @@ const tuningInit = fileURLToPath(new URL('../../../package/milkflint/milkflint-u
  * real cake-ecn, cake-dscp, cake-shaper and eth-dim against the pretend /sys, every other command
  * it runs a stand-in that does nothing
  */
-function tuningApply(settings: Record<string, string>, force = false): void {
+function tuningApply(settings: Record<string, string>, force = false, groScript?: string): void {
   const libexec = join(root, 'libexec');
   const initd = join(root, 'init.d');
   mkdirSync(libexec, { recursive: true });
@@ -910,7 +910,7 @@ function tuningApply(settings: Record<string, string>, force = false): void {
     'wifi-retries',
     'gro',
   ]) {
-    writeFileSync(join(libexec, name), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(libexec, name), name === 'gro' && groScript !== undefined ? groScript : '#!/bin/sh\nexit 0\n');
     chmodSync(join(libexec, name), 0o755);
   }
   // packet_steering disabled: nothing reloaded
@@ -1301,8 +1301,8 @@ test('muru hotplug: the radio from DEVPATH when there is no DEVICENAME', () => {
   );
 });
 
-/** gro show, against a pretend /etc/config/sqm (each section a queue), a wan on eth1 and uci options (UCI_ names) */
-function groShow(queues: Record<string, Record<string, string>>, uci: Record<string, string> = {}): string {
+/** The real GRO script against a pretend /etc/config/sqm and WAN port. */
+function groScript(queues: Record<string, Record<string, string>>): string {
   const r = join(root, 'gro');
   rmSync(r, { recursive: true, force: true });
   for (const d of [
@@ -1317,12 +1317,16 @@ function groShow(queues: Record<string, Record<string, string>>, uci: Record<str
   writeFileSync(join(r, 'etc/config/sqm'), uciExport('sqm', 'queue', queues));
   writeFileSync(join(r, 'lib/functions.sh'), functionsSh(join(r, 'etc/config')));
   writeFileSync(join(r, 'lib/functions/network.sh'), 'network_get_physdev() { eval "$1=eth1"; }\n');
-  const text = readFileSync(join(scripts, 'gro'), 'utf8')
+  return readFileSync(join(scripts, 'gro'), 'utf8')
     .replaceAll('. /lib/functions.sh', `. ${join(r, 'lib/functions.sh')}`)
     .replaceAll('. /lib/functions/network.sh', `. ${join(r, 'lib/functions/network.sh')}`)
     .replaceAll('/sys/class/net', join(r, 'sys/class/net'))
     .replaceAll('/var/run/milkflint-tuning', join(r, 'var/run'));
-  writeFileSync(join(r, 'gro'), text);
+}
+
+function groShow(queues: Record<string, Record<string, string>>, uci: Record<string, string> = {}): string {
+  const r = join(root, 'gro');
+  writeFileSync(join(r, 'gro'), groScript(queues));
   return execFileSync('dash', [join(r, 'gro'), 'show'], {
     env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin`, ...uci },
     encoding: 'utf8',
@@ -1356,4 +1360,35 @@ test('gro: with the internet queue off, a guest network’s or the VPN’s optio
   const off = { ...wanQueue, enabled: '0' };
   assert.equal(groShow({ wan: off, vpn: { ...vpnQueue, iqdisc_opts: 'no-split-gso' } }), NO_QUEUE);
   assert.equal(groShow({ wan: off, guest: { ...guestQueue, iqdisc_opts: 'no-split-gso' } }), NO_QUEUE);
+});
+
+test('gro: a rejected change stays pending until a reload succeeds', () => {
+  const script = groScript({ wan: wanQueue });
+  const cache = join(root, 'tuning-run', 'gro');
+  const calls = join(root, 'gro', 'calls');
+  const settings = { 'milkflint.gro.udp_fwd': '0' };
+  for (const tool of ['ethtool', 'ip']) {
+    const file = join(root, 'bin', tool);
+    writeFileSync(
+      file,
+      `#!/bin/sh
+echo "${tool} $*" >> "${calls}"
+case "$UCI_reject $*" in
+  "udp -K eth1 rx-udp-gro-forwarding off"|"size link set "*) exit 1 ;;
+esac
+`,
+    );
+    chmodSync(file, 0o755);
+  }
+  tuningApply({ ...settings, reject: 'udp' }, true, script);
+  assert.equal(existsSync(cache), false);
+  assert.match(readFileSync(calls, 'utf8'), /ip link set dev eth1 gro_max_size 16384 gro_ipv4_max_size 16384/);
+  tuningApply({ ...settings, reject: 'size' }, false, script);
+  assert.equal(existsSync(cache), false);
+  tuningApply(settings, false, script);
+  assert.equal(readFileSync(cache, 'utf8').trim(), WHOLE.replace('udp=1', 'udp=0'));
+  const applied = readFileSync(calls, 'utf8');
+  assert.equal(applied.match(/rx-udp-gro-forwarding off/g)?.length, 3);
+  tuningApply(settings, false, script);
+  assert.equal(readFileSync(calls, 'utf8'), applied);
 });
