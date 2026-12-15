@@ -68,12 +68,16 @@ CONFIG_PACKAGE_luci=y
 # time uhttpd starts. Without it uhttpd has no certificate, so nothing answers
 # on port 443 and LuCI's "Redirect to HTTPS" does nothing.
 CONFIG_PACKAGE_luci-ssl=y
-# SSH (Dropbear 2026.95): the hybrid post-quantum key exchange OpenSSH 10
-# picks first (mlkem768x25519-sha256), beside the sntrup761x25519 one OpenWrt
-# builds in already, and ECDSA keys (an older YubiKey, a PIV card, a Mac's
-# Secure Enclave), as OpenWrt main has them.
+# Dropbear 2026.95. Keep both hybrid exchanges. P-384 (Dropbear's default)
+# and P-521 are available for ECDSA signatures and for ECDH when a hybrid
+# isn't negotiated. Keep P-256 for existing keys and FIDO tokens, and
+# Ed25519 as before.
 CONFIG_DROPBEAR_MLKEM768=y
+CONFIG_DROPBEAR_SNTRUP761=y
 CONFIG_DROPBEAR_ECDSA=y
+CONFIG_DROPBEAR_ECDH=y
+CONFIG_DROPBEAR_ECC_384=y
+CONFIG_DROPBEAR_ECC_521=y
 
 # MilkFlint's web interface at the router's address; LuCI stays under
 # "Advanced". Smart Queue needs SQM with CAKE.
