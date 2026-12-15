@@ -253,6 +253,11 @@ impl core::fmt::Debug for Stats {
 }
 
 impl Stats {
+    /// Whether recording a lookup needs a printable name.
+    pub const fn needs_name(&self) -> bool {
+        self.tops.is_some() || self.recent.is_some()
+    }
+
     /// A recorder that keeps what `levels` says, with all the memory it
     /// will ever hold allocated now. `seed` keys the tables of the top
     /// lists and should come from the system's random source.

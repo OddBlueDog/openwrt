@@ -1,0 +1,13 @@
+@@||child.shared.example^
+||other.example^
+@@||strong.example^
+@@||stronger.example^$important
+@@||only-v6.example^$dnstype=A
+@@||www.typed.example^$dnstype=AAAA
+@@||negative.example^$dnstype=~AAAA|~CNAME
+@@||important.example^
+@@||*.scope.example^$dnstype=HTTPS
+@@||except-types.example^$dnstype=A|AAAA|~A
+@@||nesting.example^
+@@|exact.example|
+@@|split.example^$dnstype=AAAA

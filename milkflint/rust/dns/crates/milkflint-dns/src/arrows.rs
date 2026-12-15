@@ -42,6 +42,11 @@ const BINARY: &str = "milkflint-dns";
 
 const ROWS: &[Row] = &[
     Row {
+        name: "mfdns-types",
+        links: Links::Core,
+        may_depend_on: &[],
+    },
+    Row {
         name: "mfdns-wire",
         links: Links::Core,
         may_depend_on: &[],
@@ -49,12 +54,12 @@ const ROWS: &[Row] = &[
     Row {
         name: "mfdns-index",
         links: Links::Core,
-        may_depend_on: &[],
+        may_depend_on: &["mfdns-types"],
     },
     Row {
         name: "mfdns-rules",
         links: Links::Alloc,
-        may_depend_on: &[],
+        may_depend_on: &["mfdns-types"],
     },
     Row {
         name: "mfdns-policy",

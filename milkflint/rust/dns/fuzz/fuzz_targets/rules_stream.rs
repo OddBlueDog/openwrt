@@ -12,7 +12,7 @@ use core::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use mfdns_build::{Builder, Dialect, Limits, ListSpec, Role, TopLevel};
 use mfdns_fetch::Body;
-use mfdns_index::{Index, SipKey};
+use mfdns_index::{Index, Kind, SipKey, Types};
 use mfdns_rules::Scope;
 
 /// The index of `list` cut into pieces of `piece`, and whether its gzip
@@ -39,17 +39,34 @@ fn build(spec: &ListSpec, list: &[u8], piece: usize, gzip: bool) -> (Vec<u8>, bo
         drop(reader);
         None
     } else {
-        Some(reader.finish())
+        reader.finish_complete()
     };
     let built = builder.finish().expect("any list builds");
     if let Some(report) = report {
         assert_eq!(built.report.lists, [report]);
     } else {
         assert_eq!(built.report.entries, 0);
+        assert_eq!(built.report.rules, 0);
     }
     let index = Index::validate(&built.file).expect("what is built validates");
     assert_eq!(index.header().entries, built.report.entries);
-    assert!(built.report.rules <= u64::from(built.report.entries));
+    assert_eq!(u64::from(index.header().rules), built.report.rules);
+    // Exact-only rules also have markers. A stored hash collision can
+    // merge markers but must never make the exact name unreachable.
+    let exact = index.exact();
+    let typed = (0..exact.len()).filter_map(|i| exact.get(i)).filter(|row| {
+        row.types != Types::ALL && matches!(row.kind, Kind::Block | Kind::Important)
+    }).count();
+    assert!(built.report.rules <= u64::from(built.report.entries) + typed as u64);
+    for i in 0..exact.len() {
+        let record = exact.get(i).expect("validated record");
+        assert!(index.hits(record.domain).may_have_exact());
+    }
+    if spec.role == Role::Allow {
+        assert_eq!(built.report.rules, 0);
+    } else {
+        assert!(built.report.rules <= built.report.lists[0].rules);
+    }
     (built.file, failed)
 }
 

@@ -64,14 +64,17 @@ fi
 
 if [[ "${DEEP:-}" == 1 ]]; then
   # The deep floors.
+  echo "==> dns: every A and AAAA lookup in two synthetic blocklists, including children and near misses"
+  cargo test --release -p mfdns-policy --lib -- --ignored --exact tests::every_name_in_two_large_blocklists
+
   # 95% of lines covered
-  covered_crates=(mfdns-wire mfdns-index mfdns-rules mfdns-policy mfdns-front)
+  covered_crates=(mfdns-types mfdns-wire mfdns-index mfdns-rules mfdns-policy mfdns-front)
   # 85% of mutants caught
   floor_crates=(mfdns-wire mfdns-index mfdns-rules mfdns-policy)
   # no_std: run under Miri
-  pure_crates=(mfdns-wire mfdns-index mfdns-rules mfdns-policy mfdns-stats mfdns-ctl mfdns-front)
-  fuzz_targets=(wire_query wire_response rules_line rules_stream index_lookup ctl_message
-    front_events)
+  pure_crates=(mfdns-types mfdns-wire mfdns-index mfdns-rules mfdns-policy mfdns-stats mfdns-ctl mfdns-front)
+  fuzz_targets=(wire_query wire_response domain personal_rule rules_line rules_stream
+    index_lookup ctl_message front_events)
 
   echo "==> dns: line coverage, at least 95% in each of: ${covered_crates[*]}"
   # a test binary left by an earlier build of a crate is counted too, with

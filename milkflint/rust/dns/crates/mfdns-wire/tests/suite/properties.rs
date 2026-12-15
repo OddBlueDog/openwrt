@@ -255,3 +255,31 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #[test]
+    fn validating_a_name_matches_unpacking_even_on_errors(bytes in proptest::collection::vec(any::<u8>(),0..400), start in 0_usize..80) {
+        prop_assert_eq!(Name::validate(&bytes,start),Name::read(&bytes,start).map(|(_,end)| end));
+    }
+}
+
+#[test]
+fn aliases_begin_after_non_alias_records_and_validate_the_last_target() {
+    let address = record(&pointer(12), 1, IN, 60, &[1, 2, 3, 4]);
+    let cname = record(&pointer(12), CNAME, IN, 60, &pointer(12));
+    let question = b"\x01a\x00\x00\x01\x00\x01";
+    let mut packet = [
+        header(7, QR, [1, 4, 0, 0]),
+        question.to_vec(),
+        address.clone(),
+        cname.clone(),
+        address,
+        cname,
+    ]
+    .concat();
+    let response = Response::parse(&packet).unwrap();
+    let aliases: Vec<_> = response.aliases().map(|name| name.to_string()).collect();
+    assert_eq!(aliases, ["a.", "a."]);
+    *packet.last_mut().unwrap() = 0;
+    assert!(Response::parse(&packet).is_err());
+}

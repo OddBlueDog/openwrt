@@ -48,7 +48,7 @@ pub struct PauseArgs {
     pub seconds: Option<i64>,
 }
 
-/// A name to check, and its record type (`a`, `aaaa`, or a number).
+/// A name to check and its DNS record type (name or number).
 #[derive(Debug, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckArgs {

@@ -8,11 +8,11 @@
 //! rests     5 B each  the 40 bits of the hash after the k that chose the
 //!                     bucket, most significant octet first, ascending
 //!                     within a bucket
-//! sets      1 B each  for each entry, its number in the palette (2 B when
-//!                     the palette has over 256 members)
-//! palette   16 B each two list sets: the lists that block the name and
-//!                     everything under it, and the lists that block that
-//!                     host only. Both empty: an ancestor of rules
+//! sets      4/8/16 b  palette numbers, even entries in the low nibble
+//!                     for palettes of 16 or fewer members
+//! palette   16 B each two list sets: those blocking strict descendants,
+//!                     and those blocking the host itself. Both can be empty.
+//!                     Members from exact_split on also mark exact rules.
 //! lists     the lists' names, each behind its length
 //! exact     an exact-string table (see `exact`)
 //! checksum  8 B       SipHash-1-3, under the file's key, of all before it
@@ -33,7 +33,7 @@ use crate::{IndexError, Walk};
 const MAGIC: [u8; 8] = *b"MFDNSIDX";
 
 /// The format's version: any change to the layout is another number.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 3;
 
 /// The header's length.
 pub const HEADER_LEN: usize = 64;
@@ -58,10 +58,14 @@ const MAX_LABELS: u8 = 127;
 const FLAG_FROM_ONE_LABEL: u16 = 1;
 /// Flag: a `sets` entry is two octets.
 const FLAG_WIDE_SETS: u16 = 2;
+/// Flag: two palette numbers per octet.
+const FLAG_HALF_SETS: u16 = 4;
 
 /// How wide an entry of the `sets` section is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetWidth {
+    /// Four bits: a palette of at most 16 members.
+    Half,
     /// One octet: a palette of at most 256 members.
     One,
     /// Two octets: up to 65,536.
@@ -72,23 +76,26 @@ impl SetWidth {
     /// The narrowest width that can number `palette` members, if any can.
     pub const fn for_palette(palette: u32) -> Option<Self> {
         match palette {
-            0..=0x100 => Some(Self::One),
+            0..=16 => Some(Self::Half),
+            17..=0x100 => Some(Self::One),
             0x101..=0x1_0000 => Some(Self::Two),
             _ => None,
         }
     }
 
-    /// Octets an entry takes.
-    pub const fn octets(self) -> usize {
+    /// Bytes occupied by the complete section, including any padding.
+    pub const fn section_len(self, entries: usize) -> Option<usize> {
         match self {
-            Self::One => 1,
-            Self::Two => 2,
+            Self::Half => Some(entries.div_ceil(2)),
+            Self::One => Some(entries),
+            Self::Two => entries.checked_mul(2),
         }
     }
 
     /// The most members a palette numbered at this width can have.
-    const fn palette_max(self) -> u32 {
+    pub(crate) const fn palette_max(self) -> u32 {
         match self {
+            Self::Half => 16,
             Self::One => 0x100,
             Self::Two => 0x1_0000,
         }
@@ -99,9 +106,9 @@ impl SetWidth {
 /// name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Masks {
-    /// The lists that block the name and everything under it.
-    pub subtree: ListSet,
-    /// The lists that block the name itself and nothing under it.
+    /// The lists that block strict descendants.
+    pub descendants: ListSet,
+    /// The lists that block the host itself. A subtree rule sets both bits.
     pub host: ListSet,
 }
 
@@ -113,7 +120,7 @@ impl Masks {
             out: &mut out,
             at: 0,
         };
-        writer.put(&self.subtree.bits().to_le_bytes());
+        writer.put(&self.descendants.bits().to_le_bytes());
         writer.put(&self.host.bits().to_le_bytes());
         out
     }
@@ -121,9 +128,9 @@ impl Masks {
     /// Reads a member back.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { bytes };
-        let subtree = ListSet::from_bits(reader.u64()?);
+        let descendants = ListSet::from_bits(reader.u64()?);
         let host = ListSet::from_bits(reader.u64()?);
-        Some(Self { subtree, host })
+        Some(Self { descendants, host })
     }
 }
 
@@ -170,10 +177,15 @@ pub struct Header {
     pub deepest: u8,
     /// How many lists the index names: 0 to 64.
     pub lists: u8,
-    /// Entries: rules and their ancestors, one for each distinct key.
+    /// Hash entries including ancestor markers, one per distinct key.
     pub entries: u32,
+    /// Unique names with a block rule, including type-restricted names.
+    /// This is a display count and never determines lookup bounds.
+    pub rules: u32,
     /// Members of the palette.
     pub palette: u32,
+    /// Entries numbered from here on may also name an exact record.
+    pub exact_split: u32,
     /// Length of the `lists` section in octets.
     pub lists_len: u32,
     /// Length of the `exact` section in octets.
@@ -209,10 +221,10 @@ impl Header {
         } else {
             0
         };
-        let wide = if self.set_width == SetWidth::Two {
-            FLAG_WIDE_SETS
-        } else {
-            0
+        let width = match self.set_width {
+            SetWidth::Half => FLAG_HALF_SETS,
+            SetWidth::One => 0,
+            SetWidth::Two => FLAG_WIDE_SETS,
         };
         let (k0, k1) = self.key.halves();
         let mut out = [0_u8; HEADER_LEN];
@@ -222,7 +234,7 @@ impl Header {
         };
         writer.put(&MAGIC);
         writer.put(&VERSION.to_le_bytes());
-        writer.put(&(from_one | wide).to_le_bytes());
+        writer.put(&(from_one | width).to_le_bytes());
         writer.put(&[self.bucket_bits, self.deepest, self.lists, 0]);
         writer.put(&self.entries.to_le_bytes());
         writer.put(&self.palette.to_le_bytes());
@@ -230,7 +242,9 @@ impl Header {
         writer.put(&self.exact_len.to_le_bytes());
         writer.put(&k0.to_le_bytes());
         writer.put(&k1.to_le_bytes());
-        // the 16 octets left stay zero: room for a later version
+        writer.put(&self.rules.to_le_bytes());
+        writer.put(&self.exact_split.to_le_bytes());
+        // the last eight octets are reserved
         out
     }
 
@@ -263,10 +277,11 @@ impl Header {
             } else {
                 Walk::FromOneLabel
             },
-            set_width: if flags & FLAG_WIDE_SETS == 0 {
-                SetWidth::One
-            } else {
-                SetWidth::Two
+            set_width: match flags & (FLAG_HALF_SETS | FLAG_WIDE_SETS) {
+                0 => SetWidth::One,
+                FLAG_HALF_SETS => SetWidth::Half,
+                FLAG_WIDE_SETS => SetWidth::Two,
+                _ => return Err(IndexError::Header),
             },
             bucket_bits,
             deepest,
@@ -276,11 +291,14 @@ impl Header {
             lists_len: reader.u32().ok_or(short)?,
             exact_len: reader.u32().ok_or(short)?,
             key: SipKey::new(reader.u64().ok_or(short)?, reader.u64().ok_or(short)?),
+            rules: reader.u32().ok_or(short)?,
+            exact_split: reader.u32().ok_or(short)?,
         };
-        let spare = reader.take::<16>().ok_or(short)?;
-        let in_range = flags & !(FLAG_FROM_ONE_LABEL | FLAG_WIDE_SETS) == 0
+        let spare = reader.take::<8>().ok_or(short)?;
+        let in_range = flags & !(FLAG_FROM_ONE_LABEL | FLAG_WIDE_SETS | FLAG_HALF_SETS) == 0
             && reserved == 0
-            && spare == [0; 16]
+            && spare == [0; 8]
+            && header.exact_split <= header.palette
             && bucket_bits <= MAX_BUCKET_BITS
             && deepest <= MAX_LABELS
             && lists <= MAX_LISTS
@@ -309,7 +327,7 @@ impl Header {
         Some(Layout {
             buckets: section(Some(buckets_len))?,
             rests: section(entries.checked_mul(REST_LEN))?,
-            sets: section(entries.checked_mul(self.set_width.octets()))?,
+            sets: section(self.set_width.section_len(entries))?,
             palette: section(usize::try_from(self.palette).ok()?.checked_mul(MASKS_LEN))?,
             lists: section(usize::try_from(self.lists_len).ok())?,
             exact: section(usize::try_from(self.exact_len).ok())?,
@@ -375,7 +393,9 @@ mod tests {
             deepest: 4,
             lists: 2,
             entries: 100,
+            rules: 75,
             palette: 5,
+            exact_split: 3,
             lists_len: 11,
             exact_len: 8,
             key: SipKey::new(0x0807_0605_0403_0201, 0x100f_0e0d_0c0b_0a09),
@@ -391,13 +411,15 @@ mod tests {
         };
         let mut expected = [0_u8; HEADER_LEN];
         expected[..8].copy_from_slice(b"MFDNSIDX");
-        expected[8..12].copy_from_slice(&[1, 0, 3, 0]);
+        expected[8..12].copy_from_slice(&[3, 0, 3, 0]);
         expected[12..16].copy_from_slice(&[3, 4, 2, 0]);
         expected[16..20].copy_from_slice(&[100, 0, 0, 0]);
         expected[20..24].copy_from_slice(&[5, 0, 0, 0]);
         expected[24..28].copy_from_slice(&[11, 0, 0, 0]);
         expected[28..32].copy_from_slice(&[8, 0, 0, 0]);
         expected[32..48].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        expected[48..52].copy_from_slice(&75_u32.to_le_bytes());
+        expected[52..56].copy_from_slice(&3_u32.to_le_bytes());
         assert_eq!(wide.encode(), expected);
         expected[10] = 0;
         assert_eq!(header().encode(), expected);
@@ -406,7 +428,7 @@ mod tests {
     #[test]
     fn a_header_reads_back() {
         for walk in [Walk::FromTwoLabels, Walk::FromOneLabel] {
-            for set_width in [SetWidth::One, SetWidth::Two] {
+            for set_width in [SetWidth::Half, SetWidth::One, SetWidth::Two] {
                 let written = Header {
                     walk,
                     set_width,
@@ -432,10 +454,19 @@ mod tests {
         assert_eq!(Header::decode(&[]), Err(IndexError::Short));
         assert_eq!(Header::decode(&with(0, b'm')), Err(IndexError::Magic));
         assert_eq!(Header::decode(&with(7, b'Y')), Err(IndexError::Magic));
-        assert_eq!(Header::decode(&with(8, 2)), Err(IndexError::Version(2)));
-        assert_eq!(Header::decode(&with(9, 1)), Err(IndexError::Version(257)));
+        assert_eq!(Header::decode(&with(8, 1)), Err(IndexError::Version(1)));
+        assert_eq!(Header::decode(&with(9, 1)), Err(IndexError::Version(259)));
         // a flag nobody defined, in either octet; a reserved octet; spare room
-        for (at, value) in [(10, 4), (10, 0x80), (11, 1), (15, 1), (48, 1), (63, 0x80)] {
+        for (at, value) in [
+            (10, 6),
+            (10, 8),
+            (10, 0x80),
+            (11, 1),
+            (15, 1),
+            (52, 6),
+            (56, 1),
+            (63, 0x80),
+        ] {
             assert_eq!(
                 Header::decode(&with(at, value)),
                 Err(IndexError::Header),
@@ -471,12 +502,21 @@ mod tests {
             Header::decode(&with_palette(SetWidth::Two, 65_537)),
             Err(IndexError::Header)
         );
-        assert_eq!(SetWidth::for_palette(0), Some(SetWidth::One));
+        for count in [0, 1, 16] {
+            assert_eq!(SetWidth::for_palette(count), Some(SetWidth::Half));
+        }
+        assert_eq!(SetWidth::for_palette(17), Some(SetWidth::One));
+        assert_eq!(
+            Header::decode(&with_palette(SetWidth::Half, 17)),
+            Err(IndexError::Header)
+        );
         assert_eq!(SetWidth::for_palette(256), Some(SetWidth::One));
         assert_eq!(SetWidth::for_palette(257), Some(SetWidth::Two));
         assert_eq!(SetWidth::for_palette(65_536), Some(SetWidth::Two));
         assert_eq!(SetWidth::for_palette(65_537), None);
-        assert_eq!((SetWidth::One.octets(), SetWidth::Two.octets()), (1, 2));
+        assert_eq!(SetWidth::Half.section_len(3), Some(2));
+        assert_eq!(SetWidth::Half.section_len(4), Some(2));
+        assert_eq!(SetWidth::Two.section_len(usize::MAX), None);
     }
 
     #[test]
@@ -563,7 +603,7 @@ mod tests {
     #[test]
     fn a_palette_member_reads_back() {
         let masks = Masks {
-            subtree: ListSet::from_bits(0x0102),
+            descendants: ListSet::from_bits(0x0102),
             host: ListSet::from_bits(1 << 63),
         };
         let encoded = masks.encode();

@@ -44,9 +44,10 @@ const AWAY_TICK: Duration = Duration::from_millis(500);
 const PING_WITHIN: Duration = Duration::from_secs(1);
 /// How long a new front may take to answer for the first time.
 const START_WITHIN_S: i64 = 10;
-/// How often the zones and the tables present are read again, and the
-/// tunnels even with none of their files changed.
+/// How often the zones and the tables present are read again.
 const ZONES_EVERY_S: i64 = 60;
+/// Safety refresh for tunnels even when all watched files are unchanged.
+const TUNNELS_EVERY_S: i64 = 300;
 /// The table, for `nft -f`.
 const NFT_FILE: &str = "/var/run/milkflint/dnsfilter.nft";
 const NFT: &str = "/usr/sbin/nft";
@@ -64,31 +65,65 @@ type Redirect = (Vec<String>, Vec<String>, Vec<model::TunnelPort>);
 /// in place) or written to is another.
 type Stamp = Option<(u64, u64, std::time::SystemTime)>;
 
-fn stamp(root: &Root, path: &str) -> Stamp {
+fn stamp(path: &std::path::Path) -> Stamp {
     use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::metadata(root.path(path)).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
     Some((meta.ino(), meta.len(), meta.modified().ok()?))
 }
 
-/// The files the tunnels are read from, each as it is now: the VPN's
-/// configs and their changes saved but not committed, its watchers' state
-/// files and OpenVPN's runtime files.
-fn tunnel_sources(root: &Root) -> Vec<(String, Stamp)> {
-    let configs = VPN_CONFIGS
-        .iter()
-        .flat_map(|p| [format!("{CONFDIR}/{p}"), format!("{SAVEDIR}/{p}")]);
-    let run = root
-        .list(vpn::RUN_DIR)
-        .into_iter()
-        .filter(|n| n.starts_with("vpn-tunnel-") || n.starts_with("ovpn-"))
-        .map(|n| format!("{}/{n}", vpn::RUN_DIR));
-    configs
-        .chain(run)
-        .map(|path| {
-            let seen = stamp(root, &path);
-            (path, seen)
-        })
-        .collect()
+/// Resolve the ten permanent UCI paths once. Runtime paths can appear
+/// and disappear independently as tunnel forwarders start and stop.
+#[derive(Debug)]
+struct TunnelSources {
+    configs: Vec<(std::path::PathBuf, Stamp)>,
+    runtime: Vec<(String, Stamp)>,
+}
+
+impl TunnelSources {
+    fn new(root: &Root) -> Self {
+        let configs = VPN_CONFIGS
+            .into_iter()
+            .flat_map(|name| [CONFDIR, SAVEDIR].map(|dir| (root.path(dir).join(name), None)))
+            .collect();
+        Self {
+            configs,
+            runtime: Vec::new(),
+        }
+    }
+
+    fn changed(&mut self, root: &Root) -> bool {
+        let mut changed = false;
+        for (path, previous) in &mut self.configs {
+            let current = stamp(path);
+            changed |= current != *previous;
+            *previous = current;
+        }
+        let runtime: Vec<_> = root
+            .list(vpn::RUN_DIR)
+            .into_iter()
+            .filter(|n| n.starts_with("vpn-tunnel-") || n.starts_with("ovpn-"))
+            .map(|name| {
+                let seen = stamp(&root.path(vpn::RUN_DIR).join(&name));
+                (name, seen)
+            })
+            .collect();
+        if self.runtime != runtime {
+            self.runtime = runtime;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// State visible to readers. The timestamp belongs to the transition,
+/// so a successful write remains current across later identical pings.
+#[derive(Debug, PartialEq, Eq)]
+struct Published {
+    state: &'static str,
+    redirect: bool,
+    block: bool,
+    index: Option<u64>,
+    ends: usize,
 }
 
 /// The front being watched.
@@ -132,7 +167,7 @@ struct Monitor<R: Runner> {
     zones_at: i64,
     /// The files the tunnels were last read from, as they were then, and
     /// when.
-    tunnels_from: Vec<(String, Stamp)>,
+    tunnels_from: TunnelSources,
     tunnels_at: i64,
     yielded: bool,
     block: bool,
@@ -146,17 +181,22 @@ struct Monitor<R: Runner> {
     asked_build: bool,
     /// The retry last started, by the time it was due.
     retried: Option<i64>,
+    update_stamp: Stamp,
+    updated_index: Option<String>,
+    next_retry: Option<i64>,
+    published: Option<Published>,
 }
 
 impl<R: Runner> Monitor<R> {
-    const fn new(env: Env<R>) -> Self {
+    fn new(env: Env<R>) -> Self {
+        let tunnels_from = TunnelSources::new(&env.root);
         Self {
             env,
             front: None,
             table: Table::Left,
             zones: (Vec::new(), Vec::new(), Vec::new()),
             zones_at: i64::MIN,
-            tunnels_from: Vec::new(),
+            tunnels_from,
             tunnels_at: i64::MIN,
             yielded: false,
             block: false,
@@ -167,6 +207,10 @@ impl<R: Runner> Monitor<R> {
             index: None,
             asked_build: false,
             retried: None,
+            update_stamp: None,
+            updated_index: None,
+            next_retry: None,
+            published: None,
         }
     }
 
@@ -351,7 +395,7 @@ impl<R: Runner> Monitor<R> {
     }
 
     /// The VPN tunnels whose forwarder runs, at every look where a file
-    /// they are read from has changed (and every minute): a tunnel's
+    /// they are read from has changed (and every five minutes): a tunnel's
     /// watcher starts or stops its forwarder without a change of settings
     /// (down with the kill switch on), and its devices' lookups follow it
     /// at once. The front is started again when they change its ports.
@@ -370,15 +414,14 @@ impl<R: Runner> Monitor<R> {
 
     /// Whether the tunnels are to be read again: reading them parses five
     /// configs, most of a look's work, though they seldom change. A file
-    /// they come from is not as it was at the last read, or a minute has
+    /// they come from is not as it was at the last read, or five minutes have
     /// passed. Looked at before they are read, so a file that changes
     /// meanwhile has them read again at the next look.
     fn tunnels_due(&mut self) -> bool {
         let now = self.env.now();
-        let from = tunnel_sources(&self.env.root);
-        let due = from != self.tunnels_from || now.saturating_sub(self.tunnels_at) >= ZONES_EVERY_S;
+        let due = self.tunnels_from.changed(&self.env.root)
+            || now.saturating_sub(self.tunnels_at) >= TUNNELS_EVERY_S;
         if due {
-            self.tunnels_from = from;
             self.tunnels_at = now;
         }
         due
@@ -502,28 +545,28 @@ impl<R: Runner> Monitor<R> {
     /// the order they came. A front that started on that index and still
     /// held such a load has marked it by the time it answers, and the
     /// marker is looked for after the answer.
-    async fn tidy(&self, serving: Option<u64>) {
-        let root = &self.env.root;
+    async fn tidy(&mut self, serving: Option<u64>) {
         let beside = [model::INDEX_PREVIOUS, model::INDEX_QUARANTINED];
-        if serving.is_none() || !beside.iter().any(|path| root.exists(path)) {
+        if serving.is_none()
+            || !beside.iter().any(|path| self.env.root.exists(path))
+            || self.env.root.exists(model::INDEX_LOADING)
+        {
             return;
         }
-        let unneeded = |locked: bool| {
-            let updated = root.read_json(UPDATE_STATE);
-            let updated = updated.as_ref().and_then(|s| s.get("index")?.as_str());
-            let marked = root.exists(model::INDEX_LOADING);
-            model::beside_unneeded(locked, marked, serving, updated)
+        // Avoid taking the lock when the active index is still the old
+        // one. A round that finds it held would skip the entire update.
+        self.refresh_update();
+        if !model::beside_unneeded(true, false, serving, self.updated_index.as_deref()) {
+            return;
+        }
+        let root = &self.env.root;
+        let Ok(Some(lock)) = FileLock::try_acquire(&root.path(model::UPDATE_LOCK)) else {
+            return;
         };
-        // first as if it had the lock: a round that finds it held is
-        // skipped, so it is taken only when the rest holds already, and
-        // all of it is looked at again under it
-        if !unneeded(true) {
-            return;
-        }
-        let lock = FileLock::try_acquire(&root.path(model::UPDATE_LOCK))
-            .ok()
-            .flatten();
-        if !unneeded(lock.is_some()) {
+        // Recheck the actual file under the lock before deleting anything.
+        let updated = root.read_json(UPDATE_STATE);
+        let index = updated.as_ref().and_then(|s| s.get("index")?.as_str());
+        if !model::beside_unneeded(true, root.exists(model::INDEX_LOADING), serving, index) {
             return;
         }
         // one not there is gone already
@@ -548,12 +591,8 @@ impl<R: Runner> Monitor<R> {
             self.asked_build = true;
             self.start_round("now");
         }
-        let due = self
-            .env
-            .root
-            .read_json(UPDATE_STATE)
-            .and_then(|s| s.get("next_retry").and_then(Value::as_i64));
-        if let Some(due) = due
+        self.refresh_update();
+        if let Some(due) = self.next_retry
             && due <= now
             && self.retried != Some(due)
         {
@@ -562,12 +601,29 @@ impl<R: Runner> Monitor<R> {
         }
     }
 
+    /// A round replaces this file atomically. Keep only the fields
+    /// used on each tick, without retaining the history or list reports.
+    fn refresh_update(&mut self) {
+        let current = stamp(&self.env.root.path(UPDATE_STATE));
+        if current == self.update_stamp {
+            return;
+        }
+        let update = current.and_then(|_| self.env.root.read_json(UPDATE_STATE));
+        self.next_retry = update.as_ref().and_then(|s| s.get("next_retry")?.as_i64());
+        self.updated_index = update
+            .as_ref()
+            .and_then(|s| s.get("index")?.as_str())
+            .map(str::to_owned);
+        // Retry failed reads. Never retain stale data after removal.
+        self.update_stamp = current.filter(|_| update.is_some());
+    }
+
     fn start_round(&self, why: &str) {
         drop(self.env.runner.start(Cmd::new(TOOL).args(["update", why])));
     }
 
     /// The state file, for the page, Home and the DNS path check.
-    fn write_state(&self) {
+    fn write_state(&mut self) {
         let answering = self.front.as_ref().is_some_and(|f| f.answered);
         let state = if self.yielded {
             "yielded"
@@ -580,9 +636,19 @@ impl<R: Runner> Monitor<R> {
         } else {
             "filtering"
         };
+        let published = Published {
+            state,
+            redirect: self.table != Table::Gone,
+            block: self.block,
+            index: self.index,
+            ends: self.exits.len(),
+        };
+        if self.published.as_ref() == Some(&published) && self.env.root.exists(STATE) {
+            return;
+        }
         let value = json!({
             "state": state,
-            "redirect": self.table != Table::Gone,
+            "redirect": published.redirect,
             "port": model::FRONT_PORT,
             "fallback": if self.block { "block" } else { "open" },
             "index": self.index.map(|c| format!("{c:016x}")),
@@ -590,8 +656,13 @@ impl<R: Runner> Monitor<R> {
             "at": self.env.now(),
         });
         let text = serde_json::to_string(&value).unwrap_or_default();
-        if self.env.root.read_or_empty(STATE) != text {
-            drop(self.env.root.write_atomic(STATE, text.as_bytes(), 0o644));
+        if self
+            .env
+            .root
+            .write_atomic(STATE, text.as_bytes(), 0o644)
+            .is_ok()
+        {
+            self.published = Some(published);
         }
     }
 
@@ -723,7 +794,7 @@ mod tests {
     #[tokio::test]
     async fn the_files_beside_the_index_go_once_the_last_rounds_index_is_trusted() {
         let dir = tempfile::tempdir().unwrap();
-        let m = monitor(&dir, Some("00000000000000ab"));
+        let mut m = monitor(&dir, Some("00000000000000ab"));
         // on trial: its marker is there
         m.env
             .root
@@ -760,14 +831,14 @@ mod tests {
         // the one before it, a load the round gave up on still to come; or
         // the one it fell back to after setting the round's aside
         let dir = tempfile::tempdir().unwrap();
-        let m = monitor(&dir, Some("00000000000000ab"));
+        let mut m = monitor(&dir, Some("00000000000000ab"));
         m.tidy(Some(0xcd)).await;
         assert_eq!(left(&m), (true, true, 0));
         // the lock was never tried: its file is not even made
         assert!(!m.env.root.exists(model::UPDATE_LOCK));
         // a last round that put no index in place, or none at all
         let dir = tempfile::tempdir().unwrap();
-        let m = monitor(&dir, None);
+        let mut m = monitor(&dir, None);
         m.tidy(Some(0xab)).await;
         assert_eq!(left(&m), (true, true, 0));
         let state = json!({ "result": "kept", "index": null }).to_string();
@@ -1125,8 +1196,11 @@ mod tests {
         write(&m, "/tmp/.uci/dhcp", "dhcp.lan.ignore='0'\n");
         m.tunnels().await;
         assert!(read_again(&mut m));
-        // a minute on with nothing changed: read all the same
+        // A zone refresh no longer forces a tunnel reparse.
         clock.advance(Duration::from_secs(60));
+        m.tunnels().await;
+        assert!(!read_again(&mut m));
+        clock.advance(Duration::from_secs(240));
         m.tunnels().await;
         assert!(read_again(&mut m));
         m.tunnels().await;
@@ -1139,6 +1213,60 @@ mod tests {
             std::fs::create_dir_all(m.env.root.path(dir)).unwrap();
         }
         m.env.root.write_atomic(path, bytes, 0o644).unwrap();
+    }
+
+    #[test]
+    fn unchanged_ticks_do_not_republish_and_missing_state_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(100);
+        let mut m = Monitor::new(Env {
+            root: Root::at(dir.path()),
+            runner: Arc::new(FakeRunner::new()),
+            clock: Arc::new(clock.clone()),
+        });
+        m.env.mkdir("/var/run/milkflint");
+        m.write_state();
+        let path = m.env.root.path(STATE);
+        let original = stamp(&path);
+        assert!(original.is_some());
+        clock.advance(TICK);
+        m.write_state();
+        assert_eq!(stamp(&path), original);
+        m.block = true;
+        m.write_state();
+        let state = m.env.root.read_json(STATE).unwrap();
+        assert_eq!(state.get("at"), Some(&json!(105)));
+        assert_eq!(state.get("fallback"), Some(&json!("block")));
+        std::fs::remove_file(&path).unwrap();
+        m.write_state();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn cached_retry_fires_once_and_tracks_replacements_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = bare(&dir, FakeRunner::new());
+        write(&m, UPDATE_STATE, r#"{"next_retry":101}"#);
+        m.updates(100);
+        assert_eq!(m.next_retry, Some(101));
+        for now in [101, 102, 103] {
+            m.updates(now);
+        }
+        assert_eq!(m.retried, Some(101));
+        assert_eq!(ran(&m, TOOL).len(), 1);
+        // A cached field is reused while the file's identity is unchanged.
+        m.next_retry = Some(110);
+        m.updates(104);
+        assert_eq!(m.next_retry, Some(110));
+        m.env
+            .root
+            .write_atomic(UPDATE_STATE, br#"{"next_retry":105}"#, 0o644)
+            .unwrap();
+        m.updates(104);
+        assert_eq!(m.next_retry, Some(105));
+        std::fs::remove_file(m.env.root.path(UPDATE_STATE)).unwrap();
+        m.updates(105);
+        assert_eq!((m.next_retry, m.retried), (None, Some(101)));
     }
 
     /// `path` under the monitor's pretend root, written.
@@ -1177,7 +1305,7 @@ mod tests {
     async fn one_set_aside_alone_goes_too() {
         // set aside with no index before it: a new one built, then trusted
         let dir = tempfile::tempdir().unwrap();
-        let m = monitor(&dir, Some("00000000000000ab"));
+        let mut m = monitor(&dir, Some("00000000000000ab"));
         std::fs::remove_file(m.env.root.path(model::INDEX_PREVIOUS)).unwrap();
         m.tidy(Some(0xab)).await;
         assert_eq!(left(&m), (false, false, 1));

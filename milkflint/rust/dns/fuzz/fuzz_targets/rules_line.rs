@@ -16,6 +16,12 @@ fuzz_target!(|data: &[u8]| {
         plain: if how & 1 == 0 { Scope::Host } else { Scope::Subtree },
         top_level: if how & 2 == 0 { TopLevel::Refuse } else { TopLevel::Allow },
     };
+    let mut owned = parse_line(line, dialect);
+    mfdns_rules::parse_line_into(line,dialect,&mut [0; mfdns_rules::MAX_NAME],|item| {
+        let expected = owned.next().expect("same item count").map_name(|name| name.as_bytes().to_vec());
+        assert_eq!(item.map_name(<[u8]>::to_vec),expected);
+    });
+    assert!(owned.next().is_none());
     let mut items = 0_usize;
     for item in parse_line(line, dialect) {
         items += 1;

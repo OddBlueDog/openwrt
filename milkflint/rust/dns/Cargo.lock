@@ -93,6 +93,7 @@ dependencies = [
  "mfdns-index",
  "mfdns-policy",
  "mfdns-rules",
+ "mfdns-stats",
  "mfdns-sys",
  "mfdns-wire",
 ]
@@ -140,6 +141,7 @@ dependencies = [
 name = "mfdns-index"
 version = "0.1.0"
 dependencies = [
+ "mfdns-types",
  "proptest",
  "siphasher",
 ]
@@ -159,6 +161,7 @@ dependencies = [
 name = "mfdns-rules"
 version = "0.1.0"
 dependencies = [
+ "mfdns-types",
  "proptest",
 ]
 
@@ -177,6 +180,10 @@ dependencies = [
  "nix",
  "thiserror",
 ]
+
+[[package]]
+name = "mfdns-types"
+version = "0.1.0"
 
 [[package]]
 name = "mfdns-wire"

@@ -40,6 +40,7 @@ fn look_into(file: &[u8]) {
         assert!(found <= domain.suffixes().count(), "more hits than suffixes");
         assert!(hits.probes() <= u32::from(header.deepest), "walked past the deepest rule");
         for record in index.exact().matches(domain) {
+            assert!(hits.saw_exact());
             assert!(record.lists.is_subset_of(known), "{record:?}");
         }
     }

@@ -124,6 +124,9 @@ dependencies = [
 [[package]]
 name = "mfdns-index"
 version = "0.1.0"
+dependencies = [
+ "mfdns-types",
+]
 
 [[package]]
 name = "mfdns-policy"
@@ -136,9 +139,16 @@ dependencies = [
 [[package]]
 name = "mfdns-rules"
 version = "0.1.0"
+dependencies = [
+ "mfdns-types",
+]
 
 [[package]]
 name = "mfdns-stats"
+version = "0.1.0"
+
+[[package]]
+name = "mfdns-types"
 version = "0.1.0"
 
 [[package]]

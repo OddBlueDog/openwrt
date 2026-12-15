@@ -14,13 +14,20 @@
 //! `$important` changes nothing here, since the user's allow beats the
 //! user's block whatever either says.
 
-use mfdns_index::{ExactError, Kind, ListSet};
-use mfdns_rules::{Action, Dialect, Item, Scope, TopLevel, parse_line};
+use mfdns_index::{Exact, ExactError, Kind, ListSet};
+use mfdns_rules::{Action, Dialect, Item, MAX_NAME, Scope, TopLevel, parse_line_into};
 
-use crate::{ListReport, Row, write_exact};
+use crate::{ListReport, Row};
 
 /// The most rules of the user's own the front takes.
 pub const OWN_RULES_MAX: usize = 10_000;
+
+/// The canonical name and single line to append for "Let it through".
+/// Only a name accepted by the rule parser can enter the line.
+pub fn allow_rule(input: &str) -> Option<(String, String)> {
+    let name = mfdns_rules::Name::for_exception(input)?;
+    Some((name.as_str().to_owned(), format!("@@||{name}^")))
+}
 
 /// How the user's own rules are read where a line does not say.
 const DIALECT: Dialect = Dialect {
@@ -45,7 +52,7 @@ pub struct OwnRules {
 const fn kind(action: Action) -> Kind {
     match action {
         Action::Block => Kind::Block,
-        Action::Allow => Kind::Allow,
+        Action::Allow | Action::Exclude => Kind::Allow,
     }
 }
 
@@ -56,38 +63,79 @@ const fn kind(action: Action) -> Kind {
 /// [`ExactError`] if the table cannot be written, which the cap on the
 /// rules rules out: a fault here, not in the text.
 pub fn own_rules(text: &[u8]) -> Result<OwnRules, ExactError> {
+    let ParsedRules { rows, report } = parse_own_rules(text, |_, _| {});
+    // Personal rows are already sorted and deduplicated by the parser.
+    let records: Vec<_> = rows
+        .iter()
+        .map(|row| row.record(ListSet::EMPTY))
+        .collect::<Result<_, _>>()?;
+    let mut table = vec![0; Exact::encoded_len(&records)];
+    let _: usize = Exact::encode(&records, &mut table)?;
+    Ok(OwnRules { table, report })
+}
+
+/// Personal rules after deduplication and applying `$badfilter`. The
+/// settings page can inspect them without building a second DNS table.
+#[derive(Debug)]
+pub struct ParsedRules {
+    rows: Vec<Row>,
+    report: ListReport,
+}
+
+impl ParsedRules {
+    /// Counts for the same rules the front would install.
+    pub const fn report(&self) -> &ListReport {
+        &self.report
+    }
+
+    /// Whether a "Let it through" rule for this lower-case name survived.
+    pub fn allows_subtree(&self, name: &str) -> bool {
+        self.rows.iter().any(|row| {
+            row.kind == Kind::Allow
+                && row.scope == mfdns_index::Scope::Subtree
+                && row.types == crate::Types::ALL
+                && row.name.as_ref() == name.as_bytes()
+        })
+    }
+}
+
+/// Read the file once, reporting rejected items with their line numbers
+/// (starting at one). A single hosts line can contain several items.
+pub fn parse_own_rules(text: &[u8], mut problem: impl FnMut(u64, &'static str)) -> ParsedRules {
     let mut report = ListReport::default();
     let mut rows = Vec::new();
     let mut off = Vec::new();
+    let mut scratch = [0; MAX_NAME];
     for piece in text.split_inclusive(|octet| *octet == b'\n') {
         let line = piece.strip_suffix(b"\n").unwrap_or(piece);
         report.lines = report.lines.saturating_add(1);
-        for item in parse_line(line, DIALECT) {
-            match item {
-                Item::Rule(rule) if rows.len() < OWN_RULES_MAX => {
-                    rows.push(Row::of(&rule, kind(rule.action)));
-                }
-                Item::Rule(_) => report.over_limit = report.over_limit.saturating_add(1),
-                Item::Disable(rule) => {
-                    report.disabled = report.disabled.saturating_add(1);
-                    off.push(Row::of(&rule, kind(rule.action)));
-                }
-                Item::Skipped(skip) => {
-                    if let Some(count) = report.skipped.get_mut(skip.index()) {
-                        *count = count.saturating_add(1);
-                    }
+        parse_line_into(line, DIALECT, &mut scratch, |item| match item {
+            Item::Rule(rule) if rows.len() < OWN_RULES_MAX => {
+                rows.push(Row::of(&rule, kind(rule.action)));
+            }
+            Item::Disable(rule) if off.len() < OWN_RULES_MAX => {
+                report.disabled = report.disabled.saturating_add(1);
+                off.push(Row::of(&rule, kind(rule.action)));
+            }
+            Item::Rule(_) | Item::Disable(_) => {
+                report.over_limit = report.over_limit.saturating_add(1);
+                problem(report.lines, "rule-limit");
+            }
+            Item::Skipped(skip) => {
+                problem(report.lines, skip.as_str());
+                if let Some(count) = report.skipped.get_mut(skip.index()) {
+                    *count = count.saturating_add(1);
                 }
             }
-        }
+        });
     }
-    off.sort();
+    off.sort_unstable();
     rows.retain(|row| off.binary_search(row).is_err());
-    rows.sort();
+    drop(off);
+    rows.sort_unstable();
     rows.dedup();
     report.rules = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    let mut table = Vec::new();
-    write_exact(rows.iter().map(|row| (row, ListSet::EMPTY)), &mut table)?;
-    Ok(OwnRules { table, report })
+    ParsedRules { rows, report }
 }
 
 #[cfg(test)]
@@ -100,6 +148,41 @@ mod tests {
 
     use super::*;
     use crate::Skip;
+
+    #[test]
+    fn one_name_can_only_add_one_unconditional_exception() {
+        for input in [
+            "com",
+            "192.0.2.1",
+            "999.0.2.1",
+            "x..example",
+            "a.example..",
+            "one.example\nother.example",
+            "x.example\r",
+            "\tx.example",
+            "x.example\0",
+            "x.example^$important",
+            "*.example",
+            r"x\046example.org",
+            "x.example\u{2028}second.example",
+            "x.example\u{202e}",
+        ] {
+            assert_eq!(allow_rule(input), None, "{input:?}");
+        }
+        let (name, line) = allow_rule(" Shop.Example. ").unwrap();
+        assert_eq!(name, "shop.example");
+        assert_eq!(line, "@@||shop.example^");
+        let saved =
+            own_rules(format!("before.example\n{line}\nafter.example\n").as_bytes()).unwrap();
+        assert_eq!(
+            records(&saved),
+            [
+                "after.example Block Host",
+                "before.example Block Host",
+                "shop.example Allow Subtree",
+            ]
+        );
+    }
 
     /// The table's records as "name kind reach" lines, after checking it
     /// is the table the front will accept.
@@ -154,7 +237,7 @@ mod tests {
                 "two.example Block Host",
                 "upper.example Block Subtree",
                 "weighty.example Block Subtree",
-                "wild.example Block Subtree",
+                "wild.example Block Descendants",
             ]
         );
         assert_eq!((report.lines, report.rules), (14, 12));

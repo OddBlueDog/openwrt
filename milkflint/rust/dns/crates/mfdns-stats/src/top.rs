@@ -28,7 +28,6 @@ pub struct Entry<'a> {
 struct Slot<const K: usize> {
     key: [u8; K],
     len: u8,
-    count: u32,
     over: u32,
     extra: u32,
 }
@@ -40,6 +39,10 @@ pub(crate) struct Table<const K: usize> {
     /// A hash of each slot's key, in the slots' order: what is searched.
     tags: Vec<u32>,
     slots: Vec<Slot<K>>,
+    /// Kept contiguous for eviction, in slot order.
+    counts: Vec<u32>,
+    /// Lower bound until the next full scan. Counts only increase.
+    min_count: u32,
 }
 
 impl<const K: usize> Table<K> {
@@ -51,6 +54,8 @@ impl<const K: usize> Table<K> {
             capacity,
             tags: Vec::with_capacity(capacity),
             slots: Vec::with_capacity(capacity),
+            counts: Vec::with_capacity(capacity),
+            min_count: 0,
         }
     }
 
@@ -88,9 +93,10 @@ impl<const K: usize> Table<K> {
 
     /// Counts `key` once, and adds `extra` to its second count.
     pub(crate) fn add(&mut self, key: &[u8], extra: u32) {
-        let (kept, len) = Self::fit(key);
-        let Some(text) = kept.get(..usize::from(len)) else {
-            return;
+        let fitted = (key.len() > K).then(|| Self::fit(key));
+        let text = match &fitted {
+            Some((bytes, len)) => bytes.get(..usize::from(*len)).unwrap_or_default(),
+            None => key,
         };
         let tag = self.tag(text);
         let mut from = 0_usize;
@@ -101,66 +107,91 @@ impl<const K: usize> Table<K> {
         {
             let at = from.saturating_add(offset);
             if let Some(slot) = self.slots.get_mut(at)
-                && slot.len == len
-                && slot.key == kept
+                && usize::from(slot.len) == text.len()
+                && slot.key.get(..text.len()) == Some(text)
+                && let Some(count) = self.counts.get_mut(at)
             {
-                slot.count = slot.count.saturating_add(1);
+                *count = count.saturating_add(1);
                 slot.extra = slot.extra.saturating_add(extra);
                 return;
             }
             from = at.saturating_add(1);
         }
+        let (kept, len) = fitted.unwrap_or_else(|| Self::fit(text));
         let fresh = Slot {
             key: kept,
             len,
-            count: 1,
             over: 0,
             extra,
         };
         if self.slots.len() < self.capacity {
             self.tags.push(tag);
             self.slots.push(fresh);
+            self.counts.push(1);
+            self.min_count = 1;
             return;
         }
         // full: the key with the smallest count makes room
-        let smallest = self
-            .slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, slot)| slot.count)
-            .map(|(at, _)| at);
-        if let Some(at) = smallest
-            && let (Some(slot), Some(held)) = (self.slots.get_mut(at), self.tags.get_mut(at))
+        if let Some(at) = self.smallest()
+            && let (Some(slot), Some(held), Some(count)) = (
+                self.slots.get_mut(at),
+                self.tags.get_mut(at),
+                self.counts.get_mut(at),
+            )
         {
-            let floor = slot.count;
             *slot = Slot {
-                count: floor.saturating_add(1),
-                over: floor,
+                over: *count,
                 ..fresh
             };
+            *count = count.saturating_add(1);
             *held = tag;
         }
+    }
+
+    fn smallest(&mut self) -> Option<usize> {
+        let mut min = *self.counts.first()?;
+        let mut best = 0;
+        for (at, &count) in self.counts.iter().enumerate() {
+            if count == self.min_count {
+                return Some(at);
+            }
+            if count < min {
+                best = at;
+                min = count;
+            }
+        }
+        self.min_count = min;
+        Some(best)
     }
 
     /// Forgets every key; the slots stay allocated.
     pub(crate) fn clear(&mut self) {
         self.tags.clear();
         self.slots.clear();
+        self.counts.clear();
+        self.min_count = 0;
     }
 
     /// The keys held, in no order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.slots.iter().map(|slot| Entry {
-            key: slot.key.get(..usize::from(slot.len)).unwrap_or_default(),
-            count: slot.count,
-            over: slot.over,
-            extra: slot.extra,
-        })
+        self.slots
+            .iter()
+            .zip(&self.counts)
+            .map(|(slot, &count)| Entry {
+                key: slot.key.get(..usize::from(slot.len)).unwrap_or_default(),
+                count,
+                over: slot.over,
+                extra: slot.extra,
+            })
     }
 
     /// Bytes this table holds on the heap.
     pub(crate) const fn heap_bytes(&self) -> usize {
-        let tags = self.tags.capacity().saturating_mul(size_of::<u32>());
+        let tags = self
+            .tags
+            .capacity()
+            .saturating_add(self.counts.capacity())
+            .saturating_mul(size_of::<u32>());
         tags.saturating_add(self.slots.capacity().saturating_mul(size_of::<Slot<K>>()))
     }
 }

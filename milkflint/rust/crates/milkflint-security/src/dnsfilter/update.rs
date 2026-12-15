@@ -29,9 +29,16 @@ use super::service::Env;
 
 /// How long the front may take to validate and map a new index.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
-/// A list tried alone: its job, and the index it makes (thrown away).
+/// A list tried alone has a job but no output index.
 const TRIAL_JOB: &str = "/var/run/mfdns-job/trial";
-const TRIAL: &str = "/var/run/mfdns-build/trial.idx";
+const DRY_RUN: &str = "--dry-run";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildMode {
+    Publish,
+    Trial,
+}
+
 /// The longest a build may take.
 const BUILD_WITHIN: Duration = Duration::from_mins(30);
 /// What runs the builder: under an address-space limit, niced, on the
@@ -318,21 +325,36 @@ async fn build<R: Runner>(
     env: &Env<R>,
     lists: &[model::Wanted],
     needed_kb: i64,
-    (job, built): (&str, &str),
+    mode: BuildMode,
     progress: Option<&Progress<'_, R>>,
 ) -> (model::Report, bool) {
     env.prepare().await;
-    drop(std::fs::remove_file(env.root.path(built)));
-    drop(
-        env.root
-            .write_atomic(job, model::job(lists).as_bytes(), 0o640),
-    );
+    let (job, destination) = match mode {
+        BuildMode::Publish => {
+            // The update lock excludes a live builder. Recover an
+            // interrupted write without touching any published index.
+            drop(std::fs::remove_file(env.root.path(BUILT)));
+            drop(std::fs::remove_file(env.root.path(format!("{BUILT}.tmp"))));
+            (JOB, BUILT)
+        }
+        BuildMode::Trial => (TRIAL_JOB, DRY_RUN),
+    };
+    if env
+        .root
+        .write_atomic(job, model::job(lists).as_bytes(), 0o640)
+        .is_err()
+    {
+        return (model::Report::default(), false);
+    }
     let _: bool = env.chown(&format!("root:{BUILD_USER}"), job).await;
     let protect = model::protected(env.uci("dhcp").as_ref(), env.uci("system").as_ref());
     let limit = model::builder_limit_kb(needed_kb);
     let mut text = String::new();
     let mut fetched = 0_usize;
-    let ended = match env.runner.lines(builder(env, limit, &protect, job, built)) {
+    let ended = match env
+        .runner
+        .lines(builder(env, limit, &protect, job, destination))
+    {
         Ok(mut lines) => {
             let read = async {
                 while let Some(line) = lines.next().await {
@@ -355,7 +377,14 @@ async fn build<R: Runner>(
     };
     drop(std::fs::remove_file(env.root.path(job)));
     let report = model::report(&text);
-    let ended_well = ended && report.checksum.is_some();
+    let complete = if mode == BuildMode::Trial {
+        text.lines().last().is_some_and(|line| {
+            line.starts_with("index file=--dry-run ") && line.ends_with(" checksum=none")
+        })
+    } else {
+        report.checksum.is_some()
+    };
+    let ended_well = ended && complete;
     (report, ended_well)
 }
 
@@ -443,7 +472,8 @@ pub async fn round<R: Runner>(env: &Env<R>, why: Why) -> Ended {
         ..State::default()
     };
     let ended = if admission.ok {
-        let (report, built) = build(env, &lists, needed_kb, (JOB, BUILT), Some(&progress)).await;
+        let (report, built) =
+            build(env, &lists, needed_kb, BuildMode::Publish, Some(&progress)).await;
         let ended = match report.checksum {
             Some(checksum) if built && env.root.exists(BUILT) => {
                 let decided = model::decide(&report, &history, why, now, &state.index_lists);
@@ -535,7 +565,7 @@ impl State {
 }
 
 /// The test of one list before it is added: built alone, as a
-/// round would, into a file of its own that is then thrown away.
+/// round would, stopping once the counts are known.
 ///
 /// # Errors
 /// Why it could not be tried: `busy` (a round is running), `memory` (not
@@ -563,11 +593,10 @@ pub async fn trial<R: Runner>(
         env,
         core::slice::from_ref(list),
         needed_kb,
-        (TRIAL_JOB, TRIAL),
+        BuildMode::Trial,
         None,
     )
     .await;
-    drop(std::fs::remove_file(env.root.path(TRIAL)));
     if built { Ok(report) } else { Err("failed") }
 }
 
@@ -769,6 +798,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trial_requires_a_complete_count_report_and_leaves_the_build_directory_alone() {
+        let lines = [
+            "list name=l0 source=1 lines=4 rules=2 exceptions=1 disabled=0 protected=0 over-limit=0 not-taken=1",
+            "index file=--dry-run bytes=0 lists=1 rules=2 entries=3 peak=100 checksum=none",
+        ];
+        for output in [&lines[..], &lines[..1]] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = router(
+                &dir,
+                1,
+                900_000,
+                FakeRunner::new().stream("/bin/sh", output),
+            );
+            let wanted = model::wanted(env.uci("milkflint").as_ref(), &[]);
+            env.mkdir(BUILD_DIR);
+            env.root.write_atomic(BUILT, b"untouched", 0o600).unwrap();
+            let report = trial(&env, &wanted[0]).await;
+            assert_eq!(report.is_ok(), output.len() == 2);
+            if let Ok(report) = report {
+                assert_eq!(
+                    (report.entries, report.rules, report.checksum),
+                    (3, 2, None)
+                );
+            }
+            assert_eq!(env.root.read_or_empty(BUILT), "untouched");
+            assert!(!env.root.exists(TRIAL_JOB));
+            assert!(
+                env.runner
+                    .seen()
+                    .iter()
+                    .any(|cmd| cmd.display().contains("build --dry-run --lists"))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_builders_lines_are_counted_as_they_come() {
         let lines = [
             "list name=l0 source=1 lines=3 rules=3 exceptions=0 disabled=0 protected=0 over-limit=0 not-taken=0",
@@ -785,7 +850,7 @@ mod tests {
         env.mkdir("/var/run/milkflint");
         let wanted = model::wanted(env.uci("milkflint").as_ref(), &[]);
         let progress = Progress::start(&env, Why::Now, 2);
-        let (report, built) = build(&env, &wanted, 1000, (JOB, BUILT), Some(&progress)).await;
+        let (report, built) = build(&env, &wanted, 1000, BuildMode::Publish, Some(&progress)).await;
         assert!(built);
         assert_eq!(report.checksum, Some(0xaa));
         assert_eq!(report.lists.len(), 2);
@@ -803,11 +868,11 @@ mod tests {
             900_000,
             FakeRunner::new().stream("/bin/sh", &lines[..2]),
         );
-        let (report, built) = build(&env, &wanted, 1000, (JOB, BUILT), None).await;
+        let (report, built) = build(&env, &wanted, 1000, BuildMode::Publish, None).await;
         assert!(!built && report.checksum.is_none());
         // and no builder at all
         let env = router(&dir, 2, 900_000, FakeRunner::new());
-        assert!(!build(&env, &wanted, 1000, (JOB, BUILT), None).await.1);
+        assert!(!build(&env, &wanted, 1000, BuildMode::Publish, None).await.1);
     }
 
     #[tokio::test]

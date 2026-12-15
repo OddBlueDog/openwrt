@@ -523,7 +523,9 @@ pub fn report(text: &str) -> Report {
             let fetched = field(line, "failed").map_or_else(
                 || Fetched::Came {
                     lines: number(line, "lines"),
-                    rules: number(line, "rules"),
+                    // An exception-only subscription can override a
+                    // different blocklist. It is active, even with no blocks.
+                    rules: number(line, "rules").saturating_add(number(line, "exceptions")),
                     // what was refused for being protected was understood
                     not_understood: number(line, "not-taken")
                         .saturating_sub(number(line, "protected")),
@@ -839,17 +841,18 @@ pub fn updating(progress: Option<&serde_json::Value>, cmdline: &str) -> serde_js
 
 /// A name the page asks about or lets through: a host name, lower case.
 pub fn page_name(name: &str) -> Option<String> {
-    host_name(name).filter(|n| n.contains('.') || n.len() <= 63)
+    let text = name.trim_matches(' ');
+    if text.trim() != text || text.ends_with("..") {
+        return None;
+    }
+    host_name(text)
 }
 
-/// A record type: `a`, `aaaa`, or its number; `a` when none is given.
+/// The names supported by `$dnstype` or a wire type number. Defaults to A.
 pub fn record_type(kind: Option<&str>) -> Option<u16> {
-    match kind.map(str::trim).filter(|k| !k.is_empty()) {
-        None => Some(1),
-        Some(k) if k.eq_ignore_ascii_case("a") => Some(1),
-        Some(k) if k.eq_ignore_ascii_case("aaaa") => Some(28),
-        Some(k) => k.parse::<u16>().ok().filter(|n| *n > 0),
-    }
+    let name = kind.map(str::trim).filter(|k| !k.is_empty()).unwrap_or("A");
+    mfdns_build::Types::wire_code(name.as_bytes())
+        .or_else(|| name.parse::<u16>().ok().filter(|n| *n > 0))
 }
 
 /// A top list by its word.
@@ -900,11 +903,6 @@ pub const IMPORT_TEXT_MAX: usize = 2 * 1024 * 1024;
 /// The longest text of the user's own rules.
 pub const RULES_TEXT_MAX: usize = 512 * 1024;
 
-/// The line that lets `name` and what is under it through.
-pub fn allow_line(name: &str) -> Option<String> {
-    page_name(name).map(|n| format!("@@||{n}^"))
-}
-
 /// What the user's own rules came to: rules taken, lines, and the lines
 /// not taken (their number, from 1, and why), the first few.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -917,34 +915,47 @@ pub struct RulesCheck {
 /// The most lines named as not taken.
 const PROBLEMS_SHOWN: usize = 20;
 
-/// Reads the user's own rules as the front will (the lists' syntax), and
-/// says which lines it would not take.
-pub fn rules_check(text: &str) -> RulesCheck {
-    let whole = mfdns_build::own_rules(text.as_bytes()).ok();
+/// Use the same parser and limits for saved rules and the page's preview.
+/// Show at most one diagnostic per line, including multi-host lines.
+fn inspect_rules(text: &str) -> (RulesCheck, mfdns_build::ParsedRules) {
     let mut problems = Vec::new();
-    for (number, line) in (1_u64..).zip(text.lines()) {
-        if problems.len() >= PROBLEMS_SHOWN {
-            break;
+    let parsed = mfdns_build::parse_own_rules(text.as_bytes(), |line, reason| {
+        if problems.len() < PROBLEMS_SHOWN && problems.last().is_none_or(|&(n, _)| n != line) {
+            problems.push((line, reason));
         }
-        let Ok(one) = mfdns_build::own_rules(line.as_bytes()) else {
-            continue;
-        };
-        let reason = mfdns_build::Skip::ALL
-            .iter()
-            .find(|skip| one.report.skipped.get(skip.index()).is_some_and(|n| *n > 0))
-            .map(|skip| skip.as_str())
-            .or_else(|| (one.report.protected > 0).then_some("protected"));
-        if let Some(reason) = reason {
-            problems.push((number, reason));
-        }
-    }
-    RulesCheck {
-        rules: whole
-            .as_ref()
-            .map_or(0, |w| w.report.rules.saturating_add(w.report.exceptions)),
-        lines: whole.as_ref().map_or(0, |w| w.report.lines),
+    });
+    let check = RulesCheck {
+        rules: parsed.report().rules,
+        lines: parsed.report().lines,
         problems,
+    };
+    (check, parsed)
+}
+
+/// The rules already on disk, including any lines the front skipped.
+pub fn rules_check(text: &str) -> RulesCheck {
+    inspect_rules(text).0
+}
+
+/// Reject an incomplete replacement before writing anything. An allow
+/// action must also survive any existing `$badfilter` directives.
+///
+/// # Errors
+///
+/// Returns the page's error code for invalid text, a rule limit or a
+/// disabled exception.
+pub fn rules_to_save(text: &str, allow: Option<&str>) -> Result<RulesCheck, &'static str> {
+    if text.len() > RULES_TEXT_MAX || text.contains('\0') {
+        return Err("text");
     }
+    let (check, parsed) = inspect_rules(text);
+    if parsed.report().over_limit != 0 {
+        return Err("rule_limit");
+    }
+    if allow.is_some_and(|name| !parsed.allows_subtree(name)) {
+        return Err("allow_conflict");
+    }
+    Ok(check)
 }
 
 // ---- the monitor ------------------------------------------------------------------
@@ -1268,6 +1279,18 @@ mod tests {
         assert_eq!((r.checksum, r.entries, r.rules), (Some(255), 9, 8));
         assert_eq!(r.skipped, [("ads".to_owned(), "regex".to_owned(), 1)]);
         assert_eq!(report(""), Report::default());
+    }
+
+    #[test]
+    fn exception_only_lists_are_active_and_truncated_lists_are_failed() {
+        let result = report(
+            "list name=exceptions lines=1 rules=0 exceptions=1\nlist name=partial failed=rule-limit\n",
+        );
+        assert_eq!(verdict(&result.lists[0].1, None), (Verdict::Good, None));
+        assert_eq!(
+            verdict(&result.lists[1].1, None),
+            (Verdict::Failed, Some("rule-limit".to_owned()))
+        );
     }
 
     fn came(rules: u64) -> Fetched {
@@ -1968,6 +1991,9 @@ mod tests {
         assert_eq!(record_type(None), Some(1));
         assert_eq!(record_type(Some("AAAA")), Some(28));
         assert_eq!(record_type(Some("65")), Some(65));
+        assert_eq!(record_type(Some(" https ")), Some(65));
+        assert_eq!(record_type(Some("Mx")), Some(15));
+        assert_eq!(record_type(Some("A|AAAA")), None);
         assert_eq!(record_type(Some("0")), None);
         assert_eq!(record_type(Some("mx; reboot")), None);
         assert_eq!(top_list(Some("devices")), Some(mfdns_ctl::TopList::Devices));
@@ -1995,10 +2021,9 @@ mod tests {
             import_url(" https://x.example/l "),
             Some("https://x.example/l".to_owned())
         );
-        assert_eq!(
-            allow_line("Shop.Example").as_deref(),
-            Some("@@||shop.example^")
-        );
+        assert_eq!(page_name("shop.example.."), None);
+        assert_eq!(page_name("shop.example\n"), None);
+        assert_eq!(page_name("a.example\nother.example"), None);
     }
 
     #[test]
@@ -2014,6 +2039,21 @@ mod tests {
         );
         assert_eq!(c.problems[1].1, "regex");
         assert_eq!(rules_check("").problems, []);
+    }
+
+    #[test]
+    fn rules_preview_observes_the_whole_files_limits_and_counts_each_line_once() {
+        let mut text = String::from("0.0.0.0 a b ok.example\r\n");
+        text.push_str(&"a.b\n".repeat(mfdns_build::OWN_RULES_MAX - 1));
+        text.push_str("@@||ok.example^");
+        let check = rules_check(&text);
+        assert_eq!(check.rules, 2);
+        assert_eq!(check.problems, [(1, "top-level"), (10_001, "rule-limit")]);
+        assert_eq!(rules_to_save(&text, None), Err("rule_limit"));
+        assert_eq!(
+            rules_check(&"/bad/\n".repeat(100)).problems.len(),
+            PROBLEMS_SHOWN
+        );
     }
 
     #[test]

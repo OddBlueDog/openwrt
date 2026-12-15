@@ -115,7 +115,7 @@ impl Front {
         ctl::Status {
             uptime_secs: now.as_secs(),
             index: policy.index.map(|index| index.checksum()),
-            entries: policy.index.map_or(0, |index| index.header().entries),
+            entries: policy.index.map_or(0, |index| index.header().rules),
             lists: policy.index.map_or(0, |index| index.header().lists),
             asked: totals.asked,
             blocked: totals.blocked,

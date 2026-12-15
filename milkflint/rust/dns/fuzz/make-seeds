@@ -89,6 +89,32 @@ def wire_response():
     yield header(8, QR | 2, (1, 0, 0, 0)) + question("", ANY)
 
 
+def domain():
+    """One selector for the suffix, followed by the actual label bytes."""
+    for suffix, label in [
+        (0, b"ok"), (0, b"x.Ok"), (0, b"ok."), (0, b"."),
+        (1, b"TrAcKeR"), (1, b"x.tracker"), (2, b"."),
+        (3, b"ads"), (4, b"mine"), (5, b"ads.example"),
+        (0, b"x\0\r\n\t\\\xff@|^$"), (0, b"\\046"), (0, b"\xe2\x80\xae"),
+        (0, b"_" * 63), (1, b"a" * 64), (0, bytes(range(256))),
+        (0, b"\xff" * 60), (0, b"\xff" * 61), (0, b"Z" * 255),
+    ]:
+        yield bytes([suffix]) + label
+
+
+def personal_rule():
+    yield from [
+        b"shop.example", b" SHOP.example. ", b"_service._tcp.example",
+        b"one.example\nother.example", b"x.example\r\n@@||other.example^",
+        b"x.example\x00", b"x.example^$important", b"*.shop.example",
+        b"shop.example..", b"one\\046two.example", b"shop.example\xe2\x80\xae",
+        b"<name>.example", b"192.0.2.1", b"123.456.789.012", b"com",
+        (b"a" * 63 + b".") * 3 + b"b" * 61, b"a" * 64 + b".example",
+        b"one.example\n@@||shop.example^\n@@||shop.example^$badfilter\n",
+        b"||ads.example^$dnstype=A\n@@||*.ads.example^$dnstype=AAAA",
+    ]
+
+
 def rules_line():
     """A line of each syntax; the first octet says how the list is read."""
     lines = [
@@ -110,6 +136,11 @@ def rules_line():
         "example.com##.ad-banner",
         "! a comment",
         "||adfractal.com^$dnsrewrite=ad-block.dns.adguard.com",
+        "@@||*.tracker.net^$dnstype=A|AAAA,important",
+        "||ads.example.com^$dnstype=~CNAME|~HTTPS",
+        "||example.com^$dnstype=A|unknown",
+        "@@|exact.example|$dnstype=AAAA",
+        "|*.wild.example^|",
     ]
     for index, line in enumerate(lines):
         yield bytes([index % 4]) + line.encode()
@@ -135,17 +166,17 @@ def rules_stream():
     yield bytes([0x80]) + packed
     yield bytes([0x88]) + packed
     yield bytes([0x80]) + packed[:-5]
+    yield b"\x00||*.tracker.net^$dnstype=A|AAAA\n@@||cdn.tracker.net^$dnstype=AAAA"
+    yield b"\x18||ads.example.com^$dnstype=~CNAME,important\n||ads.example.com^$badfilter"
 
 
 def index_lookup():
     """Indexes the builder wrote: `milkflint-dns build` on small lists.
 
     A build draws a fresh key, so these are not the same bytes twice:
-    they are made only when the folder has none.
+    rebuild only when the format changes or a seed is missing.
     """
     folder = here / "seeds" / "index_lookup"
-    if any(folder.glob("seed-*")):
-        return
     ads = "||ads.example.com^\n||tracker.net^\n@@||cdn.tracker.net^\n0.0.0.0 host.example.org\n"
     malware = "||tracker.net^\n||evil.example^$important\n@@||evil.example^\n"
     tlds = "||zip^$denyallow=fine.zip\n||mov^\n"
@@ -156,7 +187,12 @@ def index_lookup():
         [("block,tlds", "tlds", tlds), ("block", "ads", ads)],
         [("block", "many", many), ("block,subtree", "names", "plain.example\n")],
         [],
+        [("block", "typed", "||*.tracker.net^$dnstype=~CNAME\n@@||cdn.tracker.net^$dnstype=A|AAAA\n")],
     )
+    version = b"MFDNSIDX\x03\x00"
+    existing = [folder / f"seed-{i:02}" for i in range(len(builds))]
+    if all(seed.exists() and seed.read_bytes().startswith(version) for seed in existing):
+        return
     with tempfile.TemporaryDirectory() as scratch:
         for build in builds:
             arguments = []
@@ -241,6 +277,8 @@ TARGETS = (
     ("front_events", front_events()),
     ("wire_query", wire_query()),
     ("wire_response", wire_response()),
+    ("domain", domain()),
+    ("personal_rule", personal_rule()),
     ("rules_line", rules_line()),
     ("rules_stream", rules_stream()),
     ("index_lookup", index_lookup()),

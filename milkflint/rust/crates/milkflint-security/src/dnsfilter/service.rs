@@ -308,6 +308,8 @@ fn refused(why: &str) -> Value {
 pub struct Plugin<R: Runner = SystemRunner> {
     env: Env<R>,
     changing: tokio::sync::Mutex<()>,
+    /// Firmware data, scoped to this instance and its filesystem root.
+    catalog: std::sync::OnceLock<(Value, Vec<model::Entry>)>,
     /// The front's process as last found, with its procd instance's pid:
     /// confirmed by two reads at the next status, rather than found again
     /// by reading every process's in /proc.
@@ -329,9 +331,25 @@ impl<R: Runner + 'static> Plugin<R> {
         Self {
             env,
             changing: tokio::sync::Mutex::new(()),
+            catalog: std::sync::OnceLock::new(),
             front: std::sync::Mutex::new(None),
             neighbours,
         }
+    }
+
+    fn catalog_data(&self) -> &(Value, Vec<model::Entry>) {
+        self.catalog.get_or_init(|| {
+            let whole = self
+                .env
+                .root
+                .read_json(model::CATALOG)
+                .unwrap_or(Value::Null);
+            let entries = whole
+                .get("lists")
+                .and_then(|lists| serde::Deserialize::deserialize(lists).ok())
+                .unwrap_or_default();
+            (whole, entries)
+        })
     }
 
     /// The front, asked.
@@ -438,12 +456,15 @@ impl<R: Runner + 'static> Plugin<R> {
             }),
             _ => Value::Null,
         };
-        let catalog = model::catalog(&env.root.read_or_empty(model::CATALOG));
-        let lists = model::wanted(m, &catalog);
-        let history: model::History = env
+        let lists = model::wanted(m, &self.catalog_data().1);
+        let mut update = env
             .root
             .read_json(model::UPDATE_STATE)
-            .and_then(|s| serde_json::from_value(s.get("history")?.clone()).ok())
+            .unwrap_or(Value::Null);
+        let history: model::History = update
+            .as_object_mut()
+            .and_then(|u| u.remove("history"))
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         let needed_kb = model::needed_kb(&lists, &history);
         let unknown = lists
@@ -462,13 +483,6 @@ impl<R: Runner + 'static> Plugin<R> {
             0,
             model::RESERVE,
         );
-        let mut update = env
-            .root
-            .read_json(model::UPDATE_STATE)
-            .unwrap_or(Value::Null);
-        if let Some(u) = update.as_object_mut() {
-            drop(u.remove("history"));
-        }
         let procd: Option<Value> = bus
             .call("service", "list", &json!({ "name": model::SERVICE }))
             .await
@@ -549,8 +563,7 @@ impl<R: Runner + 'static> Plugin<R> {
     /// made of it; and the user's own, their addresses shown by host.
     pub fn catalog(&self) -> Value {
         let env = &self.env;
-        let text = env.root.read_or_empty(model::CATALOG);
-        let whole: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let (whole, entries) = self.catalog_data();
         let update = env
             .root
             .read_json(model::UPDATE_STATE)
@@ -579,7 +592,6 @@ impl<R: Runner + 'static> Plugin<R> {
             .filter(|(_, s)| s.get_str("enabled") == Some("1"))
             .map(|(_, s)| s.get_str("id").unwrap_or(&s.name).to_owned())
             .collect();
-        let entries = model::catalog(&text);
         let lists: Vec<Value> = whole
             .get("lists")
             .and_then(Value::as_array)
@@ -833,10 +845,16 @@ impl<R: Runner + 'static> Plugin<R> {
         let rows: Vec<Value> = rows
             .iter()
             .map(|r| {
-                let by: Vec<&String> = (0..64_usize)
-                    .filter(|n| r.lists >> n & 1 == 1)
-                    .filter_map(|n| lists.get(n))
-                    .collect();
+                let mut by = Vec::new();
+                let mut bits = r.lists;
+                while bits != 0 {
+                    if let Some(name) =
+                        lists.get(usize::try_from(bits.trailing_zeros()).unwrap_or(64))
+                    {
+                        by.push(name);
+                    }
+                    bits &= bits.wrapping_sub(1);
+                }
                 json!({
                     "at": r.at_secs, "device": who.label(devices::address(r.device)),
                     "name": String::from_utf8_lossy(&r.name), "type": r.kind,
@@ -867,8 +885,11 @@ impl<R: Runner + 'static> Plugin<R> {
     }
 
     /// Writes the user's own rules and has the front read them again.
-    async fn write_rules(&self, text: &str) -> Value {
-        let check = model::rules_check(text);
+    async fn write_rules(&self, text: &str, allow: Option<&str>) -> Value {
+        let check = match model::rules_to_save(text, allow) {
+            Ok(check) => check,
+            Err(reason) => return refused(reason),
+        };
         self.env.mkdir("/etc/milkflint/dnsfilter");
         if self
             .env
@@ -885,23 +906,25 @@ impl<R: Runner + 'static> Plugin<R> {
     /// `rules_set`: the user's own rules, whole.
     pub async fn rules_set(&self, args: RulesArgs) -> Value {
         let _change = self.changing.lock().await;
-        let Some(text) = args
-            .text
-            .filter(|t| t.len() <= model::RULES_TEXT_MAX && !t.contains('\0'))
-        else {
+        let Some(text) = args.text else {
             return refused("text");
         };
-        self.write_rules(&text).await
+        self.write_rules(&text, None).await
     }
 
     /// `allow`: a name, and what is under it, let through (a rule of the
     /// user's own, added unless there).
     pub async fn allow(&self, args: AllowArgs) -> Value {
         let _change = self.changing.lock().await;
-        let Some(line) = args.name.as_deref().and_then(model::allow_line) else {
+        let Some((name, line)) = args.name.as_deref().and_then(mfdns_build::allow_rule) else {
             return refused("name");
         };
-        let mut text = self.env.root.read_or_empty(model::RULES);
+        // A failed read is not an empty file. Appending to it must
+        // never silently replace the user's existing rules.
+        let Ok(existing) = self.env.root.read(model::RULES) else {
+            return refused("not_saved");
+        };
+        let mut text = existing.unwrap_or_default();
         if !text.lines().any(|l| l.trim() == line) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -909,7 +932,7 @@ impl<R: Runner + 'static> Plugin<R> {
             text.push_str(&line);
             text.push('\n');
         }
-        self.write_rules(&text).await
+        self.write_rules(&text, Some(&name)).await
     }
 
     /// `import`: a list of the user's own, by its address or its text,
@@ -918,8 +941,7 @@ impl<R: Runner + 'static> Plugin<R> {
     pub async fn import(&self, args: ImportArgs) -> Value {
         let _change = self.changing.lock().await;
         let env = &self.env;
-        let catalog = model::catalog(&env.root.read_or_empty(model::CATALOG));
-        let Some(id) = model::own_id(args.id.as_deref(), &catalog) else {
+        let Some(id) = model::own_id(args.id.as_deref(), &self.catalog_data().1) else {
             return refused("id");
         };
         // a section of that name that is not a list (the DNS page's
@@ -1061,8 +1083,7 @@ impl<R: Runner + 'static> Plugin<R> {
     pub async fn remove(&self, args: RemoveArgs) -> Value {
         let _change = self.changing.lock().await;
         let env = &self.env;
-        let catalog = model::catalog(&env.root.read_or_empty(model::CATALOG));
-        let Some(id) = model::own_id(args.id.as_deref(), &catalog) else {
+        let Some(id) = model::own_id(args.id.as_deref(), &self.catalog_data().1) else {
             return refused("id");
         };
         if self.section_type(&id).as_deref() != Some("dnsfilter_list") {
@@ -1295,13 +1316,28 @@ mod tests {
             p.env.root.read_or_empty(model::RULES),
             "||ads.example.com^\n/regex/\n@@||shop.example.com^\n"
         );
-        assert_eq!(
-            p.allow(AllowArgs {
-                name: Some("$(x)".to_owned())
-            })
-            .await,
-            refused("name")
-        );
+        let before = p.env.root.read_or_empty(model::RULES);
+        for name in [
+            "$(x)",
+            "com",
+            "192.0.2.1",
+            "shop.example\nother.example",
+            "shop.example\r\n@@||other.example^",
+            "shop.example^$badfilter",
+            "shop.example\0",
+            "shop.example\n",
+            "shop.example..",
+        ] {
+            assert_eq!(
+                p.allow(AllowArgs {
+                    name: Some(name.to_owned())
+                })
+                .await,
+                refused("name"),
+                "{name:?}",
+            );
+            assert_eq!(p.env.root.read_or_empty(model::RULES), before);
+        }
         assert_eq!(
             p.rules_set(RulesArgs {
                 text: Some("x\0".to_owned())
@@ -1310,6 +1346,52 @@ mod tests {
             refused("text")
         );
         assert_eq!(p.rules()["check"]["rules"], 2);
+    }
+
+    #[tokio::test]
+    async fn refused_exceptions_leave_the_previous_rules_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        let allow = || AllowArgs {
+            name: Some("Shop.Example".to_owned()),
+        };
+        let set = |text: &str| RulesArgs {
+            text: Some(text.to_owned()),
+        };
+        for (text, reason) in [
+            (
+                "@@||shop.example^$badfilter\n@@||shop.example^$dnstype=A".to_owned(),
+                "allow_conflict",
+            ),
+            ("a.b\n".repeat(mfdns_build::OWN_RULES_MAX), "rule_limit"),
+            ("!".repeat(model::RULES_TEXT_MAX), "text"),
+        ] {
+            assert_eq!(p.rules_set(set(&text)).await["ok"], true);
+            assert_eq!(p.allow(allow()).await, refused(reason));
+            assert_eq!(p.env.root.read_or_empty(model::RULES), text);
+        }
+        let too_many = "a.b\n".repeat(mfdns_build::OWN_RULES_MAX + 1);
+        assert_eq!(p.rules_set(set(&too_many)).await, refused("rule_limit"));
+        assert_eq!(
+            p.env.root.read_or_empty(model::RULES).len(),
+            model::RULES_TEXT_MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn appending_an_exception_cannot_replace_unreadable_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        p.env.mkdir("/etc/milkflint/dnsfilter");
+        let bytes = b"existing.example\n\xff";
+        p.env.root.write_atomic(model::RULES, bytes, 0o644).unwrap();
+        let result = p
+            .allow(AllowArgs {
+                name: Some("shop.example".to_owned()),
+            })
+            .await;
+        assert_eq!(result, refused("not_saved"));
+        assert_eq!(p.env.root.read_bytes(model::RULES).unwrap().unwrap(), bytes);
     }
 
     /// The front's pages of `kept` lookups (0, 1, 2… oldest first), 500 a
@@ -1380,6 +1462,11 @@ mod tests {
         )
         .unwrap();
         let c = p.catalog();
+        // Once loaded, static firmware data stays with the plugin.
+        // Another instance must never see this root's cached catalog.
+        std::fs::remove_file(p.env.root.path(model::CATALOG)).unwrap();
+        assert_eq!(p.catalog(), c);
+        assert_eq!(plugin(&dir, &[]).catalog()["lists"], json!([]));
         let keys: Vec<&String> = c.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["lists", "own"]);
         assert_eq!(c["lists"][0]["id"], "ads");

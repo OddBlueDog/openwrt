@@ -322,7 +322,8 @@ impl Front {
             Action::Answer(reply) => {
                 let delivery = answer_framed(&reply, &parsed.asked(), connection, effects);
                 let outcome = outcome_of(decision.verdict);
-                self.record(
+                Self::record(
+                    &mut self.stats,
                     now,
                     device,
                     parsed.name(),
@@ -401,7 +402,8 @@ impl Front {
             Action::Forward(_) => effects.tcp_to_device(connection, framed),
         };
         let outcome = outcome_of(decision.verdict);
-        self.record(
+        Self::record(
+            &mut self.stats,
             now,
             device,
             response.name(),

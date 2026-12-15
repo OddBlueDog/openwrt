@@ -27,7 +27,6 @@
 
 pub mod clock;
 pub mod file;
-#[cfg(target_os = "linux")]
 pub mod mapped;
 #[cfg(target_os = "linux")]
 pub mod net;

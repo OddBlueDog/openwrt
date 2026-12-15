@@ -5,15 +5,15 @@
 //! ([`Builder::finish`]). It parses untrusted input and nothing else: it
 //! opens no file and no socket, and the key of the hash is handed to it.
 //!
-//! What it holds is known before it starts. A rule is kept as 8 bytes (its
-//! name's hash and how far it reaches), never as text; rules are gathered
-//! a chunk at a time, so nothing gathered is ever copied to grow; and the
-//! file is written straight into one buffer. The only names kept as text
-//! are the few that must be matched as strings: exceptions, `$important`
-//! rules and the entries of allowlists, each list capped.
+//! An ordinary block takes 8 bytes for its name's hash and how far it
+//! reaches. The builder gathers rules in fixed-size chunks and merges
+//! them directly into a seekable destination. The only names kept as text
+//! are exceptions, `$important` and type-restricted rules, and the entries
+//! of allowlists, each list capped.
 //!
-//! The file that comes out is validated before it is returned, with the
-//! same check the front runs before it will use one.
+//! [`Builder::finish`] validates the in-memory result. With
+//! [`Builder::finish_to`] the caller validates the completed file
+//! before publication, using the same check as the front.
 //!
 //! The user's own rules are read here too ([`own_rules`]), by the same
 //! line parser, into an exact-string table of their own that the front
@@ -22,33 +22,30 @@
 #![forbid(unsafe_code)]
 
 mod merge;
+mod output;
 mod own;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-
-use merge::{CHUNK, HOST, Merge, Run, SUBTREE, entry};
-use mfdns_index::format::{
-    CHECKSUM_LEN, HEADER_LEN, Header, MASKS_LEN, Masks, SetWidth, bucket_bits, checksum, place,
-};
+use merge::{CHUNK, DESCENDANTS, HOST, Run, SUBTREE, entry};
 use mfdns_index::{
-    Domain, Exact, ExactError, Index, IndexError, Kind, ListId, ListSet, MAX_LISTS, Record, Scope,
-    SipKey, Walk, siphash13,
+    Domain, ExactError, IndexError, Kind, ListId, ListSet, MAX_LISTS, Record, Scope, SipKey, Walk,
+    siphash13,
 };
-use mfdns_rules::{Action, Item, MAX_LINE, Rule, Weight, parse_line};
-pub use mfdns_rules::{Dialect, Skip, TopLevel};
-pub use own::{OWN_RULES_MAX, OwnRules, own_rules};
+use mfdns_rules::{Action, Item, MAX_LINE, MAX_NAME, Rule, Weight, parse_line_into};
+pub use mfdns_rules::{Dialect, Skip, TopLevel, Types};
+pub use output::BuiltMeta;
+pub use own::{OWN_RULES_MAX, OwnRules, ParsedRules, allow_rule, own_rules, parse_own_rules};
 
-/// The most bucket bits the builder asks for. An entry keeps the top 62
+/// The most bucket bits the builder asks for. An entry keeps the top 61
 /// bits of its hash, and the 40 stored ones must lie within them.
-const MAX_BITS: u8 = 22;
+const MAX_BITS: u8 = 21;
 
 /// What a list is added as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Its rules block; its exceptions and `$badfilter` lines apply to
-    /// itself alone.
+    /// Its explicit exceptions apply across blocklists. Disabling a rule
+    /// with `$badfilter` only affects this list.
     Block,
     /// Every name in it is allowed, whichever blocklist has it.
     Allow,
@@ -72,8 +69,8 @@ pub struct Limits {
     pub rules_per_list: usize,
     /// Rules taken from all lists together.
     pub rules_total: usize,
-    /// Names kept as text for one list: its exceptions and `$important`
-    /// rules, or, for an allowlist, its entries.
+    /// Special rules per list, including exceptions, type restrictions,
+    /// priority rules, allowlist entries and `$badfilter` directives.
     pub strings_per_list: usize,
 }
 
@@ -109,6 +106,9 @@ pub enum BuildError {
     /// The index would be larger than its format can describe.
     #[error("the index would be larger than its format can describe")]
     TooLarge,
+    /// Reading, seeking or writing the destination failed.
+    #[error("writing the index: {0}")]
+    Output(#[from] std::io::Error),
     /// The finished file failed the check that every index must pass.
     #[error("the finished index does not validate: {0}")]
     Invalid(#[source] IndexError),
@@ -152,10 +152,10 @@ pub struct Report {
     pub lists: Vec<ListReport>,
     /// Names blocked by at least one list.
     pub rules: u64,
-    /// Entries in the index: those names and their ancestors.
+    /// Hash entries, including ancestor and exact-table markers.
     pub entries: u32,
-    /// The most memory the builder held at once, in bytes: its own
-    /// accounting of what it allocated.
+    /// Estimated peak working storage for the runs, rows and output
+    /// buffers, in bytes. Excludes the destination and allocator overhead.
     pub peak_bytes: usize,
 }
 
@@ -177,15 +177,28 @@ struct Row {
     name: Box<[u8]>,
     kind: Kind,
     scope: Scope,
+    types: Types,
 }
 
 impl Row {
+    fn record(&self, lists: ListSet) -> Result<Record<'_>, ExactError> {
+        Ok(Record {
+            domain: Domain::new(&self.name).map_err(ExactError::Name)?,
+            kind: self.kind,
+            scope: self.scope,
+            types: self.types,
+            lists,
+        })
+    }
+
     /// The row that keeps `rule` as a record of `kind`.
-    fn of(rule: &Rule, kind: Kind) -> Self {
+    fn of(rule: &Rule<&[u8]>, kind: Kind) -> Self {
         Self {
-            name: Box::from(rule.name.as_bytes()),
+            name: Box::from(rule.name),
             kind,
+            types: rule.types,
             scope: match rule.scope {
+                mfdns_rules::Scope::Descendants => Scope::Descendants,
                 mfdns_rules::Scope::Subtree => Scope::Subtree,
                 mfdns_rules::Scope::Host => Scope::Host,
             },
@@ -199,7 +212,8 @@ pub struct Builder {
     key: SipKey,
     walk: Walk,
     lists: Vec<ListSpec>,
-    protected: Vec<Box<[u8]>>,
+    protected_tlds: Vec<Box<[u8]>>,
+    protected_deep: Vec<Box<[u8]>>,
     limits: Limits,
     runs: Vec<Run>,
     rows: Vec<(Row, ListId)>,
@@ -238,7 +252,7 @@ impl Builder {
         {
             return Err(BuildError::ListName(bad));
         }
-        let protected = protected
+        let mut names: Vec<Box<[u8]>> = protected
             .iter()
             .map(|name| {
                 Domain::new(name.as_bytes())
@@ -246,10 +260,19 @@ impl Builder {
                     .map_err(|_| BuildError::Protected((*name).to_owned()))
             })
             .collect::<Result<_, _>>()?;
+        names.sort_unstable_by_key(|name| name.len());
+        let mut kept: Vec<Box<[u8]>> = Vec::new();
+        for name in names {
+            if !kept.iter().any(|parent| under(&name, parent)) {
+                kept.push(name);
+            }
+        }
+        let (protected_deep, protected_tlds) =
+            kept.into_iter().partition(|name| name.contains(&b'.'));
         // one list of top-level names makes every lookup start a label higher
         let top_level = lists
             .iter()
-            .any(|list| list.role == Role::Block && list.dialect.top_level == TopLevel::Allow);
+            .any(|list| list.dialect.top_level == TopLevel::Allow);
         Ok(Self {
             key,
             walk: if top_level {
@@ -259,7 +282,8 @@ impl Builder {
             },
             reports: vec![ListReport::default(); lists.len()],
             lists,
-            protected,
+            protected_tlds,
+            protected_deep,
             limits,
             runs: Vec::new(),
             rows: Vec::new(),
@@ -290,6 +314,7 @@ impl Builder {
             carry: Vec::new(),
             overflowing: false,
             chunk: Vec::new(),
+            ancestors: Ancestors::default(),
             runs: Vec::new(),
             rows: Vec::new(),
             switched_off: Vec::new(),
@@ -319,256 +344,69 @@ impl Builder {
     fn note_peak(&mut self, extra: usize) {
         self.peak_bytes = self.peak_bytes.max(self.held_bytes().saturating_add(extra));
     }
+}
 
-    /// Merges every run into the file's bucket table and stored hash
-    /// bits, which it appends to `file` after the header's place.
-    fn write_entries(&mut self, file: &mut Vec<u8>) -> Result<Entries, BuildError> {
-        // each key once: what decides how many buckets there are
-        let distinct = Merge::new(&self.runs).count();
-        let bits = bucket_bits(u32::try_from(distinct).map_err(|_| BuildError::TooLarge)?);
-        let bits = bits.min(MAX_BITS);
-        let buckets = 1_usize
-            .checked_shl(u32::from(bits))
-            .ok_or(BuildError::TooLarge)?;
-        // each bucket's entries are counted here, then summed into its end
-        let mut edges = vec![0_u32; buckets.saturating_add(1)];
-        let table = edges.len().saturating_mul(4);
-        file.reserve_exact(table.saturating_add(distinct.saturating_mul(6)));
-        file.resize(HEADER_LEN.saturating_add(table), 0);
+/// Check the boundary as well as the suffix: "notlan" is not under "lan".
+fn under(name: &[u8], parent: &[u8]) -> bool {
+    name.strip_suffix(parent)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"."))
+}
 
-        let mut written = Entries {
-            bits,
-            sets: Vec::with_capacity(distinct),
-            palette: Palette::default(),
-            rules: 0,
-        };
-        let mut flush = |slot: (u32, [u8; 5]), masks: Masks| -> Result<(), BuildError> {
-            let (bucket, rest) = slot;
-            let after = usize::try_from(bucket).map_or(usize::MAX, |at| at.saturating_add(1));
-            let edge = edges.get_mut(after).ok_or(BuildError::TooLarge)?;
-            *edge = edge.saturating_add(1);
-            file.extend_from_slice(&rest);
-            written.sets.push(written.palette.number(masks)?);
-            written.rules = written
-                .rules
-                .saturating_add(u64::from(masks != Masks::default()));
-            Ok(())
-        };
-        // two keys can agree on every bit the file keeps: they are one entry
-        let mut pending: Option<((u32, [u8; 5]), Masks)> = None;
-        for (key, masks) in Merge::new(&self.runs) {
-            let slot = place(key, bits);
-            if let Some((held, both)) = &mut pending
-                && *held == slot
-            {
-                both.subtree = both.subtree.union(masks.subtree);
-                both.host = both.host.union(masks.host);
-            } else if let Some((held, both)) = pending.replace((slot, masks)) {
-                flush(held, both)?;
-            }
+/// Count distinct typed block names with no ordinary block in any run.
+/// Rows are sorted by name. The common case (no typed rules) does no probes.
+fn typed_names<'a>(rows: impl Iterator<Item = &'a Row>, key: SipKey, runs: &[Run]) -> usize {
+    let mut previous = None;
+    rows.filter(|row| {
+        if row.types == Types::ALL
+            || !matches!(row.kind, Kind::Block | Kind::Important)
+            || previous == Some(&row.name)
+        {
+            return false;
         }
-        if let Some((held, both)) = pending {
-            flush(held, both)?;
+        previous = Some(&row.name);
+        let hash = siphash13(key, &row.name);
+        !runs.iter().any(|run| run.blocks(hash))
+    })
+    .count()
+}
+
+/// Direct-mapped, per reader. A collision only displaces a cached
+/// ancestor: skipping a push always requires a full byte comparison.
+#[derive(Debug)]
+struct Ancestors {
+    slots: [[u8; 65]; 64],
+}
+
+impl Default for Ancestors {
+    fn default() -> Self {
+        Self {
+            slots: [[0; 65]; 64],
         }
-
-        let mut end = 0_u32;
-        let (table_out, _) = file
-            .get_mut(HEADER_LEN..)
-            .unwrap_or_default()
-            .as_chunks_mut::<4>();
-        for (edge, out) in edges.iter().zip(table_out) {
-            end = end.saturating_add(*edge);
-            *out = end.to_le_bytes();
-        }
-        let working = file
-            .capacity()
-            .saturating_add(written.sets.capacity().saturating_mul(2))
-            .saturating_add(edges.capacity().saturating_mul(4));
-        self.note_peak(working);
-        Ok(written)
-    }
-
-    /// Merges everything read into one index file.
-    ///
-    /// # Errors
-    ///
-    /// [`BuildError::Palette`] or [`BuildError::TooLarge`] if the lists
-    /// ask for more than the format holds; [`BuildError::Invalid`] if the
-    /// file written does not pass its own validation, which would be a
-    /// fault in the builder.
-    pub fn finish(mut self) -> Result<Built, BuildError> {
-        let too_large = |_| BuildError::TooLarge;
-        let mut file = vec![0_u8; HEADER_LEN];
-        let Entries {
-            bits,
-            sets,
-            palette,
-            rules,
-        } = self.write_entries(&mut file)?;
-        // the entries are in the file: the runs have done their work
-        self.runs = Vec::new();
-
-        let entries = u32::try_from(sets.len()).map_err(too_large)?;
-        let set_width = SetWidth::for_palette(palette.len()).ok_or(BuildError::Palette)?;
-        // what is still to come, so that the buffer grows once and to the byte
-        let lists_len: usize = self
-            .lists
-            .iter()
-            .map(|list| list.name.len().saturating_add(1))
-            .sum();
-        let tail = sets
-            .len()
-            .saturating_mul(set_width.octets())
-            .saturating_add(palette.members.len().saturating_mul(MASKS_LEN))
-            .saturating_add(lists_len)
-            .saturating_add(self.rows_len())
-            .saturating_add(CHECKSUM_LEN);
-        file.reserve_exact(tail);
-        for set in &sets {
-            match set_width {
-                SetWidth::One => file.push(u8::try_from(*set).unwrap_or(u8::MAX)),
-                SetWidth::Two => file.extend_from_slice(&set.to_le_bytes()),
-            }
-        }
-        drop(sets);
-        for masks in &palette.members {
-            file.extend_from_slice(&masks.encode());
-        }
-        let lists_start = file.len();
-        for list in &self.lists {
-            file.push(u8::try_from(list.name.len()).unwrap_or(u8::MAX));
-            file.extend_from_slice(list.name.as_bytes());
-        }
-        let exact_start = file.len();
-        self.write_rows(&mut file)?;
-
-        let header = Header {
-            walk: self.walk,
-            set_width,
-            bucket_bits: bits,
-            deepest: u8::try_from(self.deepest).map_err(too_large)?,
-            lists: u8::try_from(self.lists.len()).map_err(too_large)?,
-            entries,
-            palette: palette.len(),
-            lists_len: u32::try_from(exact_start.saturating_sub(lists_start)).map_err(too_large)?,
-            exact_len: u32::try_from(file.len().saturating_sub(exact_start)).map_err(too_large)?,
-            key: self.key,
-        };
-        if let Some(start) = file.get_mut(..HEADER_LEN) {
-            start.copy_from_slice(&header.encode());
-        }
-        let sum = checksum(self.key, &file);
-        file.extend_from_slice(&sum);
-        self.note_peak(file.capacity());
-
-        let checksum = Index::validate(&file)
-            .map_err(BuildError::Invalid)?
-            .checksum();
-        let report = Report {
-            lists: self.reports,
-            rules,
-            entries,
-            peak_bytes: self.peak_bytes,
-        };
-        Ok(Built {
-            file,
-            report,
-            checksum,
-        })
-    }
-
-    /// An upper bound on the length of the table [`Builder::write_rows`]
-    /// writes: a count, and for each row an end, a tag, a list set and
-    /// its name.
-    fn rows_len(&self) -> usize {
-        let names: usize = self.rows.iter().map(|(row, _)| row.name.len()).sum();
-        self.rows
-            .len()
-            .saturating_mul(4 + 1 + 8)
-            .saturating_add(names)
-            .saturating_add(4)
-    }
-
-    /// Writes the names kept as text as the file's exact-string table.
-    fn write_rows(&mut self, file: &mut Vec<u8>) -> Result<(), BuildError> {
-        self.rows.sort();
-        let rows = self
-            .rows
-            .iter()
-            .map(|(row, list)| (row, ListSet::only(*list)));
-        write_exact(rows, file).map_err(|error| BuildError::Invalid(IndexError::Exact(error)))
     }
 }
 
-/// Appends `rows`, sorted, to `file` as an exact-string table: one record
-/// for each name, kind and reach, with every list that says so.
-fn write_exact<'r>(
-    rows: impl ExactSizeIterator<Item = (&'r Row, ListSet)>,
-    file: &mut Vec<u8>,
-) -> Result<(), ExactError> {
-    let mut records: Vec<Record<'_>> = Vec::with_capacity(rows.len());
-    for (row, lists) in rows {
-        match records.last_mut() {
-            Some(last)
-                if last.domain.as_bytes() == &*row.name
-                    && last.kind == row.kind
-                    && last.scope == row.scope =>
-            {
-                last.lists = last.lists.union(lists);
-            }
-            _ => {
-                // every row's name was a `Domain` when it was taken
-                let Ok(domain) = Domain::new(&row.name) else {
-                    continue;
-                };
-                records.push(Record {
-                    domain,
-                    kind: row.kind,
-                    scope: row.scope,
-                    lists,
-                });
-            }
+impl Ancestors {
+    fn seen(&mut self, name: &[u8]) -> bool {
+        let Some(&first) = name.first() else {
+            return false;
+        };
+        let at = (usize::from(first) ^ name.len()) % 64;
+        let Some((len, text)) = self
+            .slots
+            .get_mut(at)
+            .and_then(|slot| slot.split_first_mut())
+        else {
+            return false;
+        };
+        let Some(text) = text.get_mut(..name.len()) else {
+            return false;
+        };
+        if usize::from(*len) == name.len() && text == name {
+            return true;
         }
-    }
-    let start = file.len();
-    file.resize(start.saturating_add(Exact::encoded_len(&records)), 0);
-    let out = file.get_mut(start..).unwrap_or_default();
-    Exact::encode(&records, out).map(|_| ())
-}
-
-/// What merging the runs into the file gives the rest of the build.
-struct Entries {
-    /// The bucket bits chosen.
-    bits: u8,
-    /// Each entry's number in the palette.
-    sets: Vec<u16>,
-    palette: Palette,
-    /// Names blocked by at least one list.
-    rules: u64,
-}
-
-/// The palette as it grows: each combination of lists once, numbered in
-/// the order it is first met.
-#[derive(Default)]
-struct Palette {
-    members: Vec<Masks>,
-    numbers: BTreeMap<Masks, u16>,
-}
-
-impl Palette {
-    fn len(&self) -> u32 {
-        u32::try_from(self.members.len()).unwrap_or(u32::MAX)
-    }
-
-    /// The number of `masks`, which joins the palette if it is new.
-    fn number(&mut self, masks: Masks) -> Result<u16, BuildError> {
-        if let Some(number) = self.numbers.get(&masks) {
-            return Ok(*number);
-        }
-        let number = u16::try_from(self.members.len()).map_err(|_| BuildError::Palette)?;
-        self.members.push(masks);
-        let _: Option<u16> = self.numbers.insert(masks, number);
-        Ok(number)
+        *len = u8::try_from(name.len()).unwrap_or(0);
+        text.copy_from_slice(name);
+        false
     }
 }
 
@@ -586,6 +424,7 @@ pub struct ListReader<'b> {
     overflowing: bool,
     /// Entries gathered since the last full chunk.
     chunk: Vec<u64>,
+    ancestors: Ancestors,
     runs: Vec<Run>,
     rows: Vec<Row>,
     /// Rules that `$badfilter` lines switch off: a name's hash and reach.
@@ -599,6 +438,7 @@ pub struct ListReader<'b> {
 impl ListReader<'_> {
     /// Takes the next bytes of the list, in pieces of any size.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let mut scratch = [0; MAX_NAME];
         for piece in bytes.split_inclusive(|octet| *octet == b'\n') {
             let Some(end) = piece.strip_suffix(b"\n") else {
                 // no end of line yet: keep it, unless it is already too long
@@ -614,11 +454,16 @@ impl ListReader<'_> {
                 self.overflowing = false;
                 self.too_long();
             } else if self.carry.is_empty() {
-                self.line(end);
+                self.parse(end, &mut scratch);
             } else {
+                if self.carry.len().saturating_add(end.len()) > MAX_LINE {
+                    self.carry.clear();
+                    self.too_long();
+                    continue;
+                }
                 let mut whole = core::mem::take(&mut self.carry);
                 whole.extend_from_slice(end);
-                self.line(&whole);
+                self.parse(&whole, &mut scratch);
                 whole.clear();
                 self.carry = whole;
             }
@@ -639,50 +484,56 @@ impl ListReader<'_> {
 
     /// Reads one line, given without its line feed.
     pub fn line(&mut self, line: &[u8]) {
+        self.parse(line, &mut [0; MAX_NAME]);
+    }
+
+    fn parse(&mut self, line: &[u8], scratch: &mut [u8; MAX_NAME]) {
         self.report.lines = self.report.lines.saturating_add(1);
-        for item in parse_line(line, self.dialect) {
-            match item {
-                Item::Rule(rule) => self.take(&rule),
-                Item::Disable(rule) => self.switch_off(&rule),
-                Item::Skipped(skip) => self.skip(skip),
-            }
-        }
+        parse_line_into(line, self.dialect, scratch, |item| match item {
+            Item::Rule(rule) => self.take(&rule),
+            Item::Disable(rule) => self.switch_off(&rule),
+            Item::Skipped(skip) => self.skip(skip),
+        });
     }
 
     /// The kind of exact-string row a rule is kept as, if it is kept as
     /// one.
-    const fn kind(&self, rule: &Rule) -> Option<Kind> {
+    fn kind(&self, rule: &Rule<&[u8]>) -> Option<Kind> {
         match (self.role, rule.action, rule.weight) {
             (Role::Allow, ..) => Some(Kind::Allow),
-            (Role::Block, Action::Block, Weight::Normal) => None,
+            (Role::Block, Action::Exclude, _) => Some(Kind::Exclusion),
+            (Role::Block, Action::Block, Weight::Normal) => {
+                (rule.types != Types::ALL).then_some(Kind::Block)
+            }
             (Role::Block, Action::Block, Weight::Important) => Some(Kind::Important),
             (Role::Block, Action::Allow, Weight::Normal) => Some(Kind::Exception),
             (Role::Block, Action::Allow, Weight::Important) => Some(Kind::ImportantException),
         }
     }
 
-    const fn reach(rule: &Rule) -> u64 {
+    const fn reach(rule: &Rule<&[u8]>) -> u64 {
         match rule.scope {
             mfdns_rules::Scope::Subtree => SUBTREE,
             mfdns_rules::Scope::Host => HOST,
+            mfdns_rules::Scope::Descendants => DESCENDANTS,
         }
     }
 
     /// True for a rule that blocks, in a list that is a blocklist.
-    fn blocks(&self, rule: &Rule) -> bool {
+    fn blocks(&self, rule: &Rule<&[u8]>) -> bool {
         self.role == Role::Block && rule.action == Action::Block
     }
 
-    fn take(&mut self, rule: &Rule) {
+    fn take(&mut self, rule: &Rule<&[u8]>) {
         // a rule's name is a host name in lower case, so it is in key form
-        let Ok(domain) = Domain::new(rule.name.as_bytes()) else {
+        let Ok(domain) = Domain::new(rule.name) else {
             return self.skip(Skip::InvalidName);
         };
         if self.blocks(rule) {
-            let protected = &self.builder.protected;
-            if domain
-                .suffixes()
-                .any(|suffix| protected.iter().any(|name| **name == *suffix.as_bytes()))
+            let name = domain.as_bytes();
+            let tld = name.rsplit(|&byte| byte == b'.').next().unwrap_or_default();
+            if self.builder.protected_tlds.iter().any(|n| &**n == tld)
+                || self.builder.protected_deep.iter().any(|n| under(name, n))
             {
                 self.report.protected = self.report.protected.saturating_add(1);
                 return;
@@ -694,10 +545,16 @@ impl ListReader<'_> {
                 return;
             }
             self.taken = self.taken.saturating_add(1);
-            self.entries_of(domain, Self::reach(rule));
+            // Type-restricted blocks have only a hash marker. Insert
+            // important blocks after removing disabled rows so that they
+            // cannot be erased by a normal rule's `$badfilter`.
+            if rule.types == Types::ALL && rule.weight == Weight::Normal {
+                self.entries_of(domain, Self::reach(rule));
+                return;
+            }
         }
         if let Some(kind) = self.kind(rule) {
-            if self.rows.len() >= self.builder.limits.strings_per_list {
+            if !self.room_for_row() {
                 self.report.over_limit = self.report.over_limit.saturating_add(1);
                 return;
             }
@@ -717,6 +574,9 @@ impl ListReader<'_> {
         for suffix in domain.suffixes().skip(above) {
             depth = depth.saturating_add(1);
             let whole = suffix == domain;
+            if !whole && self.ancestors.seen(suffix.as_bytes()) {
+                continue;
+            }
             self.push(entry(
                 siphash13(key, suffix.as_bytes()),
                 if whole { reach } else { 0 },
@@ -746,28 +606,80 @@ impl ListReader<'_> {
             .note_peak(mine.saturating_add(CHUNK.saturating_mul(8)));
     }
 
-    /// A `$badfilter` line: the rule it names is switched off in this
-    /// list, with or without `$important`.
-    fn switch_off(&mut self, rule: &Rule) {
+    // Disabling rules consume memory too. Include them in the same cap.
+    const fn room_for_row(&self) -> bool {
+        self.rows
+            .len()
+            .saturating_add(self.switched_off.len())
+            .saturating_add(self.rows_switched_off.len())
+            < self.builder.limits.strings_per_list
+    }
+
+    /// Disable only matching scope, type selector and priority.
+    fn switch_off(&mut self, rule: &Rule<&[u8]>) {
+        if !self.room_for_row() {
+            self.report.over_limit = self.report.over_limit.saturating_add(1);
+            return;
+        }
         self.report.disabled = self.report.disabled.saturating_add(1);
-        if self.blocks(rule) {
-            let hash = siphash13(self.builder.key, rule.name.as_bytes());
-            self.switched_off.push((hash, Self::reach(rule)));
-            self.rows_switched_off.push(Row::of(rule, Kind::Important));
+        if let Some(kind) = self.kind(rule) {
+            self.rows_switched_off.push(Row::of(rule, kind));
         } else {
-            let kinds: &[Kind] = match self.role {
-                Role::Allow => &[Kind::Allow],
-                Role::Block => &[Kind::Exception, Kind::ImportantException],
-            };
-            for kind in kinds {
-                self.rows_switched_off.push(Row::of(rule, *kind));
-            }
+            let hash = siphash13(self.builder.key, rule.name);
+            self.switched_off.push((hash, Self::reach(rule)));
         }
     }
 
-    /// Ends the list: what was read joins the build, and the list's report
-    /// is returned.
+    fn apply_disables(&mut self) {
+        if !self.switched_off.is_empty() {
+            self.seal();
+            for run in &mut self.runs {
+                for (hash, reach) in &self.switched_off {
+                    run.clear(*hash, *reach);
+                }
+            }
+        }
+        self.rows_switched_off.sort_unstable();
+        let mut rows = core::mem::take(&mut self.rows);
+        rows.retain(|row| self.rows_switched_off.binary_search(row).is_err());
+        rows.sort_unstable();
+        rows.dedup();
+        // All surviving records need a hash marker and a complete path
+        // down to it. Only unrestricted important blocks also set reach.
+        // Doing this after disables prevents one priority erasing another.
+        for row in &rows {
+            if let Ok(domain) = Domain::new(&row.name) {
+                let reach = if row.kind == Kind::Important && row.types == Types::ALL {
+                    match row.scope {
+                        Scope::Subtree => SUBTREE,
+                        Scope::Host => HOST,
+                        Scope::Descendants => DESCENDANTS,
+                    }
+                } else {
+                    0
+                };
+                self.entries_of(domain, reach);
+            }
+        }
+        self.rows = rows;
+    }
+
+    /// Ends the list, keeping the accepted subset and returning its
+    /// report. Use [`Self::finish_complete`] for deployed lists.
     pub fn finish(mut self) -> ListReport {
+        self.end_input();
+        self.commit()
+    }
+
+    /// Refuse a truncated list as a unit. A prefix may contain a broad
+    /// block while its exception is just beyond the limit. A refused
+    /// list consumes no part of the following list's budget.
+    pub fn finish_complete(mut self) -> Option<ListReport> {
+        self.end_input();
+        (self.report.over_limit == 0).then(|| self.commit())
+    }
+
+    fn end_input(&mut self) {
         if self.overflowing {
             self.too_long();
         } else if !self.carry.is_empty() {
@@ -775,25 +687,39 @@ impl ListReader<'_> {
             let last = core::mem::take(&mut self.carry);
             self.line(&last);
         }
-        self.seal();
-        let mut run = Run::merged(self.id, &self.runs);
-        let chunks: usize = self.runs.iter().map(Run::heap_bytes).sum();
-        self.builder
-            .note_peak(chunks.saturating_add(run.heap_bytes()));
-        self.runs = Vec::new();
-        for (hash, reach) in &self.switched_off {
-            run.clear(*hash, *reach);
-        }
-        let off = core::mem::take(&mut self.rows_switched_off);
-        self.rows.retain(|row| !off.contains(row));
-        self.rows.sort();
-        self.rows.dedup();
+    }
 
-        let blocked = run.rules();
+    fn commit(mut self) -> ListReport {
+        self.apply_disables();
+        self.seal();
+        let run = if self.runs.len() == 1 {
+            self.runs
+                .pop()
+                .unwrap_or_else(|| Run::seal(self.id, Vec::new()))
+        } else {
+            // The output is reserved before cross-chunk duplicates are
+            // removed and its capacity shrinks to the actual merged size.
+            let chunks: usize = self.runs.iter().map(Run::heap_bytes).sum();
+            self.builder.note_peak(chunks.saturating_mul(2));
+            let merged = Run::merged(self.id, &self.runs);
+            self.runs = Vec::new();
+            merged
+        };
+        let typed = typed_names(
+            self.rows.iter(),
+            self.builder.key,
+            core::slice::from_ref(&run),
+        );
+        let blocked = run.rules().saturating_add(typed);
         let exceptions = self
             .rows
             .iter()
-            .filter(|row| matches!(row.kind, Kind::Exception | Kind::ImportantException))
+            .filter(|row| {
+                matches!(
+                    row.kind,
+                    Kind::Exception | Kind::ImportantException | Kind::Exclusion
+                )
+            })
             .count();
         let allowed = self
             .rows

@@ -77,6 +77,8 @@ pub struct Response<'a> {
     class: Class,
     /// Offset just past the question, where the answer section starts.
     question_end: usize,
+    /// Position and inclusive remaining answer count at the first alias.
+    first_cname: Option<(usize, u16)>,
 }
 
 impl<'a> Response<'a> {
@@ -102,10 +104,15 @@ impl<'a> Response<'a> {
         let kind = RecordType(reader.u16().ok_or(ResponseError::Truncated)?);
         let class = Class(reader.u16().ok_or(ResponseError::Truncated)?);
         let question_end = reader.position();
-        for _ in 0..header.answers {
+        let mut first_cname = None;
+        for left in (1..=header.answers).rev() {
+            let at = reader.position();
             let record = reader.record()?;
             if is_alias(record) {
-                let _: Name = alias_target(packet, record).ok_or(ResponseError::Alias)??;
+                if Name::validate(packet, record.data)? != record.data_end {
+                    return Err(ResponseError::Alias);
+                }
+                first_cname = first_cname.or(Some((at, left)));
             }
         }
         Ok(Self {
@@ -115,6 +122,7 @@ impl<'a> Response<'a> {
             kind,
             class,
             question_end,
+            first_cname,
         })
     }
 
@@ -172,10 +180,14 @@ impl<'a> Response<'a> {
 
     /// The target of every CNAME record in the answer section, in order.
     pub const fn aliases(&self) -> Aliases<'a> {
+        let (start, left) = match self.first_cname {
+            Some(found) => found,
+            None => (self.question_end, 0),
+        };
         Aliases {
             packet: self.packet,
-            reader: Reader::new(self.packet, self.question_end),
-            left: self.header.answers,
+            reader: Reader::new(self.packet, start),
+            left,
         }
     }
 }

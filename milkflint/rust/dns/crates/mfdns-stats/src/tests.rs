@@ -858,3 +858,25 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn recording_needs_names_only_for_top_or_recent_and_counts_distant_bits() {
+    let mut stats = Stats::new(NONE, 0);
+    for names in [Keep::Off, Keep::On] {
+        for recent in [Keep::Off, Keep::On] {
+            stats.set_levels(Levels {
+                hourly: Keep::On,
+                names,
+                recent,
+            });
+            assert_eq!(stats.needs_name(), names == Keep::On || recent == Keep::On);
+        }
+    }
+    let mut request = lookup(1, "a.example", Outcome::Observed);
+    request.lists = 1 | (1 << 31) | (1 << 63);
+    stats.record(&request);
+    let hour = stats.hours(Duration::from_secs(1)).next().unwrap();
+    for (n, total) in hour.by_list.iter().enumerate() {
+        assert_eq!(*total, u32::from(matches!(n, 0 | 31 | 63)));
+    }
+}

@@ -16,7 +16,7 @@ use mfdns_policy::Screen;
 use mfdns_stats::Outcome;
 use mfdns_wire::Echo;
 
-use crate::Peer;
+use crate::{ANSWER_WAIT, Peer};
 
 /// How many lookups may wait at once.
 pub const IN_FLIGHT: usize = 1024;
@@ -31,7 +31,12 @@ const SLOT_MASK: u16 = 0x03FF;
 const GENERATION_MASK: u8 = 0x3F;
 
 /// No slot: the end of a chain.
-const NONE: u16 = u16::MAX;
+const NONE: u16 = 0;
+
+/// Links are one-based. The wire ID and the free list remain zero-based.
+fn offset(link: u16) -> usize {
+    usize::from(link.wrapping_sub(1))
+}
 
 /// What is kept of a lookup while it waits.
 #[derive(Clone, Copy, Debug)]
@@ -51,9 +56,19 @@ pub(crate) struct Lookup {
     /// What the rules said when it was passed on, and by which lists.
     pub(crate) outcome: Outcome,
     pub(crate) lists: u64,
-    /// When it came in, and when waiting for it ends.
-    pub(crate) started: Duration,
-    pub(crate) deadline: Duration,
+    /// Nanoseconds since process start. One word covers over 580 years
+    /// without rounding the answer deadline or the latency histogram.
+    pub(crate) started_nanos: u64,
+}
+
+impl Lookup {
+    pub(crate) const fn started(&self) -> Duration {
+        Duration::from_nanos(self.started_nanos)
+    }
+
+    pub(crate) const fn deadline(&self) -> Duration {
+        self.started().saturating_add(ANSWER_WAIT)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -83,16 +98,11 @@ pub(crate) struct Waiting {
 
 impl Waiting {
     pub(crate) fn new() -> Self {
-        let empty = Slot {
-            lookup: None,
-            generation: 0,
-            question_len: 0,
-            before: NONE,
-            after: NONE,
-        };
         let slots = u16::try_from(IN_FLIGHT).unwrap_or(SLOT_MASK);
         Self {
-            slots: vec![empty; IN_FLIGHT],
+            // Reserve once but touch slots only on first use. A vector
+            // filled with None need not have an all-zero representation.
+            slots: Vec::with_capacity(IN_FLIGHT),
             questions: vec![0; IN_FLIGHT.saturating_mul(QUESTION_MAX)],
             // the lowest numbers go out first: a quiet router touches few slots
             free: (0..slots).rev().collect(),
@@ -111,7 +121,7 @@ impl Waiting {
     pub(crate) fn of_device(&self, device: &[u8; 16]) -> usize {
         let mut count = 0_usize;
         let mut at = self.first;
-        while let Some(slot) = self.slots.get(usize::from(at)) {
+        while let Some(slot) = self.slots.get(offset(at)) {
             if slot
                 .lookup
                 .is_some_and(|lookup| lookup.peer.device == *device)
@@ -141,6 +151,17 @@ impl Waiting {
             .get_mut(Self::question_range(index))?
             .get_mut(..question.len())?;
         to.copy_from_slice(question);
+        let link = index.checked_add(1)?;
+        // The free list hands out new slots in increasing order.
+        if usize::from(index) == self.slots.len() {
+            self.slots.push(Slot {
+                lookup: None,
+                generation: 0,
+                question_len: 0,
+                before: NONE,
+                after: NONE,
+            });
+        }
         let before = self.last;
         let slot = self.slots.get_mut(usize::from(index))?;
         *slot = Slot {
@@ -151,11 +172,11 @@ impl Waiting {
             after: NONE,
         };
         let id = u16::from(slot.generation).checked_shl(SLOT_BITS)? | index;
-        match self.slots.get_mut(usize::from(before)) {
-            Some(previous) => previous.after = index,
-            None => self.first = index,
+        match self.slots.get_mut(offset(before)) {
+            Some(previous) => previous.after = link,
+            None => self.first = link,
         }
-        self.last = index;
+        self.last = link;
         self.len = self.len.saturating_add(1);
         Some(id)
     }
@@ -179,13 +200,14 @@ impl Waiting {
 
     /// The lookup that has waited longest, with its slot's number and its
     /// question.
-    pub(crate) fn oldest(&self) -> Option<(u16, Lookup, &[u8])> {
-        let slot = self.slots.get(usize::from(self.first))?;
+    pub(crate) fn oldest(&self) -> Option<(u16, &Lookup, &[u8])> {
+        let index = self.first.checked_sub(1)?;
+        let slot = self.slots.get(usize::from(index))?;
         let question = self
             .questions
-            .get(Self::question_range(self.first))?
+            .get(Self::question_range(index))?
             .get(..usize::from(slot.question_len))?;
-        Some((self.first, slot.lookup?, question))
+        Some((index, slot.lookup.as_ref()?, question))
     }
 
     /// Frees slot `index`: its lookup is answered or given up on.
@@ -201,11 +223,11 @@ impl Waiting {
         slot.lookup = None;
         // an answer to this lookup that comes late finds another generation
         slot.generation = slot.generation.wrapping_add(1) & GENERATION_MASK;
-        match self.slots.get_mut(usize::from(before)) {
+        match self.slots.get_mut(offset(before)) {
             Some(previous) => previous.after = after,
             None => self.first = after,
         }
-        match self.slots.get_mut(usize::from(after)) {
+        match self.slots.get_mut(offset(after)) {
             Some(next) => next.before = before,
             None => self.last = before,
         }
@@ -220,5 +242,19 @@ impl Waiting {
             .saturating_mul(size_of::<Slot>())
             .saturating_add(self.questions.capacity())
             .saturating_add(self.free.capacity().saturating_mul(size_of::<u16>()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_slots_have_capacity_but_no_initialized_records() {
+        let waiting = Waiting::new();
+        assert_eq!(waiting.slots.len(), 0);
+        assert!(waiting.slots.capacity() >= IN_FLIGHT);
+        assert!(size_of::<Slot>() <= 88);
+        assert!(waiting.oldest().is_none());
     }
 }

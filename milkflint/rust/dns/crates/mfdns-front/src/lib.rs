@@ -32,6 +32,7 @@ mod tcp;
 mod tests;
 mod waiting;
 
+use alloc::borrow::Cow;
 use core::time::Duration;
 
 pub use mfdns_ctl::Dropped;
@@ -265,7 +266,10 @@ impl Front {
     /// `None` when nothing is pending, and the loop can sleep until a
     /// packet comes.
     pub fn next_deadline(&self) -> Option<Duration> {
-        let lookup = self.waiting.oldest().map(|(_, lookup, _)| lookup.deadline);
+        let lookup = self
+            .waiting
+            .oldest()
+            .map(|(_, lookup, _)| lookup.deadline());
         let connection = self.connections.next_deadline();
         match (lookup, connection) {
             (Some(one), Some(other)) => Some(one.min(other)),
@@ -275,20 +279,22 @@ impl Front {
 
     /// The policy in force at `now`: the one handed in, or the same with
     /// its rules set aside while a pause runs.
-    fn in_force<'p>(&mut self, now: Duration, policy: &Policy<'p>) -> Policy<'p> {
+    /// Borrow the ordinary policy, including the index and exact-table
+    /// summaries. A paused override is a stack copy with no allocation.
+    fn in_force<'a, 'p>(&mut self, now: Duration, policy: &'a Policy<'p>) -> Cow<'a, Policy<'p>> {
         if self.paused_until.is_some_and(|until| now >= until) {
             self.paused_until = None;
         }
         if self.paused_until.is_none() {
-            return *policy;
+            return Cow::Borrowed(policy);
         }
-        Policy {
+        Cow::Owned(Policy {
             settings: Settings {
                 filtering: Filtering::Paused,
                 ..policy.settings
             },
             ..*policy
-        }
+        })
     }
 
     /// Acts on one event that happened at `now`, with the rules in
@@ -342,7 +348,7 @@ impl Front {
     /// or the router asked it: the router's own checks of the path devices
     /// take would crowd the devices out of the figures.
     fn record(
-        &mut self,
+        stats: &mut Stats,
         now: Duration,
         device: [u8; 16],
         name: &Name,
@@ -356,10 +362,15 @@ impl Front {
         if from_the_router(&device) {
             return;
         }
-        let mut text = [0_u8; KEY_TEXT_MAX];
+        let mut text;
         // the root, and a name with no text form, are recorded as no name
-        let name = key_text(name, &mut text).unwrap_or_default();
-        self.stats.record(&Recorded {
+        let name = if stats.needs_name() {
+            text = [0_u8; KEY_TEXT_MAX];
+            key_text(name, &mut text).unwrap_or_default()
+        } else {
+            &[]
+        };
+        stats.record(&Recorded {
             at: now,
             device,
             name,
@@ -402,7 +413,8 @@ impl Front {
                     self.note(delivery);
                 }
                 let outcome = outcome_of(decision.verdict);
-                self.record(
+                Self::record(
+                    &mut self.stats,
                     now,
                     from.device,
                     parsed.name(),
@@ -427,8 +439,7 @@ impl Front {
             screen,
             outcome,
             lists,
-            started: now,
-            deadline: now.saturating_add(ANSWER_WAIT),
+            started_nanos: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
         };
         let Some(id) = (!over)
             .then(|| self.waiting.add(lookup, parsed.question()))
@@ -466,7 +477,6 @@ impl Front {
             self.dropped.stray_answers = self.dropped.stray_answers.saturating_add(1);
             return;
         };
-        let name = response.name().clone();
         let screened = match lookup.screen {
             Screen::Aliases => policy.screen(&response),
             Screen::Nothing => None,
@@ -479,6 +489,18 @@ impl Front {
                 blocked = Some(reply);
             }
         }
+        // The response borrows the packet. Finish reading the name
+        // before restoring the ID without copying the whole Name.
+        let took = now.saturating_sub(lookup.started());
+        Self::record(
+            &mut self.stats,
+            now,
+            lookup.peer.device,
+            response.name(),
+            lookup.kind,
+            outcome,
+            took,
+        );
         let delivery = if let Some(reply) = blocked {
             // a CNAME target is blocked: the device gets the answer a
             // blocked name gets, made for the query as it sent it
@@ -503,21 +525,21 @@ impl Front {
         if let Ok(delivery) = delivery {
             self.note(delivery);
         }
-        let took = now.saturating_sub(lookup.started);
-        self.record(now, lookup.peer.device, &name, lookup.kind, outcome, took);
     }
 
     /// Gives up on what has waited past its deadline.
     fn expire(&mut self, now: Duration, effects: &mut dyn Effects) {
         while let Some((index, lookup, question)) = self.waiting.oldest() {
-            if lookup.deadline > now {
+            if lookup.deadline() > now {
                 break;
             }
+            let lookup = *lookup;
             // the question kept is the name's own bytes, then a type and a class
             let name = Name::read(question, 0).map_or(Name::ROOT, |(name, _)| name);
             self.waiting.remove(index);
-            let took = now.saturating_sub(lookup.started);
-            self.record(
+            let took = now.saturating_sub(lookup.started());
+            Self::record(
+                &mut self.stats,
                 now,
                 lookup.peer.device,
                 &name,

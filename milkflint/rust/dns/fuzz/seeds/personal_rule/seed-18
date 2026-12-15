@@ -1,0 +1,2 @@
+||ads.example^$dnstype=A
+@@||*.ads.example^$dnstype=AAAA

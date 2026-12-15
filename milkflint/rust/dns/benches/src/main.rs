@@ -5,10 +5,11 @@
 //! cargo run --release -p mfdns-bench -- <list file>...
 //! ```
 //!
-//! Each file is read as a blocklist. The names asked are made from the
-//! lists' own rules: 15% of them listed names behind the prefixes real
-//! host names have, the rest names that no list has. Every figure is the
-//! best of three passes, in nanoseconds for one go.
+//! Prefix a path with `allow:` for an allowlist. Other files are blocklists.
+//! The workload uses names from the lists, with familiar host prefixes on
+//! 15% and synthetic misses for the rest. Parsing and building are timed
+//! once. The other figures use the best of three passes, in nanoseconds
+//! for one operation.
 //!
 //! The numbers that matter are the router's: build with
 //! `--target aarch64-unknown-linux-musl`, copy the binary and a list to
@@ -27,6 +28,7 @@ use mfdns_build::{Builder, Dialect, Limits, ListSpec, Role, TopLevel};
 use mfdns_index::{Domain, Exact, Index, MAX_DOMAIN, SipKey};
 use mfdns_policy::{Action, BlockedWith, Filtering, Mode, Policy, Settings, Switch};
 use mfdns_rules::{Item, Scope, parse_line};
+use mfdns_stats::{Keep, Levels, Lookup, Outcome, Stats};
 use mfdns_sys::clock::Clock;
 use mfdns_wire::{Query, REPLY_MAX, Ttl};
 
@@ -159,9 +161,13 @@ fn read_lists(clock: &Clock, paths: &[String]) -> Result<Lists, String> {
     let specs = paths
         .iter()
         .enumerate()
-        .map(|(number, _)| ListSpec {
+        .map(|(number, path)| ListSpec {
             name: format!("list{number}"),
-            role: Role::Block,
+            role: if path.starts_with("allow:") {
+                Role::Allow
+            } else {
+                Role::Block
+            },
             dialect: DIALECT,
         })
         .collect();
@@ -173,7 +179,8 @@ fn read_lists(clock: &Clock, paths: &[String]) -> Result<Lists, String> {
     let mut reading = Duration::ZERO;
     let mut building = Duration::ZERO;
     for (number, path) in paths.iter().enumerate() {
-        let text = mfdns_sys::file::read(Path::new(path), FILE_LIMIT)
+        let file = path.strip_prefix("allow:").unwrap_or(path);
+        let text = mfdns_sys::file::read(Path::new(file), FILE_LIMIT)
             .map_err(|error| error.to_string())?;
         // reading alone, and a sample of the names to ask about
         let started = clock.now();
@@ -194,7 +201,10 @@ fn read_lists(clock: &Clock, paths: &[String]) -> Result<Lists, String> {
         let fed = clock.now();
         let mut reader = builder.read(number).map_err(|error| error.to_string())?;
         reader.feed(&text);
-        lines = lines.max(usize::try_from(reader.finish().lines).unwrap_or(lines));
+        let report = reader
+            .finish_complete()
+            .ok_or_else(|| format!("{path}: rule limit exceeded"))?;
+        lines = lines.max(usize::try_from(report.lines).unwrap_or(lines));
         building = building.saturating_add(clock.now().saturating_sub(fed));
     }
     let merging = clock.now();
@@ -300,6 +310,42 @@ fn time_decisions(
     )
 }
 
+/// A small popular head mixed with a long tail. Precompute the trace so
+/// the clock measures recording, including eviction, without formatting.
+fn time_stats(clock: &Clock) -> u128 {
+    let names: Vec<_> = (0..8192).map(|n| format!("host{n}.example")).collect();
+    let mut rng = Xorshift(0x1234_5678);
+    let trace: Vec<_> = (0..QUERIES)
+        .filter_map(|_| {
+            let bound = if rng.under(10) < 4 { 16 } else { names.len() };
+            names.get(rng.under(bound))
+        })
+        .collect();
+    let mut stats = Stats::new(
+        Levels {
+            names: Keep::On,
+            recent: Keep::Off,
+            hourly: Keep::On,
+        },
+        42,
+    );
+    best(clock, trace.len(), || {
+        stats.clear();
+        for name in &trace {
+            stats.record(&Lookup {
+                at: Duration::ZERO,
+                device: [1; 16],
+                name: name.as_bytes(),
+                kind: 1,
+                outcome: Outcome::Blocked,
+                lists: 1 | (1 << 63),
+                took: Duration::ZERO,
+            });
+        }
+        let _ = black_box(&stats);
+    })
+}
+
 fn run(paths: &[String], out: &mut dyn Write) -> Result<(), String> {
     let wrote = |error: std::io::Error| error.to_string();
     let clock = Clock::start();
@@ -336,6 +382,11 @@ fn run(paths: &[String], out: &mut dyn Write) -> Result<(), String> {
         if valid == 1 { "" } else { "  (refused!)" },
     )?;
 
+    line(
+        "record a lookup (popular and long-tail)",
+        time_stats(&clock),
+        "",
+    )?;
     let asked = queries(&lists.rules);
     if asked.is_empty() {
         return Err("no rules in these lists to make names from".to_owned());
@@ -387,7 +438,10 @@ fn main() -> ExitCode {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let mut errors = std::io::stderr().lock();
     if paths.is_empty() {
-        drop(writeln!(errors, "usage: mfdns-bench <list file>..."));
+        drop(writeln!(
+            errors,
+            "usage: mfdns-bench [allow:]<list file>..."
+        ));
         return ExitCode::from(2);
     }
     match run(&paths, &mut std::io::stdout().lock()) {

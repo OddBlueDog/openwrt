@@ -12,9 +12,9 @@ use mfdns_index::{Domain, Index, Kind, ListId, Scope, SipKey, Walk};
 use mfdns_rules::Scope as Reach;
 use proptest::prelude::*;
 
+use crate::output::Palette;
 use crate::{
-    BuildError, Builder, Built, Dialect, Limits, ListReport, ListSpec, Palette, Role, Skip,
-    TopLevel,
+    BuildError, Builder, Built, Dialect, Limits, ListReport, ListSpec, Role, Skip, TopLevel,
 };
 
 const KEY: SipKey = SipKey::new(0x0123_4567_89AB_CDEF, 0x0F1E_2D3C_4B5A_6978);
@@ -197,9 +197,10 @@ fn three_lists_from_end_to_end() {
         (mine_report.lines, mine_report.rules, mine_report.exceptions),
         (3, 2, 0)
     );
-    // four names blocked; with example.com and example.org above two of them, six entries
-    assert_eq!((built.report.rules, built.report.entries), (4, 6));
-    assert_eq!(index.header().entries, 6);
+    // four blocked names, two ancestors and three exact-only names
+    assert_eq!((built.report.rules, built.report.entries), (4, 9));
+    assert_eq!(index.header().entries, 9);
+    assert_eq!(index.header().rules, 4);
     assert_eq!(index.header().deepest, 3);
     assert_eq!(index.header().walk, Walk::FromTwoLabels);
     assert!(built.report.peak_bytes >= built.file.len());
@@ -483,11 +484,11 @@ fn keys_that_agree_on_every_stored_bit_are_one_entry() {
     // rests 00 00 00 00 01 and 00 00 00 00 02, sets 0 and 1, then the palette
     let entries_at = 64 + 8;
     assert_eq!(
-        built.file[entries_at..entries_at + 12],
-        [0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 1]
+        built.file[entries_at..entries_at + 11],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0x10]
     );
-    let palette_at = entries_at + 12;
-    let both = [1_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat();
+    let palette_at = entries_at + 11;
+    let both = [1_u64.to_le_bytes(), 3_u64.to_le_bytes()].concat();
     assert_eq!(built.file[palette_at..palette_at + 16], both);
 }
 
@@ -545,7 +546,7 @@ fn a_list_of_top_level_names_starts_every_walk_a_label_higher() {
     assert_eq!(blocked_by(&index, "mov"), ["mov: tlds"]);
     assert_eq!(
         said_of(&index, "www.fine.zip"),
-        ["fine.zip Exception Subtree: tlds"]
+        ["fine.zip Exclusion Subtree: tlds"]
     );
     // the other list's rules are found through their top-level names too
     assert_eq!(
@@ -554,16 +555,18 @@ fn a_list_of_top_level_names_starts_every_walk_a_label_higher() {
     );
     assert_eq!(blocked_by(&index, "example.com"), Vec::<String>::new());
     assert_eq!(skipped(&built.report.lists[1], Skip::TopLevel), 1);
-    // zip, mov, com, example.com, ads.example.com
-    assert_eq!((built.report.rules, built.report.entries), (3, 5));
+    // zip, fine.zip, mov, com, example.com, ads.example.com
+    assert_eq!((built.report.rules, built.report.entries), (3, 6));
 
-    // an allowlist of top-level names changes no walk
+    // a top-level allow must also be reachable from the first probe
     let built = build(&[
         (spec("allowed", Role::Allow, TOP_LEVEL), "zip\n"),
         (blocklist("usual"), usual),
     ]);
     let index = Index::validate(&built.file).unwrap();
-    assert_eq!(index.header().walk, Walk::FromTwoLabels);
+    assert_eq!(index.header().walk, Walk::FromOneLabel);
+    let mut walk = index.hits(domain("a.zip"));
+    assert!(walk.next().is_none() && walk.saw_exact());
     assert_eq!(said_of(&index, "a.zip"), ["zip Allow Subtree: allowed"]);
 }
 
@@ -699,7 +702,7 @@ fn what_cannot_be_built_from() {
 fn a_palette_numbers_each_combination_once_and_has_a_last_number() {
     let mut palette = Palette::default();
     let masks = |bits: u64| mfdns_index::format::Masks {
-        subtree: mfdns_index::ListSet::from_bits(bits),
+        descendants: mfdns_index::ListSet::from_bits(bits),
         host: mfdns_index::ListSet::EMPTY,
     };
     assert_eq!(palette.number(masks(7)).unwrap(), 0);
@@ -731,27 +734,32 @@ fn a_list_of_many_chunks_and_what_it_cost() {
         (100_000, 101_000)
     );
     assert_eq!(index.header().bucket_bits, 13);
-    for number in [0_u32, 1, 31_999, 32_768, 65_535, 99_999] {
-        let name = format!("x.h{number}.d{}.example", number % 1000);
-        assert_eq!(blocked_by(&index, &name).len(), 1, "{name}");
+    // Verify every entry after merging, including its scope and the
+    // label boundary. A correct count alone cannot rule out lost names.
+    for number in 0..100_000 {
+        let host = format!("h{number}.d{}.example", number % 1000);
+        let expected = [format!("{host}: big")];
+        assert_eq!(blocked_by(&index, &host), expected);
+        assert_eq!(blocked_by(&index, &format!("x.{host}")), expected);
+        assert!(blocked_by(&index, &format!("x{host}")).is_empty(), "{host}");
     }
     assert_eq!(blocked_by(&index, "h7.d8.example"), Vec::<String>::new());
     assert_eq!(blocked_by(&index, "d7.example"), Vec::<String>::new());
 
-    // the budget: 6 B an entry and 4 B a bucket in the
+    // the budget: 5.5 B an entry and 4 B a bucket in the
     // file, and at the builder's peak 17 B a rule on top of a fixed part
     // the header, the table's last edge, a palette of two, "big" behind
     // its length, an empty table of exact strings, and the checksum
     let fixed = 64 + 4 + 2 * 16 + 4 + 4 + 8;
-    assert_eq!(built.file.len(), 6 * 101_000 + 4 * (1 << 13) + fixed);
+    assert_eq!(built.file.len(), 11 * 50_500 + 4 * (1 << 13) + fixed);
     assert!(
         built.report.peak_bytes <= 17 * 100_000 + (1 << 20),
         "{} bytes at the peak",
         built.report.peak_bytes
     );
-    // and it is an account of what was held: at the least, 8 B for each
-    // name as often as it was read, beside the file
-    assert!(built.report.peak_bytes >= 8 * 133_334 + built.file.len());
+    // Work space includes the live run, edge table, set numbers and
+    // write buffer. The in-memory test sink is accounted separately.
+    assert!(built.report.peak_bytes >= 9 * 101_000 + 4 * (1 << 13) + 65_536);
     assert_eq!(built.file.capacity(), built.file.len());
 }
 
@@ -765,7 +773,7 @@ fn a_golden_index() {
     let malware = "||tracker.net^\n||evil.example^$important\n";
     let built = build(&[(blocklist("ads"), ads), (blocklist("malware"), malware)]);
     let index = Index::validate(&built.file).unwrap();
-    assert_eq!(built.file.len(), 265);
+    assert_eq!(built.file.len(), 284);
     assert_eq!(
         index.checksum(),
         GOLDEN_CHECKSUM,
@@ -774,7 +782,7 @@ fn a_golden_index() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x7627_6de6_9726_a77d;
+const GOLDEN_CHECKSUM: u64 = 0x6781_f86c_f628_c723;
 
 /// One line of a generated list: a name and the syntax it is written in.
 #[derive(Clone, Debug)]
@@ -856,7 +864,7 @@ fn by_hand(lists: &[Vec<Line>]) -> ByHand {
             .collect();
         for line in lines {
             match line {
-                Line::Subtree(name) | Line::Important(name) if off.contains(name) => {}
+                Line::Subtree(name) if off.contains(name) => {}
                 Line::Subtree(name) => {
                     *model.blocks.entry((name.clone(), true)).or_default() |= bit;
                 }
@@ -968,5 +976,253 @@ proptest! {
         reader.feed(rest);
         let _: ListReport = reader.finish();
         prop_assert_eq!(builder.finish().unwrap(), whole);
+    }
+}
+
+#[test]
+fn wildcard_and_host_rules_remain_independent_across_disables_and_merge_boundaries() {
+    // A single hash may carry three different rule scopes. Disabling one
+    // must not remove an overlapping rule that was read earlier or later.
+    let start = "*.first.example\n||second.example^\nthird.example\n*.fourth.example\n||fifth.example^$important\n";
+    let end =
+        "first.example\n*.second.example\n*.third.example\n||fourth.example^\n||fifth.example^\n";
+    let off = "*.first.example$badfilter\n||second.example^$badfilter\nthird.example$badfilter\n*.fourth.example$badfilter\n||fifth.example^$badfilter\n";
+    let pad = "pad.example\n".repeat(crate::merge::CHUNK);
+    for text in [
+        format!("{start}{pad}{end}{off}"),
+        format!("{off}{end}{pad}{start}"),
+    ] {
+        let built = build(&[(blocklist("rules"), &text)]);
+        let index = Index::validate(&built.file).unwrap();
+        for (label, parent, child) in [
+            ("first", true, false),
+            ("second", false, true),
+            ("third", false, true),
+            ("fourth", true, true),
+            ("fifth", true, true),
+        ] {
+            for (prefix, expected) in [("", parent), ("x.", child), ("a.b.", child)] {
+                let name = format!("{prefix}{label}.example");
+                assert_eq!(
+                    index.hits(domain(&name)).next().is_some(),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_type_restriction_never_becomes_an_unconditional_hash_entry() {
+    let rules = "||one.example^$dnstype=A\n||one.example^$dnstype=AAAA\n||one.example^$dnstype=A,badfilter\n||two.example^$dnstype=TXT,important\n";
+    let built = build(&[(blocklist("a"), rules), (blocklist("b"), rules)]);
+    let index = Index::validate(&built.file).unwrap();
+    assert_eq!(built.report.rules, 2);
+    assert!(
+        built
+            .report
+            .lists
+            .iter()
+            .all(|r| r.rules == 2 && r.disabled == 1)
+    );
+    assert_eq!(index.header().entries, 2);
+    assert_eq!(blocked_by(&index, "one.example"), Vec::<String>::new());
+    assert_eq!(index.header().rules, 2);
+    assert_eq!(index.exact().len(), 2);
+    let one = index.exact().get(0).unwrap();
+    assert_eq!(one.lists.bits(), 3);
+    assert!(one.types.contains(28));
+    assert!(!one.types.contains(1));
+    let capped = build_with(
+        &[(blocklist("a"), rules)],
+        &[],
+        Limits {
+            strings_per_list: 0,
+            ..Limits::DEFAULT
+        },
+    );
+    assert_eq!(capped.report.lists[0].over_limit, 4);
+    assert_eq!(capped.report.rules, 0);
+    assert_eq!(capped.report.entries, 0);
+}
+
+#[test]
+fn wildcards_and_subtrees_have_the_same_storage_cost() {
+    let wildcard = build(&[(blocklist("one"), "*.example.com\n*.extra.example.com\n")]);
+    let subtree = build(&[(blocklist("one"), "||example.com^\n||extra.example.com^\n")]);
+    assert_eq!(wildcard.file.len(), subtree.file.len());
+    assert_eq!(wildcard.report.peak_bytes, subtree.report.peak_bytes);
+    assert!(Index::validate(&wildcard.file).unwrap().exact().is_empty());
+}
+
+#[test]
+fn badfilter_lines_also_obey_the_string_budget() {
+    let limits = Limits {
+        strings_per_list: 2,
+        ..Limits::DEFAULT
+    };
+    let built = build_with(
+        &[(
+            blocklist("one"),
+            "||one.example^\n||two.example^\n||three.example^\n||one.example^$badfilter\n@@||two.example^$badfilter\n||three.example^$badfilter\n",
+        )],
+        &[],
+        limits,
+    );
+    let report = &built.report.lists[0];
+    assert_eq!(
+        (report.disabled, report.over_limit, report.rules),
+        (2, 1, 2)
+    );
+}
+
+#[test]
+fn a_limit_on_the_final_unterminated_line_cannot_publish_a_partial_blocklist() {
+    let limits = Limits {
+        strings_per_list: 1,
+        rules_total: 1,
+        ..Limits::DEFAULT
+    };
+    let mut builder = Builder::new(
+        KEY,
+        vec![blocklist("partial"), blocklist("ok")],
+        &[],
+        limits,
+    )
+    .unwrap();
+    let mut reader = builder.read(0).unwrap();
+    reader.feed(b"||example.org^\n@@||a.example.org^\n@@||b.example.org^");
+    assert!(reader.finish_complete().is_none());
+    let mut reader = builder.read(1).unwrap();
+    reader.feed(b"||ads.example^");
+    assert_eq!(reader.finish_complete().unwrap().rules, 1);
+    let built = builder.finish().unwrap();
+    let index = Index::validate(&built.file).unwrap();
+    assert!(index.exact().is_empty());
+    assert_eq!(blocked_by(&index, "b.example.org"), Vec::<String>::new());
+    assert_eq!(blocked_by(&index, "ads.example"), ["ads.example: ok"]);
+}
+
+#[test]
+fn streaming_and_counting_agree_with_memory_even_with_disables_and_typed_rows() {
+    use std::io::Cursor;
+    let make = || {
+        let mut builder = Builder::new(
+            KEY,
+            vec![blocklist("first"), blocklist("second")],
+            &["router.lan", "lan", "local.example"],
+            Limits::DEFAULT,
+        )
+        .unwrap();
+        for (i,text) in [
+            "||Ads.Example^\n@@||special.ads.example^\n||q.example^$dnstype=TXT\n||dead.example^\n||dead.example^$badfilter\n||router.lan^\n",
+            "||ads.example^\n@@||special.ads.example^\n||x.local.example^\n||typed.example^$important,dnstype=AAAA\n",
+        ].iter().enumerate() {
+            let mut reader = builder.read(i).unwrap();
+            for piece in text.as_bytes().chunks(3) { reader.feed(piece); }
+            assert_eq!(reader.finish_complete().unwrap().protected,1);
+        }
+        builder
+    };
+    let memory = make().finish().unwrap();
+    let mut out = Cursor::new(Vec::new());
+    let meta = make().finish_to(&mut out).unwrap();
+    assert_eq!(out.into_inner(), memory.file);
+    assert_eq!(
+        (meta.bytes, meta.checksum),
+        (memory.file.len(), memory.checksum)
+    );
+    assert_eq!(meta.report, memory.report);
+    let trial = make().count_only().unwrap();
+    assert_eq!(trial.lists, meta.report.lists);
+    assert_eq!(
+        (trial.entries, trial.rules),
+        (meta.report.entries, meta.report.rules)
+    );
+    let mut occupied = Cursor::new(vec![1]);
+    assert!(matches!(
+        make().finish_to(&mut occupied),
+        Err(BuildError::Output(_))
+    ));
+    assert_eq!(occupied.into_inner(), [1]);
+}
+
+#[test]
+fn exact_markers_survive_hash_collisions_and_never_become_a_string_match() {
+    use crate::merge::{HOST, Run, entry};
+    let mut builder = Builder::new(KEY, vec![blocklist("one")], &[], Limits::DEFAULT).unwrap();
+    let mut list = builder.read(0).unwrap();
+    list.line(b"@@||except.example^");
+    let _ = list.finish();
+    let key = mfdns_index::siphash13(KEY, b"except.example");
+    // Same 40 stored bits, different key. Both contributions must survive.
+    builder.runs.push(Run::seal(
+        ListId::new(0).unwrap(),
+        vec![entry(key ^ 8, HOST)],
+    ));
+    let built = builder.finish().unwrap();
+    let index = Index::validate(&built.file).unwrap();
+    assert_eq!((built.report.entries, built.report.rules), (1, 1));
+    let mut hits = index.hits(domain("except.example"));
+    assert!(hits.next().is_some() && hits.saw_exact());
+    assert_eq!(index.exact().matches(domain("other.example")).count(), 0);
+}
+
+#[test]
+fn cached_ancestors_never_hide_a_later_rule_and_are_private_to_the_reader() {
+    let mut builder = Builder::new(KEY, vec![blocklist("one")], &[], Limits::DEFAULT).unwrap();
+    for _ in 0..2 {
+        let mut reader = builder.read(0).unwrap();
+        reader.line(b"||first.parent.example^");
+        reader.line(b"||second.parent.example^");
+        assert_eq!(reader.chunk.len(), 3);
+        reader.line(b"||parent.example^");
+        assert_eq!(reader.chunk.len(), 4);
+        // Abandon both partial downloads.
+    }
+    let mut reader = builder.read(0).unwrap();
+    reader.feed(b"||first.parent.example^\n||second.parent.example^\n||parent.example^\n");
+    assert_eq!(reader.finish().rules, 3);
+    let built = builder.finish().unwrap();
+    let index = Index::validate(&built.file).unwrap();
+    assert_eq!(
+        blocked_by(&index, "other.parent.example"),
+        ["parent.example: one"]
+    );
+}
+
+#[test]
+fn partition_offsets_can_widen_the_combined_palette() {
+    // Neither half alone needs two bytes. Marked numbers must carry to
+    // the high byte after adding the offset, even with interleaved keys.
+    use core::fmt::Write;
+    let mut sources = vec![String::new(); 9];
+    for mask in 1_u16..=257 {
+        for (bit, text) in sources.iter_mut().enumerate() {
+            if mask & (1 << bit) != 0 {
+                writeln!(text, "||n{mask}.example^").unwrap();
+            }
+        }
+        if mask % 2 == 0 {
+            writeln!(sources[0], "@@||n{mask}.example^").unwrap();
+        }
+    }
+    let lists: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (blocklist(&format!("l{i}")), text.as_str()))
+        .collect();
+    let built = build(&lists);
+    let index = Index::validate(&built.file).unwrap();
+    assert_eq!(
+        (index.header().palette, index.header().exact_split),
+        (257, 129)
+    );
+    for mask in 1_u64..=257 {
+        let name = format!("n{mask}.example");
+        let mut hits = index.hits(domain(&name));
+        assert_eq!(hits.next().unwrap().lists.bits(), mask);
+        assert_eq!(hits.saw_exact(), mask % 2 == 0);
     }
 }

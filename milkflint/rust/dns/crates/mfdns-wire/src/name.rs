@@ -77,6 +77,24 @@ impl Name {
     /// first name of a message cannot hold one.
     pub fn read(message: &[u8], start: usize) -> Result<(Self, usize), NameError> {
         let mut wire = [0_u8; MAX_NAME];
+        let (len, end) = Self::walk(message, start, Some(&mut wire))?;
+        Ok((Self { len, wire }, end))
+    }
+
+    /// Validate a possibly compressed name without materializing it,
+    /// returning the offset immediately after the name in the packet.
+    ///
+    /// # Errors
+    /// The same [`NameError`] as [`Self::read`].
+    pub fn validate(message: &[u8], start: usize) -> Result<usize, NameError> {
+        Self::walk(message, start, None).map(|(_, end)| end)
+    }
+
+    fn walk(
+        message: &[u8],
+        start: usize,
+        mut wire: Option<&mut [u8; MAX_NAME]>,
+    ) -> Result<(u8, usize), NameError> {
         let mut used = 0_usize;
         let mut at = start;
         // a pointer must land before this: it only ever moves down
@@ -91,7 +109,7 @@ impl Name {
                 // `used` is at most 254 here: every label left room for this
                 let len = u8::try_from(used.saturating_add(1)).map_err(|_| NameError::TooLong)?;
                 let end = resume.unwrap_or_else(|| at.saturating_add(1));
-                return Ok((Self { len, wire }, end));
+                return Ok((len, end));
             }
             if first & POINTER == POINTER {
                 let &low = rest.first().ok_or(NameError::Truncated)?;
@@ -120,9 +138,11 @@ impl Name {
             if end >= MAX_NAME {
                 return Err(NameError::TooLong);
             }
-            wire.get_mut(used..end)
-                .ok_or(NameError::TooLong)?
-                .copy_from_slice(label);
+            if let Some(out) = &mut wire {
+                out.get_mut(used..end)
+                    .ok_or(NameError::TooLong)?
+                    .copy_from_slice(label);
+            }
             used = end;
             at = at.saturating_add(size);
         }

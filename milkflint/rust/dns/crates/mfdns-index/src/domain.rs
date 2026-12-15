@@ -16,8 +16,7 @@ pub enum DomainError {
     Empty,
     /// More than 253 octets.
     TooLong,
-    /// An empty label (a dot at either end, or two in a row), or one of
-    /// more than 63 octets.
+    /// An empty label, one over 63 octets, or a literal dot in a wire label.
     Label,
     /// An ASCII capital letter: the key form is lower case.
     UpperCase,
@@ -28,7 +27,7 @@ impl fmt::Display for DomainError {
         f.write_str(match self {
             Self::Empty => "no name at all",
             Self::TooLong => "a name of more than 253 octets",
-            Self::Label => "an empty label or one of more than 63 octets",
+            Self::Label => "an empty label, one over 63 octets or one containing a dot",
             Self::UpperCase => "a capital letter in a name that must be lower case",
         })
     }
@@ -59,13 +58,30 @@ impl<'a> Domain<'a> {
         if text.len() > MAX_DOMAIN {
             return Err(DomainError::TooLong);
         }
-        for label in text.split(|octet| *octet == b'.') {
-            if label.is_empty() || label.len() > MAX_LABEL {
-                return Err(DomainError::Label);
+        let mut width = 0_usize;
+        let mut uppercase = false;
+        for &byte in text {
+            if byte == b'.' {
+                if width == 0 {
+                    return Err(DomainError::Label);
+                }
+                if uppercase {
+                    return Err(DomainError::UpperCase);
+                }
+                width = 0;
+            } else {
+                width = width.saturating_add(1);
+                if width > MAX_LABEL {
+                    return Err(DomainError::Label);
+                }
+                uppercase |= byte.is_ascii_uppercase();
             }
-            if label.iter().any(u8::is_ascii_uppercase) {
-                return Err(DomainError::UpperCase);
-            }
+        }
+        if width == 0 {
+            return Err(DomainError::Label);
+        }
+        if uppercase {
+            return Err(DomainError::UpperCase);
         }
         Ok(Self(text))
     }
@@ -74,33 +90,67 @@ impl<'a> Domain<'a> {
     /// into key form in `buffer`: ASCII letters lowered, a dot between
     /// labels.
     ///
-    /// Lists are text, so it is a name's text that is looked up. A label
-    /// that itself holds a dot therefore reads as the labels either side
-    /// of it, as it does in every tool that prints the name. No real host
-    /// name has one.
+    /// A dot within a wire label cannot be represented in this form.
+    /// Treating it as a separator would invent a different name.
     ///
     /// # Errors
     ///
     /// [`DomainError`] when the labels make no name in key form: none at
-    /// all (the root), an empty or over-long one, or over 253 octets.
+    /// all (the root), an empty, dotted or over-long label, or over 253 octets.
     pub fn from_labels<'l>(
         labels: impl IntoIterator<Item = &'l [u8]>,
         buffer: &'a mut [u8; MAX_DOMAIN],
     ) -> Result<Self, DomainError> {
+        Self::join::<false>(labels, buffer)
+    }
+
+    /// Like [`Self::from_labels`], but replace a wire label containing
+    /// a literal dot with one opaque byte outside the rule alphabet.
+    /// Use only for matching rules, never for display or identity.
+    ///
+    /// # Errors
+    /// [`DomainError`] for invalid lengths or the root.
+    pub fn for_lookup<'l>(
+        labels: impl IntoIterator<Item = &'l [u8]>,
+        buffer: &'a mut [u8; MAX_DOMAIN],
+    ) -> Result<Self, DomainError> {
+        Self::join::<true>(labels, buffer)
+    }
+
+    fn join<'l, const OPAQUE: bool>(
+        labels: impl IntoIterator<Item = &'l [u8]>,
+        buffer: &'a mut [u8; MAX_DOMAIN],
+    ) -> Result<Self, DomainError> {
         let mut used = 0_usize;
+        let mut invalid_label = false;
         for label in labels {
+            invalid_label |= label.is_empty() || label.len() > MAX_LABEL;
             if used > 0 {
                 *buffer.get_mut(used).ok_or(DomainError::TooLong)? = b'.';
                 used = used.saturating_add(1);
             }
             let end = used.saturating_add(label.len());
             let to = buffer.get_mut(used..end).ok_or(DomainError::TooLong)?;
+            let mut dotted = false;
             for (lowered, octet) in to.iter_mut().zip(label) {
+                dotted |= *octet == b'.';
                 *lowered = octet.to_ascii_lowercase();
             }
-            used = end;
+            if OPAQUE && dotted {
+                *to.first_mut().ok_or(DomainError::Label)? = 0;
+                used = used.saturating_add(1);
+            } else {
+                invalid_label |= dotted;
+                used = end;
+            }
         }
-        Self::new(buffer.get(..used).ok_or(DomainError::TooLong)?)
+        if used == 0 {
+            return Err(DomainError::Empty);
+        }
+        if invalid_label {
+            return Err(DomainError::Label);
+        }
+        Ok(Self(buffer.get(..used).ok_or(DomainError::TooLong)?))
     }
 
     /// The name's octets.
@@ -234,10 +284,10 @@ mod tests {
         );
         // only ASCII letters are lowered
         assert_eq!(from_labels(&[b"\xC9[", b"x"]), Ok("\\201[.x".into()));
-        // a dot inside a label reads as text does
+        // A literal dot in a wire label is not a label boundary.
         assert_eq!(
             from_labels(&[b"ads.Example", b"com"]),
-            Ok("ads.example.com".into())
+            Err(DomainError::Label)
         );
     }
 
@@ -245,6 +295,7 @@ mod tests {
     fn labels_that_make_no_name() {
         assert_eq!(from_labels(&[]), Err(DomainError::Empty));
         assert_eq!(from_labels(&[b""]), Err(DomainError::Empty));
+        assert_eq!(from_labels(&[b"", b"com"]), Err(DomainError::Label));
         assert_eq!(from_labels(&[b"a", b"", b"c"]), Err(DomainError::Label));
         assert_eq!(from_labels(&[b"a.", b"com"]), Err(DomainError::Label));
         assert_eq!(from_labels(&[b".", b"com"]), Err(DomainError::Label));

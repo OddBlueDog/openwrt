@@ -456,6 +456,34 @@ fn over_udp_a_blocked_name_is_answered_here_and_the_rest_passed_on() {
 }
 
 #[test]
+fn wildcard_and_typed_exceptions_on_real_dns_packets() {
+    let front = Front::with(
+        "typed",
+        &config(15_315, resolver()),
+        "",
+        Some("*.wild.example\n@@||ok.wild.example^$dnstype=A\n||tracker.net^$dnstype=~CNAME\n"),
+    );
+    for (name, kind, answer) in [
+        ("wild.example", TYPE_A, "A 192.0.2.7 60"),
+        ("a.b.wild.example", TYPE_A, "A 0.0.0.0 10"),
+        ("ok.wild.example", TYPE_A, "A 192.0.2.7 60"),
+        ("ok.wild.example", TYPE_AAAA, "AAAA :: 10"),
+        ("x.tracker.net", TYPE_A, "A 0.0.0.0 10"),
+    ] {
+        assert_eq!(
+            front.ask(42, name, kind, false),
+            format!("42 NoError, {name} {answer}")
+        );
+    }
+    // The alias has type CNAME, even in an A response.
+    assert!(
+        front
+            .ask(43, "cloaked.example", TYPE_A, false)
+            .contains("192.0.2.7")
+    );
+}
+
+#[test]
 fn over_tcp_queries_and_answers_are_relayed_with_the_filter_between() {
     let upstream = resolver();
     let front = Front::with("tcp", &config(15_320, upstream), "", Some(ADS));
@@ -660,7 +688,8 @@ fn the_control_socket_loads_reloads_pauses_and_explains() {
         panic!("{}", front.log())
     };
     assert_eq!(status.index, Some(first));
-    assert_eq!((status.lists, status.entries), (1, 3));
+    // ads.example.com adds a marker for example.com, which blocks nothing.
+    assert_eq!((status.lists, status.entries), (1, 2));
     let explained = front.control(&Request::Explain {
         name: b"x.Tracker.net".to_vec(),
         kind: TYPE_A,

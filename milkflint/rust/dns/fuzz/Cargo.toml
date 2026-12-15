@@ -44,6 +44,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "domain"
+path = "fuzz_targets/domain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "personal_rule"
+path = "fuzz_targets/personal_rule.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rules_line"
 path = "fuzz_targets/rules_line.rs"
 test = false

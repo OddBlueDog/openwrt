@@ -19,6 +19,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+mfdns-types = { path = "crates/mfdns-types" }
 mfdns-build = { path = "crates/mfdns-build" }
 mfdns-ctl = { path = "crates/mfdns-ctl" }
 mfdns-fetch = { path = "crates/mfdns-fetch" }
@@ -173,4 +174,17 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.mfdns-stats]
+opt-level = 3
+
+# Reloading and decompressing lists also runs on the router.
+[profile.release.package.mfdns-build]
+opt-level = 3
+
+[profile.release.package.mfdns-rules]
+opt-level = 3
+
+[profile.release.package.mfdns-fetch]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
 opt-level = 3

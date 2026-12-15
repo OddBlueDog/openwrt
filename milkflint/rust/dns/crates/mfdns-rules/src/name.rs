@@ -18,6 +18,96 @@ pub(crate) enum NameError {
     Address,
 }
 
+// Classify and fold in one table lookup. Zero is outside the rule alphabet.
+const LOWER: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut slots = table.as_mut_slice();
+    let mut byte = 0_u8;
+    while byte < 128 {
+        let Some((slot, rest)) = slots.split_first_mut() else {
+            break;
+        };
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            *slot = byte.to_ascii_lowercase();
+        }
+        slots = rest;
+        byte = byte.wrapping_add(1);
+    }
+    table
+};
+
+/// A checked name that still borrows its original spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Checked<'a> {
+    text: &'a [u8],
+    uppercase: bool,
+    pub(crate) top_level: bool,
+}
+
+impl<'a> Checked<'a> {
+    pub(crate) fn parse(text: &'a [u8]) -> Result<Self, NameError> {
+        if text.len() > MAX_NAME {
+            return Err(NameError::Invalid);
+        }
+        let mut width = 0_usize;
+        let mut dots = 0_usize;
+        let mut uppercase = false;
+        let mut numeric = true;
+        for &byte in text {
+            match LOWER.get(usize::from(byte)).copied().unwrap_or(0) {
+                0 => return Err(NameError::Invalid),
+                b'.' => {
+                    if !(1..=MAX_LABEL).contains(&width) {
+                        return Err(NameError::Invalid);
+                    }
+                    dots = dots.saturating_add(1);
+                    width = 0;
+                }
+                lower => {
+                    uppercase |= lower != byte;
+                    numeric &= byte.is_ascii_digit();
+                    width = width.saturating_add(1);
+                }
+            }
+        }
+        if !(1..=MAX_LABEL).contains(&width) {
+            return Err(NameError::Invalid);
+        }
+        if numeric && dots == 3 {
+            return Err(NameError::Address);
+        }
+        Ok(Self {
+            text,
+            uppercase,
+            top_level: dots == 0,
+        })
+    }
+
+    pub(crate) fn lowered(self, scratch: &'a mut [u8; MAX_NAME]) -> &'a [u8] {
+        if !self.uppercase {
+            return self.text;
+        }
+        let out = scratch.get_mut(..self.text.len()).unwrap_or_default();
+        out.copy_from_slice(self.text);
+        out.make_ascii_lowercase();
+        out
+    }
+
+    pub(crate) fn owned(self) -> Name {
+        let mut text = [0; MAX_NAME];
+        if let Some(used) = text.get_mut(..self.text.len()) {
+            used.copy_from_slice(self.text);
+            if self.uppercase {
+                used.make_ascii_lowercase();
+            }
+        }
+        Name {
+            text,
+            len: u8::try_from(self.text.len()).unwrap_or(0),
+        }
+    }
+}
+
 /// A host name out of a list: lower case, its labels 1 to 63 octets of
 /// ASCII letters, digits, `-` and `_`, joined by single dots, 253 octets
 /// at most, and not an IPv4 address.
@@ -31,29 +121,19 @@ pub struct Name {
 }
 
 impl Name {
+    /// A single host supplied to "Let it through". No rule syntax is
+    /// accepted here. Only surrounding spaces and one final dot are optional.
+    pub fn for_exception(input: &str) -> Option<Self> {
+        let text = input.trim_matches(' ');
+        let host = text.strip_suffix('.').unwrap_or(text);
+        Self::parse(host.as_bytes())
+            .ok()
+            .filter(|name| !name.is_top_level())
+    }
+
     /// Reads a name, lowering its letters.
     pub(crate) fn parse(text: &[u8]) -> Result<Self, NameError> {
-        let len = u8::try_from(text.len()).map_err(|_| NameError::Invalid)?;
-        let mut lowered = [0_u8; MAX_NAME];
-        let to = lowered.get_mut(..text.len()).ok_or(NameError::Invalid)?;
-        let mut labels = 0_usize;
-        let mut numeric = 0_usize;
-        for label in text.split(|octet| *octet == b'.') {
-            let in_alphabet =
-                |octet: &u8| octet.is_ascii_alphanumeric() || *octet == b'-' || *octet == b'_';
-            if label.is_empty() || label.len() > MAX_LABEL || !label.iter().all(in_alphabet) {
-                return Err(NameError::Invalid);
-            }
-            labels = labels.saturating_add(1);
-            numeric = numeric.saturating_add(usize::from(label.iter().all(u8::is_ascii_digit)));
-        }
-        if labels == 4 && numeric == 4 {
-            return Err(NameError::Address);
-        }
-        for (lower, octet) in to.iter_mut().zip(text) {
-            *lower = octet.to_ascii_lowercase();
-        }
-        Ok(Self { len, text: lowered })
+        Checked::parse(text).map(Checked::owned)
     }
 
     /// The name's octets: lower-case ASCII.
@@ -91,6 +171,19 @@ mod tests {
     use std::string::ToString;
 
     use super::*;
+
+    #[test]
+    fn exception_input_accepts_only_hostname_characters() {
+        for byte in 0..=u8::MAX {
+            let input = format!("a{}b.example", char::from(byte));
+            let expected = byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+            assert_eq!(Name::for_exception(&input).is_some(), expected, "{input:?}");
+        }
+        let name = Name::for_exception(" _Service.Example. ").unwrap();
+        assert_eq!(name.as_str(), "_service.example");
+        assert_eq!(Name::for_exception("example."), None);
+        assert_eq!(Name::for_exception("192.0.2.1."), None);
+    }
 
     #[test]
     fn names_are_lowered_and_kept() {

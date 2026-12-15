@@ -183,6 +183,40 @@ fn blocked_a(id: u16, name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn binary_labels_are_echoed_verbatim_but_only_escaped_text_reaches_statistics() {
+    let mut sim = Sim::new();
+    let mut packet = query(7, "xxxxxxxx.tracker.net", A);
+    let mut expected = blocked_a(7, "xxxxxxxx.tracker.net");
+    for bytes in [&mut packet, &mut expected] {
+        bytes[13..21].copy_from_slice(b"A.\0\n<@\xff\\");
+    }
+    let sent = sim.handle(
+        secs(10),
+        Input::Query {
+            listener: 0,
+            from: peer(10),
+            packet: &mut packet,
+        },
+    );
+    assert_eq!(sent, [Sent::ToDevice(0, peer(10), expected)]);
+    let text = br"a\046\000\010\060\064\255\092.tracker.net";
+    let Some(ctl::Response::Recent { rows, .. }) =
+        sim.control(secs(70), &ctl::Request::Recent { skip: 0 })
+    else {
+        panic!("recent lookup");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name.as_slice(), text);
+    let Some(ctl::Response::Top(entries)) =
+        sim.control(secs(70), &ctl::Request::Top(ctl::TopList::BlockedNames))
+    else {
+        panic!("top blocked names");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].key.as_slice(), text);
+}
+
+#[test]
 fn a_blocked_name_is_answered_at_once_and_goes_nowhere_else() {
     let mut sim = Sim::new();
     let sent = sim.ask(secs(1), 10, 0xBEEF, "X.Ads.Example.com", A);
@@ -1502,7 +1536,7 @@ fn what_the_routers_side_is_told() {
     let index = Index::validate(&sim.world.index).unwrap();
     assert_eq!(status.uptime_secs, 70);
     assert_eq!(status.index, Some(index.checksum()));
-    assert_eq!((status.entries, status.lists), (index.header().entries, 2));
+    assert_eq!((status.entries, status.lists), (index.header().rules, 2));
     assert_eq!(
         (
             status.asked,

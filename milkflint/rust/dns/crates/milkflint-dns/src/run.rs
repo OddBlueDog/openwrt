@@ -96,7 +96,7 @@ pub(crate) fn run(command: Command, out: &mut dyn Write) -> Result<(), Failure> 
                 lists.extend(read_lists(&file)?);
             }
             let fetcher = fetcher.unwrap_or_else(|| PathBuf::from(FETCHER));
-            build(&index, &protect, &lists, &fetcher, out)
+            build(index.as_deref(), &protect, &lists, &fetcher, out)
         }
         Command::Explain { index, name, kind } => explain(&index, &name, kind, out),
         #[cfg(target_os = "linux")]
@@ -125,9 +125,13 @@ fn read_lists(file: &Path) -> Result<Vec<ListArg>, Failure> {
 fn print_list(
     name: &str,
     source: &str,
-    report: &ListReport,
+    report: Option<&ListReport>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
+    let Some(report) = report else {
+        writeln!(out, "list name={name} failed=rule-limit")?;
+        return Ok(());
+    };
     writeln!(
         out,
         "list name={name} source={source} lines={} rules={} exceptions={} disabled={} \
@@ -154,7 +158,7 @@ fn print_list(
 }
 
 fn build(
-    index: &Path,
+    index: Option<&Path>,
     protect: &[String],
     lists: &[ListArg],
     fetcher: &Path,
@@ -178,7 +182,7 @@ fn build(
             Source::File(file) => {
                 let mut reader = builder.read(number)?;
                 let _: u64 = mfdns_sys::file::read_in_pieces(file, |piece| reader.feed(piece))?;
-                print_list(name, "file", &reader.finish(), out)?;
+                print_list(name, "file", reader.finish_complete().as_ref(), out)?;
             }
             Source::Urls(urls) => {
                 if let Some(failure) = fetch(&mut builder, number, urls, &mut uclient, out, name)? {
@@ -189,15 +193,36 @@ fn build(
             }
         }
     }
-    let built = builder.finish()?;
-    mfdns_sys::file::write_atomically(index, &built.file)?;
-    // validated by the builder, which gives its checksum
+    let Some(index) = index else {
+        let report = builder.count_only()?;
+        writeln!(
+            out,
+            "index file=--dry-run bytes=0 lists={} rules={} entries={} peak={} checksum=none",
+            lists.len(),
+            report.rules,
+            report.entries,
+            report.peak_bytes
+        )?;
+        return Ok(());
+    };
+    let built = mfdns_sys::file::write_atomically_with(
+        index,
+        |file| builder.finish_to(file).map_err(Failure::Build),
+        |temporary, meta| {
+            let mapped = mfdns_sys::mapped::Mapped::open(temporary, INDEX_LIMIT)?;
+            let validated = Index::validate(mapped.bytes()).map_err(Failure::Index)?;
+            if validated.checksum() != meta.checksum {
+                return Err(Failure::Index(IndexError::Checksum));
+            }
+            Ok(())
+        },
+    )?;
     let checksum = built.checksum;
     writeln!(
         out,
         "index file={} bytes={} lists={} rules={} entries={} peak={} checksum={checksum:016x}",
         index.display(),
-        built.file.len(),
+        built.bytes,
         lists.len(),
         built.report.rules,
         built.report.entries,
@@ -223,7 +248,7 @@ fn fetch(
         match fetcher.fetch(url, &mut |piece| reader.feed(piece)) {
             Ok(_) => {
                 let source = tried.saturating_add(1).to_string();
-                print_list(name, &source, &reader.finish(), out)?;
+                print_list(name, &source, reader.finish_complete().as_ref(), out)?;
                 return Ok(None);
             }
             Err(failure) => last = Some(failure),

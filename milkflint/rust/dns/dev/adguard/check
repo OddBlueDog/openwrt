@@ -1,0 +1,86 @@
+#!/bin/sh
+# Compare the same cases as mfdns-policy's adguard_home_rule_compatibility
+# against the actual release binaries. Run inside a disposable offline VM
+# with curl, with this directory copied intact. No live lists or settings.
+#   sh check /path/to/AdGuardHome /path/to/milkflint-dns
+set -eu
+agh=${1:?give the path to AdGuardHome}
+milk=${2:?give the path to milkflint-dns}
+fixtures=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+pid=
+cleanup() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$work/data/filters"
+cp "$fixtures/first.txt" "$work/data/filters/1.txt"
+cp "$fixtures/second.txt" "$work/data/filters/2.txt"
+cat > "$work/config.yaml" <<YAML
+http:
+  address: 127.0.0.1:13000
+users: []
+dns:
+  bind_hosts: [127.0.0.1]
+  port: 13053
+  upstream_dns: [127.0.0.1:13054]
+  use_private_ptr_resolvers: false
+filtering:
+  filtering_enabled: true
+  protection_enabled: true
+  filters_update_interval: 0
+filters:
+  - enabled: true
+    url: "$fixtures/first.txt"
+    name: first
+    id: 1
+  - enabled: true
+    url: "$fixtures/second.txt"
+    name: second
+    id: 2
+schema_version: 35
+YAML
+"$milk" build "$work/index" "block:first=$fixtures/first.txt" "block:second=$fixtures/second.txt"
+"$agh" -c "$work/config.yaml" -w "$work" --no-check-update > "$work/agh.log" 2>&1 &
+pid=$!
+get() {
+  curl --noproxy '*' -fs --max-time 3 "http://127.0.0.1:13000/control/filtering/$1"
+}
+tries=0
+until kill -0 "$pid" 2>/dev/null && get status | grep -Fq "$fixtures/second.txt"; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 15 ] || ! kill -0 "$pid" 2>/dev/null; then
+    cat "$work/agh.log" >&2
+    exit 1
+  fi
+  sleep 1
+done
+count=0
+while read -r name kind expected; do
+  reference=$(get "check_host?name=$name&qtype=$kind")
+  case "$reference" in
+    *'"reason":"FilteredBlackList"'*) actual=blocked ;;
+    *'"reason":"NotFilteredWhiteList"'*) actual=allowed ;;
+    *'"reason":"NotFilteredNotFound"'*) actual=unlisted ;;
+    *) echo "Unexpected response for $name $kind $reference" >&2; exit 1 ;;
+  esac
+  result=$("$milk" explain "$work/index" "$name" "$kind")
+  case "$result" in
+    *': blocked by '*) verdict=blocked ;;
+    *': allowed by '*) verdict=allowed ;;
+    *': not listed;'*) verdict=unlisted ;;
+    *) echo "Unexpected explanation $result" >&2; exit 1 ;;
+  esac
+  if [ "$actual" != "$expected" ] || [ "$verdict" != "$expected" ]; then
+    echo "$name $kind expected $expected, AdGuard Home $actual, Filtered Milk $verdict" >&2
+    exit 1
+  fi
+  count=$((count + 1))
+done < "$fixtures/cases.txt"
+[ "$count" -gt 0 ]
+echo "All $count cases agreed with AdGuard Home."

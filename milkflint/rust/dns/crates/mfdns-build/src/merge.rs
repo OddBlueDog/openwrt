@@ -1,17 +1,18 @@
 //! Sorted runs of hashed entries, and merging them.
 //!
 //! The builder never holds a list's text. Each rule becomes one 64-bit
-//! entry (the top 62 bits of its name's hash, and two bits saying how far
+//! entry (the top 61 bits of its name's hash, and three bits saying how far
 //! the rule reaches), as does each ancestor of a rule (the same, with
-//! neither bit set). Entries are gathered in chunks of a fixed size; a
+//! no bit set). Entries are gathered in chunks of a fixed size; a
 //! full chunk is sorted, its duplicates folded, and set aside as a run.
 //! Memory therefore grows by one chunk at a time, with no reallocation
 //! of what was gathered before, and is 8 bytes an entry.
 
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
 
-use mfdns_index::format::Masks;
+use mfdns_index::format::{Masks, bucket_bits};
 use mfdns_index::{ListId, ListSet};
 
 /// Entries in a chunk: 256 KiB of them.
@@ -21,8 +22,10 @@ pub(crate) const CHUNK: usize = 1 << 15;
 pub(crate) const SUBTREE: u64 = 1;
 /// Entry bit: the rule covers that host only.
 pub(crate) const HOST: u64 = 2;
-/// Both of an entry's bits: what is left is the hash.
-const REACH: u64 = SUBTREE | HOST;
+/// A wildcard has to remain distinct until `$badfilter` has been applied.
+pub(crate) const DESCENDANTS: u64 = 4;
+/// After removing these bits what remains is the hash.
+const REACH: u64 = SUBTREE | HOST | DESCENDANTS;
 
 /// An entry for a name whose hash is `hash`, reaching as `reach` says
 /// (no bit for an ancestor of rules).
@@ -37,11 +40,48 @@ pub(crate) struct Run {
     entries: Vec<u64>,
 }
 
+/// Partition on the high byte in place. Uniform hashes leave about
+/// 128 entries per partition at CHUNK size. The final sort also handles
+/// pathological inputs (including a single occupied partition).
+fn radix(entries: &mut [u64]) -> Option<()> {
+    let digit = |key: u64| usize::try_from(key >> 56).ok();
+    let mut ends = [0_usize; 256];
+    for &key in entries.iter() {
+        let count = ends.get_mut(digit(key)?)?;
+        *count = count.saturating_add(1);
+    }
+    let mut next = [0_usize; 256];
+    let mut total = 0_usize;
+    for (start, end) in next.iter_mut().zip(&mut ends) {
+        *start = total;
+        total = total.saturating_add(*end);
+        *end = total;
+    }
+    let mut start = 0;
+    for (bucket, end) in ends.into_iter().enumerate() {
+        // Swap each misplaced key into the first unfilled position of
+        // its destination, advancing that cursor even on a self-swap.
+        while let Some(&at) = next.get(bucket).filter(|&&at| at < end) {
+            let dest = digit(*entries.get(at)?)?;
+            let slot = next.get_mut(dest)?;
+            if dest != bucket {
+                entries.swap(at, *slot);
+            }
+            *slot = slot.saturating_add(1);
+        }
+        entries.get_mut(start..end)?.sort_unstable();
+        start = end;
+    }
+    Some(())
+}
+
 impl Run {
     /// Sorts a chunk and folds the entries that share a key into one.
     pub(crate) fn seal(list: ListId, mut entries: Vec<u64>) -> Self {
-        entries.sort_unstable();
-        // the same key sorts together whatever its two low bits
+        if entries.len() < 512 || radix(&mut entries).is_none() {
+            entries.sort_unstable();
+        }
+        // the same key sorts together whatever its three low bits
         entries.dedup_by(|next, kept| {
             let same = (*next ^ *kept) & !REACH == 0;
             if same {
@@ -60,11 +100,15 @@ impl Run {
     pub(crate) fn merged(list: ListId, runs: &[Self]) -> Self {
         let total = runs.iter().map(|run| run.entries.len()).sum();
         let mut entries = Vec::with_capacity(total);
-        entries.extend(Merge::new(runs).map(|(key, masks)| {
-            let subtree = if masks.subtree.is_empty() { 0 } else { SUBTREE };
-            let host = if masks.host.is_empty() { 0 } else { HOST };
-            key | subtree | host
-        }));
+        let mut merge = Merge::new(runs);
+        loop {
+            let mut reach = 0;
+            let Some(key) = merge.next_key(|_, value| reach |= value & REACH) else {
+                break;
+            };
+            entries.push(key | reach);
+        }
+        entries.shrink_to_fit();
         Self { list, entries }
     }
 
@@ -93,33 +137,133 @@ impl Run {
         }
     }
 
+    /// Whether this name already contributes to the rule count.
+    pub(crate) fn blocks(&self, hash: u64) -> bool {
+        let key = entry(hash, 0);
+        self.entries
+            .binary_search_by_key(&key, |held| held & !REACH)
+            .ok()
+            .and_then(|at| self.entries.get(at))
+            .is_some_and(|held| held & REACH != 0)
+    }
+
     /// Bytes this run holds on the heap.
     pub(crate) const fn heap_bytes(&self) -> usize {
         self.entries.capacity().saturating_mul(size_of::<u64>())
     }
 }
 
-/// Every key of some runs once, ascending, with the lists that have a
-/// rule on it.
-pub(crate) struct Merge<'r> {
-    runs: &'r [Run],
-    /// The next entry of each run.
-    at: Vec<usize>,
-    /// The key each run is at, smallest on top.
-    heads: BinaryHeap<Reverse<(u64, usize)>>,
+/// The bucket count is often determined without a counting pass. The
+/// longest run and the sum of lengths bound the distinct key count.
+pub(crate) fn sizing(runs: &[Run]) -> (u8, usize) {
+    let max = runs.iter().map(|run| run.entries.len()).max().unwrap_or(0);
+    let total = runs.iter().map(|run| run.entries.len()).sum();
+    let bits = |count| bucket_bits(u32::try_from(count).unwrap_or(u32::MAX)).min(super::MAX_BITS);
+    if bits(max) == bits(total) {
+        return (bits(max), total);
+    }
+    let mut merge = Merge::new(runs);
+    let count = core::iter::from_fn(|| merge.next_key(|_, _| {})).count();
+    (bits(count), count)
+}
+
+/// A cursor over one sorted run.
+struct Cursor<'r> {
+    list: ListId,
+    rest: &'r [u64],
+}
+
+impl<'r> Cursor<'r> {
+    const fn new(run: &'r Run) -> Self {
+        Self {
+            list: run.list,
+            rest: run.entries.as_slice(),
+        }
+    }
+
+    fn key(&self) -> Option<u64> {
+        Some(entry(*self.rest.first()?, 0))
+    }
+
+    fn take(&mut self, visit: &mut impl FnMut(ListId, u64)) -> Option<()> {
+        let (&current, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        visit(self.list, current);
+        Some(())
+    }
+}
+
+/// The common one- and two-list cases need neither a heap nor an
+/// allocation for cursors.
+pub(crate) struct Merge<'r>(Heads<'r>);
+
+enum Heads<'r> {
+    One(Cursor<'r>),
+    Pair(Cursor<'r>, Cursor<'r>),
+    Many {
+        cursors: Vec<Cursor<'r>>,
+        heads: BinaryHeap<Reverse<(u64, usize)>>,
+    },
 }
 
 impl<'r> Merge<'r> {
     pub(crate) fn new(runs: &'r [Run]) -> Self {
-        let heads = runs
-            .iter()
-            .enumerate()
-            .filter_map(|(run, held)| Some(Reverse((entry(*held.entries.first()?, 0), run))))
-            .collect();
-        Self {
-            runs,
-            at: vec![0; runs.len()],
-            heads,
+        Self(match runs {
+            [one] => Heads::One(Cursor::new(one)),
+            [left, right] => Heads::Pair(Cursor::new(left), Cursor::new(right)),
+            _ => {
+                let cursors: Vec<_> = runs.iter().map(Cursor::new).collect();
+                let heads = cursors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| Some(Reverse((c.key()?, i))))
+                    .collect();
+                Heads::Many { cursors, heads }
+            }
+        })
+    }
+
+    /// Advance all runs with the smallest key. Counting can ignore the
+    /// payload, and merging chunks of a single list only needs reach bits.
+    fn next_key(&mut self, mut visit: impl FnMut(ListId, u64)) -> Option<u64> {
+        match &mut self.0 {
+            Heads::One(one) => {
+                let key = one.key()?;
+                one.take(&mut visit)?;
+                Some(key)
+            }
+            Heads::Pair(left, right) => {
+                let a = left.key();
+                let b = right.key();
+                let key = match (a, b) {
+                    (Some(x), Some(y)) => x.min(y),
+                    _ => a.or(b)?,
+                };
+                if a == Some(key) {
+                    left.take(&mut visit)?;
+                }
+                if b == Some(key) {
+                    right.take(&mut visit)?;
+                }
+                Some(key)
+            }
+            Heads::Many { cursors, heads } => {
+                let Reverse((key, _)) = *heads.peek()?;
+                while let Some(mut head) = heads.peek_mut() {
+                    let Reverse((next, run)) = *head;
+                    if next != key {
+                        break;
+                    }
+                    let cursor = cursors.get_mut(run)?;
+                    cursor.take(&mut visit)?;
+                    if let Some(following) = cursor.key() {
+                        *head = Reverse((following, run));
+                    } else {
+                        let _ = PeekMut::pop(head);
+                    }
+                }
+                Some(key)
+            }
         }
     }
 }
@@ -127,29 +271,17 @@ impl<'r> Merge<'r> {
 impl Iterator for Merge<'_> {
     type Item = (u64, Masks);
 
-    fn next(&mut self) -> Option<(u64, Masks)> {
-        let Reverse((key, _)) = *self.heads.peek()?;
+    fn next(&mut self) -> Option<Self::Item> {
         let mut masks = Masks::default();
-        while let Some(Reverse((next, run))) = self.heads.peek().copied() {
-            if next != key {
-                break;
+        let key = self.next_key(|id, value| {
+            let list = ListSet::only(id);
+            if value & (SUBTREE | DESCENDANTS) != 0 {
+                masks.descendants = masks.descendants.union(list);
             }
-            let _: Option<Reverse<(u64, usize)>> = self.heads.pop();
-            let held = self.runs.get(run)?;
-            let position = self.at.get_mut(run)?;
-            let entry_here = *held.entries.get(*position)?;
-            let list = ListSet::only(held.list);
-            if entry_here & SUBTREE != 0 {
-                masks.subtree = masks.subtree.union(list);
-            }
-            if entry_here & HOST != 0 {
+            if value & (SUBTREE | HOST) != 0 {
                 masks.host = masks.host.union(list);
             }
-            *position = position.saturating_add(1);
-            if let Some(following) = held.entries.get(*position) {
-                self.heads.push(Reverse((entry(*following, 0), run)));
-            }
-        }
+        })?;
         Some((key, masks))
     }
 }
@@ -168,14 +300,14 @@ mod tests {
 
     fn merged(runs: &[Run]) -> Vec<(u64, u64, u64)> {
         Merge::new(runs)
-            .map(|(key, masks)| (key, masks.subtree.bits(), masks.host.bits()))
+            .map(|(key, masks)| (key, masks.descendants.bits(), masks.host.bits()))
             .collect()
     }
 
     #[test]
     fn an_entry_is_a_hash_with_its_reach_in_the_low_bits() {
-        assert_eq!(entry(0xFFFF_FFFF_FFFF_FFFF, 0), 0xFFFF_FFFF_FFFF_FFFC);
-        assert_eq!(entry(0xFFFF_FFFF_FFFF_FFFC, SUBTREE), 0xFFFF_FFFF_FFFF_FFFD);
+        assert_eq!(entry(0xFFFF_FFFF_FFFF_FFFF, 0), 0xFFFF_FFFF_FFFF_FFF8);
+        assert_eq!(entry(0xFFFF_FFFF_FFFF_FFFC, SUBTREE), 0xFFFF_FFFF_FFFF_FFF9);
         assert_eq!(entry(0x1003, HOST), 0x1002);
         assert_eq!(entry(0x1000, SUBTREE | HOST), 0x1003);
     }
@@ -248,32 +380,50 @@ mod tests {
             merged(&runs),
             [
                 (0x100, 0b01, 0b11),
-                (0x200, 0b10, 0),
+                (0x200, 0b10, 0b10),
                 (0x300, 0, 0b01),
                 (0x400, 0, 0),
-                (0x500, 0b10, 0),
+                (0x500, 0b10, 0b10),
             ]
         );
         assert_eq!(merged(&[]), []);
     }
 
+    #[test]
+    fn a_merge_releases_duplicate_capacity() {
+        let runs: Vec<_> = (0..4).map(|_| Run::seal(list(0), vec![0, 8, 16])).collect();
+        let run = Run::merged(list(0), &runs);
+        assert_eq!(run.heap_bytes(), 24);
+        assert_eq!(sizing(&runs), (0, 12));
+    }
+
     proptest! {
+        #[test]
+        fn partition_matches_a_full_sort(mut data in proptest::collection::vec(any::<u64>(),512..1600)) {
+            let mut expected = data.clone();
+            expected.sort_unstable();
+            let allocation = data.as_ptr();
+            radix(&mut data).unwrap();
+            prop_assert_eq!(data.as_ptr(),allocation);
+            prop_assert_eq!(data,expected);
+        }
+
         /// However the entries are cut into chunks and lists, the merge
         /// gives each key once, in order, with every list that had it.
         #[test]
         fn a_merge_agrees_with_one_sorted_map(
-            entries in proptest::collection::vec((0_u64..40, 0_u64..4, 0_u8..3, 0_usize..5), 0..120),
+            entries in proptest::collection::vec((0_u64..40, 0_u64..8, 0_u8..3, 0_usize..5), 0..120),
         ) {
             let mut chunks: BTreeMap<(u8, usize), Vec<u64>> = BTreeMap::new();
             let mut expected: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for (key, reach, list_number, chunk) in entries {
-                let hash = key << 2;
+                let hash = key << 3;
                 chunks.entry((list_number, chunk)).or_default().push(entry(hash, reach));
                 let slot = expected.entry(hash).or_default();
-                if reach & SUBTREE != 0 {
+                if reach & (SUBTREE | DESCENDANTS) != 0 {
                     slot.0 |= 1 << list_number;
                 }
-                if reach & HOST != 0 {
+                if reach & (SUBTREE | HOST) != 0 {
                     slot.1 |= 1 << list_number;
                 }
             }

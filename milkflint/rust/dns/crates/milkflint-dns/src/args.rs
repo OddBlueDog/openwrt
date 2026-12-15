@@ -9,11 +9,11 @@ use mfdns_wire::RecordType;
 /// How the program is used: printed when the arguments make no command.
 pub(crate) const USAGE: &str = "\
 usage: milkflint-dns build <index> [--protect <name>]... [--lists <file>] [--fetcher <program>] <list>...
-       milkflint-dns explain <index> <name> [<type>]
+       milkflint-dns build --dry-run [same options and lists]\n       milkflint-dns explain <index> <name> [<type>]
        milkflint-dns front --settings <file> --rules <file> --index <file> --control <socket>
 
 build reads the lists and writes the index of what they block.
-  <list>     <role>[,subtree][,tlds]:<name>=<source>
+  --dry-run  print counts without writing an index\n  <list>     <role>[,subtree][,tlds]:<name>=<source>
              role: block, or allow for an allowlist
              subtree: a bare name in the list covers what is under it
              tlds: the list may hold rules on whole top-level names
@@ -25,7 +25,7 @@ build reads the lists and writes the index of what they block.
              /bin/uclient-fetch if left out
 
 explain says what the filter does with a lookup of <name>, and why.
-  <type>     a, aaaa or a record type's number; a if left out
+  <type>     DNS type name (A, AAAA, HTTPS, etc.) or number, default A
 
 front answers the devices' lookups (on the router, on Linux).
   --settings  the settings file the router's side writes
@@ -70,8 +70,8 @@ pub(crate) struct FrontFiles {
 pub(crate) enum Command {
     /// Build an index from lists.
     Build {
-        /// Where the index is written.
-        index: PathBuf,
+        /// Where the index is written, or None for a count-only trial.
+        index: Option<PathBuf>,
         /// Names no list may block, beside the built-in ones.
         protect: Vec<String>,
         lists: Vec<ListArg>,
@@ -156,17 +156,16 @@ pub(crate) fn list(argument: &str) -> Result<ListArg, Usage> {
     })
 }
 
-/// Reads a record type: `a`, `aaaa` or its number.
+/// Accepts the same names as `$dnstype`, or a wire type number.
 fn kind(argument: &str) -> Result<RecordType, Usage> {
-    match argument.to_ascii_lowercase().as_str() {
-        "a" => Ok(RecordType::A),
-        "aaaa" => Ok(RecordType::AAAA),
-        number => number.parse().map(RecordType).or_else(|_| {
-            usage(format!(
-                "{argument}: a record type is a, aaaa or a number up to 65535"
+    mfdns_rules::Types::wire_code(argument.as_bytes())
+        .or_else(|| argument.parse().ok().filter(|code| *code != 0))
+        .map(RecordType)
+        .ok_or_else(|| {
+            Usage(format!(
+                "{argument}: expected a DNS type name or a number from 1 to 65535"
             ))
-        }),
-    }
+        })
 }
 
 /// Reads the front's `--option <file>` pairs, each exactly once, in any
@@ -247,7 +246,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, Usage> {
                 }
             }
             Ok(Command::Build {
-                index: PathBuf::from(index),
+                index: (index != "--dry-run").then(|| PathBuf::from(index)),
                 protect,
                 lists,
                 lists_file,
@@ -360,7 +359,7 @@ mod tests {
         assert_eq!(
             command,
             Ok(Command::Build {
-                index: PathBuf::from("/tmp/index"),
+                index: Some(PathBuf::from("/tmp/index")),
                 protect,
                 lists,
                 lists_file: Some(PathBuf::from("/var/run/job")),
@@ -371,7 +370,7 @@ mod tests {
         assert_eq!(
             parsed(&["build", "out"]),
             Ok(Command::Build {
-                index: PathBuf::from("out"),
+                index: Some(PathBuf::from("out")),
                 protect: vec![],
                 lists: vec![],
                 lists_file: None,
@@ -394,6 +393,10 @@ mod tests {
         assert_eq!(
             parsed(&["explain", "index", "Example.com", "a"]),
             Ok(explain(RecordType::A))
+        );
+        assert_eq!(
+            parsed(&["explain", "index", "Example.com", "HTTPS"]),
+            Ok(explain(RecordType(65)))
         );
         assert_eq!(
             parsed(&["explain", "index", "Example.com", "AAAA"]),
@@ -481,7 +484,7 @@ mod tests {
 
     #[test]
     fn what_makes_no_command() {
-        let cases: [(&[&str], &str); 20] = [
+        let cases: [(&[&str], &str); 21] = [
             (&[], "which command?"),
             (&["serve"], "serve: not a command"),
             (
@@ -544,8 +547,12 @@ mod tests {
                 "explain: which index, and which name?",
             ),
             (
-                &["explain", "index", "x", "mx"],
-                "mx: a record type is a, aaaa or a number up to 65535",
+                &["explain", "index", "x", "UNKNOWN"],
+                "UNKNOWN: expected a DNS type name or a number from 1 to 65535",
+            ),
+            (
+                &["explain", "index", "x", "0"],
+                "0: expected a DNS type name or a number from 1 to 65535",
             ),
             (
                 &["explain", "index", "x", "a", "b"],
@@ -558,7 +565,7 @@ mod tests {
         }
         assert_eq!(
             parsed(&["explain", "index", "x", "65536"]),
-            Err("65536: a record type is a, aaaa or a number up to 65535".to_owned())
+            Err("65536: expected a DNS type name or a number from 1 to 65535".to_owned())
         );
     }
 }

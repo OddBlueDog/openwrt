@@ -93,16 +93,13 @@ impl Hours {
             }
         }
         if matches!(lookup.outcome, Outcome::Blocked | Outcome::Observed) {
-            for (list, count) in hour.by_list.iter_mut().enumerate() {
-                if lookup
-                    .lists
-                    .checked_shr(u32::try_from(list).unwrap_or(u32::MAX))
-                    .unwrap_or(0)
-                    & 1
-                    == 1
-                {
+            let mut bits = lookup.lists;
+            while bits != 0 {
+                let idx = usize::try_from(bits.trailing_zeros()).unwrap_or(64);
+                if let Some(count) = hour.by_list.get_mut(idx) {
                     *count = count.saturating_add(1);
                 }
+                bits &= bits.wrapping_sub(1);
             }
         }
     }

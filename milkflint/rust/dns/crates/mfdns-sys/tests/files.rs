@@ -32,6 +32,8 @@ fn a_file_written_is_the_file_read() {
 fn an_index_is_readable_by_its_owner_alone() {
     use std::os::unix::fs::PermissionsExt;
     let path = scratch("private");
+    // Interrupted marker write: its temporary must not block the next one.
+    file::write_atomically(&scratch("private.tmp"), b"stale").unwrap();
     file::write_atomically(&path, b"holds a key").unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "{mode:o}");
@@ -152,4 +154,32 @@ fn the_clock_starts_at_zero_and_never_steps_back() {
 fn the_random_source_gives_different_numbers() {
     let drawn: std::collections::BTreeSet<u64> = (0..32).map(|_| random_u64().unwrap()).collect();
     assert_eq!(drawn.len(), 32);
+}
+
+#[test]
+fn a_failed_writer_or_verifier_leaves_the_previous_file_and_no_temporary() {
+    use std::io::Write;
+    let path = scratch("stream");
+    file::write_atomically(&path, b"old").unwrap();
+    let temporary = scratch("stream.tmp");
+    for fail_write in [false, true] {
+        let refuse = || Error::TooLarge {
+            path: path.clone(),
+            limit: 1,
+        };
+        let result = file::write_atomically_with(
+            &path,
+            |out| {
+                out.write_all(b"partial").unwrap();
+                if fail_write { Err(refuse()) } else { Ok(()) }
+            },
+            |pending, ()| {
+                assert_eq!(file::read(pending, 10).unwrap(), b"partial");
+                Err(refuse())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(file::read(&path, 10).unwrap(), b"old");
+        assert!(!temporary.exists());
+    }
 }

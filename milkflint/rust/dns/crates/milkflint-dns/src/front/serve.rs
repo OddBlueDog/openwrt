@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use mfdns_ctl::{Refusal, Request, Response};
 use mfdns_front::Front;
-use mfdns_index::{Exact, Index};
+use mfdns_index::{Exact, Index, Validated};
 use mfdns_policy::Policy;
 use mfdns_sys::clock::Clock;
 use mfdns_sys::mapped::Mapped;
@@ -108,34 +108,18 @@ fn mark(marker: &Path, checksum: u64) {
     }
 }
 
-/// Maps the index at `path`, not yet validated.
-fn map(path: &Path) -> Result<Mapped, Refusal> {
-    Mapped::open(path, INDEX_LIMIT).map_err(|error| match error {
+/// Each mapping passes validation here exactly once, while the old
+/// mapping and its borrowed view remain available on refusal.
+fn load(path: &Path) -> Result<Validated<Mapped>, Refusal> {
+    let mapped = Mapped::open(path, INDEX_LIMIT).map_err(|error| match error {
         mfdns_sys::Error::TooLarge { .. } => Refusal::NotAnIndex,
         _ => Refusal::NoIndex,
-    })
+    })?;
+    Validated::new(mapped).map_err(|_| Refusal::NotAnIndex)
 }
 
-/// Maps the index at `path` and validates it, and gives its checksum.
-fn load(path: &Path) -> Result<(Mapped, u64), Refusal> {
-    let mapped = map(path)?;
-    let found = Index::validate(mapped.bytes())
-        .map_err(|_| Refusal::NotAnIndex)?
-        .checksum();
-    Ok((mapped, found))
-}
-
-/// A new index mapped in place of the one in use, until it is validated:
-/// the mapping it replaced, to go back to if it fails, and the request.
-struct Checking {
-    replaced: Option<Mapped>,
-    checksum: u64,
-    asker: usize,
-}
-
-/// What a front starts with: the index (and whether it is new, so to be
-/// marked), and the checksum of one set aside.
-type Start = (Option<(Mapped, u64, bool)>, Option<u64>);
+/// The starting index, whether to mark it, and any quarantined checksum.
+type Start = (Option<(Validated<Mapped>, bool)>, Option<u64>);
 
 /// The index to start with: the file, trusted, unless the marker names
 /// it, in which case it is set aside and the one before it takes its
@@ -150,7 +134,7 @@ fn at_start(index: &Path, beside: &Beside) -> Start {
             return (None, None);
         }
     };
-    let checksum = loaded.1;
+    let checksum = loaded.checksum();
     match marked(&beside.loading) {
         Some(other) if other == checksum => {}
         found => {
@@ -161,7 +145,7 @@ fn at_start(index: &Path, beside: &Beside) -> Start {
                     "a marker of another index could not be removed: {error}"
                 ));
             }
-            return (Some((loaded.0, checksum, false)), None);
+            return (Some((loaded, false)), None);
         }
     }
     drop(loaded);
@@ -174,7 +158,7 @@ fn at_start(index: &Path, beside: &Beside) -> Start {
     let previous = mfdns_sys::file::rename(&beside.previous, index)
         .ok()
         .and_then(|()| load(index).ok())
-        .map(|(mapped, found)| (mapped, found, true));
+        .map(|mapped| (mapped, true));
     if previous.is_none() {
         log(format_args!(
             "no index before it to use: your rules alone until one is loaded"
@@ -286,47 +270,21 @@ pub(crate) fn run(files: &FrontFiles) -> Result<(), Failure> {
     let beside = Beside::of(&files.index);
     let (started_with, quarantined) = at_start(&files.index, &beside);
     front.set_quarantined(quarantined);
-    let mut mapped = started_with.map(|(mapped, checksum, new)| {
+    let mut mapped = started_with.map(|(mapped, new)| {
         if new {
-            mark(&beside.loading, checksum);
+            mark(&beside.loading, mapped.checksum());
             shell.trust_after(beside.loading.clone(), TRUSTED_AFTER);
         }
         mapped
     });
     // a control connection waiting to hear which index is in use
     let mut loaded_for = None;
-    let mut checking: Option<Checking> = None;
     loop {
-        // each mapping is validated here, once: a new index is validated
-        // on the front's one thread, so a lookup that arrives meanwhile
-        // waits for it
-        let found = mapped
+        let index = mapped
             .as_ref()
-            .map(|mapped| Index::validate(mapped.bytes()));
-        let index = match (found, checking.take()) {
-            (Some(Ok(index)), Some(new)) if index.checksum() == new.checksum => {
-                // the old mapping goes with the old index
-                mark(&beside.loading, new.checksum);
-                shell.trust_after(beside.loading.clone(), TRUSTED_AFTER);
-                loaded_for = Some(new.asker);
-                Some(index)
-            }
-            (found, Some(new)) => {
-                let refusal = match found {
-                    Some(Ok(_)) => Refusal::WrongIndex,
-                    _ => Refusal::NotAnIndex,
-                };
-                log(format_args!(
-                    "index {:016x} not loaded ({refusal:?}): the one in use stays",
-                    new.checksum
-                ));
-                shell.answer_asker(new.asker, &Response::Refused(refusal));
-                mapped = new.replaced;
-                continue;
-            }
-            (Some(Ok(index)), None) => Some(index),
-            (Some(Err(_)) | None, None) => None,
-        };
+            .map(Validated::view)
+            .transpose()
+            .map_err(Failure::Index)?;
         if let Some(index) = index {
             log(format_args!(
                 "index {:016x} in use: {} entries, {} lists",
@@ -356,7 +314,14 @@ pub(crate) fn run(files: &FrontFiles) -> Result<(), Failure> {
                 shell.answer_asker(asker, &Response::Refused(Refusal::Quarantined));
                 continue;
             }
-            match map(&files.index) {
+            let candidate = load(&files.index).and_then(|new| {
+                if new.checksum() == checksum {
+                    Ok(new)
+                } else {
+                    Err(Refusal::WrongIndex)
+                }
+            });
+            match candidate {
                 Ok(new) => break (new, checksum, asker),
                 Err(refusal) => {
                     log(format_args!(
@@ -366,10 +331,9 @@ pub(crate) fn run(files: &FrontFiles) -> Result<(), Failure> {
                 }
             }
         };
-        checking = Some(Checking {
-            replaced: mapped.replace(new),
-            checksum,
-            asker,
-        });
+        mark(&beside.loading, checksum);
+        shell.trust_after(beside.loading.clone(), TRUSTED_AFTER);
+        mapped = Some(new);
+        loaded_for = Some(asker);
     }
 }

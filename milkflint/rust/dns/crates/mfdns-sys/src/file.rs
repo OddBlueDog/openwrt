@@ -86,27 +86,49 @@ fn temporary(path: &Path) -> PathBuf {
 ///
 /// [`Error::File`] if any step fails; `path` is then as it was.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    // The marker has a single writer. A crash may have left its private
+    // sibling behind. Unlink it rather than truncating a pre-existing inode.
+    remove(&temporary(path))?;
+    write_atomically_with(
+        path,
+        |out| out.write_all(bytes).map_err(failed(path)),
+        |_, ()| Ok(()),
+    )
+}
+
+/// Stream a new file into a private sibling and verify the flushed
+/// contents before publication. The caller must serialize writers to
+/// this path and remove an abandoned `.tmp` after a killed writer.
+///
+/// # Errors
+/// The writer's or verifier's error, or [`Error::File`] for a failed
+/// create, flush, sync or rename. None replaces the destination.
+pub fn write_atomically_with<T, E: From<Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<T, E>,
+    verify: impl FnOnce(&Path, &T) -> Result<(), E>,
+) -> Result<T, E> {
     let temporary = temporary(path);
-    let written = OpenOptions::new()
+    // Never truncate an inode that another process may still have mapped.
+    let mut file = OpenOptions::new()
+        .read(true)
         .write(true)
-        .create(true)
-        .truncate(true)
-        // an index holds the key of its hash
+        .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
-    written.map_err(|source| {
-        // best effort: what matters is the error that is on its way out
+        .map_err(failed(path))?;
+    let result = (|| {
+        let value = write(&mut file)?;
+        file.flush().map_err(failed(path))?;
+        verify(&temporary, &value)?;
+        file.sync_all().map_err(failed(path))?;
+        fs::rename(&temporary, path).map_err(failed(path))?;
+        Ok(value)
+    })();
+    if result.is_err() {
         drop(fs::remove_file(&temporary));
-        Error::File {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
+    }
+    result
 }
 
 /// Gives the file at `from` the name `to`, in place of any file there.

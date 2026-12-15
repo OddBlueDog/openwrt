@@ -318,7 +318,8 @@ pub struct Status {
     pub uptime_secs: u64,
     /// The checksum of the index in use, if one is.
     pub index: Option<u64>,
-    /// Entries in that index.
+    /// Distinct names with block rules. Excludes ancestor markers and
+    /// includes names with only type-restricted rules.
     pub entries: u32,
     /// Lists in that index.
     pub lists: u8,

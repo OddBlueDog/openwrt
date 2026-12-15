@@ -1,0 +1,2 @@
+# Raw fuzzer inputs include intentional spaces, CRLF and arbitrary bytes.
+seeds/** binary

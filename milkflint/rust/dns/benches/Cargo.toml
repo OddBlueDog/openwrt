@@ -12,6 +12,7 @@ mfdns-build.workspace = true
 mfdns-index.workspace = true
 mfdns-policy.workspace = true
 mfdns-rules.workspace = true
+mfdns-stats.workspace = true
 mfdns-sys.workspace = true
 mfdns-wire.workspace = true
 

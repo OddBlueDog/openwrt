@@ -13,15 +13,11 @@
 //! 3. The user's allow rules. Nothing overrides them.
 //! 4. The user's block rules.
 //! 5. A list added as an allowlist allows across all lists.
-//! 6. Each list that blocks the name blocks it, unless that same list has
-//!    an exception for it; a list's `$important` block stands over its own
-//!    exceptions, and its `$important` exception over those.
-//! 7. Otherwise pass it on, and run 3 to 6 on each CNAME target of the
-//!    answer.
-//!
-//! Two things here differ from other filters on purpose: the user's allow
-//! rule always wins, and a blocklist's exceptions apply to that blocklist
-//! alone, so that no list can unblock what another blocks.
+//! 6. Across blocklists, an explicit `@@` exception wins at equal
+//!    priority. `$important` beats ordinary rules. Exclusions generated
+//!    by `$denyallow` or RPZ passthrough stay local to their list.
+//! 7. Otherwise pass it on and apply 3 to 6 to each CNAME target, using
+//!    the record type of the alias itself.
 //!
 //! No list can block a protected name ([`PROTECTED`] and the names in
 //! [`Settings::protected`]): that is decided here, where the index is
@@ -241,43 +237,77 @@ enum Found {
     Blocked(Match),
 }
 
-/// What the lists' exact strings say about one name, kind by kind.
+/// Matching lists and the depth of the first rule at this priority.
 #[derive(Clone, Copy, Default)]
-struct Said {
-    /// The allowlists that have it, and the labels of the first rule
-    /// found among them.
-    allow: ListSet,
-    allow_labels: u8,
-    /// The blocklists with an exception for it.
-    exception: ListSet,
-    /// Those with an `$important` block on it.
-    important: ListSet,
-    /// Those with an `$important` exception for it.
-    important_exception: ListSet,
+struct Sources {
+    lists: ListSet,
+    depth: u8,
 }
 
-impl Said {
-    fn of(table: Exact<'_>, domain: Domain<'_>) -> Self {
-        let mut said = Self::default();
-        for record in table.matches(domain) {
-            match record.kind {
-                Kind::Allow => {
-                    if said.allow.is_empty() {
-                        said.allow_labels = labels(record.domain);
-                    }
-                    said.allow = said.allow.union(record.lists);
-                }
-                Kind::Exception => said.exception = said.exception.union(record.lists),
-                Kind::Important => said.important = said.important.union(record.lists),
-                Kind::ImportantException => {
-                    said.important_exception = said.important_exception.union(record.lists);
-                }
-                // an index's blocks are its hashed entries
-                Kind::Block => {}
-            }
+impl Sources {
+    fn add(&mut self, lists: ListSet, domain: Domain<'_>) {
+        if self.lists.is_empty() {
+            self.depth = labels(domain);
         }
-        said
+        self.lists = self.lists.union(lists);
     }
+
+    fn found(self) -> Option<Match> {
+        (!self.lists.is_empty()).then_some(Match {
+            cause: Cause::Lists(self.lists),
+            labels: self.depth,
+            through: Through::Name,
+        })
+    }
+}
+
+/// The small exact table holds every exception, and any rule with a
+/// priority or a type constraint. Ordinary blocks stay in the hash index.
+fn exact_decision(
+    table: Exact<'_>,
+    domain: Domain<'_>,
+    kind: RecordType,
+) -> (Option<Found>, ListSet) {
+    let mut allow = Sources::default();
+    let mut exception = Sources::default();
+    let mut important = Sources::default();
+    let mut important_exception = Sources::default();
+    let mut typed_block = Sources::default();
+    let mut excluded = ListSet::EMPTY;
+    let applicable = || table.matches(domain).filter(|r| r.types.contains(kind.0));
+    for record in applicable() {
+        let sources = match record.kind {
+            Kind::Allow => &mut allow,
+            Kind::Exception => &mut exception,
+            Kind::Important => &mut important,
+            Kind::ImportantException => &mut important_exception,
+            Kind::Block => &mut typed_block,
+            Kind::Exclusion => {
+                excluded = excluded.union(record.lists);
+                continue;
+            }
+        };
+        sources.add(record.lists, record.domain);
+    }
+    let block = |sources: Sources, rule| {
+        let lists = sources.lists.minus(excluded);
+        let mut hit = Sources { lists, ..sources }.found()?;
+        // Only a partial exclusion can leave a block with the wrong
+        // suffix. In that case find the first surviving match.
+        if lists != sources.lists {
+            let first = applicable().find(|r| r.kind == rule && !r.lists.is_subset_of(excluded))?;
+            hit.labels = labels(first.domain);
+        }
+        Some(Found::Blocked(hit))
+    };
+    let verdict = allow
+        .found()
+        .or_else(|| important_exception.found())
+        .map(Found::Allowed)
+        .or_else(|| block(important, Kind::Important))
+        .or_else(|| exception.found().map(Found::Allowed))
+        .or_else(|| block(typed_block, Kind::Block));
+    (verdict, excluded)
 }
 
 /// The number of labels in `domain`.
@@ -305,15 +335,39 @@ pub const fn refusal_for(error: QueryError) -> Option<Rcode> {
 /// The longest text [`key_text`] writes.
 pub const KEY_TEXT_MAX: usize = MAX_DOMAIN;
 
-/// The text a name is looked up as: lower case, labels joined by dots.
-/// `None` for the root and for a name with no such text.
+/// A statistics key safe to show on one line.
 ///
-/// It is what the rules are matched on, so it is the form to count and to
-/// show a name in: two spellings of one name are one name.
+/// Only real label boundaries become dots. Escape every octet outside
+/// the rule alphabet as `\DDD`,
+/// including backslashes, so two different labels cannot look the same.
+/// Return `None` for the root or if the full spelling will not fit.
 pub fn key_text<'b>(name: &Name, buffer: &'b mut [u8; KEY_TEXT_MAX]) -> Option<&'b [u8]> {
-    Domain::from_labels(name.labels(), buffer)
-        .ok()
-        .map(Domain::as_bytes)
+    let mut out = buffer.iter_mut();
+    for (position, label) in name.labels().enumerate() {
+        if position != 0 {
+            *out.next()? = b'.';
+        }
+        for &byte in label {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                *out.next()? = byte.to_ascii_lowercase();
+            } else {
+                *out.next()? = b'\\';
+                *out.next()? = b'0'.saturating_add(byte / 100);
+                *out.next()? = b'0'.saturating_add(byte / 10 % 10);
+                *out.next()? = b'0'.saturating_add(byte % 10);
+            }
+        }
+    }
+    let used = KEY_TEXT_MAX.saturating_sub(out.len());
+    buffer.get(..used).filter(|text| !text.is_empty())
+}
+
+/// No rule can contain a literal dot within a label. Keep such a label
+/// opaque using a byte outside the rule alphabet. This retains the depth
+/// and every real ancestor, including strict wildcard matches. Never use
+/// this key for display or to identify the original name.
+fn lookup_domain<'b>(name: &Name, buffer: &'b mut [u8; MAX_DOMAIN]) -> Option<Domain<'b>> {
+    Domain::for_lookup(name.labels(), buffer).ok()
 }
 
 const fn forward(verdict: Verdict, screen: Screen) -> Decision {
@@ -339,8 +393,7 @@ impl Policy<'_> {
     /// "Check a name" asks.
     pub fn examine(&self, name: &Name, kind: RecordType) -> Decision {
         let mut buffer = [0_u8; MAX_DOMAIN];
-        // the root, and a name with no text form, are in no list
-        let domain = Domain::from_labels(name.labels(), &mut buffer).ok();
+        let domain = lookup_domain(name, &mut buffer);
         if let Some(special) = self.special(domain, kind) {
             let reply = self.special_reply(special, kind);
             return Decision {
@@ -351,7 +404,7 @@ impl Policy<'_> {
         if self.settings.filtering == Filtering::Paused {
             return forward(Verdict::Paused, Screen::Nothing);
         }
-        match domain.map_or(Found::Unlisted, |domain| self.find(domain)) {
+        match domain.map_or(Found::Unlisted, |domain| self.find(domain, kind)) {
             Found::Blocked(found) => self.blocked(found, kind),
             Found::Allowed(found) => forward(Verdict::Allowed(found), Screen::Nothing),
             Found::Unlisted => forward(Verdict::Unlisted, Screen::Aliases),
@@ -367,8 +420,8 @@ impl Policy<'_> {
         }
         response.aliases().find_map(|target| {
             let mut buffer = [0_u8; MAX_DOMAIN];
-            let domain = Domain::from_labels(target.labels(), &mut buffer).ok()?;
-            match self.find(domain) {
+            let domain = lookup_domain(&target, &mut buffer)?;
+            match self.find(domain, RecordType::CNAME) {
                 Found::Blocked(found) => {
                     let through_alias = Match {
                         through: Through::Alias,
@@ -416,10 +469,7 @@ impl Policy<'_> {
         let domain = domain?;
         let name = domain.as_bytes();
         let address = kind == RecordType::A || kind == RecordType::AAAA;
-        if domain
-            .suffixes()
-            .any(|suffix| suffix.as_bytes() == DISCOVERY)
-        {
+        if name == DISCOVERY || name.ends_with(b".resolver.arpa") {
             Some(Special::Discovery)
         } else if name == HEALTH_NAME.as_bytes() {
             Some(Special::Health)
@@ -486,22 +536,19 @@ impl Policy<'_> {
     /// True if no list may block `domain`: it is, or is under, a
     /// protected name.
     fn protected(&self, domain: Domain<'_>) -> bool {
-        domain.suffixes().any(|suffix| {
-            PROTECTED
-                .iter()
-                .any(|name| name.as_bytes() == suffix.as_bytes())
-                || self.settings.protected.contains(&suffix)
-        })
+        let name = domain.as_bytes();
+        let tld = name.rsplit(|&b| b == b'.').next().unwrap_or_default();
+        PROTECTED
+            .iter()
+            .any(|protected| protected.as_bytes() == tld)
+            || self.settings.protected.iter().any(|protected| {
+                name.strip_suffix(protected.as_bytes())
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"."))
+            })
     }
 
     /// Steps 3 to 6 for one name.
-    ///
-    /// The lists are read lazily: the hashed blocks first, and what the
-    /// lists' exact strings say (allowlists, exceptions) once a block is
-    /// found. A name that no list blocks is still looked for in the
-    /// allowlists: step 5 decides for it too, so its CNAME targets are not
-    /// screened (step 7 is for the names steps 3 to 6 leave undecided).
-    fn find(&self, domain: Domain<'_>) -> Found {
+    fn find(&self, domain: Domain<'_>, kind: RecordType) -> Found {
         let own = |labels| Match {
             cause: Cause::OwnRule,
             labels,
@@ -509,46 +556,51 @@ impl Policy<'_> {
         };
         let mut own_block = None;
         for record in self.own.matches(domain) {
+            if !record.types.contains(kind.0) {
+                continue;
+            }
             match record.kind {
                 Kind::Allow => return Found::Allowed(own(labels(record.domain))),
                 Kind::Block if own_block.is_none() => own_block = Some(labels(record.domain)),
                 // a table of the user's rules holds only those two kinds
-                Kind::Block | Kind::Exception | Kind::Important | Kind::ImportantException => {}
+                Kind::Block
+                | Kind::Exception
+                | Kind::Important
+                | Kind::ImportantException
+                | Kind::Exclusion => {}
             }
         }
         if let Some(labels) = own_block {
             return Found::Blocked(own(labels));
         }
-        let Some(index) = self.index.filter(|_| !self.protected(domain)) else {
+        let Some(index) = self.index.as_ref().filter(|_| !self.protected(domain)) else {
             return Found::Unlisted;
         };
-        let by_lists = |lists, labels| Match {
-            cause: Cause::Lists(lists),
-            labels,
-            through: Through::Name,
-        };
-        let mut said = None;
-        for hit in index.hits(domain) {
-            let said = *said.get_or_insert_with(|| Said::of(index.exact(), domain));
-            if !said.allow.is_empty() {
-                return Found::Allowed(by_lists(said.allow, said.allow_labels));
+        // An exception may be more specific than the first block.
+        // Save the cursor after that hit: only an exclusion removing
+        // all its lists can require a later ordinary hit.
+        let mut hits = index.hits(domain);
+        let first = hits.next();
+        let excluded = if hits.clone().may_have_exact() {
+            let (decision, local) = exact_decision(index.exact(), domain, kind);
+            if let Some(found) = decision {
+                return found;
             }
-            // a list's block stands unless it has an exception that its own
-            // `$important` does not override, or an `$important` exception
-            let standing = hit
-                .lists
-                .minus(said.exception.minus(said.important))
-                .minus(said.important_exception);
-            if !standing.is_empty() {
-                return Found::Blocked(by_lists(standing, labels(hit.suffix)));
-            }
-        }
-        let said = said.unwrap_or_else(|| Said::of(index.exact(), domain));
-        if said.allow.is_empty() {
-            Found::Unlisted
+            local
         } else {
-            Found::Allowed(by_lists(said.allow, said.allow_labels))
+            ListSet::EMPTY
+        };
+        for hit in first.into_iter().chain(hits) {
+            let lists = hit.lists.minus(excluded);
+            if !lists.is_empty() {
+                return Found::Blocked(Match {
+                    cause: Cause::Lists(lists),
+                    labels: labels(hit.suffix),
+                    through: Through::Name,
+                });
+            }
         }
+        Found::Unlisted
     }
 }
 

@@ -69,31 +69,78 @@ impl State {
     }
 }
 
+/// Incremental SipHash-1-3. Only a partial final word survives each update.
+pub struct SipHasher13 {
+    state: State,
+    tail: u64,
+    length: usize,
+}
+
+impl fmt::Debug for SipHasher13 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SipHasher13(..)")
+    }
+}
+
+impl SipHasher13 {
+    /// Start a hash under the file's key.
+    pub const fn new(key: SipKey) -> Self {
+        Self {
+            state: State {
+                v0: key.k0 ^ 0x736f_6d65_7073_6575,
+                v1: key.k1 ^ 0x646f_7261_6e64_6f6d,
+                v2: key.k0 ^ 0x6c79_6765_6e65_7261,
+                v3: key.k1 ^ 0x7465_6462_7974_6573,
+            },
+            tail: 0,
+            length: 0,
+        }
+    }
+
+    /// Append a piece of any length, including an empty one.
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        let used = self.length % 8;
+        self.length = self.length.wrapping_add(data.len());
+        if used != 0 {
+            for shift in used..8 {
+                let Some((&byte, rest)) = data.split_first() else {
+                    return;
+                };
+                self.tail |= u64::from(byte) << (shift << 3);
+                data = rest;
+            }
+            self.state.absorb(self.tail);
+        }
+        let (blocks, tail) = data.as_chunks::<8>();
+        for block in blocks {
+            self.state.absorb(u64::from_le_bytes(*block));
+        }
+        let mut last = [0_u8; 8];
+        for (to, from) in last.iter_mut().zip(tail) {
+            *to = *from;
+        }
+        self.tail = u64::from_le_bytes(last);
+    }
+
+    /// Mix the low octet of the length and complete the three final rounds.
+    pub fn finish(self) -> u64 {
+        let mut state = self.state;
+        let length = u64::try_from(self.length).unwrap_or(u64::MAX);
+        state.absorb(self.tail | length.wrapping_shl(56));
+        state.v2 ^= 0xff;
+        state.round();
+        state.round();
+        state.round();
+        state.v0 ^ state.v1 ^ state.v2 ^ state.v3
+    }
+}
+
 /// SipHash-1-3 of `data` under `key`.
 pub fn siphash13(key: SipKey, data: &[u8]) -> u64 {
-    let mut state = State {
-        v0: key.k0 ^ 0x736f_6d65_7073_6575,
-        v1: key.k1 ^ 0x646f_7261_6e64_6f6d,
-        v2: key.k0 ^ 0x6c79_6765_6e65_7261,
-        v3: key.k1 ^ 0x7465_6462_7974_6573,
-    };
-    let (blocks, tail) = data.as_chunks::<8>();
-    for block in blocks {
-        state.absorb(u64::from_le_bytes(*block));
-    }
-    // the last block: what is left, padded with zeros, and the length's
-    // low octet in the top one
-    let mut last = [0_u8; 8];
-    for (to, from) in last.iter_mut().zip(tail) {
-        *to = *from;
-    }
-    let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    state.absorb(u64::from_le_bytes(last) | length.wrapping_shl(56));
-    state.v2 ^= 0xff;
-    state.round();
-    state.round();
-    state.round();
-    state.v0 ^ state.v1 ^ state.v2 ^ state.v3
+    let mut hash = SipHasher13::new(key);
+    hash.update(data);
+    hash.finish()
 }
 
 #[cfg(test)]
@@ -194,6 +241,8 @@ mod tests {
     fn the_key_is_kept_out_of_debug_output() {
         let key = SipKey::new(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00);
         assert_eq!(format!("{key:?}"), "SipKey(..)");
+        let hash = super::SipHasher13::new(key);
+        assert_eq!(format!("{hash:?}"), "SipHasher13(..)");
         assert_eq!(key.halves(), (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00));
     }
 
@@ -208,6 +257,18 @@ mod tests {
             let mut reference = SipHasher13::new_with_keys(k0, k1);
             reference.write(&data);
             prop_assert_eq!(siphash13(SipKey::new(k0, k1), &data), reference.finish());
+        }
+
+        #[test]
+        fn any_split_agrees_with_a_single_write(
+            parts in proptest::collection::vec(proptest::collection::vec(any::<u8>(),0..40),0..24)
+        ) {
+            let key = SipKey::new(7,42);
+            let mut hash = super::SipHasher13::new(key);
+            for part in &parts {
+                hash.update(part);
+            }
+            prop_assert_eq!(hash.finish(),siphash13(key,&parts.concat()));
         }
 
         /// The length is part of the hash: a zero more is another input.

@@ -99,7 +99,7 @@ fn build_reports_each_list_and_the_index() {
         *mine,
         "list name=mine source=file lines=1 rules=1 exceptions=0 disabled=0 protected=0 over-limit=0 not-taken=0"
     );
-    // tracker.net, ads.example.com and allowed.example, and example.com above one of them
+    // tracker.net, ads.example.com and allowed.example, example.com and cdn.tracker.net
     assert!(index.starts_with("index file="), "{index}");
     assert_eq!(
         (
@@ -107,7 +107,7 @@ fn build_reports_each_list_and_the_index() {
             field(index, "rules"),
             field(index, "entries")
         ),
-        ("3", "3", "4")
+        ("3", "3", "5")
     );
     let written = std::fs::read(scratch("report")).unwrap();
     assert_eq!(field(index, "bytes"), written.len().to_string());
@@ -221,8 +221,7 @@ fn explain_says_what_is_done_and_why() {
         ),
         (
             &["cdn.tracker.net", "aaaa"],
-            "cdn.tracker.net. type 28: blocked by malware on tracker.net; answered here with the null \
-             address",
+            "cdn.tracker.net. type 28: allowed by ads on cdn.tracker.net; passed to the resolver",
         ),
         (
             &["www.ads.example.com.", "65"],
@@ -347,4 +346,45 @@ fn what_cannot_be_done_fails_and_says_why() {
         errors,
         "milkflint-dns: not a domain name: an empty label or one of more than 63 octets\n"
     );
+}
+
+#[test]
+fn the_cli_reports_a_capped_list_and_installs_none_of_its_rules() {
+    let path = scratch("capped.txt");
+    let index = scratch("capped.idx");
+    let text = "||wide.example^\n".to_owned() + &"@@||except.wide.example^\n".repeat(16_385);
+    std::fs::write(&path, text).unwrap();
+    let (status, printed, errors) = run(&[
+        "build",
+        index.to_str().unwrap(),
+        &format!("block:partial={}", path.display()),
+    ]);
+    assert_eq!(status, 0, "{errors}");
+    assert!(printed.contains("list name=partial failed=rule-limit"));
+    let (_, verdict, _) = run(&["explain", index.to_str().unwrap(), "wide.example"]);
+    assert!(verdict.contains("not listed"), "{verdict}");
+}
+
+#[test]
+fn trial_counts_the_same_rules_and_skips_without_a_file() {
+    let source = scratch("trial-list");
+    std::fs::write(&source, ADS).unwrap();
+    let list = format!("block:ads={}", source.display());
+    let index = scratch("trial-output");
+    let (status, trial, errors) = run(&["build", "--dry-run", "--protect", "lan", &list]);
+    assert_eq!((status, errors.as_str()), (0, ""));
+    let (_, full, _) = run(&["build", index.to_str().unwrap(), "--protect", "lan", &list]);
+    assert_eq!(
+        trial.lines().take(2).collect::<Vec<_>>(),
+        full.lines().take(2).collect::<Vec<_>>()
+    );
+    let summary = trial.lines().last().unwrap();
+    for key in ["lists", "rules", "entries"] {
+        assert_eq!(
+            field(summary, key),
+            field(full.lines().last().unwrap(), key)
+        );
+    }
+    assert_eq!(field(summary, "bytes"), "0");
+    assert_eq!(field(summary, "checksum"), "none");
 }

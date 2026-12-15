@@ -1,21 +1,20 @@
 //! The index of MilkFlint's DNS filter: which names the lists block.
 //!
-//! A rule names one host, or a name and everything under it. The index
-//! holds an entry for every rule and for every ancestor of a rule, keyed
-//! by a keyed hash of the name ([`siphash13`]). Looking a name up
-//! ([`Index::hits`]) walks down from its two-label suffix and stops at the
-//! first suffix that has no entry, so a name no list mentions costs one
-//! probe, however many labels it has.
+//! A rule covers a host, its strict descendants, or both. Ordinary
+//! blocks, exact-record markers and their ancestors use a keyed hash
+//! ([`siphash13`]). [`Index::hits`] starts at the two-label suffix, or
+//! at the top-level name when a list can contain whole top-level names.
+//! The walk stops at the first suffix with no entry.
 //!
-//! A hash can only block: whatever lets a name through is matched as the
-//! string it is, in an [`Exact`] table.
+//! The [`Exact`] table matches names as strings for exceptions, allowlists,
+//! priority rules and rules restricted to particular DNS record types.
 //!
 //! An index is a file ([`format`] describes it) that one process builds
 //! from untrusted lists and another uses. [`Index::validate`] is the line
 //! between them: it checks every length, order and number in the file, and
 //! only what passes can be looked into.
 //!
-//! The crate has no dependencies, no allocator and no `unsafe`, and does
+//! The crate uses no allocator and no `unsafe`, and does
 //! no input or output: the file's bytes come in as a slice.
 
 #![no_std]
@@ -38,8 +37,9 @@ use core::fmt;
 pub use domain::{Domain, DomainError, MAX_DOMAIN, Suffixes};
 pub use exact::{Exact, ExactError, Kind, Matches, Record, Scope};
 pub use lists::{ListId, ListSet, Lists, MAX_LISTS};
-pub use siphash::{SipKey, siphash13};
-pub use table::{Hit, Hits, Index};
+pub use mfdns_types::Types;
+pub use siphash::{SipHasher13, SipKey, siphash13};
+pub use table::{Hit, Hits, Index, Validated};
 
 /// Where a lookup's walk starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

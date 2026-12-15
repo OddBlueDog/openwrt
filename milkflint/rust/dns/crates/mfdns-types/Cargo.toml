@@ -1,0 +1,11 @@
+[package]
+name = "mfdns-types"
+description = "Compact DNS record type selectors shared by the rule parser and index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -68,6 +68,7 @@ impl World {
             let _: mfdns_build::ListReport = reader.finish();
         }
         let own_rule = |name: &'static [u8], kind| Record {
+            types: mfdns_index::Types::ALL,
             domain: Domain::new(name).unwrap(),
             kind,
             scope: Scope::Subtree,

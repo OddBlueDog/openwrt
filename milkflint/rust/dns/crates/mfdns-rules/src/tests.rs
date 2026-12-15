@@ -33,10 +33,12 @@ fn shown(rule: &Rule) -> String {
     let action = match rule.action {
         Action::Block => "block",
         Action::Allow => "allow",
+        Action::Exclude => "exclude",
     };
     let scope = match rule.scope {
         Scope::Subtree => "subtree",
         Scope::Host => "host",
+        Scope::Descendants => "descendants",
     };
     let weight = match rule.weight {
         Weight::Normal => "",
@@ -104,8 +106,11 @@ fn adblock_rules() {
             // without the `^`: read as if it were there
             ("||ads.example.com", &["block subtree ads.example.com"]),
             ("||ads.example.com^|", &["block subtree ads.example.com"]),
-            // `||` already covers what is under the name
-            ("||*.ads.example.com^", &["block subtree ads.example.com"]),
+            // The explicit wildcard requires at least one additional label.
+            (
+                "||*.ads.example.com^",
+                &["block descendants ads.example.com"],
+            ),
             ("||a-b_c.example.com^", &["block subtree a-b_c.example.com"]),
             (
                 "||xn--bcher-kva.example^",
@@ -168,7 +173,10 @@ fn adblock_options() {
             // every other option: the line is skipped, even with one that is known
             ("||ads.example.com^$third-party", &["skip option"]),
             ("||ads.example.com^$important,third-party", &["skip option"]),
-            ("||ads.example.com^$dnstype=AAAA", &["skip option"]),
+            (
+                "||ads.example.com^$dnstype=AAAA",
+                &["block subtree ads.example.com"],
+            ),
             ("||ads.example.com^$client=192.168.1.5", &["skip option"]),
             ("||ads.example.com^$importantx", &["skip option"]),
             (
@@ -264,7 +272,9 @@ fn adblock_lines_that_are_refused() {
             ("@@", &["skip invalid-name"]),
             ("||example.com^^", &["skip syntax"]),
             ("||example.com^x", &["skip syntax"]),
-            ("|example.com|", &["skip syntax"]),
+            ("|example.com", &["skip syntax"]),
+            ("|example.com||", &["skip syntax"]),
+            ("example.com|", &["skip syntax"]),
             ("example.com^", &["skip syntax"]),
             ("||exa mple.com^", &["skip syntax"]),
             // a section header has both its brackets
@@ -355,8 +365,8 @@ fn wildcards_and_bare_names() {
     check(
         USUAL,
         &[
-            ("*.example.com", &["block subtree example.com"]),
-            ("*.Example.COM", &["block subtree example.com"]),
+            ("*.example.com", &["block descendants example.com"]),
+            ("*.Example.COM", &["block descendants example.com"]),
             ("*.ex*mple.com", &["skip inner-wildcard"]),
             ("*.*.example.com", &["skip inner-wildcard"]),
             ("ex*mple.com", &["skip inner-wildcard"]),
@@ -381,6 +391,14 @@ fn wildcards_and_bare_names() {
         &[
             ("example.com", &["block subtree example.com"]),
             ("@@example.com", &["allow subtree example.com"]),
+            // Anchors override a list's default for bare names.
+            ("|example.com|", &["block host example.com"]),
+            ("@@|example.com^", &["allow host example.com"]),
+            ("|example.com^|", &["block host example.com"]),
+            ("||example.com|", &["block subtree example.com"]),
+            ("|*.example.com|", &["block descendants example.com"]),
+            ("||*.example.com|", &["block descendants example.com"]),
+            ("*.example.com|", &["block descendants example.com"]),
             // a hosts line stays that host, whatever the list says of bare names
             ("0.0.0.0 example.com", &["block host example.com"]),
         ],
@@ -406,8 +424,8 @@ fn whole_top_level_names_only_in_a_list_of_them() {
         TOP_LEVEL,
         &[
             ("||zip^", &["block subtree zip"]),
-            ("||*.zip^", &["block subtree zip"]),
-            ("*.zip", &["block subtree zip"]),
+            ("||*.zip^", &["block descendants zip"]),
+            ("*.zip", &["block descendants zip"]),
             ("zip", &["block subtree zip"]),
             ("0.0.0.0 zip", &["block host zip"]),
             // `$denyallow=` is the list's own exceptions
@@ -415,20 +433,20 @@ fn whole_top_level_names_only_in_a_list_of_them() {
                 "||zip^$denyallow=fine.zip|Also.Fine.zip",
                 &[
                     "block subtree zip",
-                    "allow subtree fine.zip",
-                    "allow subtree also.fine.zip",
+                    "exclude subtree fine.zip",
+                    "exclude subtree also.fine.zip",
                 ],
             ),
             (
                 "||zip^$important,denyallow=fine.zip||bad!.zip|192.0.2.7",
                 &[
                     "block subtree zip important",
-                    "allow subtree fine.zip",
+                    "exclude subtree fine.zip",
                     "skip invalid-name",
                     "skip address",
                 ],
             ),
-            ("||zip^$denyallow=", &["block subtree zip"]),
+            ("||zip^$denyallow=", &["skip option"]),
             // a rule switched off takes its exceptions with it
             (
                 "||zip^$badfilter,denyallow=fine.zip",
@@ -573,7 +591,7 @@ fn response_policy_zone_lines() {
         &[
             // as written: the name, or everything under it
             ("example.com CNAME .", &["block host example.com"]),
-            ("*.example.com CNAME .", &["block subtree example.com"]),
+            ("*.example.com CNAME .", &["block descendants example.com"]),
             ("example.com. IN CNAME .", &["block host example.com"]),
             ("example.com 300 IN CNAME *.", &["block host example.com"]),
             ("Example.COM\tcname\t.", &["block host example.com"]),
@@ -581,11 +599,11 @@ fn response_policy_zone_lines() {
             ("example.com CNAME rpz-drop.", &["block host example.com"]),
             (
                 "example.com CNAME rpz-passthru.",
-                &["allow host example.com"],
+                &["exclude host example.com"],
             ),
             (
                 "*.example.com CNAME RPZ-Passthru.",
-                &["allow subtree example.com"],
+                &["exclude descendants example.com"],
             ),
             // the zone's own lines
             ("$TTL 300", &[]),
@@ -750,14 +768,15 @@ proptest! {
     fn a_name_reads_the_same_in_every_syntax_that_can_hold_it(name in any_name()) {
         let lower = name.to_ascii_lowercase();
         let subtree = [format!("block subtree {lower}")];
+        let descendants = [format!("block descendants {lower}")];
         let host = [format!("block host {lower}")];
         prop_assert_eq!(read(&format!("||{name}^")), &subtree);
         prop_assert_eq!(read(&format!("||{name}")), &subtree);
         prop_assert_eq!(read(&format!("||{name}^$dnsrewrite=ad-block.dns.adguard.com")), &subtree);
-        prop_assert_eq!(read(&format!("*.{name}")), &subtree);
+        prop_assert_eq!(read(&format!("*.{name}")), &descendants);
         prop_assert_eq!(read(&format!("address=/{name}/#")), &subtree);
         prop_assert_eq!(read(&format!("local-zone: \"{name}.\" always_null")), &subtree);
-        prop_assert_eq!(read(&format!("*.{name} CNAME .")), &subtree);
+        prop_assert_eq!(read(&format!("*.{name} CNAME .")), &descendants);
         prop_assert_eq!(read_as(&name, COVERING), &subtree);
         prop_assert_eq!(read(&name), &host);
         prop_assert_eq!(read(&format!("0.0.0.0 {name}")), &host);
@@ -784,5 +803,68 @@ proptest! {
         let expected: Vec<String> =
             names.iter().map(|name| format!("block host {}", name.to_ascii_lowercase())).collect();
         prop_assert_eq!(read(&line), expected);
+    }
+}
+
+#[test]
+fn type_options_are_never_silently_broadened() {
+    for line in [
+        "||ads.example^$dnstype=",
+        "||ads.example^$dnstype=A|bad",
+        "@@||ads.example^$dnstype=AAAA,dnstype=A",
+        "||ads.example^$dnstype=~",
+        "||ads.example^$dnstype=|TXT",
+        "||ads.example^$dnstype=A,unknown",
+    ] {
+        assert_eq!(read(line), ["skip option"], "{line}");
+    }
+    for line in [
+        "||*.example.org^$dnstype=~A|~AAAA",
+        "*.example.org^$dnstype=~a|~aaaa",
+    ] {
+        let Some(Item::Rule(rule)) = parse_line(line.as_bytes(), USUAL).next() else {
+            panic!("{line}")
+        };
+        assert_eq!(rule.scope, Scope::Descendants);
+        assert!(!rule.types.contains(1));
+        assert!(!rule.types.contains(28));
+        assert!(rule.types.contains(5));
+        assert!(rule.types.contains(65));
+    }
+}
+
+#[test]
+fn lowercase_is_borrowed_and_mixed_case_uses_only_the_scratch_prefix() {
+    let mut scratch = [0xee; crate::MAX_NAME];
+    let line = b"||ads.example^";
+    let mut seen = 0_usize;
+    crate::parse_line_into(line, USUAL, &mut scratch, |item| {
+        let Item::Rule(rule) = item else {
+            panic!("expected block")
+        };
+        assert!(core::ptr::eq(rule.name.as_ptr(), line[2..13].as_ptr()));
+        seen = seen.saturating_add(1);
+    });
+    assert_eq!(seen, 1);
+    assert_eq!(scratch, [0xee; crate::MAX_NAME]);
+    crate::parse_line_into(b"||AdS.Example^", USUAL, &mut scratch, |item| {
+        let Item::Rule(rule) = item else {
+            panic!("expected block")
+        };
+        assert_eq!(rule.name, b"ads.example");
+    });
+    assert_eq!(&scratch[..11], b"ads.example");
+    assert_eq!(scratch[11], 0xee);
+}
+
+proptest! {
+    #[test]
+    fn borrowed_and_owned_items_agree(line in proptest::collection::vec(any::<u8>(),0..128)) {
+        for dialect in [USUAL,TOP_LEVEL] {
+            let expected:Vec<_> = parse_line(&line,dialect).map(|item| item.map_name(|name|name.as_bytes().to_vec())).collect();
+            let mut found = Vec::new();
+            crate::parse_line_into(&line,dialect,&mut [0;crate::MAX_NAME],|item| found.push(item.map_name(<[u8]>::to_vec)));
+            prop_assert_eq!(found,expected);
+        }
     }
 }

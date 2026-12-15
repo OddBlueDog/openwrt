@@ -20,7 +20,7 @@
 //! blocks any other. Every other answer stays refused, as does this one
 //! beside another option or on an exception.
 //!
-//! The crate has no dependencies, no allocator and no `unsafe`, and does
+//! The crate uses no allocator and no `unsafe`, and does
 //! no input or output.
 
 #![no_std]
@@ -33,7 +33,8 @@ mod name;
 #[cfg(test)]
 mod tests;
 
-use name::NameError;
+pub use mfdns_types::Types;
+use name::{Checked, NameError};
 pub use name::{MAX_NAME, Name};
 
 /// The longest line that is read; a longer one is skipped whole.
@@ -46,6 +47,8 @@ pub enum Scope {
     Subtree,
     /// The name itself and nothing under it.
     Host,
+    /// Strict descendants only, at any depth (`*.example.org`).
+    Descendants,
 }
 
 /// What a rule does with the names it covers.
@@ -53,8 +56,10 @@ pub enum Scope {
 pub enum Action {
     /// Blocks them.
     Block,
-    /// Excepts them from the blocks of the list the rule is in.
+    /// An explicit `@@` exception across blocklists.
     Allow,
+    /// Excluded by this list alone (an RPZ passthrough or `denyallow`).
+    Exclude,
 }
 
 /// Whether a rule carries `$important`.
@@ -62,22 +67,24 @@ pub enum Action {
 pub enum Weight {
     /// An ordinary rule.
     Normal,
-    /// `$important`: a block that stands over its list's exceptions, or an
-    /// exception that stands over its list's `$important` blocks.
+    /// `$important`: a block that stands over ordinary exceptions, or an
+    /// exception that stands over `$important` blocks.
     Important,
 }
 
 /// One rule out of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rule {
+pub struct Rule<N = Name> {
     /// The name it is on.
-    pub name: Name,
+    pub name: N,
     /// How far under the name it reaches.
     pub scope: Scope,
-    /// Block, or except from this list's blocks.
+    /// Block, allow or exclude.
     pub action: Action,
     /// Ordinary or `$important`.
     pub weight: Weight,
+    /// The record types this rule applies to.
+    pub types: Types,
 }
 
 /// Why a line, or one name on it, is not a rule.
@@ -110,7 +117,7 @@ pub enum Skip {
     /// something else than letters, digits, `-` and `_`, or over 253
     /// octets in all.
     InvalidName,
-    /// An option other than `$important`, `$badfilter` and `$all`.
+    /// An unsupported or invalid option.
     Option,
     /// None of the syntaxes.
     Syntax,
@@ -172,11 +179,11 @@ impl Skip {
 
 /// What one name on a line came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Item {
+pub enum Item<N = Name> {
     /// A rule.
-    Rule(Rule),
+    Rule(Rule<N>),
     /// `$badfilter`: the rule that this line switches off in its own list.
-    Disable(Rule),
+    Disable(Rule<N>),
     /// Not a rule, and why.
     Skipped(Skip),
 }
@@ -286,18 +293,18 @@ enum Form {
 /// Nothing for a blank line or a comment; otherwise one [`Item`] for the
 /// line, or one for each name on it.
 #[derive(Clone, Debug)]
-pub struct Items<'a> {
+struct Parsed<'a> {
     /// What the line came to, when that is one thing, or its first rule.
-    first: Option<Item>,
+    first: Option<Item<Checked<'a>>>,
     /// The names still to be read, and how.
     names: Option<(Pieces<'a>, Form)>,
     top_level: TopLevel,
 }
 
-impl Iterator for Items<'_> {
-    type Item = Item;
+impl<'a> Iterator for Parsed<'a> {
+    type Item = Item<Checked<'a>>;
 
-    fn next(&mut self) -> Option<Item> {
+    fn next(&mut self) -> Option<Self::Item> {
         if let Some(first) = self.first.take() {
             return Some(first);
         }
@@ -336,7 +343,7 @@ impl Iterator for Items<'_> {
     }
 }
 
-impl<'a> Items<'a> {
+impl<'a> Parsed<'a> {
     const fn none(dialect: Dialect) -> Self {
         Self {
             first: None,
@@ -354,8 +361,8 @@ impl<'a> Items<'a> {
     }
 
     /// A line that is one rule, or is skipped for the reason given.
-    fn one(read: &Result<Rule, Skip>, dialect: Dialect) -> Self {
-        let first = match *read {
+    fn one(read: Result<Rule<Checked<'a>>, Skip>, dialect: Dialect) -> Self {
+        let first = match read {
             Ok(rule) => Item::Rule(rule),
             Err(skip) => Item::Skipped(skip),
         };
@@ -375,20 +382,88 @@ impl<'a> Items<'a> {
     }
 }
 
+impl<N> Item<N> {
+    /// Change only the name representation, retaining the verdict and modifiers.
+    pub fn map_name<M>(self, map: impl FnOnce(N) -> M) -> Item<M> {
+        let convert = |rule: Rule<N>| Rule {
+            name: map(rule.name),
+            scope: rule.scope,
+            action: rule.action,
+            weight: rule.weight,
+            types: rule.types,
+        };
+        match self {
+            Self::Rule(rule) => Item::Rule(convert(rule)),
+            Self::Disable(rule) => Item::Disable(convert(rule)),
+            Self::Skipped(skip) => Item::Skipped(skip),
+        }
+    }
+}
+
+/// Owned results of a single list line.
+#[derive(Clone, Debug)]
+pub struct Items<'a>(Parsed<'a>);
+
+impl Iterator for Items<'_> {
+    type Item = Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|item| item.map_name(Checked::owned))
+    }
+}
+
+/// Visit the same items as [`parse_line`], borrowing lowercase names from
+/// the line. Other names use only the required prefix of `scratch`.
+pub fn parse_line_into(
+    line: &[u8],
+    dialect: Dialect,
+    scratch: &mut [u8; MAX_NAME],
+    mut emit: impl FnMut(Item<&[u8]>),
+) {
+    for item in parse(line, dialect) {
+        emit(item.map_name(|name| name.lowered(scratch)));
+    }
+}
+
 /// Reads one line of a list.
 ///
 /// `line` is the line without its line feed; a carriage return, spaces
 /// around it and a byte order mark in front of it are ignored.
 pub fn parse_line(line: &[u8], dialect: Dialect) -> Items<'_> {
+    Items(parse(line, dialect))
+}
+
+fn parse(line: &[u8], dialect: Dialect) -> Parsed<'_> {
     if line.len() > MAX_LINE {
-        return Items::skipped(Skip::TooLong, dialect);
+        return Parsed::skipped(Skip::TooLong, dialect);
     }
     let line = line.strip_prefix(BOM).unwrap_or(line).trim_ascii();
+    // A valid anchored host cannot contain syntax, comments, whitespace
+    // or non-ASCII. On rejection let the general grammar decide the reason.
+    if let Some(host) = line
+        .strip_prefix(b"||")
+        .and_then(|body| body.strip_suffix(b"^"))
+        && let Ok(name) = Checked::parse(host)
+    {
+        if name.top_level && dialect.top_level == TopLevel::Refuse {
+            return Parsed::skipped(Skip::TopLevel, dialect);
+        }
+        return Parsed::one(
+            Ok(Rule {
+                name,
+                scope: Scope::Subtree,
+                action: Action::Block,
+                weight: Weight::Normal,
+                types: Types::ALL,
+            }),
+            dialect,
+        );
+    }
     if line.is_empty() || is_comment(line) {
-        return Items::none(dialect);
+        return Parsed::none(dialect);
     }
     if !line.is_ascii() {
-        return Items::skipped(Skip::NonAscii, dialect);
+        return Parsed::skipped(Skip::NonAscii, dialect);
     }
     // unbound's and dnsmasq's keywords start with one of three letters:
     // the lines of the other syntaxes are not compared with each
@@ -397,10 +472,10 @@ pub fn parse_line(line: &[u8], dialect: Dialect) -> Items<'_> {
         .is_some_and(|first| matches!(first.to_ascii_lowercase(), b'l' | b'a' | b's'))
     {
         if let Some(rest) = strip_keyword(line, b"local-zone:") {
-            return Items::one(&unbound_zone(rest, dialect), dialect);
+            return Parsed::one(unbound_zone(rest, dialect), dialect);
         }
         if let Some(rest) = strip_keyword(line, b"local-data:") {
-            return Items::one(&unbound_data(rest, dialect), dialect);
+            return Parsed::one(unbound_data(rest, dialect), dialect);
         }
         for keyword in [b"address=/".as_slice(), b"local=/", b"server=/"] {
             if let Some(rest) = strip_keyword(line, keyword) {
@@ -420,7 +495,7 @@ pub fn parse_line(line: &[u8], dialect: Dialect) -> Items<'_> {
     }
     if is_address(first) {
         let blocks = BLOCKING_ADDRESSES.contains(&first);
-        return Items::names(tokens, Form::Hosts { blocks }, dialect);
+        return Parsed::names(tokens, Form::Hosts { blocks }, dialect);
     }
     zone_line(first, rest, dialect)
 }
@@ -452,7 +527,7 @@ fn is_address(text: &[u8]) -> bool {
         && address
             .iter()
             .all(|octet| octet.is_ascii_hexdigit() || b":.".contains(octet));
-    version_six || Name::parse(text) == Err(NameError::Address)
+    version_six || Checked::parse(text) == Err(NameError::Address)
 }
 
 /// A name and what it should become, as a rule or the reason it is none.
@@ -462,13 +537,13 @@ fn rule(
     action: Action,
     weight: Weight,
     top_level: TopLevel,
-) -> Result<Rule, Skip> {
-    let name = Name::parse(text).map_err(|error| match error {
+) -> Result<Rule<Checked<'_>>, Skip> {
+    let name = Checked::parse(text).map_err(|error| match error {
         NameError::Address => Skip::Address,
         NameError::Invalid if is_address(text) => Skip::Address,
         NameError::Invalid => Skip::InvalidName,
     })?;
-    if name.is_top_level() && top_level == TopLevel::Refuse {
+    if name.top_level && top_level == TopLevel::Refuse {
         return Err(Skip::TopLevel);
     }
     Ok(Rule {
@@ -476,6 +551,7 @@ fn rule(
         scope,
         action,
         weight,
+        types: Types::ALL,
     })
 }
 
@@ -505,7 +581,7 @@ fn record_type<'a>(next: &mut impl FnMut() -> Option<&'a [u8]>) -> &'a [u8] {
 }
 
 /// Unbound: `local-zone: "example.com." always_null`.
-fn unbound_zone(rest: &[u8], dialect: Dialect) -> Result<Rule, Skip> {
+fn unbound_zone(rest: &[u8], dialect: Dialect) -> Result<Rule<Checked<'_>>, Skip> {
     let line = rest.trim_ascii();
     let space = line
         .iter()
@@ -528,7 +604,7 @@ fn unbound_zone(rest: &[u8], dialect: Dialect) -> Result<Rule, Skip> {
 }
 
 /// Unbound: `local-data: "example.com. A 0.0.0.0"`.
-fn unbound_data(rest: &[u8], dialect: Dialect) -> Result<Rule, Skip> {
+fn unbound_data(rest: &[u8], dialect: Dialect) -> Result<Rule<Checked<'_>>, Skip> {
     let line = rest.trim_ascii();
     let data = line
         .strip_prefix(b"\"")
@@ -555,20 +631,20 @@ fn unbound_data(rest: &[u8], dialect: Dialect) -> Result<Rule, Skip> {
 
 /// dnsmasq: what follows `address=/`, `local=/` or `server=/`: one or
 /// more names, each ended by a slash, then the answer.
-fn dnsmasq(rest: &[u8], dialect: Dialect) -> Items<'_> {
+fn dnsmasq(rest: &[u8], dialect: Dialect) -> Parsed<'_> {
     let Some(slash) = rest.iter().rposition(|octet| *octet == b'/') else {
-        return Items::skipped(Skip::Syntax, dialect);
+        return Parsed::skipped(Skip::Syntax, dialect);
     };
     let (names, after) = rest.split_at_checked(slash).unwrap_or_default();
     let answer = after.strip_prefix(b"/").unwrap_or(after).trim_ascii();
     // no answer, the null address by its sign, or a blocking address
     if !(answer.is_empty() || answer == b"#" || BLOCKING_ADDRESSES.contains(&answer)) {
-        return Items::skipped(Skip::Rewrite, dialect);
+        return Parsed::skipped(Skip::Rewrite, dialect);
     }
     if names.is_empty() {
-        return Items::skipped(Skip::Syntax, dialect);
+        return Parsed::skipped(Skip::Syntax, dialect);
     }
-    Items::names(
+    Parsed::names(
         names.split(is_slash),
         Form::Same(Scope::Subtree, Action::Block),
         dialect,
@@ -576,10 +652,10 @@ fn dnsmasq(rest: &[u8], dialect: Dialect) -> Items<'_> {
 }
 
 /// A response policy zone's line: `owner [ttl] [class] type data`.
-fn zone_line<'a>(owner: &'a [u8], rest: &'a [u8], dialect: Dialect) -> Items<'a> {
+fn zone_line<'a>(owner: &'a [u8], rest: &'a [u8], dialect: Dialect) -> Parsed<'a> {
     // `$TTL`, `$ORIGIN`: directives say nothing about a name
     if owner.starts_with(b"$") {
-        return Items::none(dialect);
+        return Parsed::none(dialect);
     }
     let mut tokens: Pieces<'_> = rest.split(is_space);
     let mut next = || tokens.by_ref().find(|token| !token.is_empty());
@@ -588,21 +664,21 @@ fn zone_line<'a>(owner: &'a [u8], rest: &'a [u8], dialect: Dialect) -> Items<'a>
         .iter()
         .any(|known| kind.eq_ignore_ascii_case(known))
     {
-        return Items::skipped(Skip::Syntax, dialect);
+        return Parsed::skipped(Skip::Syntax, dialect);
     }
     // nor do the zone's own records
     if owner == b"@" || kind.eq_ignore_ascii_case(b"soa") || kind.eq_ignore_ascii_case(b"ns") {
-        return Items::none(dialect);
+        return Parsed::none(dialect);
     }
     if !kind.eq_ignore_ascii_case(b"cname") {
-        return Items::skipped(Skip::Rewrite, dialect);
+        return Parsed::skipped(Skip::Rewrite, dialect);
     }
     let action = match next().unwrap_or_default() {
         // NXDOMAIN, NODATA and a dropped query all block
         b"." | b"*." => Action::Block,
         target if target.eq_ignore_ascii_case(b"rpz-drop.") => Action::Block,
-        target if target.eq_ignore_ascii_case(b"rpz-passthru.") => Action::Allow,
-        _ => return Items::skipped(Skip::Rewrite, dialect),
+        target if target.eq_ignore_ascii_case(b"rpz-passthru.") => Action::Exclude,
+        _ => return Parsed::skipped(Skip::Rewrite, dialect),
     };
     let name = owner.strip_suffix(b".").unwrap_or(owner);
     // triggers on addresses and name servers, not on the name asked
@@ -611,19 +687,20 @@ fn zone_line<'a>(owner: &'a [u8], rest: &'a [u8], dialect: Dialect) -> Items<'a>
         .next()
         .unwrap_or_default();
     if strip_keyword(last_label, b"rpz-").is_some() {
-        return Items::skipped(Skip::Syntax, dialect);
+        return Parsed::skipped(Skip::Syntax, dialect);
     }
     let (under, scope) = name
         .strip_prefix(b"*.")
-        .map_or((name, Scope::Host), |under| (under, Scope::Subtree));
-    Items::one(
-        &rule(under, scope, action, Weight::Normal, dialect.top_level),
+        .map_or((name, Scope::Host), |under| (under, Scope::Descendants));
+    Parsed::one(
+        rule(under, scope, action, Weight::Normal, dialect.top_level),
         dialect,
     )
 }
 
 /// What an adblock rule's options come to.
 struct Options<'a> {
+    types: Types,
     weight: Weight,
     /// `$badfilter`: the line switches a rule off.
     disables: bool,
@@ -639,10 +716,14 @@ const ADGUARD_BLOCKING_PAGE: &[u8] = b"ad-block.dns.adguard.com";
 /// `text` is empty for a rule with none.
 fn options(text: &[u8], action: Action, dialect: Dialect) -> Result<Options<'_>, Skip> {
     let mut read = Options {
+        types: Types::ALL,
         weight: Weight::Normal,
         disables: false,
         denyallow: None,
     };
+    if text.is_empty() {
+        return Ok(read);
+    }
     for option in text.split(|octet| *octet == b',').map(<[u8]>::trim_ascii) {
         if option.is_empty() || option.eq_ignore_ascii_case(b"all") {
             // `$all` is every kind of request: for DNS, nothing to add
@@ -650,8 +731,18 @@ fn options(text: &[u8], action: Action, dialect: Dialect) -> Result<Options<'_>,
             read.weight = Weight::Important;
         } else if option.eq_ignore_ascii_case(b"badfilter") {
             read.disables = true;
+        } else if let Some(value) = strip_keyword(option, b"dnstype=") {
+            if read.types != Types::ALL || read.denyallow.is_some() {
+                return Err(Skip::Option);
+            }
+            read.types = Types::parse(value).ok_or(Skip::Option)?;
         } else if let Some(names) = strip_keyword(option, b"denyallow=") {
-            if dialect.top_level == TopLevel::Refuse {
+            if dialect.top_level == TopLevel::Refuse
+                || action != Action::Block
+                || read.types != Types::ALL
+                || read.denyallow.is_some()
+                || names.is_empty()
+            {
                 return Err(Skip::Option);
             }
             read.denyallow = Some(names);
@@ -690,17 +781,41 @@ fn contains(text: &[u8], needle: &[u8]) -> bool {
 /// The markers of a cosmetic rule: each starts with `#`.
 const COSMETIC: [&[u8]; 4] = [b"##", b"#@#", b"#?#", b"#$#"];
 
+fn end_anchor(pattern: &[u8]) -> Option<&[u8]> {
+    pattern
+        .strip_suffix(b"^|")
+        .or_else(|| pattern.strip_suffix(b"^"))
+        .or_else(|| pattern.strip_suffix(b"|"))
+}
+
+/// A single leading bar anchors the start of the host. It needs a closing
+/// anchor too, since a prefix alone could match unrelated names. A double
+/// bar anchors at a label boundary and also covers subdomains.
+fn pattern_scope(pattern: &[u8], plain: Scope) -> (&[u8], Scope) {
+    let (name, scope) = if let Some(rest) = pattern.strip_prefix(b"||") {
+        (end_anchor(rest).unwrap_or(rest), Scope::Subtree)
+    } else if let Some(exact) = pattern.strip_prefix(b"|").and_then(end_anchor) {
+        (exact, Scope::Host)
+    } else if let Some(under) = pattern.strip_prefix(b"*.") {
+        return (end_anchor(under).unwrap_or(under), Scope::Descendants);
+    } else {
+        return (pattern, plain);
+    };
+    name.strip_prefix(b"*.")
+        .map_or((name, scope), |under| (under, Scope::Descendants))
+}
+
 /// A line of one token: an adblock rule, a wildcard or a bare name.
-fn single(token: &[u8], dialect: Dialect) -> Items<'_> {
+fn single(token: &[u8], dialect: Dialect) -> Parsed<'_> {
     let (action, body) = token
         .strip_prefix(b"@@")
         .map_or((Action::Block, token), |body| (Action::Allow, body));
     // one search for the `#` they all start with, before any marker's
     if body.contains(&b'#') && COSMETIC.iter().any(|marker| contains(body, marker)) {
-        return Items::skipped(Skip::Cosmetic, dialect);
+        return Parsed::skipped(Skip::Cosmetic, dialect);
     }
     if body.starts_with(b"/") && (body.ends_with(b"/") || contains(body, b"/$")) {
-        return Items::skipped(Skip::Regex, dialect);
+        return Parsed::skipped(Skip::Regex, dialect);
     }
     let dollar = body
         .iter()
@@ -713,22 +828,10 @@ fn single(token: &[u8], dialect: Dialect) -> Items<'_> {
         dialect,
     ) {
         Ok(read) => read,
-        Err(skip) => return Items::skipped(skip, dialect),
+        Err(skip) => return Parsed::skipped(skip, dialect),
     };
 
-    let (name, scope) = match (pattern.strip_prefix(b"||"), pattern.strip_prefix(b"*.")) {
-        (Some(anchored), _) => {
-            // `^` ends the name; a rule that leaves it out is read as if
-            // it were there
-            let ended = anchored
-                .strip_suffix(b"^|")
-                .or_else(|| anchored.strip_suffix(b"^"));
-            let name = ended.unwrap_or(anchored);
-            (name.strip_prefix(b"*.").unwrap_or(name), Scope::Subtree)
-        }
-        (None, Some(under)) => (under, Scope::Subtree),
-        (None, None) => (pattern, dialect.plain),
-    };
+    let (name, scope) = pattern_scope(pattern, dialect.plain);
     // one pass to see whether any of them is there, then which wins
     let odd = |octet: &u8| matches!(octet, b'/' | b'*' | b'^' | b'|');
     let refused = if !name.iter().any(odd) {
@@ -741,26 +844,27 @@ fn single(token: &[u8], dialect: Dialect) -> Items<'_> {
         Some(Skip::Syntax)
     };
     if let Some(skip) = refused {
-        return Items::skipped(skip, dialect);
+        return Parsed::skipped(skip, dialect);
     }
-    let rule = match rule(name, scope, action, read.weight, dialect.top_level) {
+    let mut rule = match rule(name, scope, action, read.weight, dialect.top_level) {
         Ok(rule) => rule,
-        Err(skip) => return Items::skipped(skip, dialect),
+        Err(skip) => return Parsed::skipped(skip, dialect),
     };
+    rule.types = read.types;
     if read.disables {
-        return Items {
+        return Parsed {
             first: Some(Item::Disable(rule)),
-            ..Items::none(dialect)
+            ..Parsed::none(dialect)
         };
     }
     // a list of top-level names says which names under one it leaves alone
     let excepted = read.denyallow.map(|names| -> (Pieces<'_>, Form) {
         (
             names.split(is_pipe),
-            Form::Same(Scope::Subtree, Action::Allow),
+            Form::Same(Scope::Subtree, Action::Exclude),
         )
     });
-    Items {
+    Parsed {
         first: Some(Item::Rule(rule)),
         names: excepted,
         top_level: dialect.top_level,

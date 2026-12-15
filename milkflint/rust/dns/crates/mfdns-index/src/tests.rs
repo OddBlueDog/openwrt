@@ -64,6 +64,27 @@ struct Parts {
     exact: Vec<u8>,
 }
 
+impl Sample {
+    fn exact_bytes(&self) -> Vec<u8> {
+        let mut records: Vec<Record<'_>> = self
+            .exact
+            .iter()
+            .map(|(name, kind, scope, set)| Record {
+                types: crate::Types::ALL,
+                domain: domain(name),
+                kind: *kind,
+                scope: *scope,
+                lists: ListSet::from_bits(*set),
+            })
+            .collect();
+        records.sort();
+        let mut exact = std::vec![0_u8; Exact::encoded_len(&records)];
+        assert_eq!(Exact::encode(&records, &mut exact), Ok(exact.len()));
+
+        exact
+    }
+}
+
 impl Parts {
     /// Every rule's entry and a marker for each of its ancestors, placed,
     /// sorted and numbered: the format's own description, step by step.
@@ -84,11 +105,22 @@ impl Parts {
                     .or_default();
                 if suffix == whole {
                     let list = ListSet::only(ListId::new(*list).unwrap());
-                    match scope {
-                        Scope::Subtree => masks.subtree = masks.subtree.union(list),
-                        Scope::Host => masks.host = masks.host.union(list),
+                    if *scope != Scope::Host {
+                        masks.descendants = masks.descendants.union(list);
+                    }
+                    if *scope != Scope::Descendants {
+                        masks.host = masks.host.union(list);
                     }
                 }
+            }
+        }
+        for (name, ..) in &sample.exact {
+            let whole = domain(name);
+            deepest = deepest.max(whole.suffixes().count());
+            for suffix in whole.suffixes().skip(first_depth(sample.walk) - 1) {
+                let _: &mut Masks = entries
+                    .entry(siphash13(KEY, suffix.as_bytes()))
+                    .or_default();
             }
         }
         let bits = sample
@@ -97,7 +129,7 @@ impl Parts {
         let mut placed: BTreeMap<(u32, [u8; 5]), Masks> = BTreeMap::new();
         for (hash, masks) in entries {
             let slot = placed.entry(place(hash, bits)).or_default();
-            slot.subtree = slot.subtree.union(masks.subtree);
+            slot.descendants = slot.descendants.union(masks.descendants);
             slot.host = slot.host.union(masks.host);
         }
         let mut buckets = std::vec![0_u32; (1 << bits) + 1];
@@ -122,19 +154,7 @@ impl Parts {
             lists.push(u8::try_from(name.len()).unwrap());
             lists.extend_from_slice(name.as_bytes());
         }
-        let mut records: Vec<Record<'_>> = sample
-            .exact
-            .iter()
-            .map(|(name, kind, scope, set)| Record {
-                domain: domain(name),
-                kind: *kind,
-                scope: *scope,
-                lists: ListSet::from_bits(*set),
-            })
-            .collect();
-        records.sort();
-        let mut exact = std::vec![0_u8; Exact::encoded_len(&records)];
-        assert_eq!(Exact::encode(&records, &mut exact), Ok(exact.len()));
+        let exact = sample.exact_bytes();
 
         let header = Header {
             walk: sample.walk,
@@ -143,7 +163,16 @@ impl Parts {
             deepest: u8::try_from(deepest).unwrap(),
             lists: u8::try_from(sample.lists.len()).unwrap(),
             entries: u32::try_from(placed.len()).unwrap(),
+            rules: u32::try_from(placed.values().filter(|m| **m != Masks::default()).count())
+                .unwrap(),
             palette: u32::try_from(palette.len()).unwrap(),
+            // A conservative reference implementation can mark every
+            // palette member when exact rules are present.
+            exact_split: if sample.exact.is_empty() {
+                u32::try_from(palette.len()).unwrap()
+            } else {
+                0
+            },
             lists_len: u32::try_from(lists.len()).unwrap(),
             exact_len: u32::try_from(exact.len()).unwrap(),
             key: KEY,
@@ -166,8 +195,10 @@ impl Parts {
             file.extend_from_slice(&edge.to_le_bytes());
         }
         file.extend(self.rests.iter().flatten());
-        for set in &self.sets {
+        for (i, set) in self.sets.iter().enumerate() {
             match self.header.set_width {
+                SetWidth::Half if i % 2 == 0 => file.push(u8::try_from(*set).unwrap()),
+                SetWidth::Half => *file.last_mut().unwrap() |= u8::try_from(*set).unwrap() << 4,
                 SetWidth::One => file.push(u8::try_from(*set).unwrap()),
                 SetWidth::Two => file.extend_from_slice(&set.to_le_bytes()),
             }
@@ -282,8 +313,8 @@ fn what_an_index_says_of_itself() {
     let file = assemble(&sample());
     let index = Index::validate(&file).unwrap();
     // example.com, ads.example.com, tracker.net, and example.org with the
-    // three names under it down to the rule
-    assert_eq!(index.header().entries, 7);
+    // three names under it down to the rule, plus cdn.tracker.net
+    assert_eq!(index.header().entries, 8);
     assert_eq!(index.header().deepest, 5);
     assert_eq!(index.header().lists, 2);
     assert_eq!(index.header().walk, Walk::FromTwoLabels);
@@ -475,6 +506,7 @@ fn refused(sample: &Sample, damage: impl FnOnce(&mut Parts)) -> Result<(), Index
 fn in_four_buckets() -> Parts {
     let mut parts = Parts::of(&Sample {
         bucket_bits: Some(2),
+        exact: Vec::new(),
         ..sample()
     });
     parts.rests = (1_u8..=7).map(|number| [0, 0, 0, 0, number]).collect();
@@ -533,6 +565,11 @@ fn a_well_sealed_file_with_a_wrong_inside_is_refused() {
     };
     assert_eq!(refused(&one_bucket, |_| {}), Ok(()));
 
+    // A display count cannot exceed all the possible names combined.
+    assert_eq!(
+        refused(&one_bucket, |parts| parts.header.rules = u32::MAX),
+        Err(IndexError::Header)
+    );
     // the header and the sections disagree about how much there is
     assert_eq!(
         refused(&one_bucket, |parts| parts.header.entries += 1),
@@ -563,7 +600,7 @@ fn a_well_sealed_file_with_a_wrong_inside_is_refused() {
         Err(IndexError::Sets)
     );
     assert_eq!(
-        refused(&one_bucket, |parts| parts.palette[0].subtree =
+        refused(&one_bucket, |parts| parts.palette[0].descendants =
             ListSet::from_bits(0b100)),
         Err(IndexError::Palette)
     );
@@ -667,7 +704,7 @@ fn errors_say_what_is_wrong() {
     ];
     let said: std::collections::BTreeSet<String> = all.iter().map(ToString::to_string).collect();
     assert_eq!(said.len(), all.len(), "each its own sentence");
-    assert!(said.contains("index format 9, not 1"));
+    assert!(said.contains("index format 9, not 3"));
     for error in all {
         assert_eq!(
             error.source().is_some(),
@@ -686,7 +723,11 @@ fn any_name(labels: core::ops::Range<usize>) -> impl Strategy<Value = String> {
 }
 
 fn any_rules(walk: Walk) -> impl Strategy<Value = Vec<(String, Scope, u8)>> {
-    let scope = prop_oneof![Just(Scope::Subtree), Just(Scope::Host)];
+    let scope = prop_oneof![
+        Just(Scope::Subtree),
+        Just(Scope::Host),
+        Just(Scope::Descendants)
+    ];
     proptest::collection::vec((any_name(first_depth(walk)..6), scope, 0_u8..3), 0..40)
 }
 
@@ -697,7 +738,11 @@ fn by_hand(rules: &[(String, Scope, u8)], name: Domain<'_>) -> Vec<(String, u64)
     for suffix in name.suffixes() {
         let mut lists = 0_u64;
         for (rule_name, scope, list) in rules {
-            let reaches = *scope == Scope::Subtree || suffix == name;
+            let reaches = match scope {
+                Scope::Host => suffix == name,
+                Scope::Descendants => suffix != name,
+                Scope::Subtree => true,
+            };
             if rule_name.as_bytes() == suffix.as_bytes() && reaches {
                 lists |= 1 << list;
             }
@@ -788,6 +833,67 @@ proptest! {
                 let named = index.list_name(ListId::new(list).unwrap()).is_some();
                 prop_assert_eq!(named, list < index.header().lists);
             }
+        }
+    }
+}
+
+#[test]
+fn a_bad_checksum_precedes_structure_and_unreachable_exceptions_are_refused() {
+    let mut parts = Parts::of(&sample());
+    parts.header.exact_split = parts.header.palette;
+    assert_eq!(validated(&parts), Err(IndexError::Sets));
+    parts.header.exact_split = 0;
+    parts.header.deepest = 2;
+    assert_eq!(validated(&parts), Err(IndexError::Sets));
+    parts.header.deepest = 5;
+    let mut damaged = parts.file();
+    let layout = parts.header.layout().unwrap();
+    damaged[layout.buckets.start] = 1;
+    assert_eq!(Index::validate(&damaged).unwrap_err(), IndexError::Checksum);
+    let owner = crate::Validated::new(parts.file()).unwrap();
+    let view = owner.view().unwrap();
+    assert_eq!(view.checksum(), owner.checksum());
+    let mut hit = view.hits(domain("cdn.tracker.net"));
+    assert!(!hit.saw_exact());
+    assert!(hit.next().is_some() && hit.saw_exact());
+    assert!(hit.may_have_exact());
+    assert!(!view.hits(domain("unrelated.example")).may_have_exact());
+    assert_eq!(view.exact().matches(domain("cdn.tracker.net")).count(), 1);
+}
+
+proptest! {
+    #[test]
+    #[cfg_attr(miri, ignore = "full 65536-member palettes under an interpreter")]
+    fn palette_limits_and_odd_padding(
+        size in prop::sample::select(std::vec![0_u32,1,16,17,256,257,65_536]),
+        n in 1_usize..40,
+    ) {
+        let mut parts = Parts::of(&Sample {rules:Vec::new(),exact:Vec::new(),..sample()});
+        let width = SetWidth::for_palette(size).unwrap();
+        parts.header.palette = size;
+        parts.header.exact_split = size;
+        parts.header.set_width = width;
+        parts.palette.resize(usize::try_from(size).unwrap(),Masks::default());
+        if size == 0 {
+            prop_assert_eq!(validated(&parts),Ok(()));
+        }
+        let n32 = u32::try_from(n).unwrap();
+        parts.header.entries = n32;
+        parts.buckets = std::vec![0,n32];
+        parts.rests = (0..n).map(|i| [0,0,0,0,u8::try_from(i).unwrap()]).collect();
+        parts.sets = std::vec![u16::try_from(size.saturating_sub(1)).unwrap();n];
+        if size == 0 {
+            prop_assert_eq!(validated(&parts),Err(IndexError::Sets));
+        } else {
+            prop_assert_eq!(validated(&parts),Ok(()));
+        }
+        if width == SetWidth::Half && n % 2 == 1 {
+            let layout = parts.header.layout().unwrap();
+            let mut file = parts.file();
+            file[layout.sets.end-1] |= 0x10;
+            let sum = checksum(KEY,&file[..layout.checksum.start]);
+            file[layout.checksum].copy_from_slice(&sum);
+            prop_assert_eq!(Index::validate(&file).unwrap_err(),IndexError::Sets);
         }
     }
 }

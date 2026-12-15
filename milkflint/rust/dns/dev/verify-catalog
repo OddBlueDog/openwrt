@@ -124,13 +124,15 @@ def build(entry, file, scratch):
             index = pairs
         elif kind == "skipped":
             skipped[pairs["reason"]] = skipped.get(pairs["reason"], 0) + int(pairs["count"])
+    if "failed" in listed:
+        return listed["failed"]
     # names under the ones no list may block are refused, not misread
     if int(listed["protected"]):
         skipped["protected"] = int(listed["protected"])
     top = max(skipped, key=skipped.get) if skipped else "-"
-    # the list's own count (an allowlist's names are its rules, though the
-    # index counts blocks alone), and the index's size
-    return int(listed["rules"]), int(listed["not-taken"]), int(index["bytes"]), top
+    # Count exceptions as the router does, including exception-only lists.
+    rules = int(listed["rules"]) + int(listed["exceptions"])
+    return rules, int(listed["not-taken"]), int(index["bytes"]), top
 
 
 def check(entry, scratch, update, first):

@@ -7,7 +7,7 @@
 //!
 //! The mapping is the project's one `unsafe` module. The argument for it:
 //! the file is created once and never written again, in a directory that
-//! only the front's own user can write to, and it is replaced by renaming
+//! only the service user can write to, and it is replaced by renaming
 //! a new file over it, which leaves a mapping of the old one as it was.
 //! So the bytes cannot change while they are borrowed, which is what
 //! handing them out as a slice promises. What the argument cannot cover
@@ -15,7 +15,7 @@
 //! front then dies of SIGBUS, and the system's answer to a dead front is
 //! the designed one (the redirect goes, DNS goes on unfiltered).
 //!
-//! Built without the `mmap` feature, the file is read into the heap
+//! Outside Linux or built without the `mmap` feature, the file is read into the heap
 //! instead, with no `unsafe` at all: the kill-switch build.
 
 use std::path::Path;
@@ -26,6 +26,12 @@ use crate::Error;
 #[derive(Debug)]
 pub struct Mapped {
     inner: inner::Inner,
+}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
 }
 
 impl Mapped {
@@ -47,7 +53,7 @@ impl Mapped {
     }
 }
 
-#[cfg(feature = "mmap")]
+#[cfg(all(target_os = "linux", feature = "mmap"))]
 #[expect(
     unsafe_code,
     reason = "the index's memory mapping: the workspace's one exception"
@@ -137,7 +143,7 @@ mod inner {
     }
 }
 
-#[cfg(not(feature = "mmap"))]
+#[cfg(not(all(target_os = "linux", feature = "mmap")))]
 mod inner {
     use std::path::Path;
 

@@ -224,10 +224,22 @@ impl Run<'_> {
     ignore = "thousands of lookups recorded: minutes under an interpreter, and the same code as the tests beside it"
 )]
 fn no_lookup_allocates() {
+    check_allocations(&World::new());
+    // Exercise the exact table on both paths. An A-only wildcard blocks
+    // one name. An AAAA-only exception must not unblock the A query.
+    let world = World::with(
+        "||*.ads.example.com^$dnstype=A\n||tracker.net^\n",
+        "@@||ads.example.com^$dnstype=AAAA\n||tracker.net^\n",
+    );
+    check_allocations(&world);
+}
+
+fn check_allocations(world: &World) {
     const ROUNDS: u16 = 3000;
-    // everything is made before the count starts
-    let world = World::new();
-    let packets = Packets::new();
+    let mut packets = Packets::new();
+    // The UDP lookup now has a literal dot as its first label. Exercise
+    // the escaped statistics path as well as the ordinary TCP spelling.
+    packets.blocked[13] = b'.';
     let mut run = Run {
         front: Front::new(ALL, 7),
         net: Net::default(),

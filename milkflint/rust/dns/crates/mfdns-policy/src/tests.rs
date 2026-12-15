@@ -72,6 +72,7 @@ fn own_rules(rules: &[(&str, Kind, Scope)]) -> Vec<u8> {
     let mut records: Vec<Record<'_>> = rules
         .iter()
         .map(|(name, kind, scope)| Record {
+            types: mfdns_index::Types::ALL,
             domain: Domain::new(name.as_bytes()).unwrap(),
             kind: *kind,
             scope: *scope,
@@ -254,7 +255,7 @@ fn precedence() {
             ("example.com", "unlisted -> forward and screen"),
             // 3: the user's allow rule wins over everything, as far as it reaches
             ("ads.example.com", "allowed own/3 -> forward"),
-            ("x.ads.example.com", "blocked lists=0b1/3 -> null A"),
+            ("x.ads.example.com", "allowed lists=0b10/3 -> forward"),
             ("good.tracker.net", "allowed own/3 -> forward"),
             ("a.b.good.tracker.net", "allowed own/3 -> forward"),
             ("both.example", "allowed own/2 -> forward"),
@@ -275,20 +276,20 @@ fn precedence() {
             // targets not screened (step 7 is for names left undecided)
             ("click.shop.example", "allowed lists=0b100/3 -> forward"),
             ("x.click.shop.example", "unlisted -> forward and screen"),
-            // 6: each list that blocks, unless that same list excepts
+            // 6: ordinary exceptions override ordinary blocks across lists
             ("tracker.net", "blocked lists=0b11/2 -> null A"),
             ("x.tracker.net", "blocked lists=0b11/2 -> null A"),
-            ("cdn.tracker.net", "blocked lists=0b10/2 -> null A"),
-            ("a.cdn.tracker.net", "blocked lists=0b10/2 -> null A"),
+            ("cdn.tracker.net", "allowed lists=0b1/3 -> forward"),
+            ("a.cdn.tracker.net", "allowed lists=0b1/3 -> forward"),
             ("host.example.org", "blocked lists=0b1/3 -> null A"),
             ("x.host.example.org", "unlisted -> forward and screen"),
-            ("shared.example", "unlisted -> forward and screen"),
-            // another list's exception does not reach this list's block
-            ("y.x.ads.example.com", "blocked lists=0b1/3 -> null A"),
+            ("shared.example", "allowed lists=0b1/2 -> forward"),
+            // even an exception in a list without a block of its own
+            ("y.x.ads.example.com", "allowed lists=0b10/3 -> forward"),
             // `$important` stands over the list's own exception, and an
             // `$important` exception over that
             ("strict.example", "blocked lists=0b1/2 -> null A"),
-            ("soft.example", "unlisted -> forward and screen"),
+            ("soft.example", "allowed lists=0b1/2 -> forward"),
             // names are compared without regard to case
             ("X.Tracker.NET", "blocked lists=0b11/2 -> null A"),
             ("ADS.Example.Com", "allowed own/3 -> forward"),
@@ -297,7 +298,7 @@ fn precedence() {
 }
 
 #[test]
-fn a_name_is_looked_up_as_its_text() {
+fn wire_label_contents_cannot_create_or_erase_a_matching_suffix() {
     let index = lists();
     let policy = Policy {
         settings: DEFAULTS,
@@ -313,12 +314,31 @@ fn a_name_is_looked_up_as_its_text() {
         examine(b"\x04we!\x00\x07tracker\x03net\x00"),
         "blocked lists=0b11/2 -> null A"
     );
-    // a dot inside a label reads as the text does
+    // The same dotted text with different wire boundaries is a different name.
     assert_eq!(
-        examine(b"\x0bads.example\x03com\x00"),
-        "blocked lists=0b1/3 -> null A"
+        examine(b"\x03ads\x07example\x03com\x00"),
+        "allowed lists=0b10/3 -> forward"
     );
-    // the root, and a name whose text would have an empty label, are in no list
+    for wire in [
+        b"\x0bads.example\x03com\x00".as_slice(),
+        b"\x0btracker.net\x00",
+        b"\x0dresolver.arpa\x00",
+    ] {
+        assert_eq!(examine(wire), "unlisted -> forward and screen");
+    }
+    // Only an actual cdn label gets the exception. An odd descendant
+    // still belongs to tracker.net even when its label ends in a dot.
+    for wire in [
+        b"\x05x.cdn\x07tracker\x03net\x00".as_slice(),
+        b"\x04cdn.\x07tracker\x03net\x00",
+        b"\x01.\x07tracker\x03net\x00",
+    ] {
+        assert_eq!(examine(wire), "blocked lists=0b11/2 -> null A");
+    }
+    assert_eq!(
+        examine(b"\x01.\x03cdn\x07tracker\x03net\x00"),
+        "allowed lists=0b1/3 -> forward"
+    );
     assert_eq!(examine(b"\x00"), "unlisted -> forward and screen");
     assert_eq!(
         examine(b"\x08tracker.\x03net\x00"),
@@ -671,6 +691,11 @@ fn no_list_blocks_a_protected_name() {
     );
 }
 
+fn screen(with: &Policy<'_>, kind: u16, class: u16, aliases: &[&str]) -> Option<String> {
+    let packet = response("www.shop.example", kind, class, aliases);
+    with.screen(&Response::parse(&packet).unwrap()).map(shown)
+}
+
 #[test]
 fn cname_targets_are_screened() {
     let (index, own) = (lists(), own());
@@ -678,10 +703,6 @@ fn cname_targets_are_screened() {
         settings: DEFAULTS,
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
-    };
-    let screen = |with: &Policy<'_>, kind: u16, class: u16, aliases: &[&str]| {
-        let packet = response("www.shop.example", kind, class, aliases);
-        with.screen(&Response::parse(&packet).unwrap()).map(shown)
     };
     let blocked = |text: &str| Some(text.to_owned());
 
@@ -718,10 +739,7 @@ fn cname_targets_are_screened() {
         blocked("blocked lists=0b11/2/alias -> null A")
     );
     // a list's exception counts for a target as it does for a name
-    assert_eq!(
-        screen(&policy, A, IN, &["cdn.tracker.net"]),
-        blocked("blocked lists=0b10/2/alias -> null A")
-    );
+    assert_eq!(screen(&policy, A, IN, &["cdn.tracker.net"]), None);
     assert_eq!(
         screen(&policy, A, IN, &["shared.example", "soft.example"]),
         None
@@ -863,6 +881,7 @@ fn what_is_done_with_a_packet_that_is_no_query() {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reach {
     Subtree,
+    Descendants,
     Host,
 }
 
@@ -885,7 +904,8 @@ struct World {
 }
 
 fn covers(rule: &str, reach: Reach, asked: &str) -> bool {
-    asked == rule || (reach == Reach::Subtree && asked.ends_with(&format!(".{rule}")))
+    (asked == rule && reach != Reach::Descendants)
+        || (reach != Reach::Host && asked.ends_with(&format!(".{rule}")))
 }
 
 impl World {
@@ -903,6 +923,7 @@ impl World {
                     .iter()
                     .map(|(name, line)| match line {
                         Line::Block(Reach::Subtree) => format!("||{name}^\n"),
+                        Line::Block(Reach::Descendants) => format!("*.{name}\n"),
                         Line::Block(Reach::Host) => format!("0.0.0.0 {name}\n"),
                         Line::Exception => format!("@@||{name}^\n"),
                         Line::Important => format!("||{name}^$important\n"),
@@ -917,6 +938,7 @@ impl World {
             .iter()
             .map(|(name, reach)| match reach {
                 Reach::Subtree => format!("||{name}^\n"),
+                Reach::Descendants => format!("*.{name}\n"),
                 Reach::Host => format!("{name}\n"),
             })
             .collect();
@@ -942,10 +964,10 @@ impl World {
             .iter()
             .map(|(name, reach, allows)| {
                 let kind = if *allows { Kind::Allow } else { Kind::Block };
-                let scope = if *reach == Reach::Subtree {
-                    Scope::Subtree
-                } else {
-                    Scope::Host
+                let scope = match reach {
+                    Reach::Subtree => Scope::Subtree,
+                    Reach::Host => Scope::Host,
+                    Reach::Descendants => Scope::Descendants,
                 };
                 (name.as_str(), kind, scope)
             })
@@ -970,7 +992,10 @@ impl World {
         {
             return ("blocked own", 0);
         }
-        let mut standing = 0_u64;
+        let mut normal_blocks = 0_u64;
+        let mut normal_exceptions = 0_u64;
+        let mut important_blocks = 0_u64;
+        let mut important_exceptions = 0_u64;
         for (number, lines) in self.blocklists.iter().enumerate() {
             let has = |wanted: fn(Line) -> Option<Reach>| {
                 lines.iter().any(|(name, line)| {
@@ -986,8 +1011,17 @@ impl World {
             let important = has(|line| (line == Line::Important).then_some(Reach::Subtree));
             let firmly_excepted =
                 has(|line| (line == Line::ImportantException).then_some(Reach::Subtree));
-            if blocks && !firmly_excepted && (!excepted || important) {
-                standing |= 1 << number;
+            if blocks {
+                normal_blocks |= 1 << number;
+            }
+            if excepted {
+                normal_exceptions |= 1 << number;
+            }
+            if important {
+                important_blocks |= 1 << number;
+            }
+            if firmly_excepted {
+                important_exceptions |= 1 << number;
             }
         }
         let allowlisted = self
@@ -998,8 +1032,14 @@ impl World {
             // step 5: an allowlist decides, whether or not a list blocks
             // the name
             ("allowed lists", self.allowlist_bit())
-        } else if standing != 0 {
-            ("blocked lists", standing)
+        } else if important_exceptions != 0 {
+            ("allowed lists", important_exceptions)
+        } else if important_blocks != 0 {
+            ("blocked lists", important_blocks)
+        } else if normal_exceptions != 0 {
+            ("allowed lists", normal_exceptions)
+        } else if normal_blocks != 0 {
+            ("blocked lists", normal_blocks)
         } else {
             ("unlisted", 0)
         }
@@ -1012,7 +1052,11 @@ fn any_name() -> impl Strategy<Value = String> {
 }
 
 fn any_reach() -> impl Strategy<Value = Reach> {
-    prop_oneof![Just(Reach::Subtree), Just(Reach::Host)]
+    prop_oneof![
+        Just(Reach::Subtree),
+        Just(Reach::Host),
+        Just(Reach::Descendants)
+    ]
 }
 
 fn any_world() -> impl Strategy<Value = World> {
@@ -1108,7 +1152,23 @@ proptest! {
 }
 
 #[test]
-fn the_text_a_name_is_looked_up_as() {
+fn every_wire_octet_has_an_unambiguous_single_line_spelling() {
+    for byte in 0..=u8::MAX {
+        let (name, _) = Name::read(&[1, byte, 1, b'X', 0], 0).unwrap();
+        let mut buffer = [0; crate::KEY_TEXT_MAX];
+        let text = crate::key_text(&name, &mut buffer).unwrap();
+        let expected = match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => {
+                format!("{}.x", char::from(byte).to_ascii_lowercase())
+            }
+            _ => format!("\\{byte:03}.x"),
+        };
+        assert_eq!(text, expected.as_bytes(), "{byte}");
+    }
+}
+
+#[test]
+fn names_in_statistics_are_escaped_and_never_truncated() {
     let text = |wire: &[u8]| {
         let (name, _) = Name::read(wire, 0).unwrap();
         let mut buffer = [0xEE_u8; crate::KEY_TEXT_MAX];
@@ -1120,7 +1180,19 @@ fn the_text_a_name_is_looked_up_as() {
     );
     assert_eq!(text(b"\x03com\x00"), Some(b"com".to_vec()));
     assert_eq!(text(b"\x00"), None);
-    assert_eq!(text(b"\x02a.\x03com\x00"), None);
+    assert_eq!(text(b"\x02a.\x03com\x00"), Some(br"a\046.com".to_vec()));
+    assert_eq!(
+        text(b"\x08A\n\r\x00\\\xff<@\x03COM\x00"),
+        Some(br"a\010\013\000\092\255\060\064.com".to_vec())
+    );
+    assert_eq!(
+        text(b"\x04\\046\x03com\x00"),
+        Some(br"\092046.com".to_vec())
+    );
+    // Escaped names may exceed the bounded statistics key. No truncated
+    // spelling may be mistaken for a rule or another host.
+    let long = [b"\x3f".as_slice(), &[0; 63], b"\x01a\x00"].concat();
+    assert_eq!(text(&long), None);
 }
 
 #[test]
@@ -1136,4 +1208,313 @@ fn every_special_is_told_apart() {
     let shown: std::collections::BTreeSet<String> =
         all.iter().map(|special| format!("{special:?}")).collect();
     assert_eq!(shown.len(), all.len());
+}
+
+/// The two synthetic subscriptions used by qemu/dnsfilter-test. Generate
+/// one line at a time so the test does not need downloads or saved lists.
+#[test]
+#[ignore = "2,949,264 DNS decisions, run in release mode by the deep checks"]
+fn every_name_in_two_large_blocklists() {
+    let lists = [("hagezi-pro", 231_081_u32), ("hagezi-tif-medium", 260_463)];
+    let specs = lists
+        .map(|(name, _)| ListSpec {
+            name: name.to_owned(),
+            role: Role::Block,
+            dialect: Dialect {
+                plain: mfdns_rules::Scope::Host,
+                top_level: TopLevel::Refuse,
+            },
+        })
+        .to_vec();
+    let mut builder = Builder::new(SipKey::new(13, 37), specs, &[], Limits::DEFAULT).unwrap();
+    for (i, (prefix, count)) in lists.into_iter().enumerate() {
+        let mut reader = builder.read(i).unwrap();
+        for n in 0..count {
+            reader.line(format!("||{prefix}-{n}.mftest.net^").as_bytes());
+        }
+        assert_eq!(reader.finish_complete().unwrap().rules, u64::from(count));
+    }
+    let built = builder.finish().unwrap();
+    assert!(
+        built.file.len() <= 3 << 20,
+        "index {} bytes",
+        built.file.len()
+    );
+    assert!(
+        built.report.peak_bytes <= 7 << 20,
+        "builder {} bytes",
+        built.report.peak_bytes
+    );
+    let index = Index::validate(&built.file).unwrap();
+    assert_eq!(index.header().rules, 491_544);
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(index),
+    };
+    for (i, (prefix, count)) in lists.into_iter().enumerate() {
+        for n in 0..count {
+            let name = format!("{prefix}-{n}.mftest.net");
+            let child = format!("child.{name}");
+            let sibling = format!("other-{name}");
+            for (kind, answer) in [(A, Answer::A([0; 4])), (AAAA, Answer::Aaaa([0; 16]))] {
+                for queried in [&name, &child] {
+                    let decision = decide(&policy, queried, kind, IN);
+                    let Decision {
+                        verdict:
+                            Verdict::Blocked(Match {
+                                cause: Cause::Lists(by),
+                                ..
+                            }),
+                        action: Action::Answer(reply),
+                    } = decision
+                    else {
+                        panic!("{queried} type {kind}: {decision:?}");
+                    };
+                    assert_eq!(by.bits(), 1_u64 << i, "{queried} type {kind}");
+                    assert_eq!(reply.answer, answer, "{queried} type {kind}");
+                }
+                assert_eq!(
+                    decide(&policy, &sibling, kind, IN),
+                    Decision {
+                        verdict: Verdict::Unlisted,
+                        action: Action::Forward(Screen::Aliases)
+                    },
+                    "{sibling} type {kind}"
+                );
+            }
+        }
+    }
+}
+
+/// The same fixtures run against the packaged binary in dev/adguard/check.
+/// Check both subscription orders and distinguish an explicit exception
+/// from a miss, since only a miss goes on to screen CNAMEs.
+#[test]
+fn adguard_home_rule_compatibility() {
+    let first = include_str!("../../../dev/adguard/first.txt");
+    let second = include_str!("../../../dev/adguard/second.txt");
+    let cases = include_str!("../../../dev/adguard/cases.txt");
+    for reversed in [false, true] {
+        let mut specs = [("one", Role::Block, first), ("two", Role::Block, second)];
+        if reversed {
+            specs.reverse();
+        }
+        let bytes = index_of(&specs);
+        let policy = Policy {
+            settings: DEFAULTS,
+            own: Exact::EMPTY,
+            index: Some(Index::validate(&bytes).unwrap()),
+        };
+        assert_ne!(cases, "");
+        for case in cases.lines() {
+            let mut words = case.split_ascii_whitespace();
+            let name = words.next().unwrap();
+            let kind = mfdns_rules::Types::wire_code(words.next().unwrap().as_bytes()).unwrap();
+            let expected = words.next().unwrap();
+            assert_eq!(words.next(), None);
+            let decision = decide(&policy, name, kind, IN);
+            let actual = match decision {
+                Decision {
+                    verdict: Verdict::Blocked(_),
+                    action: Action::Answer(_),
+                } => "blocked",
+                Decision {
+                    verdict: Verdict::Allowed(_),
+                    action: Action::Forward(Screen::Nothing),
+                } => "allowed",
+                Decision {
+                    verdict: Verdict::Unlisted,
+                    action: Action::Forward(Screen::Aliases),
+                } => "unlisted",
+                other => panic!("{case} unexpected decision {other:?}"),
+            };
+            assert_eq!(actual, expected, "{case} reversed={reversed} {decision:?}");
+        }
+        // Unknown wire types are outside the reference API's named types.
+        assert!(matches!(
+            decide(&policy, "no-v6.example", 65000, IN).verdict,
+            Verdict::Blocked(_)
+        ));
+    }
+}
+
+#[test]
+fn record_type_is_the_type_of_the_alias_when_screening_a_cname() {
+    let bytes = index_of(&[(
+        "list",
+        Role::Block,
+        "||alias.example^$dnstype=CNAME\n||only-a.example^$dnstype=A\n||mixed.example^\n@@||mixed.example^$dnstype=CNAME\n",
+    )]);
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&bytes).unwrap()),
+    };
+    assert!(matches!(
+        decide(&policy, "alias.example", A, IN).verdict,
+        Verdict::Unlisted
+    ));
+    assert!(matches!(
+        decide(&policy, "only-a.example", A, IN).verdict,
+        Verdict::Blocked(_)
+    ));
+    assert!(matches!(
+        decide(&policy, "mixed.example", A, IN).verdict,
+        Verdict::Blocked(_)
+    ));
+    for kind in [A, AAAA] {
+        assert_eq!(
+            screen(&policy, kind, IN, &["only-a.example", "mixed.example"]),
+            None
+        );
+        assert!(screen(&policy, kind, IN, &["only-a.example", "alias.example"]).is_some());
+    }
+}
+
+#[test]
+fn an_excluded_list_cannot_supply_the_reported_blocking_suffix() {
+    for modifier in ["important", "dnstype=A"] {
+        let bytes = index_of(&[
+            (
+                "parent",
+                Role::Block,
+                &format!(
+                    "||parent.example^${modifier}\nchild.parent.example CNAME rpz-passthru.\n"
+                ),
+            ),
+            (
+                "child",
+                Role::Block,
+                &format!("||child.parent.example^${modifier}\n"),
+            ),
+        ]);
+        let policy = Policy {
+            settings: DEFAULTS,
+            own: Exact::EMPTY,
+            index: Some(Index::validate(&bytes).unwrap()),
+        };
+        check(
+            &policy,
+            &[
+                ("parent.example", "blocked lists=0b1/2 -> null A"),
+                ("child.parent.example", "blocked lists=0b10/3 -> null A"),
+                ("other.parent.example", "blocked lists=0b1/2 -> null A"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn own_and_allowlist_wildcards_are_strict_and_type_scoped() {
+    let bytes = index_of(&[
+        (
+            "block",
+            Role::Block,
+            "||allow.example^\n||mine.example^$important\n",
+        ),
+        ("allow", Role::Allow, "*.allow.example$dnstype=AAAA\n"),
+    ]);
+    let mine =
+        mfdns_build::own_rules(b"@@||*.mine.example^$dnstype=A\n*.own.example$dnstype=TXT\n")
+            .unwrap();
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::validate(&mine.table, 0).unwrap(),
+        index: Some(Index::validate(&bytes).unwrap()),
+    };
+    for (name, kind, blocked) in [
+        ("allow.example", AAAA, true),
+        ("www.allow.example", AAAA, false),
+        ("www.allow.example", A, true),
+        ("mine.example", A, true),
+        ("www.mine.example", A, false),
+        ("www.mine.example", AAAA, true),
+        ("own.example", TXT, false),
+        ("www.own.example", TXT, true),
+        ("www.own.example", AAAA, false),
+    ] {
+        assert_eq!(
+            matches!(decide(&policy, name, kind, IN).verdict, Verdict::Blocked(_)),
+            blocked,
+            "{name} {kind}"
+        );
+    }
+}
+
+#[test]
+fn a_tld_exclusion_is_not_an_explicit_exception_to_another_list() {
+    let mut builder = Builder::new(
+        SipKey::new(13, 37),
+        [("tlds", TopLevel::Allow), ("other", TopLevel::Refuse)]
+            .map(|(name, top_level)| ListSpec {
+                name: name.to_owned(),
+                role: Role::Block,
+                dialect: Dialect {
+                    plain: mfdns_rules::Scope::Host,
+                    top_level,
+                },
+            })
+            .to_vec(),
+        &[],
+        Limits::DEFAULT,
+    )
+    .unwrap();
+    for (i, list) in ["||zip^$denyallow=fine.zip\n", "||evil.fine.zip^\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut reader = builder.read(i).unwrap();
+        reader.feed(list.as_bytes());
+        let _ = reader.finish();
+    }
+    let bytes = builder.finish().unwrap().file;
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&bytes).unwrap()),
+    };
+    check(
+        &policy,
+        &[
+            ("fine.zip", "unlisted -> forward and screen"),
+            ("evil.fine.zip", "blocked lists=0b10/3 -> null A"),
+            ("bad.zip", "blocked lists=0b1/1 -> null A"),
+        ],
+    );
+}
+
+#[test]
+fn an_exact_leaf_can_exclude_the_first_of_several_ordinary_hits() {
+    let bytes = index_of(&[
+        (
+            "first",
+            Role::Block,
+            "||parent.example^\nleaf.child.parent.example CNAME rpz-passthru.\n",
+        ),
+        (
+            "second",
+            Role::Block,
+            "||child.parent.example^\n@@||ok.child.parent.example^\n",
+        ),
+    ]);
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&bytes).unwrap()),
+    };
+    check(
+        &policy,
+        &[
+            (
+                "other.child.parent.example",
+                "blocked lists=0b1/2 -> null A",
+            ),
+            (
+                "leaf.child.parent.example",
+                "blocked lists=0b10/3 -> null A",
+            ),
+            ("ok.child.parent.example", "allowed lists=0b10/4 -> forward"),
+        ],
+    );
 }
