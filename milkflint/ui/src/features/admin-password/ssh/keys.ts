@@ -1,6 +1,6 @@
 // SSH keys that may sign in as root: /etc/dropbear/authorized_keys, one key
 // a line as OpenSSH writes it ([options] type base64 [name]). Each key read
-// from its base64 (its type, RSA's size), with the fingerprint ssh-keygen -l
+// from its base64 (type, curve or RSA size), with the fingerprint ssh-keygen -l
 // prints, and how well it suits signing in here: a suggestion, never a
 // reason to refuse it, so the keys people already have keep working. Edits
 // change only the lines they add or remove: comments and lines this page
@@ -9,11 +9,25 @@ import { sha256 } from '@/lib/sha256';
 
 export type KeyKind = 'ed25519' | 'ed25519-sk' | 'rsa' | 'ecdsa' | 'ecdsa-sk' | 'dsa' | 'mldsa';
 
-export interface SshKey {
+const CURVES = [256, 384, 521] as const;
+export type Curve = (typeof CURVES)[number];
+
+/** The ECDSA sizes compiled into the installed Dropbear, from dropbearkey -h.
+ * Older builds may have just 256, or 256 and 384. A missing answer is unknown. */
+export function dropbearCurves(help: string): Curve[] | undefined {
+  const sizes = /^\s*ECDSA has sizes[ \t]+([0-9 \t]+)$/m.exec(help)?.[1]?.trim().split(/\s+/);
+  return sizes === undefined ? undefined : CURVES.filter((n) => sizes.includes(String(n)));
+}
+
+interface KeyType {
+  kind: KeyKind;
+  curve?: Curve;
+}
+
+export interface SshKey extends KeyType {
   /** The line as the file has it, trimmed. */
   line: string;
-  kind: KeyKind;
-  /** RSA's size; the others' is fixed by their type. */
+  /** RSA modulus size. */
   bits: number | undefined;
   /** The name after the key, often user@computer. */
   comment: string;
@@ -22,71 +36,84 @@ export interface SshKey {
   /** As ssh-keygen -l and ssh-add -l print it. */
   fingerprint: string;
   fit: Fit;
-  /** Why a key is weak or can't sign in yet. */
   note: string | undefined;
 }
 
-/**
- * How well a key suits signing in to the router with Dropbear: the one
- * to make, one that works, one that signs in but is short enough to break,
- * or one Dropbear can't use (yet).
- */
-export type Fit = 'recommended' | 'works' | 'weak' | 'unsupported';
+/** A preference for new keys is separate from support for existing logins. */
+export type Fit = 'recommended' | 'works' | 'review' | 'weak' | 'unsupported' | 'unverified';
 
-const TYPES: Readonly<Record<string, KeyKind>> = {
-  'ssh-ed25519': 'ed25519',
-  'sk-ssh-ed25519@openssh.com': 'ed25519-sk',
-  'ssh-rsa': 'rsa',
-  'ecdsa-sha2-nistp256': 'ecdsa',
-  'ecdsa-sha2-nistp384': 'ecdsa',
-  'ecdsa-sha2-nistp521': 'ecdsa',
-  'sk-ecdsa-sha2-nistp256@openssh.com': 'ecdsa-sk',
-  'ssh-dss': 'dsa',
+const TYPES: Readonly<Record<string, KeyType>> = {
+  'ssh-ed25519': { kind: 'ed25519' },
+  'sk-ssh-ed25519@openssh.com': { kind: 'ed25519-sk' },
+  'ssh-rsa': { kind: 'rsa' },
+  'ecdsa-sha2-nistp256': { kind: 'ecdsa', curve: 256 },
+  'ecdsa-sha2-nistp384': { kind: 'ecdsa', curve: 384 },
+  'ecdsa-sha2-nistp521': { kind: 'ecdsa', curve: 521 },
+  'sk-ecdsa-sha2-nistp256@openssh.com': { kind: 'ecdsa-sk', curve: 256 },
+  'ssh-dss': { kind: 'dsa' },
   // OpenSSH 10.6's post-quantum hybrid, and 10.4's experimental name for it
-  'ssh-mldsa44-ed25519': 'mldsa',
-  'ssh-mldsa44-ed25519@openssh.com': 'mldsa',
+  'ssh-mldsa44-ed25519': { kind: 'mldsa' },
+  'ssh-mldsa44-ed25519@openssh.com': { kind: 'mldsa' },
 };
 
-export const kindLabel: Readonly<Record<KeyKind, string>> = {
-  ed25519: 'Ed25519',
-  'ed25519-sk': 'Ed25519 on a security key',
-  rsa: 'RSA',
-  ecdsa: 'ECDSA',
-  'ecdsa-sk': 'ECDSA on a security key',
-  dsa: 'DSA',
-  mldsa: 'ML-DSA + Ed25519 (post-quantum)',
-};
+export function keyLabel({ kind, curve }: KeyType): string {
+  switch (kind) {
+    case 'ed25519':
+      return 'Ed25519';
+    case 'ed25519-sk':
+      return 'Ed25519 on a security key';
+    case 'rsa':
+      return 'RSA';
+    case 'ecdsa':
+      return `ECDSA P-${String(curve)}`;
+    case 'ecdsa-sk':
+      return 'ECDSA P-256 on a security key';
+    case 'dsa':
+      return 'DSA';
+    case 'mldsa':
+      return 'ML-DSA + Ed25519 (post-quantum)';
+  }
+}
 
-/** RSA keys shorter than this can be broken with enough computing. */
-const MIN_RSA_BITS = 2048;
+export function preferredCurves(curves: readonly Curve[] | undefined): (384 | 521)[] {
+  return (curves ?? []).filter((c) => c !== 256);
+}
 
-const FIT: Readonly<Record<KeyKind, Fit>> = {
-  ed25519: 'recommended',
-  'ed25519-sk': 'recommended',
-  rsa: 'works',
-  ecdsa: 'works',
-  'ecdsa-sk': 'works',
-  dsa: 'unsupported',
-  mldsa: 'unsupported',
-};
-
-function fitOf(kind: KeyKind, bits: number | undefined): { fit: Fit; note: string | undefined } {
-  if (kind === 'rsa' && bits !== undefined && bits < MIN_RSA_BITS)
-    return {
-      fit: 'weak',
-      note: `A ${String(bits)}-bit RSA key still signs in, but it’s short enough to break: make an Ed25519 key when you can.`,
-    };
+function fitOf(key: KeyType, bits: number | undefined, curves: readonly Curve[] | undefined): Pick<SshKey, 'fit' | 'note'> {
+  const { kind, curve } = key;
+  if (curve !== undefined) {
+    if (curves === undefined)
+      return { fit: 'unverified', note: `Couldn’t check whether this router accepts P-${curve}. Keep another way to sign in.` };
+    if (!curves.includes(curve))
+      return { fit: 'unsupported', note: `This build of Dropbear can’t use P-${curve} for sign-in. You can still save the key.` };
+    if (curve !== 256) return { fit: 'recommended', note: undefined };
+  }
   if (kind === 'dsa')
-    return {
-      fit: 'unsupported',
-      note: 'DSA keys can’t sign in: Dropbear and OpenSSH dropped them as unsafe. Make an Ed25519 key.',
-    };
+    return { fit: 'unsupported', note: 'Dropbear no longer accepts DSA keys. Add a new key before removing this one.' };
   if (kind === 'mldsa')
+    return { fit: 'unsupported', note: 'This post-quantum key can be saved, but Dropbear can’t use it for sign-in yet.' };
+  if (kind === 'rsa') {
+    if (bits !== undefined && bits < 1024)
+      return { fit: 'unsupported', note: `This ${bits}-bit RSA key is too short for Dropbear. Add and test a new key.` };
+    if (bits !== undefined && bits < 2048)
+      return { fit: 'weak', note: `This ${bits}-bit RSA key is below the 2048-bit minimum we recommend. Replace it soon.` };
+    return { fit: 'works', note: undefined };
+  }
+  if (kind === 'ecdsa-sk' || kind === 'ed25519-sk')
     return {
-      fit: 'unsupported',
-      note: 'A post-quantum key: no Dropbear release takes these yet, so it can’t sign in. It stays here for when one does; an Ed25519 key signs in meanwhile.',
+      fit: 'review',
+      note: 'Dropbear supports Ed25519 and P-256 on security keys. Switching to a software key would give up hardware protection.',
     };
-  return { fit: FIT[kind], note: undefined };
+  const choices = preferredCurves(curves)
+    .map((c) => `P-${c}`)
+    .join(' or ');
+  return {
+    fit: 'review',
+    note:
+      choices === ''
+        ? `${keyLabel(key)} still works. Consider updating the firmware for a wider choice of curves.`
+        : `${keyLabel(key)} still works. For a larger security margin, choose ECDSA ${choices} for new keys.`,
+  };
 }
 
 function decodeBase64(s: string): Uint8Array | undefined {
@@ -137,37 +164,61 @@ function optionsEnd(line: string): number {
 }
 
 /** One line of authorized_keys; undefined for a comment, a blank or anything that isn't a key. */
-export function parseKey(raw: string): SshKey | undefined {
+export function parseKey(raw: string, curves?: readonly Curve[]): SshKey | undefined {
   const line = raw.trim();
   if (line === '' || line.startsWith('#')) return undefined;
   const first = line.split(/\s+/, 1)[0] ?? '';
-  const end = first in TYPES ? 0 : optionsEnd(line);
+  const end = Object.hasOwn(TYPES, first) ? 0 : optionsEnd(line);
   const options = end === 0 ? undefined : line.slice(0, end);
   const [type = '', base64 = '', ...name] = line.slice(end).trim().split(/\s+/);
-  const kind = TYPES[type];
+  const key = TYPES[type];
+  if (key === undefined || !Object.hasOwn(TYPES, type)) return undefined;
   const blob = decodeBase64(base64);
   const fields = blob === undefined ? undefined : wireFields(blob);
-  if (kind === undefined || blob === undefined || fields === undefined) return undefined;
-  // the type inside the key has to be the one in front of it
-  if (new TextDecoder().decode(fields[0]) !== type) return undefined;
-  // ssh-rsa: e, then n
-  const bits = kind === 'rsa' && fields[2] !== undefined ? bitLength(fields[2]) : undefined;
+  if (blob === undefined || fields === undefined) return undefined;
+  const decoder = new TextDecoder();
+  if (decoder.decode(fields[0]) !== type) return undefined;
+  // An algorithm name alone doesn't establish the curve or even that a public
+  // key follows. Check the SSH fields before counting this as a way in.
+  const { kind, curve } = key;
+  const sk = kind === 'ecdsa-sk' || kind === 'ed25519-sk';
+  if (sk && (fields.at(-1)?.length ?? 0) === 0) return undefined;
+  if (curve !== undefined) {
+    const point = fields[2];
+    if (
+      fields.length !== (sk ? 4 : 3) ||
+      decoder.decode(fields[1]) !== `nistp${curve}` ||
+      point?.[0] !== 4 ||
+      point.length !== 1 + 2 * Math.ceil(curve / 8)
+    )
+      return undefined;
+  }
+  if (kind === 'ed25519' || kind === 'ed25519-sk') {
+    if (fields.length !== (sk ? 3 : 2) || fields[1]?.length !== 32) return undefined;
+  }
+  let bits: number | undefined;
+  if (kind === 'rsa') {
+    // ssh-rsa: e, then n
+    if (fields.length !== 3 || fields[1] === undefined || fields[2] === undefined || bitLength(fields[1]) < 2) return undefined;
+    bits = bitLength(fields[2]);
+    if (bits === 0) return undefined;
+  }
   return {
     line,
-    kind,
+    ...key,
     bits,
     comment: name.join(' '),
     options,
     fingerprint: fingerprint(blob),
-    ...fitOf(kind, bits),
+    ...fitOf(key, bits, curves),
   };
 }
 
 const lines = (text: string): string[] => text.split(/\r?\n/);
 
 /** The keys in the file, in its order. */
-export function keysOf(text: string): SshKey[] {
-  return lines(text).flatMap((l) => parseKey(l) ?? []);
+export function keysOf(text: string, curves?: readonly Curve[]): SshKey[] {
+  return lines(text).flatMap((l) => parseKey(l, curves) ?? []);
 }
 
 /** The file without that key's line; every other line as it was. */
@@ -178,38 +229,38 @@ export function removeKey(text: string, line: string): string {
 }
 
 export type AddResult =
-  | { text: string; added: number; notes: string[]; error?: undefined }
-  | { error: string; text?: undefined; added?: undefined; notes?: undefined };
+  | { text: string; added: number; notes: string[]; preview: SshKey[]; error?: undefined }
+  | { error: string; text?: undefined; added?: undefined; notes?: undefined; preview?: undefined };
 
 /**
  * The file with the keys pasted (one a line) added at its end: any public
- * key, with a note for one that's weak or can't sign in yet. Refused, all of
+ * key, with advice for the ones worth reviewing. Refuse all of
  * them, only for what isn't a public key or is one already there.
  */
-export function addKeys(text: string, input: string): AddResult {
+export function addKeys(text: string, input: string, curves?: readonly Curve[]): AddResult {
   if (input.includes('PRIVATE KEY-----'))
-    return { error: 'That’s a private key: keep it on your computer. Paste the public key, the line in the .pub file.' };
-  const known = new Map(keysOf(text).map((k) => [k.fingerprint, k]));
+    return { error: 'That’s a private key. Keep it on your computer. Paste only the public key from the .pub file.' };
+  const known = new Map(keysOf(text, curves).map((k) => [k.fingerprint, k]));
   const added: SshKey[] = [];
   for (const raw of lines(input)) {
     const l = raw.trim();
     if (l === '' || l.startsWith('#')) continue;
-    const key = parseKey(l);
+    const key = parseKey(l, curves);
     if (key === undefined)
       return {
         error:
-          'That isn’t an SSH public key. Paste the line from your key’s .pub file: it starts with ssh-ed25519, ssh-rsa or ecdsa-sha2.',
+          'That isn’t an SSH public key. Paste the complete line from the .pub file, including the key type and the encoded key.',
       };
     const same = known.get(key.fingerprint);
     if (same !== undefined) return { error: `That key is already added${same.comment === '' ? '' : ` (as “${same.comment}”)`}.` };
     known.set(key.fingerprint, key);
     added.push(key);
   }
-  const notes = added.flatMap((k) => (k.note === undefined ? [] : [k.note]));
-  if (added.length === 0) return { text, added: 0, notes };
+  const notes = [...new Set(added.flatMap((k) => (k.note === undefined ? [] : [k.note])))];
+  if (added.length === 0) return { text, added: 0, notes, preview: [] };
   const base = text === '' || text.endsWith('\n') ? text : `${text}\n`;
-  return { text: `${base}${added.map((k) => k.line).join('\n')}\n`, added: added.length, notes };
+  return { text: `${base}${added.map((k) => k.line).join('\n')}\n`, added: added.length, notes, preview: added };
 }
 
-/** Whether a key can sign in here: any but those Dropbear can't use. */
-export const signsIn = (k: SshKey): boolean => k.fit !== 'unsupported';
+/** Only count keys with a supported type when checking for lockout. */
+export const signsIn = (k: SshKey): boolean => k.fit !== 'unsupported' && k.fit !== 'unverified';

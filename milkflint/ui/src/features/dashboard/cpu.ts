@@ -22,12 +22,3 @@ export function cpuLines({ history, cores }: Pick<Dashboard, 'history' | 'cores'
     { label: 'Average', color: AVERAGE_COLOR, points: average, primary: true },
   ];
 }
-
-/** Make small differences legible at idle. A peak sets the scale for the whole two minutes. */
-export function cpuScale(lines: readonly ChartLine[]): number {
-  let peak = 0;
-  for (const line of lines) {
-    for (const [, v] of line.points) if (v !== null && v > peak) peak = v;
-  }
-  return [0.1, 0.2, 0.4, 0.6, 0.8].find((top) => peak <= top) ?? 1;
-}

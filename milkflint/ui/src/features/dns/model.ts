@@ -275,7 +275,7 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
         });
       }
     }
-    if (!/^[A-Za-z0-9-]{1,63}$/.test(f.domain)) issue(['domain'], 'One word: letters, digits and hyphens.');
+    if (!NAME.test(f.domain)) issue(['domain'], 'Enter a local domain, e.g. lan or home.arpa.');
     if (
       f.cacheOn &&
       f.cacheSize !== '' &&

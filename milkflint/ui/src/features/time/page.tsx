@@ -18,7 +18,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { useApply } from '@/hooks/use-apply';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
-import { pageLink } from '@/lib/router';
+import { pageLink, useSubPath } from '@/lib/router';
 import { serversOf, type TimeForm, timeFormSchema, toChanges } from './model';
 import { timeQueries, useSetClock } from './queries';
 
@@ -157,6 +157,10 @@ export function TimePage(): ReactElement {
 
 function TimeBody(): ReactElement {
   const { data } = useSuspenseQuery(timeQueries.settings());
+  const sub = useSubPath();
+  useEffect(() => {
+    if (sub === 'zone') document.getElementById('zonename')?.scrollIntoView({ block: 'center' });
+  }, [sub]);
   const { state, apply } = useApply();
   const settings = useSettingsForm({
     schema: timeFormSchema,

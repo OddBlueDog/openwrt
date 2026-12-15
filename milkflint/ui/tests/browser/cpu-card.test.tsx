@@ -11,10 +11,10 @@ import { renderWithProviders } from './render';
 
 afterEach(cleanup);
 
-async function draw(size: Size) {
+async function draw(size: Size, usage: 'idle' | 'busy' = 'busy') {
   const d = dashboard('busy');
-  d.cores = [0, 0.25, 0.5, 1];
-  d.cpu = 0.4375;
+  d.cores = usage === 'idle' ? [0.03, 0.01, 0.03, 0.03] : [0, 0.25, 0.5, 1];
+  d.cpu = usage === 'idle' ? 0.025 : 0.4375;
   d.history = d.history.map((s) =>
     s.t === NOW ? { ...s, cpu: d.cpu, cores: d.cores } : { ...s, cpu: 0.02, cores: [0.015, 0.025, 0.01, 0.03] },
   );
@@ -40,6 +40,13 @@ const rows = (): string[] =>
       .filter(Boolean)
       .join(' '),
   );
+
+test('the CPU scale stays at 0–100% even when all cores are nearly idle', async () => {
+  const { plot } = await draw({ w: 2, h: 1 }, 'idle');
+  for (const label of ['0%', '50%', '100%']) {
+    await expect.element(plot.getByText(label, { exact: true })).toBeVisible();
+  }
+});
 
 test('CPU hover reads the average and every core at the selected time, including zero and full use', async () => {
   const { screen, plot } = await draw({ w: 2, h: 1 });

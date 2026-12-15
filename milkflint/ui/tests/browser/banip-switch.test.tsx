@@ -110,3 +110,22 @@ test('lists already saved and nothing picked: the switch keeps them', async () =
   expect(router.saves).toEqual([]);
   await expect.element(screen.getByRole('radio', { name: /^Strict/ })).toHaveAttribute('aria-checked', 'true');
 });
+
+test('an older Strict selection stays saved without prompting until Strict is applied again', async () => {
+  router.options = { ban_feed: [...feedsOf('strict'), 'feodo'] };
+  router.milkflint = { preset: 'strict' };
+  const screen = await drawPage();
+  await screen.getByRole('switch', { name: 'Turn banIP on' }).click();
+  await expect.element(screen.getByRole('switch', { name: 'Turn banIP off' })).toBeVisible();
+  await expect.element(screen.getByRole('radio', { name: /^Custom/ })).toHaveAttribute('aria-checked', 'true');
+  const unsaved = screen.getByRole('region', { name: 'Unsaved changes' });
+  await expect.element(unsaved).not.toBeInTheDocument();
+  expect(router.saves).toEqual([]);
+  expect(savedFeeds()).toContain('feodo');
+
+  await screen.getByRole('radio', { name: /^Strict/ }).click();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  await expect.element(unsaved).not.toBeInTheDocument();
+  expect(savedFeeds()).not.toContain('feodo');
+  expect(savedFeeds()).toEqual([...feedsOf('strict')].sort());
+});

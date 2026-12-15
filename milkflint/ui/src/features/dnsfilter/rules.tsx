@@ -1,7 +1,7 @@
 // Your own rules (the lists' syntax, read as the filter reads it) and
 // "Check a name": what the filter does with a lookup, and why, with "Let it
 // through" when a list blocks it.
-import { useSuspenseQuery } from '@tanstack/react-query';
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { LoaderCircleIcon, PenLineIcon, SearchIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -10,10 +10,11 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { errorMessage } from '@/lib/utils';
-import { allowName, type Checked, checkName, setRules } from './api';
-import { followRules, skipText } from './model';
+import { allowName, type Checked, setRules } from './api';
+import { CHECK_TYPES, followRules, skipText } from './model';
 import { dnsFilterQueries, useFilterWrite } from './queries';
 
 export function Rules(): ReactElement {
@@ -38,11 +39,11 @@ export function Rules(): ReactElement {
         description="Names you block or let through, whatever the lists say. Yours always win."
       />
       <CardContent className="flex flex-col gap-3">
-        <p className="text-sm text-muted-foreground">
-          One rule a line, written as the lists are: <code>||ads.example.com^</code> blocks that name and everything under it;{' '}
-          <code>@@||shop.example.com^</code> lets it through. A name on its own, as <code>ads.example.com</code>, means that name
-          only, not the names under it. A rule on a whole top-level name, as <code>com</code>, is refused. Lines starting with{' '}
-          <code>!</code> are notes.
+        <p className="text-sm wrap-anywhere text-muted-foreground">
+          Write one rule per line. <code>ads.example.com</code> blocks that name alone. <code>*.example.com</code> blocks only
+          subdomains. <code>||example.com^</code> blocks both. Start a rule with <code>@@</code> to allow a match. For example,{' '}
+          <code>@@||shop.example.com^$dnstype=A</code> lets IPv4 lookups through for that name and its subdomains. Use{' '}
+          <code>!</code> for comments. Whole top-level domains such as <code>com</code> are refused.
         </p>
         <Textarea
           aria-label="Your own rules"
@@ -68,7 +69,9 @@ export function Rules(): ReactElement {
           >
             {write.isPending && <LoaderCircleIcon className="animate-spin" />} Save your rules
           </Button>
-          <span className="text-sm text-muted-foreground tabular">{check.rules.toLocaleString('en')} rules in use.</span>
+          <span className="text-sm text-muted-foreground tabular">
+            {check.rules.toLocaleString('en')} {check.rules === 1 ? 'rule' : 'rules'} in use.
+          </span>
           {failed !== undefined && <span className="text-sm text-destructive">{failed}</span>}
         </div>
         {check.problems.length > 0 && (
@@ -80,7 +83,7 @@ export function Rules(): ReactElement {
             ))}
           </ul>
         )}
-        <CheckName />
+        <CheckName write={write} />
       </CardContent>
     </Card>
   );
@@ -100,69 +103,114 @@ const verdictText = (c: Checked): string => {
     case 'special':
       return 'Answered by the router itself (a name the filter never blocks).';
     default:
-      return 'Not on any list: it is looked up as usual.';
+      return 'No rule matched this lookup.';
   }
 };
 
-function CheckName(): ReactElement {
-  const write = useFilterWrite();
+function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): ReactElement {
   const [name, setName] = useState('');
-  const [result, setResult] = useState<Checked>();
-  const [busy, setBusy] = useState(false);
+  const [kind, setKind] = useState('A');
+  const [checked, setChecked] = useState(false);
   const [failed, setFailed] = useState<string>();
+  // Only ask on Check or after a write. Discard the previous question as
+  // soon as either field changes, including when its lookup failed.
+  const lookup = useQuery({
+    ...dnsFilterQueries.check(name, kind),
+    enabled: checked,
+    gcTime: 0,
+  });
+  const locked = lookup.isFetching || write.isPending;
+  const result = checked && !lookup.isFetching && !lookup.isError ? lookup.data : undefined;
+  const error = checked && lookup.isError ? errorMessage(lookup.error) : failed;
   const run = (): void => {
-    setBusy(true);
+    if (locked || name.trim() === '') return;
     setFailed(undefined);
-    checkName(name).then(
-      (r) => {
-        setResult(r);
-        setBusy(false);
-      },
-      (err: unknown) => {
-        setFailed(errorMessage(err));
-        setBusy(false);
-      },
-    );
+    if (checked) void lookup.refetch();
+    else setChecked(true);
   };
   return (
     <div className="flex flex-col gap-2 border-t pt-3">
-      <Label htmlFor="dnsfilter-check">Check a name</Label>
-      <div className="flex gap-2">
-        <Input
-          id="dnsfilter-check"
-          value={name}
-          placeholder="example.com"
-          onChange={(e) => {
-            setName(e.target.value);
-            setResult(undefined);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && name !== '') run();
-          }}
-        />
-        <Button variant="outline" onClick={run} disabled={busy || name === ''}>
-          {busy ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon />} Check
+      <div className="grid grid-cols-[1fr_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
+        <div className="col-span-2 flex min-w-0 flex-col gap-1.5 sm:col-span-1">
+          <Label htmlFor="dnsfilter-check">Check a name</Label>
+          <Input
+            id="dnsfilter-check"
+            value={name}
+            readOnly={locked}
+            placeholder="example.com"
+            onChange={(e) => {
+              setName(e.target.value);
+              setFailed(undefined);
+              setChecked(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                run();
+              }
+            }}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="dnsfilter-kind">Record type</Label>
+          <Select
+            value={kind}
+            disabled={locked}
+            onValueChange={(next) => {
+              setKind(next);
+              setChecked(false);
+              setFailed(undefined);
+            }}
+          >
+            <SelectTrigger id="dnsfilter-kind" className="sm:w-36">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {CHECK_TYPES.map(([code, type]) => (
+                <SelectItem key={code} value={type}>
+                  {type}
+                  {code === 1 ? ' (IPv4)' : code === 28 ? ' (IPv6)' : ''}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <Button variant="outline" onClick={run} disabled={locked || name.trim() === ''}>
+          {lookup.isFetching ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon />} Check
         </Button>
       </div>
-      {failed !== undefined && <p className="text-sm text-destructive">{failed}</p>}
+      {error !== undefined && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
       {result !== undefined && (
-        <Note tone={result.verdict === 'blocked' ? 'warning' : 'info'} icon={<SearchIcon />} title={result.name}>
+        <Note
+          className="wrap-anywhere"
+          tone={result.verdict === 'blocked' ? 'warning' : 'info'}
+          icon={<SearchIcon />}
+          title={`${result.name} · ${kind}`}
+        >
           {verdictText(result)}{' '}
-          {result.verdict === 'blocked' && result.cause !== 'ownrule' && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={write.isPending}
-              onClick={() => {
-                write
-                  .mutateAsync(() => allowName(result.name))
-                  .then(run, (err: unknown) => {
-                    setFailed(errorMessage(err));
-                  });
-              }}
-            >
-              Let it through
-            </Button>
+          {result.verdict === 'blocked' && result.cause !== 'ownrule' && result.name.includes('.') && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={write.isPending}
+                onClick={() => {
+                  setFailed(undefined);
+                  write
+                    .mutateAsync(() => allowName(result.name))
+                    .catch((err: unknown) => {
+                      setFailed(errorMessage(err));
+                    });
+                }}
+              >
+                Let it through
+              </Button>
+              <span className="text-xs">Allows all record types for this name and its subdomains.</span>
+            </div>
           )}
         </Note>
       )}

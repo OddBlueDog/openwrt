@@ -150,8 +150,9 @@ export const FEED_INFO: Readonly<Record<string, FeedInfo>> = {
   },
   feodo: {
     category: 'malware',
-    text: 'The servers that control banking malware (Emotet, Dridex and others), from abuse.ch.',
-    risk: 'low',
+    text: 'Servers that abuse.ch linked to banking malware such as Emotet and Dridex.',
+    risk: 'some',
+    riskText: 'The list is out of date. Some addresses may have changed hands.',
   },
   urlhaus: {
     category: 'malware',
@@ -273,7 +274,6 @@ export const PRESETS: readonly Preset[] = [
       'ipsum',
       'threatview',
       'threat',
-      'feodo',
       'webclient',
       'hagezi',
     ],

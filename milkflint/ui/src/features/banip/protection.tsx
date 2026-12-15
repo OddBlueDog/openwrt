@@ -894,11 +894,9 @@ export function ProtectionTab({
   const turnOn = picked !== undefined && picked !== 'off' && !enabled;
   const turnOff = picked === 'off' && enabled;
   const changes = optionChanges(saved.options, draft.options);
-  const milkflint: Record<string, string> = {
-    ...draft.milkflint,
-    ...(enabled || turnOn ? { preset: preset === 'off' ? 'custom' : preset } : {}),
-  };
-  if (turnOff) milkflint['preset'] = 'off';
+  const milkflint = { ...draft.milkflint };
+  // A preset may have changed since the lists were saved. That alone isn't an edit.
+  if (preset !== presetOf(c.options ?? {}, enabled)) milkflint['preset'] = preset;
   const mchanges: Record<string, string> = {};
   for (const [k, v] of Object.entries(milkflint)) if (saved.milkflint[k] !== v) mchanges[k] = v;
   const dirty = Object.keys(changes).length > 0 || Object.keys(mchanges).length > 0 || turnOn || turnOff;

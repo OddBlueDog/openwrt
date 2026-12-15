@@ -5,11 +5,10 @@ import { MenuIcon } from 'lucide-react';
 import { lazy, type ReactElement, type ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 import type { Route } from '@/lib/router';
 import { refreshRouterMode } from '@/lib/router-mode';
-import { useSession } from '@/lib/session';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { DEMO, DemoBar } from './demo-bar';
-import { PasswordBar } from './password-bar';
+import { SetupReminder } from './setup-reminder';
 import { Logo, Sidebar } from './sidebar';
 import { useStickyOffset } from './sticky-offset';
 import { TopBar } from './top-bar';
@@ -28,10 +27,8 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
   const board = useLive(componentQueries.board()).data;
   const [menuOpen, setMenuOpen] = useState(false);
   const phoneBar = useRef<HTMLElement>(null);
-  useStickyOffset(phoneBar);
-  const session = useSession();
+  useStickyOffset(phoneBar, 'top');
   const { layout } = useTheme().theme;
-  const password = session.status === 'authenticated' && route !== 'admin-password' ? session.adminPassword : 'set';
   const side = layout.shell === 'side';
   const right = side && layout.railSide === 'right';
 
@@ -92,10 +89,15 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
-      <main className="mx-auto w-full max-w-(--mf-content-max) px-4 pt-5 pb-24 sm:px-6 lg:px-(--mf-gutter) lg:pt-8">
+      <main className="mx-auto w-full max-w-(--mf-content-max) px-4 pt-5 pb-[calc(--spacing(24)+var(--mf-sticky-bottom,0px))] sm:px-6 lg:px-(--mf-gutter) lg:pt-8">
         {DEMO && <DemoBar />}
-        {password !== 'set' && <PasswordBar password={password} />}
         {children}
+        {route !== 'dashboard' && (
+          <SetupReminder
+            route={route}
+            className={cn(side && (right ? 'lg:right-(--mf-nav-width)' : 'lg:left-(--mf-nav-width)'))}
+          />
+        )}
       </main>
       {DemoDownload !== null && (
         <Suspense fallback={null}>

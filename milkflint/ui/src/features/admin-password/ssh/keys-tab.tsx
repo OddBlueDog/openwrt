@@ -1,9 +1,9 @@
 // The SSH keys tab: the keys that sign in as root without a password
 // (/etc/dropbear/authorized_keys), added by pasting, dropping or picking a
 // .pub file, removed after a confirm, each with the fingerprint your
-// computer shows (ssh-add -l). Then how to make one: Ed25519, the strongest
-// type the router's Dropbear takes, and what post-quantum means for SSH.
-import { KeyRoundIcon, LoaderCircleIcon, ShieldAlertIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
+// computer shows (ssh-add -l). Offer only curves the installed Dropbear
+// advertises, and test the new key before retiring the previous one.
+import { InfoIcon, KeyRoundIcon, LoaderCircleIcon, ShieldAlertIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useMemo, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { type Column, DataTable } from '@/components/data-table';
@@ -14,13 +14,14 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Segmented } from '@/components/ui/segmented';
 import type { ApplyState } from '@/hooks/use-apply';
 import { tabLink } from '@/lib/router';
 import { errorMessage } from '@/lib/utils';
 import { useSaveAuthorizedKeys } from '../queries';
 import type { SshState } from './api';
-import { addKeys, type Fit, keysOf, kindLabel, removeKey, signsIn, type SshKey } from './keys';
+import { type KeyChoice, keySelection } from './key-guide';
+import { addKeys, type Fit, keyLabel, removeKey, signsIn, type SshKey } from './keys';
+import { MakeKeyCard } from './make-key';
 import { canSignInWithPassword, serversOf } from './model';
 
 const nameOf = (k: SshKey): string => (k.comment === '' ? 'No name' : k.comment);
@@ -41,7 +42,7 @@ function KeyName({ k }: { k: SshKey }): ReactElement {
 function KeyType({ k }: { k: SshKey }): ReactElement {
   return (
     <span className="flex flex-wrap items-center gap-2">
-      {kindLabel[k.kind]}
+      {keyLabel(k)}
       {k.bits !== undefined && <span className="text-muted-foreground tabular">{k.bits}-bit</span>}
       {fitBadge[k.fit]}
     </span>
@@ -52,9 +53,24 @@ function KeyType({ k }: { k: SshKey }): ReactElement {
 const fitBadge: Readonly<Record<Fit, ReactNode>> = {
   recommended: <Badge variant="success">Recommended</Badge>,
   works: null,
+  review: <Badge variant="info">Review</Badge>,
   weak: <Badge variant="warning">Weak</Badge>,
-  unsupported: <Badge variant="secondary">Can’t sign in yet</Badge>,
+  unsupported: <Badge variant="warning">Can’t sign in</Badge>,
+  unverified: <Badge variant="warning">Unverified</Badge>,
 };
+
+function keyNote(k: SshKey): ReactElement | undefined {
+  if (k.note === undefined) return undefined;
+  return k.fit === 'review' ? (
+    <Note tone="info" icon={<InfoIcon />}>
+      {k.note}
+    </Note>
+  ) : (
+    <Note tone="warning" icon={<TriangleAlertIcon />}>
+      {k.note}
+    </Note>
+  );
+}
 
 const fingerprintOf = (k: SshKey): ReactElement => <span className="font-mono text-xs break-all">{k.fingerprint}</span>;
 
@@ -74,107 +90,34 @@ function RemoveKey({ k, onRemove }: { k: SshKey; onRemove: (k: SshKey) => void }
   );
 }
 
-/** Steps on the computer, for each kind of computer. */
-type Os = 'mac' | 'linux' | 'windows';
-
-const copyCommand: Readonly<Record<Os, string>> = {
-  mac: 'pbcopy < ~/.ssh/id_ed25519.pub',
-  linux: 'cat ~/.ssh/id_ed25519.pub',
-  windows: 'Get-Content $env:USERPROFILE\\.ssh\\id_ed25519.pub | Set-Clipboard',
-};
-
-function Step({ n, title, children }: { n: number; title: string; children: ReactNode }): ReactElement {
-  return (
-    <li className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-2 gap-y-1">
-      <span className="flex size-6 items-center justify-center rounded-full bg-muted text-xs font-medium tabular">{n}</span>
-      <p className="self-center font-medium">{title}</p>
-      <div className="col-start-2 flex flex-col gap-1 text-muted-foreground">{children}</div>
-    </li>
-  );
-}
-
-const Command = ({ children }: { children: string }): ReactElement => (
-  <pre className="overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs text-foreground">{children}</pre>
-);
-
-function MakeKeyCard(): ReactElement {
-  const [os, setOs] = useState<Os>(() =>
-    navigator.userAgent.includes('Win') ? 'windows' : navigator.userAgent.includes('Mac') ? 'mac' : 'linux',
-  );
-  return (
-    <Card>
-      <CardHeading
-        title="Make a key"
-        description="Keys you already have (RSA, ECDSA) work here. For a new one, Ed25519 is the one to make: short, quick and strong."
-        action={
-          <Segmented
-            label="Your computer"
-            value={os}
-            onChange={setOs}
-            options={[
-              { value: 'mac', label: 'Mac' },
-              { value: 'linux', label: 'Linux' },
-              { value: 'windows', label: 'Windows' },
-            ]}
-          />
-        }
-      />
-      <CardContent className="flex flex-col gap-4 text-sm">
-        <ol className="flex flex-col gap-4">
-          <Step n={1} title={os === 'windows' ? 'In PowerShell, make the key' : 'In Terminal, make the key'}>
-            <Command>ssh-keygen -t ed25519 -C "my-laptop"</Command>
-            <p>Enter takes the usual file. A passphrase locks the key if the computer is lost.</p>
-          </Step>
-          <Step
-            n={2}
-            title={os === 'linux' ? 'Show its public half, and paste it here' : 'Copy its public half, and paste it here'}
-          >
-            <Command>{copyCommand[os]}</Command>
-          </Step>
-          <Step n={3} title="Sign in">
-            <Command>{`ssh root@${window.location.hostname}`}</Command>
-          </Step>
-        </ol>
-        <div className="flex flex-col gap-1 border-t pt-3">
-          <p className="font-medium">On a security key (a YubiKey, say)</p>
-          <Command>ssh-keygen -t ed25519-sk</Command>
-          <p className="text-muted-foreground">
-            The key never leaves it, and each sign-in takes a touch.{' '}
-            {os === 'mac' && 'macOS’s own ssh-keygen can’t make these: Homebrew’s OpenSSH can.'}
-          </p>
-        </div>
-        <div className="flex flex-col gap-1 border-t pt-3">
-          <p className="font-medium">Post-quantum keys?</p>
-          <p className="text-muted-foreground">
-            You can save an ML-DSA key here, but this version of Dropbear can’t use it to sign you in. Use an Ed25519 key for
-            sign-in. Dropbear can still use a hybrid post-quantum key exchange when your SSH client supports it.
-          </p>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: ApplyState) => void }): ReactElement {
   const saveKeys = useSaveAuthorizedKeys();
-  const keys = useMemo(() => keysOf(data.keys), [data.keys]);
-  const passwords = canSignInWithPassword(serversOf(data.sections));
+  const keys = data.parsedKeys;
+  const servers = serversOf(data.sections);
+  const passwords = canSignInWithPassword(servers);
+  const [selected, setSelected] = useState<KeyChoice>('384');
+  const selection = keySelection(data.curves, selected);
   const [input, setInput] = useState('');
-  const [error, setError] = useState<string>();
+  const pending = useMemo(
+    () => (input.trim() === '' ? undefined : addKeys(data.keys, input, data.curves)),
+    [data.keys, input, data.curves],
+  );
+  const error = pending?.error;
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState<SshKey>();
   const columns = useMemo(
     (): readonly Column<SshKey>[] => [
       { label: 'Name', cell: (k) => <KeyName k={k} />, sort: nameOf, className: 'max-w-64' },
-      { label: 'Type', cell: (k) => <KeyType k={k} />, sort: (k) => kindLabel[k.kind] },
+      { label: 'Type', cell: (k) => <KeyType k={k} />, sort: keyLabel },
       { label: 'Fingerprint', cell: fingerprintOf },
       { label: 'Remove', hidden: true, cell: (k) => <RemoveKey k={k} onRemove={setRemoving} />, className: 'w-10 text-right' },
     ],
-    [],
+    [setRemoving],
   );
   const usable = keys.filter(signsIn);
   // the last key that signs in, with password logins off: removing it would leave no way in
-  const lastWayIn = removing !== undefined && !passwords && usable.length === 1 && usable[0]?.line === removing.line;
+  const lastWayIn =
+    removing !== undefined && !passwords && removing.fit !== 'unsupported' && !usable.some((k) => k.line !== removing.line);
 
   const write = async (text: string, title: string, note: string): Promise<boolean> => {
     setBusy(true);
@@ -193,14 +136,10 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
   };
 
   const add = async (): Promise<void> => {
-    const r = addKeys(data.keys, input);
-    if (r.error !== undefined) {
-      setError(r.error);
-      return;
-    }
-    if (r.added === 0) return;
+    const r = pending;
+    if (r === undefined || r.error !== undefined || r.added === 0) return;
     const one = r.added === 1;
-    const note = r.notes.length > 0 ? r.notes.join(' ') : one ? 'It signs in now.' : 'They sign in now.';
+    const note = r.notes.length > 0 ? r.notes.join(' ') : 'Test sign-in in a second terminal before removing your old key.';
     if (await write(r.text, one ? 'Key added' : `${String(r.added)} keys added`, note)) setInput('');
   };
 
@@ -209,8 +148,8 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
       <div className="flex flex-col gap-4">
         <Card className="pb-0">
           <CardHeading
-            title="Keys that sign in as root"
-            description="An SSH key signs in without the password, and can’t be guessed. Any type works: only its public half comes here, the private half stays on your computer."
+            title="SSH keys for root"
+            description="Add only the public key (.pub). Keep the private key on your computer. Each supported key gives full access to the router."
           />
           <DataTable
             label="SSH keys"
@@ -223,20 +162,15 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
                 </div>
                 <KeyType k={k} />
                 {fingerprintOf(k)}
+                {keyNote(k)}
               </div>
             )}
             rows={keys}
             rowKey={(k) => k.line}
-            detail={(k) =>
-              k.note === undefined ? undefined : (
-                <Note tone="warning" icon={<TriangleAlertIcon />}>
-                  {k.note}
-                </Note>
-              )
-            }
+            detail={keyNote}
             empty={
               <span className="flex items-center gap-2">
-                <KeyRoundIcon className="size-4" aria-hidden="true" /> No keys yet: SSH takes the password alone.
+                <KeyRoundIcon className="size-4" aria-hidden="true" /> No SSH keys listed.
               </span>
             }
             defaultOrder="As in the file"
@@ -249,39 +183,46 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
               id="ssh-key-add"
               label="A public key to add"
               value={input}
-              onChange={(t) => {
-                setInput(t);
-                setError(undefined);
-              }}
-              placeholder="Paste a public key (ssh-ed25519 AAAA… name, or ssh-rsa, ecdsa-sha2…), or drop its .pub file here"
+              onChange={setInput}
+              placeholder={selection.placeholder}
               accept=".pub,text/plain"
               fileLabel="Open a .pub file"
               invalid={error !== undefined}
-              describedBy={error === undefined ? undefined : 'ssh-key-add-error'}
+              describedBy={error === undefined ? 'ssh-key-advice' : 'ssh-key-add-error'}
               actions={
-                <Button size="sm" disabled={input.trim() === '' || busy} onClick={() => void add()}>
+                <Button size="sm" disabled={(pending?.added ?? 0) === 0 || busy} onClick={() => void add()}>
                   {busy && <LoaderCircleIcon className="animate-spin" />}
                   Add key
                 </Button>
               }
             />
+            <div id="ssh-key-advice" aria-live="polite" className="flex flex-col gap-2 empty:hidden">
+              {pending?.preview?.map((k) => (
+                <div key={k.fingerprint} className="flex flex-col gap-1.5 rounded-lg border p-3 text-sm">
+                  <KeyType k={k} />
+                  {fingerprintOf(k)}
+                  {keyNote(k)}
+                </div>
+              ))}
+            </div>
             {error !== undefined && (
-              <p id="ssh-key-add-error" className="text-xs text-destructive">
+              <p id="ssh-key-add-error" role="alert" className="text-xs text-destructive">
                 {error}
               </p>
             )}
           </CardContent>
         </Card>
         {usable.length > 0 && passwords && (
-          <Note tone="info" icon={<ShieldAlertIcon />} title="Your key works? Turn password logins off">
-            Then only a key signs in over SSH, and nobody can guess their way in.{' '}
+          <Note tone="info" icon={<ShieldAlertIcon />} title="Test key sign-in first">
+            Once you’ve signed in with your key in a second terminal, you can turn off password logins in{' '}
             <GoLink to={tabLink('admin-password', 'ssh', 'password')} className="inline-flex">
               SSH settings
             </GoLink>
+            .
           </Note>
         )}
       </div>
-      <MakeKeyCard />
+      <MakeKeyCard selection={selection} onChange={setSelected} port={servers.find((s) => s.enabled)?.port} />
       <Dialog
         open={removing !== undefined}
         onOpenChange={(open) => {
@@ -293,8 +234,8 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
             <DialogTitle>Remove {removing === undefined ? 'this key' : nameOf(removing)}?</DialogTitle>
             <DialogDescription>
               {lastWayIn
-                ? 'It’s the only key, and password logins are off: nothing could sign in over SSH. Turn password logins on first.'
-                : 'It can’t sign in over SSH once it’s gone.'}
+                ? 'Password logins are off. Add and test another supported key before removing this one.'
+                : 'Test another way to sign in before you remove this key.'}
             </DialogDescription>
           </DialogHeader>
           {removing !== undefined && <p className="font-mono text-xs break-all text-muted-foreground">{removing.fingerprint}</p>}

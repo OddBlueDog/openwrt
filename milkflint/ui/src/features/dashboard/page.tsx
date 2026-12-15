@@ -3,22 +3,10 @@
 // is the layout (layout.ts): the theme's, until the user arranges their own
 // with the pencil at the top right, which is kept on the router for every
 // device and used in every theme. The widgets are in widgets.tsx.
-import { dashboardQueries } from './queries';
-import { useRead } from '@/lib/query/use-read';
-import { pageLink } from '@/lib/router';
-import { Link } from '@tanstack/react-router';
-import {
-  ActivityIcon,
-  ClockIcon,
-  LayoutGridIcon,
-  LoaderCircleIcon,
-  PencilIcon,
-  PlusIcon,
-  RefreshCwIcon,
-  RotateCcwIcon,
-} from 'lucide-react';
+import { ActivityIcon, LayoutGridIcon, LoaderCircleIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { PageHeader } from '@/components/layout/page-header';
+import { SetupReminder } from '@/components/layout/setup-reminder';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -69,26 +57,6 @@ function Live({ stale }: { stale: boolean }): ReactElement {
       </span>
       Live · every {POLL_MS / 1000} s
     </Badge>
-  );
-}
-
-/** Shown until a time zone is picked, on the Name & time page or in LuCI. */
-function SetupNote(): ReactElement | null {
-  const { data: chosen } = useRead(dashboardQueries.timeZoneChosen());
-  if (chosen !== false) return null;
-  return (
-    <Alert variant="info" className="py-2.5">
-      <ClockIcon />
-      <AlertDescription className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-        <span>
-          <span className="font-medium">Name your router and choose its time zone.</span> Schedules and logs follow its clock,
-          which is on UTC until you choose.
-        </span>
-        <Link {...pageLink('time')} className="inline-flex min-h-6 items-center font-medium link">
-          Name &amp; time
-        </Link>
-      </AlertDescription>
-    </Alert>
   );
 }
 
@@ -280,6 +248,7 @@ export function DashboardPage(): ReactElement {
         }
         actions={actions}
       />
+      <SetupReminder route="dashboard" />
 
       {data === undefined && error !== undefined && !loading ? (
         <Alert variant="destructive">
@@ -304,7 +273,6 @@ export function DashboardPage(): ReactElement {
             </Alert>
           )}
           <div className="flex flex-col gap-2 empty:hidden">
-            <SetupNote />
             <AdGuardHomeNote />
             <DnsFilterNote />
             <BanipNote />

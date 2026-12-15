@@ -43,7 +43,7 @@ export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
     'airtime fairness twt target wake time spatial reuse bss colour mu edca mu-mimo mimo ofdma muru downlink uplink multicast dscp qos map beamforming driver',
   'system-overview': 'hardware model firmware memory storage about',
   'admin-password':
-    'root login password ssh luci https certificate tls ssl router access dropbear keys authorized_keys ed25519 apk repository package keys',
+    'root login password ssh luci https certificate tls ssl router access dropbear keys authorized_keys ed25519 ecdsa p-384 p-521 apk repository package keys',
   upgrade: 'firmware update sysupgrade flash image',
   time: 'hostname name time zone ntp clock',
   schedules: 'cron crontab reboot restart schedule wifi off command job timer',

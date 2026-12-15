@@ -12,6 +12,7 @@ import {
   portError,
   serverChanges,
   serversOf,
+  sshServersSchema,
   type SshServer,
 } from '@/features/admin-password/ssh/model';
 import type { Section } from '@/lib/api/uci';
@@ -104,6 +105,9 @@ test('no way left to sign in over SSH: passwords off everywhere and no key', () 
   const [a] = serversOf([main]) as [SshServer];
   assert.equal(canSignInWithPassword([a]), true);
   assert.equal(canSignInWithPassword([edit(a, { rootPasswords: false })]), false);
+  const rootOff = { servers: [edit(a, { rootPasswords: false })] };
+  assert.equal(sshServersSchema(0, []).safeParse(rootOff).success, false);
+  assert.equal(sshServersSchema(1, []).safeParse(rootOff).success, true);
   assert.equal(lockoutError([a], 0), undefined);
   assert.match(lockoutError([edit(a, { passwords: false })], 0) ?? '', /key/);
   assert.equal(lockoutError([edit(a, { passwords: false })], 1), undefined);

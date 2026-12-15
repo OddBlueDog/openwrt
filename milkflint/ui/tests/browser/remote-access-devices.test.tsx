@@ -97,9 +97,11 @@ test('adding an OpenVPN device makes its certificate, turns the server on and sa
   await sheet.getByRole('textbox', { name: 'Name' }).fill('Mac mini');
   // WireGuard is the one picked, and on already: nothing to warn of
   await expect.element(sheet.getByRole('radio', { name: /WireGuard/ })).toHaveAttribute('aria-checked', 'true');
+  await expect.element(sheet.getByText(/Curve25519 key pair and a separate 256-bit preshared key/)).toBeVisible();
   expect(sheet.getByText(/already running/).elements()).toHaveLength(0);
 
   await sheet.getByRole('radio', { name: /OpenVPN/ }).click();
+  expect(sheet.getByText(/256-bit preshared key/).elements()).toHaveLength(0);
   await expect.element(sheet.getByText(/Adding it turns the OpenVPN server on, on UDP port 1194/)).toBeVisible();
   await expect.element(sheet.getByText(/WireGuard remote access is already running/)).toBeVisible();
   await expect.element(sheet.getByText(/OpenVPN takes the most/)).toBeVisible();

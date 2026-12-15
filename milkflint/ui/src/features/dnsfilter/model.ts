@@ -413,11 +413,12 @@ const notUnderstood = (r: ListResult, before: string, after: string): string => 
   return n === 0 ? '' : `${before}${n.toLocaleString('en')} ${n === 1 ? 'line' : 'lines'} not understood${after}`;
 };
 
-/** What happened to a list that failed: it came with no rules, or it didn't come. */
-const failedText = (r: ListResult): string =>
-  r.reason === 'no-rules'
-    ? `nothing in it could be used${notUnderstood(r, ' (', ')')}`
-    : `couldn’t fetch it${r.reason === null ? '' : ` (${reasonText(r.reason)})`}`;
+/** Distinguish a rejected list from a failed download. */
+const failedText = (r: ListResult): string => {
+  if (r.reason === 'rule-limit') return reasonText(r.reason);
+  if (r.reason === 'no-rules') return `nothing in it could be used${notUnderstood(r, ' (', ')')}`;
+  return `couldn’t fetch it${r.reason === null ? '' : ` (${reasonText(r.reason)})`}`;
+};
 
 /** A list's last result, in words. */
 export function resultText(r: ListResult | null, leftOutSince: number | null): string {
@@ -474,6 +475,7 @@ const REASONS: Record<string, string> = {
   network: 'no answer from its address',
   html: 'a web page, not a list',
   'no-rules': 'no rules in it',
+  'rule-limit': 'too many rules to load the whole list',
   'too-large': 'too large',
   'too-slow': 'too slow',
   ratio: 'not a plain list',
@@ -504,6 +506,7 @@ export function unkeepable(t: TrialOutcome): string | undefined {
 
 /** What a line of your own rules wasn't taken for, in words. */
 const SKIPS: Record<string, string> = {
+  'rule-limit': 'the 10,000 rule limit was reached',
   'top-level': 'a whole top-level name (.com, .net…) can’t be blocked',
   regex: 'patterns (/…/) aren’t supported',
   cosmetic: 'page-element rules are for browsers, not DNS',
@@ -733,27 +736,45 @@ export function countingSince(now: number, readAt: number, step: number): string
   return `Counting since ${clockText(start, false)} ${today ? 'today' : 'yesterday'}, when the filter last started. The chart gains a point ${everyText(step)}, and starts again when the filter restarts.`;
 }
 
-const TYPES: Record<number, string> = {
-  1: 'A',
-  2: 'NS',
-  5: 'CNAME',
-  6: 'SOA',
-  12: 'PTR',
-  15: 'MX',
-  16: 'TXT',
-  28: 'AAAA',
-  33: 'SRV',
-  35: 'NAPTR',
-  43: 'DS',
-  48: 'DNSKEY',
-  64: 'SVCB',
-  65: 'HTTPS',
-  255: 'ANY',
-  257: 'CAA',
-};
+/** Named selectors in mfdns-types, with the common lookups first in Check a name. */
+export const CHECK_TYPES = [
+  [1, 'A'],
+  [28, 'AAAA'],
+  [65, 'HTTPS'],
+  [64, 'SVCB'],
+  [5, 'CNAME'],
+  [15, 'MX'],
+  [16, 'TXT'],
+  [12, 'PTR'],
+  [2, 'NS'],
+  [6, 'SOA'],
+  [33, 'SRV'],
+  [255, 'ANY'],
+  [257, 'CAA'],
+  [60, 'CDNSKEY'],
+  [59, 'CDS'],
+  [37, 'CERT'],
+  [39, 'DNAME'],
+  [48, 'DNSKEY'],
+  [43, 'DS'],
+  [13, 'HINFO'],
+  [29, 'LOC'],
+  [35, 'NAPTR'],
+  [47, 'NSEC'],
+  [50, 'NSEC3'],
+  [51, 'NSEC3PARAM'],
+  [17, 'RP'],
+  [46, 'RRSIG'],
+  [99, 'SPF'],
+  [44, 'SSHFP'],
+  [52, 'TLSA'],
+  [256, 'URI'],
+] as const;
+
+const TYPES = new Map<number, string>(CHECK_TYPES);
 
 /** A record type by its usual name (A, AAAA, HTTPS…); its number when it has none. */
-export const typeName = (type: number): string => TYPES[type] ?? String(type);
+export const typeName = (type: number): string => TYPES.get(type) ?? String(type);
 
 const OUTCOMES: Record<string, string> = {
   blocked: 'Blocked',

@@ -229,10 +229,42 @@ test('host records: added, changed and removed', () => {
   ]);
 });
 
+test('local domain accepts home.arpa and keeps the whole suffix local in dnsmasq', () => {
+  const f = form({ domain: 'home.arpa' });
+  const saved = data();
+  assert.equal(validate(f, saved).form.domain, undefined);
+  const values = set(toChanges(f, saved), 'dhcp', 'cfg01');
+  assert.equal(values['domain'], 'home.arpa');
+  assert.equal(values['local'], '/home.arpa/');
+});
+
+test('local domain checks each label and the length of the whole name', () => {
+  const label = 'a'.repeat(63);
+  const longest = [label, label, label, 'b'.repeat(61)].join('.');
+  const error = (domain: string): string | undefined => validate(form({ domain }), data()).form.domain;
+  for (const domain of ['lan', 'Lab-2.home.arpa', longest]) {
+    assert.equal(error(domain), undefined, domain);
+  }
+  for (const domain of [
+    '',
+    '.home',
+    'home.',
+    'home..arpa',
+    '-lab.home',
+    'lab-.home',
+    'two words',
+    'a_b',
+    'a/b',
+    `${label}x.lan`,
+    `${longest}x`,
+  ]) {
+    assert.notEqual(error(domain), undefined, domain);
+  }
+});
+
 test('its checks', () => {
   const errors = (f: DnsForm): ReturnType<typeof validate> => validate(f, data(f));
   assert.deepEqual(errors(form()), { form: {}, others: {}, records: {} });
-  assert.notEqual(errors(form({ domain: 'two words' })).form.domain, undefined);
   assert.notEqual(errors(form({ mode: 'static', provider: 'custom', custom: 'not an ip' })).form.custom, undefined);
   assert.equal(errors(form({ mode: 'static', provider: 'custom', custom: '1.1.1.1, fd00::1' })).form.custom, undefined);
   assert.notEqual(errors(form({ mode: 'encrypted', provider: 'custom', custom: 'http://x' })).form.custom, undefined);

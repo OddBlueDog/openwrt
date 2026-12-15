@@ -11,7 +11,7 @@
 .mf-download {
   position: fixed;
   right: max(1.25rem, env(safe-area-inset-right));
-  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  bottom: calc(var(--mf-sticky-bottom, 0px) + max(1.25rem, env(safe-area-inset-bottom)));
   z-index: 45;
   isolation: isolate;
   display: inline-flex;
@@ -196,5 +196,5 @@
 /* what else sits at the bottom of the page rides above the button */
 html[data-demo-download] [data-slot='bottom-bar'],
 html[data-demo-download] [data-slot='toasts'] {
-  bottom: 5.5rem;
+  bottom: calc(var(--mf-sticky-bottom, 0px) + 5.5rem);
 }

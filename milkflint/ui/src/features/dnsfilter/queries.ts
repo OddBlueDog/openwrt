@@ -6,6 +6,8 @@ import { useEffect, useRef } from 'react';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
 import { type Live, useLive } from '@/lib/query/use-live';
 import {
+  type Checked,
+  checkName,
   type DnsFilterData,
   type DnsFilterStatus,
   getHours,
@@ -35,6 +37,9 @@ export const dnsFilterQueries = {
   statusEvery15s: (): LiveQuery<DnsFilterStatus> => liveQuery(['dnsfilter', 'status'], getStatus, 15_000),
   settings: (): RouterQuery<DnsFilterData> => settingsQuery(['dnsfilter', 'settings'], loadSettings),
   rules: (): RouterQuery<{ text: string; check: RulesCheck }> => settingsQuery(['dnsfilter', 'rules'], getRules),
+  /** A one-off lookup, refreshed if the user changes the rules. */
+  check: (name: string, kind: string): RouterQuery<Checked> =>
+    settingsQuery(['dnsfilter', 'check', name, kind], () => checkName(name, kind)),
   hours: (): LiveQuery<Hours> => liveQuery(['dnsfilter', 'hours'], getHours, FIGURES_MS),
   top: (list: TopList): LiveQuery<TopRow[]> => liveQuery(['dnsfilter', 'top', list], () => getTop(list), FIGURES_MS),
   /** the newest `count` lookups kept, every 10 s (30 s for more than 50); the last answer stays while more are asked for */
@@ -60,16 +65,24 @@ export function useLookups(enabled = true): Lookups {
  * Once a round of updates ends (the status's `updating` back to null), what
  * it changed is read again: the lists' results and sizes. The status that
  * said so has the new last update already (the router writes it first). An
- * older router never sends `updating`: nothing is read again.
+ * older router may only report the index checksum.
  */
-export function useAfterRound(updating: Updating | null | undefined): void {
+export function useAfterRound(updating: Updating | null | undefined, index: string | null | undefined): void {
   const client = useQueryClient();
   const was = useRef<Updating | null>(updating ?? null);
+  const serving = useRef(index);
   useEffect(() => {
     const now = updating ?? null;
-    if (was.current !== null && now === null) void client.invalidateQueries({ queryKey: ['dnsfilter', 'settings'] });
+    // An update can finish entirely between polls. The active checksum
+    // also changes on fallback, which can change the displayed verdict.
+    const changed = index !== undefined && serving.current !== undefined && index !== serving.current;
+    if (changed) void client.invalidateQueries({ queryKey: ['dnsfilter', 'check'] });
+    if ((was.current !== null || changed) && now === null) {
+      void client.invalidateQueries({ queryKey: ['dnsfilter', 'settings'] });
+    }
+    if (index !== undefined) serving.current = index;
     was.current = now;
-  }, [updating, client]);
+  }, [updating, index, client]);
 }
 
 /** An action (`mutateAsync(() => pause(600))`): the status and the lists are read again once it went through. */

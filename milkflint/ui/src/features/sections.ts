@@ -43,7 +43,8 @@ export const sections: readonly Section[] = [
     page: 'admin-password',
     id: 'ssh-keys',
     title: 'SSH keys',
-    keywords: 'ssh keys authorized_keys public key ed25519 passwordless login',
+    keywords:
+      'ssh keys authorized_keys public key ssh-keygen ed25519 ecdsa p-256 p-384 p-521 p384 p521 fido security key passwordless login',
   },
   {
     page: 'admin-password',

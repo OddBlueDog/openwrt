@@ -81,6 +81,7 @@ test('RSS spreads LAN traffic in software by default, with hardware LAN hashing 
   const lan = screen.getByRole('switch', { name: 'Spread what the LAN ports receive', exact: true });
   await expect.element(lan).toBeChecked();
   await expect.element(screen.getByRole('switch', { name: 'Let RSS spread what the LAN ports receive' })).not.toBeChecked();
+  expect(screen.getByText('Group what the LAN ports receive in one pass').query()).toBeNull();
   await lan.click();
   expect(set).toHaveBeenCalledWith('lanRps', false);
 });

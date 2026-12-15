@@ -9,24 +9,21 @@
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { page } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RouterAccessPage } from '@/features/admin-password/page';
 import type * as Ubus from '@/lib/ubus';
+import { EC, ED, P384, P521, PQ, RSA1024, SK } from '../ssh-key-fixtures';
 import { renderWithProviders } from './render';
 
-const ED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBaaJ2hfIBm7nXi+R0q1CBQtBTdhNh/e41OEqN1Ei6Jd laptop@example';
-const SK =
-  'sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAABHNzaDo= yubikey';
-const RSA1024 =
-  'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDD7w6+vAaSiINJFNxFbvS4qJy1aCYMqsWk+R72sLWdmFE3QwQYyP+qznxuiDErjFmq9rQiEeuzlgTZq1Y+V1IB9QRnBM172GxnM08pqY5f+5RfK7dRXyamiMAMBIkHgRHJzjJqwxneS1YycUTQ4jMMYlBevJkCt0pBJHi9limjdQ== tiny';
-const EC =
-  'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFpFvOh5DClmTWyktKGSomdPdrzxoTkYqIqpEHkiBVEUMFpUHAgHosj6MXBeWK+3zXo8WlLU7mbf8NmWfECkFhg= phone';
-const PQ = 'ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAABAA== pq';
 const PEM =
   '-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEF8Ix3XAfZCLt3hK8iZASAxfhFm\n-----END PUBLIC KEY-----\n';
 
 const router = vi.hoisted(() => ({
+  curves: '256 384 521',
+  passwords: 'on',
+  port: '22',
   files: new Map<string, string>(),
   writes: [] as { path: string; data: string }[],
   removed: [] as string[],
@@ -54,12 +51,26 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
             params['config'] === 'dropbear'
               ? {
                   values: {
-                    main: section('main', 'dropbear', { enable: '1', PasswordAuth: 'on', RootPasswordAuth: 'on', Port: '22' }),
+                    main: section('main', 'dropbear', {
+                      enable: '1',
+                      PasswordAuth: router.passwords,
+                      RootPasswordAuth: 'on',
+                      Port: router.port,
+                    }),
                   },
                 }
               : params['config'] === 'uhttpd'
                 ? { values: { main: section('main', 'uhttpd', { redirect_https: '0' }) } }
                 : answer('busy', object, method, params);
+          break;
+        case 'file exec':
+          if (
+            params['command'] !== '/usr/bin/dropbearkey' ||
+            JSON.stringify(params['params']) !== '["-h"]' ||
+            router.curves === ''
+          )
+            throw notFound(object, method);
+          raw = { code: 0, stderr: `           ECDSA has sizes ${router.curves} \n` };
           break;
         case 'file read': {
           const data = router.files.get(path);
@@ -98,6 +109,9 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 beforeEach(() => {
+  router.curves = '256 384 521';
+  router.passwords = 'on';
+  router.port = '22';
   router.files = new Map([
     ['/etc/dropbear/authorized_keys', `# added by hand\n${ED}\n${RSA1024}\n`],
     ['/etc/apk/keys/openwrt-25.12.pem', PEM],
@@ -126,7 +140,7 @@ test('the answer says SSH takes keys and the password; the password’s line say
   const answer = screen.getByRole('region', { name: 'Router access now' });
   await expect.element(answer.getByText('Keys and password')).toBeVisible();
   // the 1024-bit RSA key is weak, but it signs in
-  await expect.element(answer.getByText(/On port 22, 2 keys that sign in/)).toBeVisible();
+  await expect.element(answer.getByText(/On port 22, 2 keys of a supported type/)).toBeVisible();
   await expect.element(answer.getByText(/An SSH key signs in without it/)).toBeVisible();
 });
 
@@ -135,13 +149,19 @@ test('SSH keys: the table with its suggestions; keys of any type added at the en
   await expect.element(screen.getByRole('tab', { name: 'SSH keys' })).toHaveAttribute('aria-selected', 'true');
   const table = screen.getByRole('table', { name: 'SSH keys' });
   await expect.element(table.getByText('SHA256:q1d8QJC72rqWrrhVYexlUbuOtPntwV6e+QFs4h9PcA0')).toBeVisible();
-  await expect.element(table.getByText(/1024-bit RSA key still signs in/)).toBeVisible();
+  await expect.element(table.getByText(/1024-bit RSA key is below/)).toBeVisible();
   await expect.element(table.getByText('Weak')).toBeVisible();
-  await expect.element(table.getByText('Recommended')).toBeVisible();
+  await expect.element(table.getByText('Review')).toBeVisible();
+  await expect.element(table.getByText(/Ed25519 still works/)).toBeVisible();
 
   const field = screen.getByRole('textbox', { name: 'A public key to add' });
-  // an ECDSA key: not the one to make, but one people have, and it works
+  await field.fill('-----BEGIN OPENSSH PRIVATE KEY-----');
+  await expect.element(screen.getByText(/That’s a private key/)).toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Add key' })).toBeDisabled();
   await field.fill(EC);
+  await expect.element(screen.getByText(/P-256 still works/)).toBeVisible();
+  await expect.element(screen.getByText('SHA256:L8cqOBRWDJqvsJ0mbtbiK7H1iQbZyb57jhmSqjv7Yv8')).toBeVisible();
+  expect(router.writes).toEqual([]);
   await screen.getByRole('button', { name: 'Add key' }).click();
   await expect.element(table.getByText('SHA256:L8cqOBRWDJqvsJ0mbtbiK7H1iQbZyb57jhmSqjv7Yv8')).toBeVisible();
   await field.fill(SK);
@@ -171,4 +191,75 @@ test('Package keys: the firmware’s own can’t be removed; another can, after 
   await table.getByRole('button', { name: 'Remove my-feed.pem' }).click();
   await screen.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
   await expect.poll(() => router.removed).toEqual(['/etc/apk/keys/my-feed.pem']);
+});
+
+test('the new key guide defaults to P-384 and uses the selected key on all three systems', async () => {
+  router.files.set('/etc/dropbear/authorized_keys', `${P384}\n${P521}\n`);
+  router.port = '2222';
+  const screen = await draw('/ssh-keys');
+  const table = screen.getByRole('table', { name: 'SSH keys' });
+  await expect.element(table.getByRole('cell', { name: /ECDSA P-384\s*Recommended/ })).toBeVisible();
+  await expect.element(table.getByRole('cell', { name: /ECDSA P-521\s*Recommended/ })).toBeVisible();
+  const field = screen.getByRole('textbox', { name: 'A public key to add' });
+  expect(field.element().getAttribute('placeholder')).toContain('ecdsa-sha2-nistp384');
+  await screen.getByRole('radio', { name: 'Mac' }).click();
+  await expect.element(screen.getByText('ssh-keygen -t ecdsa -b 384 -f ~/.ssh/milkflint_p384')).toBeVisible();
+  await expect.element(screen.getByText('pbcopy < ~/.ssh/milkflint_p384.pub')).toBeVisible();
+  await screen.getByRole('radio', { name: 'P-521' }).click();
+  expect(field.element().getAttribute('placeholder')).toContain('ecdsa-sha2-nistp521');
+  await expect.element(screen.getByRole('button', { name: 'Copy sign-in test command' })).toBeVisible();
+  await screen.getByRole('button', { name: 'Check OpenSSH support' }).click();
+  await expect.element(screen.getByText('ssh -Q key')).toBeVisible();
+  await expect.element(screen.getByText('ecdsa-sha2-nistp521')).toBeVisible();
+  await screen.getByRole('radio', { name: 'Linux' }).click();
+  await expect.element(screen.getByText('cat ~/.ssh/milkflint_p521.pub')).toBeVisible();
+  await screen.getByRole('radio', { name: 'Windows' }).click();
+  await expect.element(screen.getByText('ssh-keygen -t ecdsa -b 521 -f "$HOME\\.ssh\\milkflint_p521"')).toBeVisible();
+  await expect.element(screen.getByText('Get-Content "$HOME\\.ssh\\milkflint_p521.pub" | Set-Clipboard')).toBeVisible();
+  await expect
+    .element(screen.getByText(/IdentitiesOnly=yes.*PreferredAuthentications=publickey.*milkflint_p521" -p 2222 root@/))
+    .toBeVisible();
+  await screen.getByRole('radio', { name: 'Security key' }).click();
+  expect(field.element().getAttribute('placeholder')).toContain('sk-ssh-ed25519@openssh.com');
+  await expect.element(screen.getByText(/ssh-keygen -t ed25519-sk .*milkflint_ed25519_sk/)).toBeVisible();
+  expect(router.writes).toEqual([]);
+});
+
+test('P-521 on a P-384 build is flagged and cannot replace the last supported key', async () => {
+  router.curves = '256 384';
+  router.passwords = 'off';
+  router.files.set('/etc/dropbear/authorized_keys', `${P384}\n${P521}\n`);
+  const screen = await draw('/ssh-keys');
+  const table = screen.getByRole('table', { name: 'SSH keys' });
+  await expect.element(table.getByText(/can’t use P-521/)).toBeVisible();
+  await expect.element(table.getByText('Recommended')).toBeVisible();
+  expect(screen.getByRole('radio', { name: 'P-521' }).elements()).toHaveLength(0);
+  await table.getByRole('button', { name: 'Remove test384' }).click();
+  await expect.element(screen.getByRole('dialog').getByRole('button', { name: 'Remove' })).toBeDisabled();
+  expect(router.writes).toEqual([]);
+});
+
+test('a failed curve check still shows the SSH page and keeps password logins available', async () => {
+  router.curves = '';
+  router.files.set('/etc/dropbear/authorized_keys', `${P521}\n`);
+  const screen = await draw('/ssh');
+  await expect.element(screen.getByText('1 SSH key to review')).toBeVisible();
+  await screen.getByRole('switch', { name: 'Password logins' }).click();
+  await expect.element(screen.getByRole('button', { name: 'Save & apply' })).toBeDisabled();
+  await screen.getByRole('link', { name: 'Review SSH keys' }).click();
+  await expect.element(screen.getByRole('table', { name: 'SSH keys' }).getByText('Unverified')).toBeVisible();
+  await expect.element(screen.getByText(/ssh-keygen -t rsa -b 4096/)).toBeVisible();
+  expect(screen.getByRole('textbox', { name: 'A public key to add' }).element().getAttribute('placeholder')).toContain('ssh-rsa');
+});
+
+test('a phone shows the guidance inside each key card too', async () => {
+  await page.viewport(390, 820);
+  try {
+    const screen = await draw('/ssh-keys');
+    const list = screen.getByRole('list', { name: 'SSH keys' });
+    await expect.element(list.getByText(/Ed25519 still works/)).toBeVisible();
+    await expect.element(list.getByText(/1024-bit RSA key is below/)).toBeVisible();
+  } finally {
+    await page.viewport(1400, 1000);
+  }
 });

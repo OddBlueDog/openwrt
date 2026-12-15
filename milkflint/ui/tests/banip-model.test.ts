@@ -156,6 +156,16 @@ test('a feed’s direction: its own, unless banIP is told otherwise (ban_feedin,
   assert.equal(portLimit('gz'), null);
 });
 
+test('Feodo is optional even on Strict, and an existing selection stays custom until a preset is applied', () => {
+  assert.ok(FEED_INFO['feodo']);
+  for (const p of PRESETS) assert.ok(!p.feeds.includes('feodo'), p.id);
+  const strict = withPreset({}, 'strict');
+  const saved = { ban_feed: [...(strict.ban_feed as string[]), 'feodo'] };
+  assert.equal(presetOf(saved, true), 'custom');
+  assert.equal(withPreset(saved, 'custom'), saved);
+  assert.deepEqual(withPreset(saved, 'strict'), strict);
+});
+
 test('presets: recognised by their lists, keeping countries and networks when chosen', () => {
   const rec = PRESETS.find((p) => p.id === 'recommended')?.feeds ?? [];
   assert.equal(presetOf({ ban_feed: [...rec].reverse() }, true), 'recommended');

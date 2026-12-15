@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   type Catalog,
+  CHECK_TYPES,
   countingSince,
   lookupsSeries,
   dayTotals,
@@ -362,6 +363,9 @@ test('a list’s last update and a line not taken, in words', () => {
   assert.match(resultText({ name: 'a', verdict: 'suspect', reason: null, rules: 1 }, null), /smaller/);
   assert.match(resultText({ name: 'a', verdict: 'suspect', reason: 'shrank', rules: 1 }, null), /smaller/);
   assert.equal(resultText(null, 1_800_000_000), 'Not in use: it didn’t work at an earlier update');
+  const limited = { name: 'a', verdict: 'failed', reason: 'rule-limit', rules: null } as const;
+  assert.equal(resultText(limited, null), 'Too many rules to load the whole list');
+  assert.equal(unkeepable({ result: null, failed: limited.reason }), 'Too many rules to load the whole list.');
   // a list that came with no rules was fetched: it isn't worded as a failed fetch
   const none = { name: 'a', verdict: 'failed', reason: 'no-rules', rules: 0, not_understood: 1008 } as const;
   assert.equal(resultText(none, null), 'Nothing in it could be used (1,008 lines not understood)');
@@ -454,6 +458,15 @@ test('the hours as the chart draws them: the last day, each at its hour’s end 
   assert.ok(old.asked.every(([t, v]) => v === 0 && t > readAt - 86_400));
 });
 
+test('the record type picker and lookup history agree on every selector', () => {
+  assert.equal(CHECK_TYPES.length, 31);
+  assert.equal(new Set(CHECK_TYPES.map(([, name]) => name)).size, CHECK_TYPES.length);
+  for (const [code, name] of CHECK_TYPES) assert.equal(typeName(code), name);
+  assert.equal(typeName(99), 'SPF');
+  assert.equal(typeName(257), 'CAA');
+  assert.equal(typeName(65000), '65000');
+});
+
 test('a lookup’s time of day, its type by name, what was done and how long it took', () => {
   // `at` counts from the front's start, as its hours' `now` does
   assert.equal(frontTime(2025, 3000, 1_800_000_000), 1_800_000_000 - 975);
@@ -461,7 +474,6 @@ test('a lookup’s time of day, its type by name, what was done and how long it 
   assert.equal(typeName(28), 'AAAA');
   assert.equal(typeName(65), 'HTTPS');
   assert.equal(typeName(12), 'PTR');
-  assert.equal(typeName(99), '99');
   assert.equal(outcomeText('blocked', ['HaGeZi’s Pro Blocklist']), 'Blocked by HaGeZi’s Pro Blocklist');
   assert.equal(outcomeText('observed', ['A', 'B']), 'Would be blocked by A, B');
   assert.equal(outcomeText('forwarded', []), 'Looked up');

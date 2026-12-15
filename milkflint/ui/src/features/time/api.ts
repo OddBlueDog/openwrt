@@ -5,6 +5,11 @@ import { bool, getConfig, list, str } from '@/lib/api/uci';
 import type { TimeData } from './model';
 import { withUtc, zoneChosen } from './zone';
 
+/** The setup reminder only needs the system section, not the list of zones. */
+export async function timeZoneChosen(): Promise<boolean> {
+  return zoneChosen((await getConfig('system')).find((s) => s['.type'] === 'system'));
+}
+
 export async function loadTime(): Promise<TimeData> {
   const [system, zones] = await Promise.all([getConfig('system'), getTimezones().catch(() => [])]);
   const s = system.find((x) => x['.type'] === 'system');

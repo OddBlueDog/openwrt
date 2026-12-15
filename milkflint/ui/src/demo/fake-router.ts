@@ -292,6 +292,8 @@ export class FakeRouter {
           hits: {},
         },
       ];
+    if (object === 'file' && method === 'exec' && args['command'] === '/usr/bin/dropbearkey')
+      return [OK, { code: 0, stderr: '           ECDSA has sizes 256 384 521 \n' }];
     if (object === 'file' && method === 'exec') return [OK, { code: 0, stdout: '', stderr: '' }];
     if (object === 'file' && method === 'read') return [NOT_FOUND];
     // done, in the words the app's replies use for it

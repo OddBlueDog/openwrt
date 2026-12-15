@@ -12,7 +12,7 @@ import { formatBytes, formatPercent } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { agoLabels, CORE_BUSY } from './model';
 import { CoreRings } from './core-rings';
-import { AVERAGE_COLOR, coreColor, cpuLines, cpuScale } from './cpu';
+import { AVERAGE_COLOR, coreColor, cpuLines } from './cpu';
 import { type Dashboard, HISTORY, POLL_MS } from './use-dashboard';
 import { Widget } from './widget';
 import { useWidgetInfo } from './widget-info';
@@ -33,7 +33,7 @@ export function CpuHistory({ d, bare = false, core }: { d: Dashboard; bare?: boo
       highlight={core}
       from={from}
       to={to}
-      max={cpuScale(lines)}
+      max={1}
       step={POLL_MS / 1000}
       format={formatPercent}
       hoverFormat={(v) => `${String(Math.round(v * 1000) / 10)}%`}

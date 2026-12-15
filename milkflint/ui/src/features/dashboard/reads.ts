@@ -10,7 +10,6 @@ import { parseFirewall } from '../firewall/model';
 import { OVPN, OVPN_DEVICE_TYPE, SERVER } from '../remote-access/sections';
 import { readCrontab } from '../schedules/api';
 import { type Task, tasksFrom } from '../schedules/model';
-import { zoneChosen } from '../time/zone';
 import { isTunnelName, kindOfName, ORDER_SECTION, peerType, type TunnelKind, TUNNEL_META_TYPE } from '../vpn-client/sections';
 
 export interface Usage {
@@ -133,9 +132,4 @@ export async function loadPeople(): Promise<People> {
 /** The scheduled tasks, from root's crontab. */
 export async function loadTasks(): Promise<Task[]> {
   return tasksFrom(await readCrontab());
-}
-
-/** Whether a time zone has been chosen (Name & time, or LuCI). */
-export async function timeZoneChosen(): Promise<boolean> {
-  return zoneChosen((await getConfig('system')).find((s) => s['.type'] === 'system'));
 }

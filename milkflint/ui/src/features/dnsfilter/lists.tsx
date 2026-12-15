@@ -111,7 +111,7 @@ export function Lists({
       <CardHeading
         icon={ListChecksIcon}
         title="Lists"
-        description="What it blocks: turn on the lists you want. More lists block more, and break more sites."
+        description="Choose lists you trust. An @@ exception in one list can let a name through when another list blocks it."
         action={
           <Button
             size="sm"

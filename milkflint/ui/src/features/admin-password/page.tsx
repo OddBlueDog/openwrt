@@ -6,7 +6,7 @@
 // which the password reminder links to, and #/https lands on its tab.
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { type ReactElement, useState } from 'react';
+import { type ReactElement, useEffect, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { PageHeader } from '@/components/layout/page-header';
 import { Answer, AnswerCell, GoLink } from '@/components/page-kit';
@@ -24,7 +24,7 @@ import { PackageKeysTab } from './package-keys/tab';
 import { PasswordCard } from './password-card';
 import { accessQueries } from './queries';
 import type { SshState } from './ssh/api';
-import { keysOf, signsIn } from './ssh/keys';
+import { signsIn } from './ssh/keys';
 import { KeysTab } from './ssh/keys-tab';
 import { canSignInWithPassword, serversOf } from './ssh/model';
 import { ServersTab } from './ssh/servers-tab';
@@ -55,7 +55,7 @@ function sshAnswerOf(data: SshState | undefined): SshAnswer | undefined {
   return {
     on: on.length > 0,
     passwords: canSignInWithPassword(on),
-    keys: keysOf(data.keys).filter(signsIn).length,
+    keys: data.parsedKeys.filter(signsIn).length,
     ports: on.map((s) => s.port),
   };
 }
@@ -107,6 +107,8 @@ function SshCell({ ssh, failed }: { ssh: SshAnswer | undefined; failed: boolean 
   }
   const badge = !ssh.on ? (
     <Badge variant="secondary">Off</Badge>
+  ) : !ssh.passwords && ssh.keys === 0 ? (
+    <Badge variant="warning">Check your keys</Badge>
   ) : !ssh.passwords ? (
     <Badge variant="success">Keys only</Badge>
   ) : ssh.keys > 0 ? (
@@ -121,7 +123,7 @@ function SshCell({ ssh, failed }: { ssh: SshAnswer | undefined; failed: boolean 
       action={<GoLink to={tabTo(ssh.keys === 0 ? 'ssh-keys' : 'ssh')}>{ssh.keys === 0 ? 'Add a key' : 'SSH settings'}</GoLink>}
     >
       {ssh.on
-        ? `On port ${ssh.ports.join(' and ')}, ${ssh.keys === 0 ? 'no keys yet' : `${plural(ssh.keys, 'key')} that sign${ssh.keys === 1 ? 's' : ''} in`}. Sessions are post-quantum encrypted.`
+        ? `On port ${ssh.ports.join(' and ')}, ${ssh.keys === 0 ? 'no confirmed sign-in keys' : `${plural(ssh.keys, 'key')} of a supported type`}.`
         : 'Nothing answers SSH.'}
     </AnswerCell>
   );
@@ -131,9 +133,15 @@ export function RouterAccessPage(): ReactElement {
   const navigate = useNavigate();
   const session = useSession();
   const password: AdminPassword = session.status === 'authenticated' ? session.adminPassword : 'set';
-  const tab = tabFrom(useSubPath(), TABS, 'password');
+  const sub = useSubPath();
+  const tab = tabFrom(sub, TABS, 'password');
   const h = useHttps();
   const sshQuery = useQuery(accessQueries.ssh());
+  // On phones the summary grows as its answers arrive. Jump to the form once it settles.
+  const summaryLoading = h.loading || sshQuery.isPending;
+  useEffect(() => {
+    if (sub === 'password' && !summaryLoading) document.getElementById('pw-new')?.scrollIntoView({ block: 'center' });
+  }, [sub, summaryLoading]);
   const { refetch: refetchSsh } = sshQuery;
   const ssh = {
     data: sshQuery.data,

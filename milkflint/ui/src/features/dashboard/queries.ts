@@ -27,7 +27,6 @@ import {
   ovpnServer,
   peerNames,
   type People,
-  timeZoneChosen,
   type Usage,
   type VpnTunnel,
   vpnTunnels,
@@ -71,7 +70,6 @@ export const dashboardQueries = {
   ovpnServer: (): RouterQuery<OvpnServer> => settingsQuery(['dashboard', 'ovpn-server'], ovpnServer),
   /** shared with Remote access and the VPN pages, read here every 10 s while there's an OpenVPN server or tunnel */
   ovpnStatus: (): LiveQuery<OvpnStatus> => ovpnStatusQuery(10_000),
-  timeZoneChosen: (): RouterQuery<boolean> => settingsQuery(['dashboard', 'time-zone-chosen'], timeZoneChosen),
   /** the recorded temperatures, at the recorder's pace (10 s); `load` is the sample one under `pnpm dev` without sensors */
   sensorHistory: (sample: boolean, load: () => Promise<SensorHistory>): LiveQuery<SensorHistory> =>
     liveQuery(['dashboard', 'sensor-history', sample ? 'sample' : 'router'], sample ? load : getSensorHistory, 10_000),

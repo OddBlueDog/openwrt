@@ -95,7 +95,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
   const write = useFilterWrite();
   const [failed, setFailed] = useState<string>();
   // what a round of updates changed is read again once it ends
-  useAfterRound(status?.updating);
+  useAfterRound(status?.updating, status?.front?.index);
   const run = (what: () => Promise<void>): void => {
     setFailed(undefined);
     write.mutateAsync(what).catch((err: unknown) => {
@@ -152,7 +152,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
           <>
             <div className="text-sm text-muted-foreground tabular">
               {front !== null && front.index !== null
-                ? `${front.entries.toLocaleString('en')} names blocked from ${String(front.lists)} lists. `
+                ? `${front.entries.toLocaleString('en')} names with block rules across ${String(front.lists)} lists. `
                 : ''}
               {update !== null
                 ? `Last update on ${whenText(update.at)}: ${

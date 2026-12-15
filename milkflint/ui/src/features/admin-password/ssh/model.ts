@@ -130,7 +130,7 @@ export function canSignInWithPassword(servers: readonly SshServer[]): boolean {
 /** Saving this would leave SSH on with no way to sign in: no password logins, no key. */
 export function lockoutError(servers: readonly SshServer[], keys: number): string | undefined {
   if (keys > 0 || !servers.some((s) => s.enabled) || canSignInWithPassword(servers)) return undefined;
-  return 'Add an SSH key first: with password logins off and no key, nothing could sign in over SSH.';
+  return 'Add an SSH key first. Test that it works on this router before turning off password logins.';
 }
 
 /**
@@ -147,7 +147,7 @@ export function sshServersSchema(
     servers.forEach((s, i) => {
       const port = portError(s, servers, taken);
       if (port !== undefined) ctx.addIssue({ code: 'custom', path: ['servers', i, 'port'], message: port });
-      if (lockout !== undefined && s.enabled && !s.passwords)
+      if (lockout !== undefined && s.enabled && (!s.passwords || !s.rootPasswords))
         ctx.addIssue({ code: 'custom', path: ['servers', i, 'passwords'], message: lockout });
     });
   });

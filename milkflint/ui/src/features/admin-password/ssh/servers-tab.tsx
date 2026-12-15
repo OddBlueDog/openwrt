@@ -2,13 +2,14 @@
 // LuCI's SSH Access settings, plus a server added or removed as LuCI's "Add
 // instance" does. Saved through UCI; Dropbear restarts its listener on its
 // own, and sessions already open stay.
-import { InfoIcon, PlusIcon, ShieldCheckIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
+import { InfoIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { Field } from '@/components/field';
 import { MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
+import { GoLink } from '@/components/page-kit';
 import { SaveBar } from '@/components/save-bar';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -17,9 +18,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch';
 import type { Change } from '@/lib/api/uci';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
+import { tabLink } from '@/lib/router';
 import { accessQueries } from '../queries';
 import type { SshState } from './api';
-import { keysOf, signsIn } from './keys';
+import { preferredCurves, signsIn } from './keys';
 import { lockoutError, newServer, portError, serverChanges, serversOf, type SshServer, sshServersSchema } from './model';
 
 // Radix's Select won't take '' as a value
@@ -57,7 +59,7 @@ function ServerCard({
     <Card>
       <CardHeading
         title={n === undefined ? 'SSH server' : `SSH server ${String(n)}`}
-        description="Dropbear: a command line on the router, and file copies with scp -O (the router has no SFTP)."
+        description="Dropbear provides a command line on the router. Use scp -O for file transfers. The router has no SFTP server."
         action={
           <Switch
             checked={server.enabled}
@@ -110,7 +112,7 @@ function ServerCard({
           <Field
             id={`${at}-passwords`}
             label="Password logins"
-            hint="Off, only SSH keys sign in: nothing to guess. Turn it off once your key works."
+            hint="Turn this off to require an SSH key. Test your key in a second terminal first."
             error={lockout}
           >
             <Switch
@@ -126,7 +128,7 @@ function ServerCard({
           <Field
             id={`${at}-root`}
             label="root with a password"
-            hint="Off, root signs in with a key only. root is the router’s one account, so this is password logins by another name."
+            hint="The router’s only account is root. Turning this off requires a key even when password logins are on."
             why={
               <>
                 Dropbear’s <span className="font-mono">RootPasswordAuth</span> option.
@@ -195,17 +197,15 @@ function ServerCard({
 function PostQuantumCard(): ReactElement {
   return (
     <Card>
-      <CardHeading title="Post-quantum connections" />
+      <CardHeading title="Session encryption" />
       <CardContent className="flex flex-col gap-3 text-sm">
-        <Note tone="success" icon={<ShieldCheckIcon />}>
-          Each session’s keys are agreed with a hybrid post-quantum exchange (ML-KEM or sntrup761, each with X25519), so a
-          recording of it can’t be decrypted later, even by a quantum computer.
-        </Note>
+        <p>
+          Your sign-in key proves who you are. Separately, Dropbear and your SSH client can agree on a hybrid post-quantum key
+          exchange to help protect recorded sessions.
+        </p>
         <p className="text-muted-foreground">
-          Your computer needs OpenSSH 9.0 or newer, as macOS 13 and later, current Linux and Windows 11 have. To see it, sign in
-          with <span className="font-mono text-xs">ssh -v</span> and look for{' '}
-          <span className="font-mono text-xs">kex: algorithm: mlkem768x25519</span> or{' '}
-          <span className="font-mono text-xs">sntrup761x25519</span>.
+          To check a connection, sign in with <code>ssh -v</code>. Look for <code>mlkem768x25519</code> or{' '}
+          <code>sntrup761x25519</code> on the <code>kex: algorithm:</code> line.
         </p>
       </CardContent>
     </Card>
@@ -223,7 +223,12 @@ export function ServersTab({
 }): ReactElement {
   const interfaces = useQuery(accessQueries.interfaces());
   const networks = (interfaces.data ?? []).map((i) => i.interface).filter((n) => n !== 'loopback');
-  const keys = keysOf(data.keys).filter(signsIn).length;
+  const keys = data.parsedKeys.filter(signsIn).length;
+  const choices = preferredCurves(data.curves)
+    .map((c) => `P-${c}`)
+    .join(' or ');
+  const review = data.parsedKeys.filter((k) => k.note !== undefined);
+  const warning = review.some((k) => k.fit !== 'review');
   const schema = useMemo(() => sshServersSchema(keys, data.portsTaken), [keys, data.portsTaken]);
   const saved = useMemo(() => ({ servers: serversOf(data.sections) }), [data.sections]);
   const settings = useSettingsForm({
@@ -262,7 +267,7 @@ export function ServersTab({
               server={s}
               portProblem={portError(s, servers, data.portsTaken)}
               networks={networks}
-              lockout={s.enabled && !s.passwords ? lockout : undefined}
+              lockout={s.enabled && (!s.passwords || !s.rootPasswords) ? lockout : undefined}
               onChange={(next) => {
                 edit(i, next);
               }}
@@ -286,7 +291,30 @@ export function ServersTab({
             </Note>
           )}
         </div>
-        <PostQuantumCard />
+        <div className="flex flex-col gap-4">
+          {(review.length > 0 || keys === 0) && (
+            <Note
+              tone={warning ? 'warning' : 'info'}
+              icon={warning ? <TriangleAlertIcon /> : <InfoIcon />}
+              title={
+                review.length === 0
+                  ? 'Sign in with a key'
+                  : review.length === 1
+                    ? '1 SSH key to review'
+                    : `${review.length} SSH keys to review`
+              }
+            >
+              {warning && 'Check key strength and compatibility before turning off password logins. '}
+              {choices !== ''
+                ? `For a new key, this router supports ECDSA ${choices}.`
+                : 'Choose a key type this router accepts.'}{' '}
+              <GoLink to={tabLink('admin-password', 'ssh-keys', 'password')} className="inline-flex">
+                {review.length > 0 ? 'Review SSH keys' : 'Make a key'}
+              </GoLink>
+            </Note>
+          )}
+          <PostQuantumCard />
+        </div>
       </div>
       <SaveBar visible={settings.dirty} busy={busy} invalid={invalid} onSave={settings.save} onRevert={settings.discard} />
     </>

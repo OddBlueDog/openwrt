@@ -7,6 +7,7 @@ import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { Suspense } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
+import { page } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import type * as Api from '@/features/dnsfilter/api';
 import { Rules } from '@/features/dnsfilter/rules';
@@ -35,9 +36,9 @@ vi.mock('@/features/dnsfilter/api', async (importOriginal) => {
       if (!allowed(name)) router.text = `${router.text}${router.text.endsWith('\n') ? '' : '\n'}@@||${name}^\n`;
       return Promise.resolve();
     },
-    checkName: (name: string): Promise<Api.Checked> =>
+    checkName: (name: string, type: string): Promise<Api.Checked> =>
       Promise.resolve(
-        allowed(name)
+        allowed(name) || (name === 'typed.example' && type === 'AAAA')
           ? { name, verdict: 'allowed', cause: 'ownrule', lists: [], labels: 2, action: 'forward' }
           : { name, verdict: 'blocked', cause: 'list', lists: ['Ads list'], labels: 2, action: 'null' },
       ),
@@ -65,7 +66,7 @@ test('nothing typed in the box: it follows the rules the router has after Let it
   );
   const box = screen.getByRole('textbox', { name: 'Your own rules' });
   await expect.element(box).toHaveValue('||ads.example^\n');
-  await expect.element(screen.getByText('1 rules in use.')).toBeVisible();
+  await expect.element(screen.getByText('1 rule in use.')).toBeVisible();
   await letThrough(screen, 'shop.example');
   await expect.element(box).toHaveValue('||ads.example^\n@@||shop.example^\n');
   await expect.element(screen.getByText('2 rules in use.')).toBeVisible();
@@ -91,4 +92,41 @@ test('edits not saved yet: kept, with the allow line added, and saved together',
   await expect.element(screen.getByText('3 rules in use.')).toBeVisible();
   expect(router.saved).toEqual(['||ads.example^\n||more.example^\n@@||shop.example^\n']);
   await expect.element(save).toBeDisabled();
+});
+
+test('changing the record type clears the previous verdict and checks the selected type', async () => {
+  router.text = '@@||typed.example^$dnstype=AAAA\n';
+  const screen = await renderWithProviders(
+    <Suspense>
+      <Rules />
+    </Suspense>,
+  );
+  await screen.getByRole('textbox', { name: 'Check a name' }).fill('typed.example');
+  const check = screen.getByRole('button', { name: 'Check', exact: true });
+  await check.click();
+  await expect.element(screen.getByText('typed.example · A', { exact: true })).toBeVisible();
+  const allow = screen.getByRole('button', { name: 'Let it through' });
+  await expect.element(allow).toBeVisible();
+  await screen.getByRole('combobox', { name: 'Record type' }).click();
+  await page.getByRole('option', { name: 'AAAA (IPv6)' }).click();
+  await expect.element(allow).not.toBeInTheDocument();
+  await check.click();
+  await expect.element(screen.getByText('typed.example · AAAA')).toBeVisible();
+  await expect.element(screen.getByText('Let through by your own rules.')).toBeVisible();
+});
+
+test('saving rules refreshes the verdict for the lookup still on screen', async () => {
+  router.text = '';
+  const screen = await renderWithProviders(
+    <Suspense>
+      <Rules />
+    </Suspense>,
+  );
+  await screen.getByRole('textbox', { name: 'Check a name' }).fill('shop.example');
+  await screen.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect.element(screen.getByRole('button', { name: 'Let it through' })).toBeVisible();
+  await screen.getByRole('textbox', { name: 'Your own rules' }).fill('@@||shop.example^');
+  await screen.getByRole('button', { name: 'Save your rules' }).click();
+  await expect.element(screen.getByText('Let through by your own rules.')).toBeVisible();
+  await expect.element(screen.getByRole('button', { name: 'Let it through' })).not.toBeInTheDocument();
 });

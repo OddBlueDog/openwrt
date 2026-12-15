@@ -326,10 +326,13 @@ test('the next save with the same settings changes nothing', () => {
 });
 
 test('a new tunnel’s network is free, and a new device gets the next free address', () => {
+  const server = data();
+  // As in loadServer, reserve the other tunnel even when it's switched off.
+  const ovpn = { ip: ipToInt(server.form.ovpnAddress) ?? 0, prefix: server.form.ovpnPrefix };
   for (let i = 0; i < 50; i++) {
-    const ip = freeAddress(data());
+    const ip = freeAddress(server, ovpn);
     assert.match(ip, /^10\.\d+\.\d+\.1$/);
-    assert.equal(validate(form({ address: ip, peers: [] }), data())['address'], undefined, ip);
+    assert.equal(validate(form({ address: ip, peers: [] }), server)['address'], undefined, ip);
   }
   assert.equal(nextPeerIp(form({ peers: [] })), '10.42.17.2');
   assert.equal(nextPeerIp(form({ peers: [peer(), peer({ ip: '10.42.17.4' })] })), '10.42.17.3');
@@ -736,12 +739,24 @@ test('moving OpenVPN’s tunnel keeps each device’s host number', () => {
   assert.equal(moveOvpnTo(both(), '10.5').ovpnDevices[0]?.ip, '10.43.9.2');
 });
 
-test('a new tunnel stays off the other server’s', () => {
+test('a new tunnel stays off the other server’s', (t) => {
   const wg = { ip: ipToInt('10.42.17.1') ?? 0, prefix: 8 };
   // with the whole of 10/8 taken by the other tunnel, nothing in it is free
   assert.equal(freeAddress(data(), wg), '10.77.0.1');
-  const near = { ip: ipToInt('10.42.17.1') ?? 0, prefix: 24 };
-  for (let i = 0; i < 50; i++) assert.notEqual(subnetOf(freeAddress(data(), near), 24), '10.42.17.0/24');
+  // Try OpenVPN's subnet, an existing VPN network, then a free subnet.
+  const candidates: [number, number][] = [
+    [43, 9],
+    [64, 1],
+    [42, 17],
+  ];
+  t.mock.method(crypto, 'getRandomValues', (bytes: Uint8Array) => {
+    const octets = candidates.shift();
+    assert.ok(octets);
+    bytes.set([octets[0] - 16, octets[1]]);
+    return bytes;
+  });
+  const ovpn = { ip: ipToInt('10.43.9.1') ?? 0, prefix: 24 };
+  assert.equal(freeAddress(data(), ovpn), '10.42.17.1');
 });
 
 test('what a save did, for both servers', () => {

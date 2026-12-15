@@ -218,8 +218,11 @@ function WgConnect({ peer, form, data }: { peer: PeerForm; form: ServerForm; dat
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-muted-foreground">
-        In the WireGuard app (App Store, Google Play, wireguard.com for computers): add a tunnel, then scan this code or import
-        the file. It holds the device’s own key, so keep it to that device.
+        In the WireGuard app, add a tunnel, then scan this code or import the file.
+        {conf !== undefined &&
+          (peer.presharedKey === ''
+            ? ' Both contain the device’s private key. Keep them private.'
+            : ' Both contain the device’s private key and preshared key. Keep them private.')}
       </p>
       <Everything id="conf-everything" on={everything} onChange={setEverything} />
       {conf === undefined ? (
@@ -710,6 +713,11 @@ export function AddSheet({
               },
             ]}
           />
+          {kind === 'wireguard' && (
+            <p className="text-sm text-muted-foreground">
+              The router generates a new Curve25519 key pair and a separate 256-bit preshared key for each WireGuard device.
+            </p>
+          )}
           {off && (
             <div className="flex flex-col gap-3">
               <Note tone="info" icon={<InfoIcon />}>

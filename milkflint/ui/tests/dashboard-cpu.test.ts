@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpuLines, cpuScale } from '@/features/dashboard/cpu';
+import { cpuLines } from '@/features/dashboard/cpu';
 import { mergeHistory, nextDashboard, type Readings, seedSamples, startCarry } from '@/features/dashboard/readings';
 
 function reading(t: number, busy: readonly (number | null)[]): Readings {
@@ -41,10 +41,8 @@ test('CPU history uses the router’s readings on open and keeps each live delta
   );
   const first = nextDashboard(reading(100, [0, 0, 0, 0]), undefined, [], carry);
   assert.deepEqual(first.dashboard.cores, cores);
-  assert.equal(cpuScale(cpuLines(first.dashboard)), 0.1);
   const next = nextDashboard(reading(102, [0, 50, 100, 200]), undefined, [], first.carry);
   const lines = cpuLines(next.dashboard);
-  assert.equal(cpuScale(lines), 1);
   assert.deepEqual(
     lines.map((l) => l.points),
     [

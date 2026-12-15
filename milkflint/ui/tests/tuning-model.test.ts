@@ -78,47 +78,27 @@ test('LAN spreading stays off after saving and reloading until the default is re
 });
 
 test('the CPU settings are named in the expert tier, in the page’s order', () => {
-  const f = { ...defaults, lanRps: false, rxDimPerRing: true, qdmaTxDim: true, rxDelay: '20' };
+  const f = { ...defaults, lanRps: false, pdmaStag: true, rxDimPerRing: true, qdmaTxDim: true, rxDelay: '20' };
   assert.deepEqual(changedSettings(f, firewall), [
     { tier: 'expert', label: 'Spread what the LAN ports receive' },
+    { tier: 'expert', label: 'Let RSS spread what the LAN ports receive' },
     { tier: 'expert', label: 'Receive interrupt delay' },
     { tier: 'expert', label: 'Each receive ring picks its own interrupt delay' },
     { tier: 'expert', label: 'Send-complete interrupts follow sending’s own moderation' },
   ]);
 });
 
-test('the switch tag and one-pass grouping are named in the expert tier, after the LAN ports’ RPS, as on the page', () => {
-  const f = { ...defaults, lanRps: false, pdmaStag: true, dsaGro: true, rxDimPerRing: true };
-  assert.deepEqual(changedSettings(f, firewall), [
-    { tier: 'expert', label: 'Spread what the LAN ports receive' },
-    { tier: 'expert', label: 'Let RSS spread what the LAN ports receive' },
-    { tier: 'expert', label: 'Group what the LAN ports receive in one pass' },
-    { tier: 'expert', label: 'Each receive ring picks its own interrupt delay' },
-  ]);
-  assert.deepEqual(changedSettings({ ...defaults, dsaGro: true }, firewall), [
-    { tier: 'expert', label: 'Group what the LAN ports receive in one pass' },
-  ]);
-});
-
-test('the switch tag and one-pass grouping: a save writes milkflint.steering’s changed option only', () => {
-  const load = (steering: Record<string, string>) =>
-    tuningData({ milkflint: [section('steering', 'steering', steering)], network: [], sqm: [], firewall: [] });
-  const data = load({ lan_rps: '1' });
-  assert.deepEqual(toChanges({ ...data.form, dsaGro: true }, data), [
-    { op: 'set', config: 'milkflint', section: 'steering', values: { dsa_gro: '1' } },
-  ]);
-  assert.deepEqual(toChanges({ ...data.form, pdmaStag: true }, data), [
-    { op: 'set', config: 'milkflint', section: 'steering', values: { pdma_stag: '1' } },
-  ]);
-  // read back as saved, and off is unset, the rest left alone
-  const on = load({ lan_rps: '1', pdma_stag: '1', dsa_gro: '1' });
-  assert.deepEqual([on.form.pdmaStag, on.form.dsaGro, on.form.lanRps], [true, true, true]);
-  assert.deepEqual(toChanges({ ...on.form, pdmaStag: false }, on), [
-    { op: 'unset', config: 'milkflint', section: 'steering', options: ['pdma_stag'] },
-  ]);
+test('one-pass LAN grouping stays hidden and untouched when saving or restoring steering settings', () => {
+  const milkflint = [section('steering', 'steering', { dsa_gro: '1' })];
+  const base = { network: [], sqm: [], firewall: [] };
+  const data = tuningData({ ...base, milkflint });
+  assert.deepEqual(changedSettings(data.form, data), []);
+  const changes = toChanges({ ...data.form, pdmaStag: true }, data);
+  assert.deepEqual(changes, [{ op: 'set', config: 'milkflint', section: 'steering', values: { pdma_stag: '1' } }]);
+  const saved = applied({ milkflint }, changes);
+  assert.ok(saved['milkflint']);
+  const on = tuningData({ ...base, milkflint: saved['milkflint'] });
+  assert.equal(on.form.pdmaStag, true);
   assert.deepEqual(toChanges(on.form, on), []);
-  // anything but "1" reads as off, and isn't rewritten by a save that leaves it
-  const junk = load({ dsa_gro: 'yes' });
-  assert.equal(junk.form.dsaGro, false);
-  assert.deepEqual(toChanges(junk.form, junk), []);
+  assert.deepEqual(applied(saved, toChanges(defaults, on))['milkflint'], milkflint);
 });

@@ -161,3 +161,16 @@ test('the page’s status card: an older router never reads the lists again for 
   await expect.element(screen.getByRole('button', UPDATE)).toBeEnabled();
   expect(invalidate).not.toHaveBeenCalled();
 });
+
+test('an index change between polls refreshes the current verdict and list data once', async () => {
+  const status = filtering(null);
+  if (status.front === null) throw new Error('Expected an active front');
+  const screen = await renderWithProviders(<StatusCard status={status} />);
+  const invalidate = vi.spyOn(screen.client, 'invalidateQueries');
+  const next = { ...status, front: { ...status.front, index: 'cd' } };
+  await screen.rerender(<StatusCard status={next} />);
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['dnsfilter', 'check'] });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['dnsfilter', 'settings'] });
+  await screen.rerender(<StatusCard status={next} />);
+  expect(invalidate).toHaveBeenCalledTimes(2);
+});

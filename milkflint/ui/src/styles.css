@@ -133,6 +133,7 @@
     -webkit-text-size-adjust: 100%;
     /* a focused control scrolls clear of a sticky bar (sticky-offset.ts) */
     scroll-padding-top: calc(var(--mf-sticky-top, 0px) + 0.5rem);
+    scroll-padding-bottom: calc(var(--mf-sticky-bottom, 0px) + 0.5rem);
     scrollbar-color: var(--rule) transparent;
     accent-color: var(--primary);
   }
@@ -169,6 +170,12 @@
       outline-color: Highlight;
     }
   }
+}
+
+/* Leave room for the setup bar even when its actions wrap. */
+[data-slot='bottom-bar'],
+[data-slot='toasts'] {
+  bottom: calc(var(--mf-sticky-bottom, 0px) + --spacing(4));
 }
 
 /* A text link: the action colour, underlined always or on hover as the theme says (--mf-link-underline).
