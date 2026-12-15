@@ -106,3 +106,17 @@ service_triggers() {
 	config_foreach add_interface_trigger dhcp
 }
 
+
+# A directory change is a migration. Let the Data usage service commit
+# and stop the old writer, move its database and start the new writer.
+# A concurrent reload could otherwise open an empty database first.
+reload_service() {
+	local last want
+	last=$(cat /var/run/milkflint/nlbwmon-dir 2>/dev/null)
+	if [ -n "$last" ] && [ -x /etc/init.d/milkflint-data-statistics ] &&
+	   /etc/init.d/milkflint-data-statistics enabled; then
+		want=$(uci -q get nlbwmon.@nlbwmon[0].database_directory)
+		[ "$last" = "${want:-/var/lib/nlbwmon}" ] || return 0
+	fi
+	start
+}
