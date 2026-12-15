@@ -147,6 +147,9 @@ guard() {
 	if on sharing || on media; then
 		dev=$(main_dev)
 		[ -n "$dev" ] || dev=br-lan
+		# Just one literal interface in the rules below, never a pattern.
+		case "$dev" in .|..|-*|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+		[ "${#dev}" -lt 16 ] || return 1
 		nft -f - <<-NFT
 		table inet milkflint_storage
 		delete table inet milkflint_storage
@@ -159,6 +162,7 @@ guard() {
 			}
 		}
 		NFT
+		return $?
 	else
 		nft delete table inet milkflint_storage 2> /dev/null
 	fi
@@ -168,7 +172,15 @@ guard() {
 start_service() {
 	# (a start, not a reload: the drives not mounted yet, in the background)
 	[ -n "$RELOADING" ] || [ ! -x $TOOL ] || ( $TOOL all < /dev/null > /dev/null 2>&1 & )
-	guard
+	# Keep the saved switches intact. A successful reload brings the
+	# services back once the main-network restriction can be installed.
+	if ! guard; then
+		logger -t milkflint-storage "could not restrict storage to the main network, stopping sharing and media"
+		follow wsdd2 off
+		follow samba4 off
+		follow minidlna off
+		return 1
+	fi
 	sharing
 	media
 	wsdd

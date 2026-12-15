@@ -242,6 +242,19 @@ fn dir_of(path: &str) -> &str {
         .map_or("", |i| path.get(..i).unwrap_or_default())
 }
 
+// The forwarders read this file on SIGHUP. Avoid creating it for a
+// configuration that never had a direct site.
+fn write_servers<R: Runner>(env: &Env<R>, o: &Options, names: &[String]) -> bool {
+    let servers = direct_servers_text(names);
+    if env.read(&o.servers).unwrap_or_default() == servers {
+        return true;
+    }
+    env.mkdir(dir_of(&o.servers), 0o755);
+    env.root
+        .write_atomic(&o.servers, servers.as_bytes(), 0o644)
+        .is_ok()
+}
+
 /// One run, as the init script makes it.
 pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
     let cfg = o.conf.as_ref().map_or_else(|| env.configs(), Configs::load);
@@ -260,14 +273,9 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
     })
     .await;
 
-    // the forwarders' servers file, before any signal has them read it
-    // again (none is made for a list that never had a name)
-    let servers = direct_servers_text(&now);
-    if env.read(&o.servers).unwrap_or_default() != servers {
-        env.mkdir(dir_of(&o.servers), 0o755);
-        drop(env.root.write_atomic(&o.servers, servers.as_bytes(), 0o644));
-    }
-
+    // Finish both flushes even if the DNS reload fails. The saved
+    // list must keep the removal pending until all three have succeeded.
+    let mut updated = write_servers(env, o, &now);
     let talk = a.reload || a.hup;
     let dns_runs = talk
         && service::instances(bus, &o.dnsmasq)
@@ -279,17 +287,17 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         let cmd = Cmd::new(&o.init)
             .arg("reload")
             .timeout(Duration::from_secs(30));
-        drop(env.run(cmd).await);
+        updated &= env.ok(cmd).await;
         // procd's reload is done when dnsmasq answers again
-        let _ = answers(o.port, 10).await;
+        updated &= answers(o.port, 10).await;
     }
     if a.flush {
-        for s in SETS {
-            let mut cmd = Cmd::new(service::NFT).args(["flush", "set"]);
-            cmd = cmd
-                .args(o.table.split(' ').filter(|w| !w.is_empty()))
-                .arg(s);
-            drop(env.run(cmd).await);
+        for set in SETS {
+            let cmd = Cmd::new(service::NFT)
+                .args(["flush", "set"])
+                .args(o.table.split_ascii_whitespace())
+                .arg(set);
+            updated &= env.ok(cmd).await;
         }
     }
     if a.hup {
@@ -316,6 +324,17 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         }
     }
 
+    if !updated {
+        env.log(
+            "could not finish updating the direct site sets and DNS servers, retrying on reload",
+        )
+        .await;
+        return Done {
+            plan: a,
+            gone,
+            skipped,
+        };
+    }
     let text = copy_text(&now, &skipped);
     if raw.as_deref() != Some(text.as_str()) {
         if a.flush {

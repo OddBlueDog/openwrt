@@ -412,28 +412,33 @@ impl Runner for SystemRunner {
         let stdin_pipe = child.stdin.take();
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
-        let work = Box::pin(async {
-            let ((), out_res, err_res, wait_res) = tokio::join!(
-                async move {
-                    if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin_pipe) {
-                        // a program that doesn't read its stdin closes the pipe
-                        pipe.write_all(&bytes.0).await.unwrap_or(());
-                    }
-                },
-                async {
-                    match merged {
-                        Some(pipe) => read_capped(Some(pipe), cmd.max_stdout).await,
-                        None => read_capped(out_pipe, cmd.max_stdout).await,
-                    }
-                },
-                read_capped(err_pipe, cmd.max_stderr),
-                child.wait()
-            );
-            (out_res, err_res, wait_res)
-        });
-        let Ok(((stdout, out_cut), (stderr, err_cut), status)) =
+        let (mut stdout, mut stderr, mut out_cut, mut err_cut) =
+            (Vec::new(), Vec::new(), false, false);
+        let timed = {
+            let work = Box::pin(async {
+                let ((), (), (), wait_res) = tokio::join!(
+                    async move {
+                        if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin_pipe) {
+                            // a program that doesn't read its stdin closes the pipe
+                            pipe.write_all(&bytes.0).await.unwrap_or(());
+                        }
+                    },
+                    async {
+                        if let Some(pipe) = merged {
+                            read_capped(Some(pipe), cmd.max_stdout, &mut stdout, &mut out_cut)
+                                .await;
+                        } else {
+                            read_capped(out_pipe, cmd.max_stdout, &mut stdout, &mut out_cut).await;
+                        }
+                    },
+                    read_capped(err_pipe, cmd.max_stderr, &mut stderr, &mut err_cut),
+                    child.wait()
+                );
+                wait_res
+            });
             tokio::time::timeout(cmd.timeout, work).await
-        else {
+        };
+        let Ok(status) = timed else {
             group_guard.disarm();
             if cmd.own_group {
                 kill_group(group);
@@ -442,8 +447,10 @@ impl Runner for SystemRunner {
             return Ok(Output {
                 code: None,
                 signal: Some(9),
+                stdout,
+                stderr,
                 timed_out: true,
-                ..Output::default()
+                truncated: out_cut || err_cut,
             });
         };
         group_guard.disarm();
@@ -552,13 +559,16 @@ fn kill_group(group: Option<u32>) {
     }
 }
 
-/// Reads all of a pipe, keeping up to `cap` bytes.
-async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+/// Reads all of a pipe into `kept`, keeping up to `cap` bytes.
+async fn read_capped<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+    kept: &mut Vec<u8>,
+    cut: &mut bool,
+) {
     let Some(mut pipe) = pipe else {
-        return (Vec::new(), false);
+        return;
     };
-    let mut kept = Vec::new();
-    let mut cut = false;
     let mut chunk = [0_u8; 8192];
     loop {
         match pipe.read(&mut chunk).await {
@@ -567,13 +577,12 @@ async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> (Vec<
                 let room = cap.saturating_sub(kept.len());
                 let got = chunk.get(..n).unwrap_or_default();
                 if got.len() > room {
-                    cut = true;
+                    *cut = true;
                 }
                 kept.extend_from_slice(got.get(..room.min(got.len())).unwrap_or_default());
             }
         }
     }
-    (kept, cut)
 }
 
 /// The streams a [`FakeRunner`] has left: a command prefix and its lines.
@@ -709,12 +718,20 @@ mod tests {
         let out = SystemRunner
             .run(
                 Cmd::new("/bin/sh")
-                    .args(["-c", "sleep 30 & sleep 30"])
+                    .args([
+                        "-c",
+                        "printf pending; echo partial >&2; sleep 30 & sleep 30",
+                    ])
+                    .max_stdout(4)
                     .timeout(Duration::from_millis(300)),
             )
             .await?;
         assert!(out.timed_out);
         assert!(!out.success());
+        assert_eq!(out.signal, Some(9));
+        assert_eq!(out.stdout, b"pend");
+        assert!(out.truncated);
+        assert_eq!(out.stderr_text(), "partial\n");
         assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }

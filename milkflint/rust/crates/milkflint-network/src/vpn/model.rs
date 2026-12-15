@@ -636,9 +636,8 @@ pub const fn dns_state(
 
 /// An interface name nft can take in quotes.
 pub(super) fn ifname_ok(d: &Value) -> Option<&str> {
-    d.as_str().filter(|s| {
-        !s.is_empty() && s.len() < 16 && !s.contains('"') && !s.contains('\\') && !s.contains('\n')
-    })
+    d.as_str()
+        .filter(|s| s.len() < 16 && milkflint_core::names::is_device_name(s))
 }
 
 /// A tunnel's down table, replacing any loaded one in the same

@@ -1917,7 +1917,17 @@ mod tests {
             "ids": ["192.168.1.0/24", "fd00::/64"]
         } });
         let r = ruleset(&[], &[], Some(&v), Some("854"));
-        assert!(r.contains("\tset vpn4_wg_out {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 192.168.1.0/24 }\n\t}\n"));
+        assert!(!r.contains("auto-merge"));
+        assert!(r.contains("\tset vpn4_wg_out {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 192.168.1.0/24 }\n\t}\n"));
+        // Overlapping and adjacent VPN client entries coalesce in Rust without auto-merge.
+        let overlap = json!({ "wg_out": {
+            "state": "tunnel", "mark": "0x10000000", "source": "router",
+            "ids": ["192.168.1.7", "192.168.1.0/24", "192.168.2.0/24", "fd00::1", "fd00::/64"]
+        } });
+        let ro = ruleset(&[], &[], Some(&overlap), Some("854"));
+        assert!(!ro.contains("auto-merge"));
+        assert!(ro.contains("elements = { 192.168.1.0-192.168.2.255 }"));
+        assert!(ro.contains("elements = { fd00::/64 }"));
         assert!(r.contains(
             "\t\tmeta skuid 854 meta mark set meta mark & 0x0fffffff | 0x10000000 counter"
         ));

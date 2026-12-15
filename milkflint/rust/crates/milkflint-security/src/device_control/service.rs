@@ -1,18 +1,20 @@
 //! ubus handlers and I/O helpers for `milkflint.devicecontrol`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use milkflint_core::fs::FileLock;
 use milkflint_core::uc::{self, Num};
 use milkflint_core::ucjson;
+use milkflint_sys::nft::{BatchSender, SystemNft};
 use milkflint_sys::signal::{ProcessHandle, Signal};
 use milkflint_sys::tz::Tz;
 use milkflint_sys::uci::{Uci, UciValue};
 use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner, conntrack, netlink};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use super::model::{
     self, CLOCK_PATH, PAUSED_SET, PID_PATH, RUN_DIR, STATE_PATH, State, TODAY_PATH,
@@ -25,6 +27,7 @@ pub struct Env<R: Runner = SystemRunner> {
     pub root: Root,
     pub runner: Arc<R>,
     pub clock: Arc<dyn Clock>,
+    pub nft: Arc<dyn BatchSender>,
 }
 
 impl<R: Runner> Clone for Env<R> {
@@ -33,6 +36,7 @@ impl<R: Runner> Clone for Env<R> {
             root: self.root.clone(),
             runner: Arc::clone(&self.runner),
             clock: Arc::clone(&self.clock),
+            nft: Arc::clone(&self.nft),
         }
     }
 }
@@ -43,6 +47,7 @@ impl Env<SystemRunner> {
             root: Root::system(),
             runner: Arc::new(SystemRunner),
             clock: Arc::new(SystemClock),
+            nft: Arc::new(SystemNft),
         }
     }
 }
@@ -61,8 +66,31 @@ impl<R: Runner> Env<R> {
     }
 
     pub fn load_state(&self, now: i64) -> State {
-        let raw = self.read_json(STATE_PATH);
-        State::from_json(raw.as_ref(), now)
+        self.checked_state(now).unwrap_or_default()
+    }
+
+    // A missing file means no overrides. An unreadable or malformed
+    // file must never be used to flush the firewall or replace the file.
+    pub(super) fn checked_state(&self, now: i64) -> Option<State> {
+        let Some(text) = self.root.read(STATE_PATH).ok()? else {
+            return Some(State::default());
+        };
+        let raw: Value = serde_json::from_str(&text).ok()?;
+        if !raw.is_object()
+            || ["paused", "extra"]
+                .iter()
+                .any(|key| raw.get(*key).is_some_and(|v| !v.is_object()))
+        {
+            return None;
+        }
+        Some(State::from_json(Some(&raw), now))
+    }
+
+    // All writers, including fw4 restore and expiry pruning, share this
+    // lock. Read the clock and the file only once the lock is ours.
+    pub(super) fn state_lock(&self) -> std::io::Result<FileLock> {
+        self.mkdir(RUN_DIR);
+        FileLock::acquire(&self.root.path(format!("{RUN_DIR}/device-control.lock")))
     }
 
     pub fn mkdir(&self, dir: &str) {
@@ -90,28 +118,66 @@ impl<R: Runner> Env<R> {
 
     pub async fn sets_ready(&self) -> bool {
         let cmd = Cmd::new("/usr/sbin/nft")
-            .args(["list", "set", "inet", "fw4", PAUSED_SET])
+            .args(["-t", "list", "set", "inet", "fw4", PAUSED_SET])
             .timeout(Duration::from_secs(5));
-        self.runner.run(cmd).await.is_ok_and(|o| o.code == Some(0))
+        self.runner.run(cmd).await.is_ok_and(|o| o.success())
     }
 
-    pub async fn nft(&self, text: &str) -> bool {
-        if text.is_empty() {
-            return true;
+    pub fn fill(&self, st: &State, now: i64) -> bool {
+        let started = Instant::now();
+        let (batch, ack_seq) = match model::nft_fill_batch(st, now) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "device-control op=fill elapsed_ms={} paused={} extra={} batch_bytes=0 errno={:?} error={e}",
+                    started.elapsed().as_millis(),
+                    st.paused.len(),
+                    st.extra.len(),
+                    e.raw_os_error(),
+                );
+                return false;
+            }
+        };
+        if let Err(e) = self.nft.send_batch(&batch, ack_seq) {
+            warn!(
+                "device-control op=fill elapsed_ms={} paused={} extra={} batch_bytes={} errno={:?} error={e}",
+                started.elapsed().as_millis(),
+                st.paused.len(),
+                st.extra.len(),
+                batch.len(),
+                e.raw_os_error(),
+            );
+            return false;
         }
-        let cmd = Cmd::new("/usr/sbin/nft")
-            .args(["-f", "-"])
-            .stdin(text.as_bytes().to_vec())
-            .timeout(Duration::from_secs(10));
-        self.runner.run(cmd).await.is_ok_and(|o| o.code == Some(0))
+        true
     }
 
-    pub async fn fill(&self, st: &State, now: i64) -> bool {
-        self.nft(&model::nft_fill_script(st, now)).await
-    }
-
-    pub async fn put(&self, st: &State, macs: &[String], now: i64) -> bool {
-        self.nft(&model::nft_put_script(st, macs, now)).await
+    pub fn put(&self, st: &State, macs: &[String], now: i64) -> bool {
+        let started = Instant::now();
+        let batch = match model::nft_put_batch(st, macs, now) {
+            Ok(Some(v)) => v,
+            Ok(None) => return true,
+            Err(e) => {
+                warn!(
+                    "device-control op=put elapsed_ms={} macs={} batch_bytes=0 errno={:?} error={e}",
+                    started.elapsed().as_millis(),
+                    macs.len(),
+                    e.raw_os_error(),
+                );
+                return false;
+            }
+        };
+        if let Err(e) = self.nft.send_batch(&batch.0, batch.1) {
+            warn!(
+                "device-control op=put elapsed_ms={} macs={} batch_bytes={} errno={:?} error={e}",
+                started.elapsed().as_millis(),
+                macs.len(),
+                batch.0.len(),
+                e.raw_os_error(),
+            );
+            return false;
+        }
+        true
     }
 
     pub async fn totals(&self) -> Option<IndexMap<String, [u64; 2]>> {
@@ -119,6 +185,9 @@ impl<R: Runner> Env<R> {
             .args(["-c", "json", "-g", "mac"])
             .timeout(Duration::from_secs(5));
         let out = self.runner.run(cmd).await.ok()?;
+        if !out.success() || out.truncated {
+            return None;
+        }
         let stdout = String::from_utf8_lossy(&out.stdout);
         model::parse_nlbw_totals(&stdout)
     }
@@ -234,44 +303,69 @@ impl<R: Runner> Env<R> {
             "adguard": self.adguard_status(),
         })
     }
+}
+
+impl<R: Runner + 'static> Env<R> {
+    // Keep the persistent overrides and both running sets in the same
+    // order. There is no separate readiness probe: fw4 could reload between
+    // that probe and the actual commit. Missing sets are an update failure.
+    fn change_locked(
+        &self,
+        macs: &[String],
+        mutate: impl FnOnce(&mut State, &[String], i64) -> Option<&'static str>,
+    ) -> Result<(), &'static str> {
+        let _guard = self.state_lock().map_err(|_| "write")?;
+        let now = self.now();
+        let mut st = self.checked_state(now).ok_or("write")?;
+        let previous = st.clone();
+        if let Some(err) = mutate(&mut st, macs, now) {
+            return Err(err);
+        }
+        if !self.save_state(&st) {
+            return Err("write");
+        }
+        if !self.put(&st, macs, now) {
+            // A rejected transaction left the previous sets intact. Don't
+            // let the next firewall reload apply the rejected override.
+            if !self.save_state(&previous) {
+                warn!("device-control: could not roll back the state file");
+                return Err("write");
+            }
+            return Err("nft");
+        }
+        Ok(())
+    }
 
     async fn apply_change(
         &self,
         macs_raw: Option<&[Value]>,
         cut: bool,
-        mutate: impl FnOnce(&mut State, &[String], i64) -> Option<&'static str>,
+        mutate: impl FnOnce(&mut State, &[String], i64) -> Option<&'static str> + Send + 'static,
     ) -> Value {
         let Some(macs) = model::macs_of(macs_raw) else {
             return json!({ "error": "devices" });
         };
-        let now = self.now();
-        self.mkdir(RUN_DIR);
-        let lock =
-            FileLock::acquire(&self.root.path(format!("{RUN_DIR}/device-control.lock"))).ok();
-        let mut st = self.load_state(now);
-        if let Some(err) = mutate(&mut st, &macs, now) {
-            drop(lock);
-            return json!({ "error": err });
-        }
-        if !self.save_state(&st) {
-            drop(lock);
-            return json!({ "error": "write" });
-        }
-        drop(lock);
-        if self.sets_ready().await && !self.put(&st, &macs, now).await {
-            return json!({ "error": "nft" });
-        }
-        if cut {
-            let addrs = conntrack::addresses_of(&self.root, &macs);
-            let _ = conntrack::cut(&self.root, &addrs);
-        }
-        self.signal_service();
-        json!({ "ok": true })
+        let env = self.clone();
+        // Waiting for another writer, fsync and the kernel ACK must not
+        // occupy the ubus worker threads. Finish even if the caller leaves.
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = env.change_locked(&macs, mutate) {
+                return json!({ "error": err });
+            }
+            if cut {
+                let addrs = conntrack::addresses_of(&env.root, &macs);
+                let _ = conntrack::cut(&env.root, &addrs);
+            }
+            env.signal_service();
+            json!({ "ok": true })
+        })
+        .await
+        .unwrap_or_else(|_| json!({ "error": "write" }))
     }
 
     pub async fn pause(&self, args: UntilArgs) -> Value {
         let until_raw = args.until;
-        self.apply_change(args.macs.as_deref(), true, |st, macs, now| {
+        self.apply_change(args.macs.as_deref(), true, move |st, macs, now| {
             let Some(until) = model::until_of(until_raw, now) else {
                 return Some("until");
             };
@@ -286,7 +380,7 @@ impl<R: Runner> Env<R> {
 
     pub async fn extra(&self, args: UntilArgs) -> Value {
         let until_raw = args.until;
-        self.apply_change(args.macs.as_deref(), false, |st, macs, now| {
+        self.apply_change(args.macs.as_deref(), false, move |st, macs, now| {
             let Some(until) = model::until_of(until_raw, now).filter(|&u| u != 0) else {
                 return Some("until");
             };
@@ -350,31 +444,31 @@ pub fn objects() -> Vec<Object> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use milkflint_sys::{FakeClock, FakeRunner, Output};
+    use milkflint_sys::nft::FakeNft;
+    use milkflint_sys::{FakeClock, FakeRunner};
     use tempfile::tempdir;
 
     use super::*;
 
-    fn test_env() -> (tempfile::TempDir, Env<FakeRunner>) {
+    fn test_env() -> (tempfile::TempDir, Env<FakeRunner>, FakeNft) {
         let dir = tempdir().unwrap();
         // what a router always has (ucode's mkdir makes one level)
         std::fs::create_dir_all(dir.path().join("etc")).unwrap();
         std::fs::create_dir_all(dir.path().join("var/run")).unwrap();
-        // each change: `nft list set` (ready) and `nft -f` (put), three times
-        let runner = (0..6).fold(FakeRunner::new(), |r, _| {
-            r.answer("/usr/sbin/nft", Output::ok(""))
-        });
+        let runner = FakeRunner::new();
+        let nft = FakeNft::new();
         let env = Env {
             root: Root::at(dir.path()),
             runner: Arc::new(runner),
             clock: Arc::new(FakeClock::new(1_700_000_000)),
+            nft: Arc::new(nft.clone()),
         };
-        (dir, env)
+        (dir, env, nft)
     }
 
     #[tokio::test]
     async fn pause_extra_resume_roundtrip() {
-        let (_dir, env) = test_env();
+        let (_dir, env, nft) = test_env();
         let mac = json!("AA:BB:CC:DD:EE:01");
 
         // pause indefinitely
@@ -421,5 +515,95 @@ mod tests {
         assert_eq!(resumed, json!({ "ok": true }));
         let after_resume = env.load_state(env.now());
         assert!(after_resume.paused.is_empty() && after_resume.extra.is_empty());
+
+        // Three netlink delta batches sent (pause, extra, resume), never spawning `nft -f`.
+        let batches = nft.seen();
+        assert_eq!(batches.len(), 3);
+        let mac_bytes = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.bytes.windows(6).any(|w| w == mac_bytes))
+        );
+        assert!(
+            batches[1]
+                .bytes
+                .windows(8)
+                .any(|w| w == 3_600_000_u64.to_be_bytes())
+        );
+        assert_eq!(env.runner.seen(), Vec::<Cmd>::new());
+    }
+
+    #[tokio::test]
+    async fn unavailable_firewall_does_not_persist_a_rejected_pause() {
+        let (_dir, env, nft) = test_env();
+        let _script = nft.answer(Err(std::io::Error::from_raw_os_error(2)));
+        let mut previous = State::default();
+        let _ = previous
+            .extra
+            .insert("aa:bb:cc:dd:ee:01".to_owned(), env.now() + 30);
+        assert!(env.save_state(&previous));
+        let res = env
+            .pause(UntilArgs {
+                macs: Some(vec![json!("aa:bb:cc:dd:ee:01")]),
+                until: Some(0),
+            })
+            .await;
+        assert_eq!(res, json!({ "error": "nft" }));
+        assert_eq!(env.load_state(env.now()), previous);
+        assert_eq!(env.runner.seen(), Vec::<Cmd>::new());
+    }
+
+    #[tokio::test]
+    async fn bad_state_is_not_treated_as_an_empty_firewall() {
+        let (_dir, env, nft) = test_env();
+        env.mkdir("/etc/milkflint");
+        for raw in ["{", "null", r#"{"paused":true}"#] {
+            std::fs::write(env.root.path(STATE_PATH), raw).unwrap();
+            assert!(!crate::device_control::daemon::restore(&env));
+            let res = env
+                .resume(ResumeArgs {
+                    macs: Some(vec![json!("aa:bb:cc:dd:ee:01")]),
+                })
+                .await;
+            assert_eq!(res, json!({ "error": "write" }));
+            assert_eq!(env.root.read_or_empty(STATE_PATH), raw);
+        }
+        assert_eq!(nft.seen().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lock_failure_changes_neither_file_nor_sets() {
+        let (_dir, env, nft) = test_env();
+        env.mkdir(&format!("{RUN_DIR}/device-control.lock"));
+        let res = env
+            .pause(UntilArgs {
+                macs: Some(vec![json!("aa:bb:cc:dd:ee:01")]),
+                until: Some(0),
+            })
+            .await;
+        assert_eq!(res, json!({ "error": "write" }));
+        assert!(!env.root.exists(STATE_PATH));
+        assert_eq!(nft.seen().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_changes_keep_the_same_order_on_disk_and_in_the_kernel() {
+        let (_dir, env, nft) = test_env();
+        let mac = "aa:bb:cc:dd:ee:01";
+        let args = |until| UntilArgs {
+            macs: Some(vec![json!(mac)]),
+            until: Some(until),
+        };
+        let (pause, extra) = tokio::join!(env.pause(args(0)), env.extra(args(env.now() + 60)));
+        assert_eq!(pause, json!({"ok": true}));
+        assert_eq!(extra, json!({"ok": true}));
+        let st = env.load_state(env.now());
+        let expected = model::nft_put_batch(&st, &[mac.to_owned()], env.now())
+            .unwrap()
+            .unwrap();
+        let batches = nft.seen();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.last().unwrap().bytes, expected.0);
     }
 }

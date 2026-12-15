@@ -62,7 +62,11 @@ async fn dump_sets_into<R: Runner>(
         .recursive(true)
         .create(root.path(DIR))
         .unwrap_or(());
-    let _sets_lock = FileLock::acquire(&root.path(format!("{DIR}/sets.lock"))).ok();
+    // Never block the runtime waiting for a concurrent dump: it needs
+    // that same runtime to drain nft's pipe and release the lock.
+    let Ok(Some(_sets_lock)) = FileLock::try_acquire(&root.path(format!("{DIR}/sets.lock"))) else {
+        return false;
+    };
     let tmp = format!("{SETS_DIR}.new.{}", std::process::id());
     let tmp_path = root.path(&tmp);
     fs::remove_dir_all(&tmp_path).unwrap_or(());
@@ -76,7 +80,11 @@ async fn dump_sets_into<R: Runner>(
     let mut dump = Dump::new();
     let mut files: HashMap<String, BufWriter<File>> = HashMap::new();
     let mut write_err = false;
+    let mut complete = false;
     while let Some(line) = lines.next().await {
+        // nft's table close is unindented. An interrupted dump (including
+        // empty stdout) must leave the last complete snapshot in place.
+        complete = line == "}";
         if let DumpLine::Elements(name, rows, ended) = dump.line(&line) {
             if !is_local(&name) && !rows.is_empty() {
                 let entry = match files.entry(name.clone()) {
@@ -116,7 +124,7 @@ async fn dump_sets_into<R: Runner>(
             write_err = true;
         }
     }
-    if write_err {
+    if write_err || !complete {
         fs::remove_dir_all(&tmp_path).unwrap_or(());
         return false;
     }

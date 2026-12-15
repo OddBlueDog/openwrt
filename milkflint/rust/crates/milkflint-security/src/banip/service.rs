@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use milkflint_sys::uci::{Package, Uci};
 use milkflint_sys::{Clock, Cmd, Output, Root, Runner, SystemClock, SystemRunner, Tz, resolv};
 use milkflint_ubus::{Bus, Call, HandlerError, Object};
@@ -370,7 +371,9 @@ impl<R: Runner + 'static> Banip<R> {
         self.runner
             .run(c)
             .await
-            .map_or_else(|_| String::new(), |o| trimmed(&o))
+            .ok()
+            .filter(|o| !o.timed_out && !o.truncated)
+            .map_or_default(|o| trimmed(&o))
     }
 
     /// Whether a program ran and exited 0 (`system(…) == 0`).
@@ -583,7 +586,22 @@ impl<R: Runner + 'static> Banip<R> {
 
     /// `apply_list(list, before, after)`: the change of a list's entries in
     /// banIP's loaded sets (the file is written by the caller).
-    pub async fn apply_list(&self, list: &str, before: &[Entry], after: &[Entry]) -> Value {
+    pub async fn apply_list(
+        &self,
+        list: &str,
+        before: &[Entry],
+        after: &[Entry],
+        allow_pending: bool,
+    ) -> Value {
+        // Preserve first-seen order and last value without quadratic
+        // scans of both lists when syncing a large local blocklist.
+        fn keyed(entries: &[Entry]) -> IndexMap<String, &Entry> {
+            entries
+                .iter()
+                .filter(|e| e.kind.is_address())
+                .map(|e| (e.key(), e))
+                .collect()
+        }
         // an older banIP's start and restart would load its own copy of the
         // allowlist instead of the file
         if list == "allowlist" {
@@ -593,28 +611,16 @@ impl<R: Runner + 'static> Banip<R> {
         if !self.table_loaded().await {
             return json!({ "applied": false });
         }
-        let keyed = |es: &[Entry]| {
-            let mut m: Vec<(String, Entry)> = Vec::new();
-            for e in es.iter().filter(|e| e.kind.is_address()) {
-                let k = e.key();
-                match m.iter_mut().find(|(x, _)| *x == k) {
-                    Some(slot) => slot.1 = e.clone(),
-                    None => m.push((k, e.clone())),
-                }
-            }
-            m
-        };
         let was = keyed(before);
         let now = keyed(after);
-        let has = |m: &[(String, Entry)], k: &str| m.iter().any(|(x, _)| x == k);
         let mut names = Vec::new();
         for (k, e) in &was {
-            if !has(&now, k) && e.kind == Kind::Domain {
+            if !now.contains_key(k) && e.kind == Kind::Domain {
                 names.push(e.value.clone().unwrap_or_default());
             }
         }
         for (k, e) in &now {
-            if !has(&was, k) && e.kind == Kind::Domain {
+            if !was.contains_key(k) && e.kind == Kind::Domain {
                 names.push(e.value.clone().unwrap_or_default());
             }
         }
@@ -624,7 +630,7 @@ impl<R: Runner + 'static> Banip<R> {
         let mut gone = Vec::new();
         let mut add = Vec::new();
         for (k, e) in &was {
-            if !has(&now, k) {
+            if !now.contains_key(k) {
                 for x in ml::elements_of(list, e, &lookup) {
                     if have.contains(&x.0) {
                         gone.push(x);
@@ -633,7 +639,7 @@ impl<R: Runner + 'static> Banip<R> {
             }
         }
         for (k, e) in &now {
-            if !has(&was, k) {
+            if !was.contains_key(k) {
                 for x in ml::elements_of(list, e, &lookup) {
                     if have.contains(&x.0) {
                         add.push(x);
@@ -644,7 +650,7 @@ impl<R: Runner + 'static> Banip<R> {
         let cmd_of = |verb: &str, x: &(String, String)| {
             format!("{verb} element inet banIP {} {{ {} }}", x.0, x.1)
         };
-        if self.big() {
+        if allow_pending && self.big() {
             let mut all: Vec<String> = gone.iter().map(|x| cmd_of("destroy", x)).collect();
             all.extend(add.iter().map(|x| cmd_of("add", x)));
             self.nft_batch_bg(all);
@@ -658,6 +664,8 @@ impl<R: Runner + 'static> Banip<R> {
             for c in gone_cmds {
                 if self.nft_batch(&[c]).await {
                     removed = removed.saturating_add(1);
+                } else {
+                    failed = failed.saturating_add(1);
                 }
             }
         }
@@ -1195,6 +1203,58 @@ mod tests {
         );
         // banIP off: no run started
         assert!(!ran.iter().any(|c| c.starts_with(ACTION)), "{ran:?}");
+    }
+
+    #[tokio::test]
+    async fn the_sync_process_waits_for_a_large_tables_allowlist_change() {
+        let dir = router();
+        put(dir.path(), RUNTIME, r#"{"element_count":"150 000"}"#);
+        let runner = FakeRunner::new()
+            .answer("/usr/sbin/nft -t list chain", Output::ok(""))
+            .answer("/usr/sbin/nft -tj list sets", Output::ok(
+                r#"{"nftables":[{"set":{"table":"banIP","name":"allowlist.v4","type":"ipv4_addr"}}]}"#))
+            .answer("/usr/sbin/nft -f -", Output::ok(""));
+        let b = Banip::new(
+            Root::at(dir.path()),
+            runner.clone(),
+            Arc::new(FakeClock::new(NOW)),
+        );
+        let changes = ml::parse_list("192.0.2.0/24\n192.0.2.0/24\n");
+        let reply = b.apply_list("allowlist", &[], &changes, false).await;
+        assert_eq!(
+            reply,
+            json!({"applied": true, "added": 1, "removed": 0, "failed": 0})
+        );
+        assert!(
+            runner.seen().contains(
+                &Banip::<FakeRunner>::nft(&["-f", "-"])
+                    .stdin("add element inet banIP allowlist.v4 { 192.0.2.0/24 }\n")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn only_complete_table_dumps_replace_the_cached_copy() {
+        let dir = router();
+        let name = format!("{SETS_DIR}/feed.v4.tsv");
+        put(dir.path(), &name, "old\n");
+        let dump = [
+            "table inet banIP {",
+            "\tset feed.v4 {",
+            "\t\telements = { 192.0.2.1 }",
+            "\t}",
+            "}",
+        ];
+        let runner = FakeRunner::new()
+            .answer("/usr/sbin/nft -t list chain", Output::ok(""))
+            .answer("/usr/sbin/nft -t list chain", Output::ok(""))
+            .stream("/usr/sbin/nft list table inet banIP", &dump[..4])
+            .stream("/usr/sbin/nft list table inet banIP", &dump);
+        let b = Banip::new(Root::at(dir.path()), runner, Arc::new(FakeClock::new(NOW)));
+        assert!(!b.dump_sets().await);
+        assert_eq!(read(dir.path(), &name), "old\n");
+        assert!(b.dump_sets().await);
+        assert_eq!(read(dir.path(), &name), "192.0.2.1\t\t\n");
     }
 
     #[tokio::test]

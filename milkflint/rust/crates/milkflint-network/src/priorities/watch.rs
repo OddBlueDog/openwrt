@@ -67,6 +67,7 @@ async fn read() -> Result<(BTreeMap<Key, u64>, bool)> {
     let mut full = false;
     for (name, class) in [("watch_game", "gaming"), ("watch_voice", "voice")] {
         let output = run(
+            name,
             NFT,
             &["-n", "list", "set", "inet", "mf_priorities", name],
             None,

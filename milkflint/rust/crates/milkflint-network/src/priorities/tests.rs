@@ -601,10 +601,9 @@ fn idle_does_not_renew_a_bulk_lease_and_a_close_removes_it() {
         let hits = d.update(&p, HashMap::from([(flow(1), point(t, 600, 35_000_000))]));
         let expected = (10 - t) * 2000;
         assert_eq!(hits[0].remaining_ms, expected);
-        assert!(
-            nft::refresh(&[(hits[0].flow, hits[0].remaining_ms)])
-                .contains(&format!("timeout {expected}ms"))
-        );
+        let batch = nft::refresh_batch(&[(hits[0].flow, hits[0].remaining_ms)]).unwrap();
+        assert_eq!((batch.v4, batch.v6), (1, 0));
+        assert!(batch.bytes.windows(8).any(|w| w == expected.to_be_bytes()));
     }
     assert!(
         d.update(&p, HashMap::from([(flow(1), point(10, 600, 35_000_000))]))
@@ -660,14 +659,22 @@ fn labelled_negatives_and_v6_parallel_download() {
         .collect();
     let hits = replay(&p, &parallel, 620_000);
     assert_eq!(hits.len(), 3);
-    let batch = nft::refresh(
+    let batch = nft::refresh_batch(
         &hits
             .iter()
             .map(|h| (h.flow, h.remaining_ms))
             .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!((batch.v4, batch.v6), (0, 3));
+    let key = nft::flow_key_v6(
+        "2001:db8:1::20".parse().unwrap(),
+        "2001:db8:2::5".parse().unwrap(),
+        false,
+        1,
+        443,
     );
-    assert!(batch.contains("add element inet mf_priorities bulk6"));
-    assert!(!batch.contains("add element inet mf_priorities bulk4"));
+    assert!(batch.bytes.windows(key.len()).any(|w| w == key));
 }
 
 #[test]
@@ -1531,4 +1538,96 @@ fn installation_identity_and_detector_status_have_separate_lifetimes() {
         assert_eq!(reply.get("generation"), Some(&Value::Null));
         assert_ne!(reply["classifier_state"], "active");
     }
+}
+
+#[test]
+fn render_coalesces_intervals_without_auto_merge() {
+    let batch = nft::render(&layout(), &policy("[]"));
+    assert!(!batch.contains("auto-merge"));
+    assert!(batch.contains("221.122.63.0-221.122.64.255"));
+    assert!(batch.contains("::/127"));
+    assert!(batch.contains("10.64.1.2, 127.0.0.0/8"));
+}
+
+#[test]
+fn diagnostic_failure_logs_include_operation_timing_status_and_counts() {
+    let timed = Output {
+        code: None,
+        signal: Some(9),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        timed_out: true,
+        truncated: false,
+    };
+    assert_eq!(
+        format_cmd_failure("install", NFT, 4003, &timed, Some(2148)),
+        "op=install prog=/usr/sbin/nft elapsed_ms=4003 code=none signal=9 timed_out=true truncated=false batch_bytes=2148"
+    );
+    let failed = Output {
+        code: Some(1),
+        signal: None,
+        stdout: Vec::new(),
+        stderr: b"line one\n  line two \n".to_vec(),
+        timed_out: false,
+        truncated: true,
+    };
+    assert_eq!(
+        format_cmd_failure("check_table", NFT, 19, &failed, None),
+        "op=check_table prog=/usr/sbin/nft elapsed_ms=19 code=1 signal=none timed_out=false truncated=true stderr=line one | line two"
+    );
+    let err = std::io::Error::from_raw_os_error(2);
+    let refresh_line = format_refresh_failure(12, 7, 3, 812, &err);
+    assert!(
+        refresh_line
+            .starts_with("op=refresh elapsed_ms=12 v4=7 v6=3 batch_bytes=812 errno=2 error="),
+        "{refresh_line}"
+    );
+    // Error logs must never leak client addresses from the batch.
+    assert!(!refresh_line.contains("192.168."));
+    assert!(!refresh_line.contains("2001:db8:"));
+}
+
+#[test]
+fn bulk_max_refresh_batch_fits_netlink_limits_for_both_families() {
+    let flows: Vec<(Flow, u64)> = (0..BULK_MAX)
+        .map(|i| {
+            let port = u16::try_from(10_000 + i).unwrap();
+            let f = if i % 2 == 0 {
+                Flow {
+                    src: "192.168.1.50".parse().unwrap(),
+                    dst: std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        198,
+                        18,
+                        u8::try_from(i / 256).unwrap(),
+                        u8::try_from(i % 256).unwrap(),
+                    )),
+                    udp: i % 4 == 0,
+                    sport: port,
+                    dport: 443,
+                }
+            } else {
+                Flow {
+                    src: "2001:db8:1::50".parse().unwrap(),
+                    dst: std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                        0x2001,
+                        0x0db8,
+                        2,
+                        0,
+                        0,
+                        0,
+                        0,
+                        u16::try_from(i).unwrap(),
+                    )),
+                    udp: i % 3 == 0,
+                    sport: port,
+                    dport: 443,
+                }
+            };
+            (f, 10_000)
+        })
+        .collect();
+    let batch = nft::refresh_batch(&flows).unwrap();
+    assert_eq!((batch.v4, batch.v6), (BULK_MAX / 2, BULK_MAX / 2));
+    // Must stay well under the default 212 KiB socket wmem even at BULK_MAX.
+    assert!(batch.bytes.len() < 128 * 1024, "len={}", batch.bytes.len());
 }

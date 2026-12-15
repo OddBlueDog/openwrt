@@ -529,7 +529,7 @@ impl<R: Runner + 'static> Banip<R> {
             return None;
         }
         Some(
-            self.apply_list(list, before, &lists::parse_list(&text))
+            self.apply_list(list, before, &lists::parse_list(&text), true)
                 .await,
         )
     }

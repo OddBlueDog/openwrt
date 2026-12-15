@@ -36,17 +36,21 @@ fn write_loaded<R: Runner>(env: &Env<R>, off: i64) {
 
 /// fw4 include (`device-control restore`): fills the nftables sets from the
 /// persisted state file and records the UTC offset fw4 loaded with.
-pub async fn restore<R: Runner>(env: &Env<R>) {
+pub fn restore<R: Runner>(env: &Env<R>) -> bool {
+    let Ok(_guard) = env.state_lock() else {
+        error!("device-control: could not lock the state for restore");
+        return false;
+    };
     let now = env.now();
     write_loaded(env, env.offset(now));
-    if !env.sets_ready().await {
-        return;
-    }
-    let st = env.load_state(now);
+    let Some(st) = env.checked_state(now) else {
+        error!("device-control: could not read the state for restore");
+        return false;
+    };
     if st.changed {
         let _ = env.save_state(&st);
     }
-    let _ = env.fill(&st, now).await;
+    env.fill(&st, now)
 }
 
 /// ntpd hotplug (`device-control ntp ACTION STRATUM`).
@@ -65,7 +69,10 @@ pub async fn ntp<R: Runner>(env: &Env<R>, action: &str, stratum_raw: Option<&str
         env.now()
     ));
     if action == "step" {
-        restore(env).await;
+        // The NTP hook runs even on routers without Device control.
+        if env.sets_ready().await {
+            let _ = restore(env);
+        }
         env.signal_service();
     }
 }
@@ -81,10 +88,7 @@ pub fn cli_main(args: &[OsString]) -> u8 {
     let env = Env::system();
     let first = args.first().map(|a| a.to_string_lossy());
     match first.as_deref() {
-        Some("restore") => {
-            rt.block_on(restore(&env));
-            0
-        }
+        Some("restore") => u8::from(!restore(&env)),
         Some("ntp") => {
             let action = args
                 .get(1)
@@ -173,10 +177,16 @@ async fn tick<R: Runner>(env: &Env<R>, state: &mut LoopState) -> Duration {
         );
     }
 
-    let st = env.load_state(now);
-    if st.changed {
-        let _ = env.save_state(&st);
-    }
+    // A pause may arrive during the reload. Never write an old snapshot
+    // over it when pruning an expiry.
+    let st = {
+        let guard = env.state_lock();
+        let current = env.load_state(env.now());
+        if current.changed && guard.is_ok() {
+            let _ = env.save_state(&current);
+        }
+        current
+    };
     let fw = Uci::new(env.root.clone()).load("firewall").ok().flatten();
     let rules = model::device_rules(fw.as_ref());
 
@@ -283,6 +293,7 @@ pub async fn run() {
 mod tests {
     use std::sync::Arc;
 
+    use milkflint_sys::nft::FakeNft;
     use milkflint_sys::{FakeClock, FakeRunner, Root};
     use tempfile::tempdir;
 
@@ -305,6 +316,7 @@ mod tests {
             root: Root::at(dir.path()),
             runner: Arc::new(FakeRunner::new()),
             clock: Arc::new(FakeClock::new(1_700_000_000)),
+            nft: Arc::new(FakeNft::new()),
         };
         std::fs::create_dir_all(dir.path().join("var/run")).unwrap();
         let clock = || {
@@ -329,5 +341,49 @@ mod tests {
             clock(),
             "{ \"synced\": false, \"stratum\": 16, \"at\": 1700000000 }\n"
         );
+    }
+
+    #[test]
+    fn restore_fills_sets_via_direct_netlink() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc/milkflint")).unwrap();
+        std::fs::create_dir_all(dir.path().join("var/run")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/milkflint/device-control.json"),
+            r#"{"paused":{"aa:bb:cc:dd:ee:01":0,"aa:bb:cc:dd:ee:02":1700003600},"extra":{"aa:bb:cc:dd:ee:03":1700001800}}"#,
+        )
+        .unwrap();
+        let runner = FakeRunner::new();
+        let nft = FakeNft::new();
+        let env = Env {
+            root: Root::at(dir.path()),
+            runner: Arc::new(runner),
+            clock: Arc::new(FakeClock::new(1_700_000_000)),
+            nft: Arc::new(nft.clone()),
+        };
+        assert!(restore(&env));
+        let seen = nft.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0]
+                .bytes
+                .windows(6)
+                .any(|w| w == [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
+        );
+        assert!(
+            seen[0]
+                .bytes
+                .windows(8)
+                .any(|w| w == 3_600_000_u64.to_be_bytes())
+        );
+        assert!(
+            seen[0]
+                .bytes
+                .windows(8)
+                .any(|w| w == 1_800_000_u64.to_be_bytes())
+        );
+        assert_eq!(env.runner.seen(), Vec::<Cmd>::new());
+        let _script = nft.answer(Err(std::io::Error::from_raw_os_error(2)));
+        assert!(!restore(&env));
     }
 }

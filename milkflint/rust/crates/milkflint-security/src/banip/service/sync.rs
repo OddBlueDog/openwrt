@@ -172,10 +172,22 @@ async fn sync_networks<R: Runner + 'static>(banip: &Banip<R>, conf: &Conf, bus: 
     if text == old {
         return;
     }
-    let _: bool = banip.write(ALLOWLIST, &text, 0o644);
-    let _: Value = banip
-        .apply_list("allowlist", &before, &lists::parse_list(&text))
+    if !banip.write(ALLOWLIST, &text, 0o644) {
+        tracing::warn!("banip-sync: could not save the inside networks");
+        return;
+    }
+    // This CLI drops its runtime as soon as sync returns. Even for a
+    // large table the kernel update must finish before then.
+    let reply = banip
+        .apply_list("allowlist", &before, &lists::parse_list(&text), false)
         .await;
+    if reply
+        .get("failed")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n != 0)
+    {
+        tracing::warn!("banip-sync: could not apply every inside network to the running allowlist");
+    }
 }
 
 /// Runs `banip-sync` against `banip` and `bus`.

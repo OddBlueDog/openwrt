@@ -114,7 +114,10 @@ impl<R: Runner> Env<R> {
     /// A program's stdout (`popen(...).read('all')`; nothing when it
     /// couldn't start).
     pub async fn output(&self, cmd: Cmd) -> String {
-        self.run(cmd).await.map_or_default(|o| o.stdout_text())
+        self.run(cmd)
+            .await
+            .filter(|o| !o.timed_out && !o.truncated)
+            .map_or_default(|o| o.stdout_text())
     }
 
     /// `logger -t milkflint-vpn msg` (the Logs page copies these).
@@ -123,6 +126,21 @@ impl<R: Runner> Env<R> {
             .args(["-t", "milkflint-vpn", msg])
             .keep_on_drop();
         drop(self.run(cmd).await);
+    }
+
+    /// Save a diagnostic copy, but feed nft the exact bytes we rendered.
+    /// A simultaneous hotplug, or a full /tmp, must never select old rules.
+    pub(super) async fn install_table(&self, path: &str, text: &str) -> Option<Output> {
+        self.mkdir(RUN_DIR, 0o755);
+        if let Err(e) = self.root.write_atomic(path, text.as_bytes(), 0o600) {
+            writeln!(
+                std::io::stderr(),
+                "could not save the VPN firewall rules: {e}"
+            )
+            .unwrap_or(());
+        }
+        self.run(Self::nft(["-f", "-"]).stdin(text.as_bytes()))
+            .await
     }
 
     /// `nft args...`.
@@ -298,9 +316,7 @@ pub async fn apply_nft<R: Runner>(env: &Env<R>, bus: &Bus, cfg: &Configs, pass: 
     }
     let (home, intercept) = zone_devices(bus, cfg).await;
     let text = dns::ruleset(&tunnels, &home, &intercept);
-    env.mkdir(RUN_DIR, 0o755);
-    drop(env.root.write_atomic(dns::NFT_FILE, text.as_bytes(), 0o644));
-    let out = env.run(Env::<R>::nft(["-f", dns::NFT_FILE])).await;
+    let out = env.install_table(dns::NFT_FILE, &text).await;
     if pass && let Some(o) = &out {
         pass_output(o, true, true);
     }

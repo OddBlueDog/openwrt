@@ -41,9 +41,9 @@ pub fn sets(json_text: &str) -> Vec<(String, Value)> {
 
 /// `^[A-Za-z0-9_.]{1,64}$`.
 pub fn set_name_ok(name: &str) -> bool {
-    let n = super::uc::c_str(name);
-    (1..=64).contains(&n.len())
-        && n.bytes()
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
 }
 
@@ -468,6 +468,13 @@ impl Survey<'_> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn validates_the_entire_set_name() {
+        assert!(set_name_ok("blocklist.v4"));
+        assert!(!set_name_ok("blocklist.v4\0extra"));
+        assert!(!set_name_ok("bad name"));
+    }
 
     const TABLE: &str = "table inet banIP {\n\
         \tset allowlist.v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 192.168.1.0/24 }\n\t}\n\

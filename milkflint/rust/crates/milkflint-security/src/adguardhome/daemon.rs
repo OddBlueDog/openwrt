@@ -45,6 +45,7 @@ use super::model::{
 };
 use super::service::{Env, RUN, time_of};
 use super::yaml::{self, Repl};
+use crate::redirect;
 
 /// How often it checks.
 const TICK: Duration = Duration::from_millis(500);
@@ -75,6 +76,7 @@ pub struct Monitor<R: Runner = SystemRunner> {
     vpn_at: i64,
     vpn_uid: Option<String>,
     redirect_on: bool,
+    rules_dirty: bool,
     zones_at: i64,
     querylog_at: i64,
     stopped_at: Option<i64>,
@@ -118,6 +120,7 @@ impl<R: Runner> Monitor<R> {
             vpn_at: 0,
             vpn_uid,
             redirect_on: false,
+            rules_dirty: false,
             zones_at: 0,
             querylog_at: 0,
             stopped_at: None,
@@ -138,6 +141,9 @@ impl<R: Runner> Monitor<R> {
     }
 
     fn set(&mut self, key: &str, v: Value) {
+        if matches!(key, "home" | "intercept" | "vpn") && self.state.get(key) != Some(&v) {
+            self.rules_dirty = true;
+        }
         drop(self.state.insert(key.to_owned(), v));
     }
 
@@ -228,17 +234,42 @@ impl<R: Runner> Monitor<R> {
 
     async fn redirect(&mut self, on: bool) {
         if on {
+            // Most 500 ms health checks have no new inputs. Only sort and
+            // merge client intervals when something relevant has changed.
+            if self.redirect_on && !self.rules_dirty {
+                return;
+            }
             let r = self.ruleset();
-            if (!self.redirect_on || self.last_rules.as_deref() != Some(r.as_str()))
-                && self.nft(&r).await
-            {
+            if !self.redirect_on || self.last_rules.as_deref() != Some(r.as_str()) {
+                if !self.nft(&r).await {
+                    // A timeout does not tell us whether the table committed.
+                    self.last_rules = None;
+                    self.redirect_on = false;
+                    return;
+                }
                 self.redirect_on = true;
                 self.last_rules = Some(r);
             }
+            self.rules_dirty = false;
         } else if self.redirect_on || self.last_rules.is_none() {
-            self.env
-                .run("/usr/sbin/nft", &["delete", "table", "inet", TABLE])
+            // An already absent table is success. On a real failure, the
+            // next tick must retry even if the desired state changes again.
+            let removed = self
+                .env
+                .exec("/usr/sbin/nft", &["destroy", "table", "inet", TABLE])
                 .await;
+            self.redirect_on = false;
+            self.last_rules = (removed == Some(0)).then(String::new);
+        }
+    }
+
+    async fn check_redirect(&mut self) {
+        if self.redirect_on
+            && let Some(tables) = redirect::tables(&*self.env.runner).await
+            && !redirect::has_table(&tables, TABLE)
+        {
+            // A firewall flush can remove the redirect without changing
+            // any zones or VPN clients. Reinstall it on this same tick.
             self.redirect_on = false;
             self.last_rules = Some(String::new());
         }
@@ -892,6 +923,7 @@ impl<R: Runner> Monitor<R> {
             self.set("home", json!(home));
             self.set("intercept", json!(intercept));
             self.fall_back = model::falls_back(self.env.uci("milkflint").as_ref());
+            self.check_redirect().await;
             self.zones_at = self.env.now();
         }
         // the page is changing its settings (it's stopped meanwhile); a
@@ -1036,6 +1068,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_clients_retry_until_applied_without_reloading_equal_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        router(dir.path(), true, true);
+        let load = "/usr/sbin/nft -f";
+        let runner = FakeRunner::new()
+            .answer(load, Output::ok(""))
+            .answer(load, Output::failed(1, "busy"))
+            .answer(load, Output::ok(""));
+        let mut m = Monitor::new(env(dir.path(), runner.clone(), None));
+        m.redirect(true).await;
+        let vpn = |ids: Value| json!({"wg_out":{"state":"tunnel","mark":"0x10000000","ids":ids}});
+        m.set("vpn", vpn(json!(["192.0.2.0/24"])));
+        m.redirect(true).await;
+        assert!(!m.redirect_on);
+        m.redirect(true).await;
+        assert!(m.redirect_on);
+        m.set("vpn", vpn(json!(["192.0.2.0/24", "192.0.2.1"])));
+        m.redirect(true).await;
+        m.redirect(true).await;
+        assert!(m.redirect_on && !m.rules_dirty);
+        assert_eq!(runner.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn redirect_recovers_only_on_a_complete_listing_and_retries_failed_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        router(dir.path(), true, true);
+        let list = "/usr/sbin/nft list tables";
+        let load = "/usr/sbin/nft -f";
+        let remove = "/usr/sbin/nft destroy";
+        let runner = FakeRunner::new()
+            .answer(load, Output::ok(""))
+            .answer(
+                list,
+                Output {
+                    truncated: true,
+                    ..Output::ok("table inet fw4\n")
+                },
+            )
+            .answer(
+                list,
+                Output {
+                    timed_out: true,
+                    ..Output::ok("table inet fw4\n")
+                },
+            )
+            .answer(list, Output::ok("table inet milkflint_adguardhome\n"))
+            .answer(list, Output::ok("table inet milkflint_adguardhome_old\n"))
+            .answer(load, Output::ok(""))
+            .answer(remove, Output::failed(1, "busy"))
+            .answer(remove, Output::ok(""));
+        let mut m = Monitor::new(env(dir.path(), runner.clone(), None));
+        m.redirect(true).await;
+        for _ in 0..3 {
+            m.check_redirect().await;
+            assert!(m.redirect_on);
+            m.redirect(true).await;
+        }
+        m.check_redirect().await;
+        assert!(!m.redirect_on);
+        m.redirect(true).await;
+        assert!(m.redirect_on);
+        for _ in 0..3 {
+            m.redirect(false).await;
+        }
+        for prefix in [load, remove] {
+            assert_eq!(
+                runner
+                    .seen()
+                    .iter()
+                    .filter(|c| c.display().starts_with(prefix))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn answering_its_redirect_goes_in() {
         let dir = tempfile::tempdir().unwrap();
         router(dir.path(), true, true);
@@ -1045,7 +1155,7 @@ mod tests {
         let bus = Bus::start_at(fake.path(), Vec::new());
         bus.connected(Duration::from_secs(5)).await.unwrap();
         let runner = FakeRunner::new()
-            .answer("/usr/sbin/nft delete", Output::ok(""))
+            .answer("/usr/sbin/nft destroy", Output::ok(""))
             .answer("/usr/sbin/nft -f", Output::ok(""))
             .answer("/usr/bin/logger", Output::ok(""))
             .answer("/usr/bin/logger", Output::ok(""));
@@ -1071,7 +1181,7 @@ mod tests {
         assert!(ran.iter().any(|c| c.starts_with("/usr/sbin/nft -f ")));
         assert_eq!(
             ran.iter()
-                .filter(|c| c.starts_with("/usr/sbin/nft delete"))
+                .filter(|c| c.starts_with("/usr/sbin/nft destroy"))
                 .count(),
             2
         );
@@ -1279,7 +1389,7 @@ mod tests {
         let bus = Bus::start_at(fake.path(), Vec::new());
         bus.connected(Duration::from_secs(5)).await.unwrap();
         let runner = FakeRunner::new()
-            .answer("/usr/sbin/nft delete", Output::ok(""))
+            .answer("/usr/sbin/nft destroy", Output::ok(""))
             .answer("/usr/sbin/nft -f", Output::ok(""))
             .answer("/usr/bin/logger", Output::ok(""))
             .answer("/usr/bin/logger", Output::ok(""));

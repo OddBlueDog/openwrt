@@ -25,6 +25,7 @@ pub mod dns_path;
 pub mod kept;
 pub mod memory;
 pub mod netlink;
+pub mod nft;
 pub mod nl80211;
 pub mod pkgdb;
 mod process;

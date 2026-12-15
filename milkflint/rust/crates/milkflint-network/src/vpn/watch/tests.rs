@@ -157,22 +157,19 @@ fn no_legacy() -> FakeRunner {
 
 /// The check for it (its name is a prefix of `wg_out`'s own table's, so it
 /// comes first in a script).
-const LEGACY_LIST: &str = "/usr/sbin/nft list table inet milkflint_vpn_down";
+const LEGACY_LIST: &str = "/usr/sbin/nft -t list table inet milkflint_vpn_down";
 
 #[tokio::test]
 async fn a_dead_server_goes_down_after_three_failed_probes() {
     let mut r = no_legacy().answer(
-        "/usr/sbin/nft list table inet milkflint_vpn_down_wg_out",
+        "/usr/sbin/nft -t list table inet milkflint_vpn_down_wg_out",
         failed(),
     );
     for _ in 0..6 {
         r = r.answer("/usr/bin/wg show wg_out dump", dump(300, 5000));
     }
     let r = r
-        .answer(
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-down-wg_out.nft",
-            Output::ok(""),
-        )
+        .answer("/usr/sbin/nft -f -", Output::ok(""))
         .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""))
         .answer("/usr/bin/logger", Output::ok(""));
     let mut b = bench(r.clone(), false, false).await;
@@ -223,8 +220,8 @@ async fn a_dead_server_goes_down_after_three_failed_probes() {
         order,
         [
             LEGACY_LIST,
-            "/usr/sbin/nft list table inet milkflint_vpn_down_wg_out",
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-down-wg_out.nft",
+            "/usr/sbin/nft -t list table inet milkflint_vpn_down_wg_out",
+            "/usr/sbin/nft -f -",
             "/etc/init.d/milkflint-vpn reload",
             "/usr/bin/logger -t milkflint-vpn the VPN tunnel wg_out is down (no-answer): its devices go out directly, with this router's DNS; the connections of 0 device addresses cut",
         ]
@@ -235,7 +232,7 @@ async fn a_dead_server_goes_down_after_three_failed_probes() {
 async fn a_respawn_with_the_table_there_resumes_down_and_comes_back() {
     let mut r = no_legacy()
         .answer(
-            "/usr/sbin/nft list table inet milkflint_vpn_down_wg_out",
+            "/usr/sbin/nft -t list table inet milkflint_vpn_down_wg_out",
             Output::ok(""),
         )
         .answer(
@@ -249,14 +246,14 @@ async fn a_respawn_with_the_table_there_resumes_down_and_comes_back() {
     for _ in 0..3 {
         r = r
             .answer("/usr/sbin/nft -f", Output::ok(""))
-            .answer("/usr/sbin/nft list table", Output::ok(""));
+            .answer("/usr/sbin/nft -t list table", Output::ok(""));
     }
     let r = r
         .answer("/etc/init.d/milkflint-vpn reload", failed())
         .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""))
         .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""))
         .answer(
-            "/usr/sbin/nft delete table inet milkflint_vpn_down_wg_out",
+            "/usr/sbin/nft destroy table inet milkflint_vpn_down_wg_out",
             Output::ok(""),
         )
         .answer("/usr/bin/logger", Output::ok(""))
@@ -291,16 +288,46 @@ async fn a_respawn_with_the_table_there_resumes_down_and_comes_back() {
     assert!(
         displays
             .iter()
-            .any(|c| c == "/usr/sbin/nft delete table inet milkflint_vpn_down_wg_out")
+            .any(|c| c == "/usr/sbin/nft destroy table inet milkflint_vpn_down_wg_out")
     );
     // with the kill switch on all along, nothing is cut
     assert!(!displays.iter().any(|c| c.contains("connections of")));
 }
 
 #[tokio::test]
+async fn a_failed_cleanup_is_retried_after_the_forwarder_recovers() {
+    let destroy = "/usr/sbin/nft destroy table inet milkflint_vpn_down_wg_out";
+    let r = FakeRunner::new()
+        .answer("/etc/init.d/milkflint-vpn reload", failed())
+        .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""))
+        .answer(destroy, failed())
+        .answer(destroy, Output::ok(""));
+    let mut b = bench(r.clone(), true, true).await;
+    let w = &mut b.watcher;
+    let was = w.st.clone();
+    w.st.up = true;
+    let up = Side { up: true, ks: true };
+    let steady = model::plan(up, up);
+    let back = model::plan(
+        Side {
+            up: false,
+            ks: true,
+        },
+        up,
+    );
+    for (a, count) in [(back, 0), (steady, 1), (steady, 2), (steady, 2)] {
+        w.act(a, &was, None, None, w.env.now()).await;
+        assert_eq!(
+            r.seen().iter().filter(|c| c.display() == destroy).count(),
+            count
+        );
+    }
+}
+
+#[tokio::test]
 async fn use_vpns_dns_that_doesnt_answer_on_a_working_tunnel() {
     let mut r = no_legacy().answer(
-        "/usr/sbin/nft list table inet milkflint_vpn_down_wg_out",
+        "/usr/sbin/nft -t list table inet milkflint_vpn_down_wg_out",
         failed(),
     );
     for n in 0..2 {
@@ -339,7 +366,7 @@ async fn wg_out_takes_over_the_single_tunnels_table() {
     let mut r = FakeRunner::new()
         .answer(LEGACY_LIST, Output::ok(""))
         .answer(
-            "/usr/sbin/nft list table inet milkflint_vpn_down_wg_out",
+            "/usr/sbin/nft -t list table inet milkflint_vpn_down_wg_out",
             failed(),
         )
         .answer(
@@ -350,10 +377,7 @@ async fn wg_out_takes_over_the_single_tunnels_table() {
         r = r.answer("/usr/bin/wg show wg_out dump", dump(300, 5000));
     }
     let r = r
-        .answer(
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-down-wg_out.nft",
-            failed(),
-        )
+        .answer("/usr/sbin/nft -f -", failed())
         .answer("/usr/bin/logger", Output::ok(""))
         .answer("/usr/bin/logger", Output::ok(""))
         .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""));
@@ -367,19 +391,16 @@ async fn wg_out_takes_over_the_single_tunnels_table() {
     b.watcher.check().await;
     // its own table didn't load: the old one stays, failing closed
     let seen = |r: &FakeRunner| -> Vec<String> { r.seen().iter().map(Cmd::display).collect() };
-    assert!(!seen(&r).iter().any(|c| c.contains("delete table")));
+    assert!(!seen(&r).iter().any(|c| c.contains("destroy table")));
     assert!(b.root.read(LEGACY_STATE_FILE).unwrap().is_some());
     // ... until it does: then the old one goes, and its state file
     let r2 = r
         .answer("/usr/bin/wg show wg_out dump", dump(310, 5000))
         .answer("/usr/bin/wg show wg_out dump", dump(310, 5000))
-        .answer(
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-down-wg_out.nft",
-            Output::ok(""),
-        )
+        .answer("/usr/sbin/nft -f -", Output::ok(""))
         .answer("/usr/bin/logger", Output::ok(""))
         .answer(
-            "/usr/sbin/nft delete table inet milkflint_vpn_down",
+            "/usr/sbin/nft destroy table inet milkflint_vpn_down",
             Output::ok(""),
         );
     b.clock.advance(Duration::from_secs(10));
@@ -388,7 +409,7 @@ async fn wg_out_takes_over_the_single_tunnels_table() {
     assert!(
         seen(&r2)
             .iter()
-            .any(|c| c == "/usr/sbin/nft delete table inet milkflint_vpn_down")
+            .any(|c| c == "/usr/sbin/nft destroy table inet milkflint_vpn_down")
     );
     assert!(b.root.read(LEGACY_STATE_FILE).unwrap().is_none());
     let table = b.root.read(table_file("wg_out")).unwrap().unwrap();
@@ -400,13 +421,10 @@ async fn wg_out_takes_over_the_single_tunnels_table() {
 async fn an_openvpn_tunnels_watcher() {
     let r = FakeRunner::new()
         .answer(
-            "/usr/sbin/nft list table inet milkflint_vpn_down_ovpn_out2",
+            "/usr/sbin/nft -t list table inet milkflint_vpn_down_ovpn_out2",
             failed(),
         )
-        .answer(
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-down-ovpn_out2.nft",
-            Output::ok(""),
-        )
+        .answer("/usr/sbin/nft -f -", Output::ok(""))
         .answer("/etc/init.d/milkflint-vpn reload", Output::ok(""))
         .answer("/usr/bin/logger", Output::ok(""));
     let mut b = bench(r.clone(), false, false).await;
@@ -488,13 +506,31 @@ async fn an_openvpn_tunnels_watcher() {
 }
 
 #[tokio::test]
+async fn tidy_ignores_partial_table_names() {
+    let r = FakeRunner::new().answer(
+        "/usr/sbin/nft list tables",
+        Output {
+            timed_out: true,
+            ..Output::ok("table inet milkflint_vpn_down_wg_out")
+        },
+    );
+    let b = bench(r.clone(), false, false).await;
+    let _done = tidy(&b.watcher.env, true).await;
+    assert!(
+        !r.seen()
+            .iter()
+            .any(|c| c.display().contains("delete table"))
+    );
+}
+
+#[tokio::test]
 async fn tidy_takes_away_what_isnt_watched() {
     let r = FakeRunner::new()
         .answer(
             "/usr/sbin/nft list tables",
             Output::ok(
                 "table inet fw4\ntable inet milkflint_vpn_down\ntable inet milkflint_vpn_down_wg_out\n\
-                 table inet milkflint_vpn_down_ovpn_out2\ntable inet milkflint_vpn_dns\n",
+                 table inet milkflint_vpn_down_ovpn_out2\ntable inet milkflint_vpn_down_custom\ntable inet milkflint_vpn_dns\n",
             ),
         )
         .answer(

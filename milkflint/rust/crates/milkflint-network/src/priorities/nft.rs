@@ -1,11 +1,17 @@
 //! The table and both sets are replaced in single nft transactions. LAN
 //! verdicts return from this hook only. Never write ECN, skb or ct marks.
 use std::fmt::Write as _;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use milkflint_core::inet::coalesce_intervals;
+use milkflint_sys::nft::{Element, SetUpdate, replace_batch};
 
 use super::detect::Flow;
 use super::lan::Layout;
 use super::policy::{Mode, Policy, Protocol, Source, TEAMS, Trust, ZOOM};
 
+pub(super) const TABLE: &str = "mf_priorities";
 pub(super) const CLEAR: &str = "destroy table inet mf_priorities\n";
 
 fn overrides(out: &mut String, policy: &Policy, ip: &str, preset: bool) {
@@ -163,29 +169,41 @@ pub(super) fn render(layout: &Layout, policy: &Policy) -> String {
         let v6 = ip == "ip6";
         if policy.automatic {
             for (name, source) in [("teams", TEAMS), ("zoom", ZOOM)] {
-                let addrs = source
-                    .lines()
-                    .filter(|n| n.contains(':') == v6)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(out,"set {name}{family} {{ type {ty}; flags interval; auto-merge; elements = {{ {addrs} }}; }}").unwrap_or(());
+                let addrs =
+                    coalesce_intervals(source.lines().filter(|n| n.contains(':') == v6), v6);
+                writeln!(
+                    out,
+                    "set {name}{family} {{ type {ty}; flags interval; elements = {{ {addrs} }}; }}"
+                )
+                .unwrap_or(());
             }
             writeln!(out,"set bulk{family} {{ type {ty} . {ty} . inet_proto . inet_service . inet_service; flags timeout; timeout 10s; size 16384; }}").unwrap_or(());
         }
-        let special = if v6 {
-            "::/128, ::1/128, ff00::/8, fe80::/10"
+        let special: &[&str] = if v6 {
+            &["::/128", "::1/128", "ff00::/8", "fe80::/10"]
         } else {
-            "0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255"
+            &[
+                "0.0.0.0/8",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "255.255.255.255",
+            ]
         };
-        let local = layout
-            .local
-            .iter()
-            .filter(|a| a.contains(':') == v6)
-            .map(String::as_str)
-            .chain([special])
-            .collect::<Vec<_>>()
-            .join(", ");
-        writeln!(out,"set local{family} {{ type {ty}; flags interval; auto-merge; elements = {{ {local} }}; }}").unwrap_or(());
+        let local = coalesce_intervals(
+            layout
+                .local
+                .iter()
+                .filter(|a| a.contains(':') == v6)
+                .map(String::as_str)
+                .chain(special.iter().copied()),
+            v6,
+        );
+        writeln!(
+            out,
+            "set local{family} {{ type {ty}; flags interval; elements = {{ {local} }}; }}"
+        )
+        .unwrap_or(());
         classes(&mut out, policy, ip, family, true);
         classes(&mut out, policy, ip, family, false);
     }
@@ -219,28 +237,143 @@ pub(super) fn render(layout: &Layout, policy: &Policy) -> String {
     out
 }
 
-pub(super) fn refresh(flows: &[(Flow, u64)]) -> String {
-    let mut out = String::new();
-    for family in ["4", "6"] {
-        writeln!(out, "flush set inet mf_priorities bulk{family}").unwrap_or(());
-        let mut entries = flows
-            .iter()
-            .filter(|(f, _)| f.src.is_ipv4() == (family == "4"))
-            .peekable();
-        if entries.peek().is_none() {
+/// Encoded `NETLINK_NETFILTER` batch for atomically refreshing `bulk4` and `bulk6`.
+#[derive(Debug)]
+pub(super) struct RefreshBatch {
+    pub(super) bytes: Vec<u8>,
+    pub(super) ack_seq: u32,
+    pub(super) v4: usize,
+    pub(super) v6: usize,
+}
+
+/// Packs `ipv4_addr . ipv4_addr . inet_proto . inet_service . inet_service`
+/// into the kernel's 4-byte-register-aligned concatenation layout (20 bytes).
+pub(super) const fn flow_key_v4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    udp: bool,
+    sport: u16,
+    dport: u16,
+) -> [u8; 20] {
+    let [s0, s1, s2, s3] = src.octets();
+    let [d0, d1, d2, d3] = dst.octets();
+    let [sp0, sp1] = sport.to_be_bytes();
+    let [dp0, dp1] = dport.to_be_bytes();
+    let proto = if udp { 17 } else { 6 };
+    [
+        s0, s1, s2, s3, d0, d1, d2, d3, proto, 0, 0, 0, sp0, sp1, 0, 0, dp0, dp1, 0, 0,
+    ]
+}
+
+/// Packs `ipv6_addr . ipv6_addr . inet_proto . inet_service . inet_service`
+/// into the kernel's 4-byte-register-aligned concatenation layout (44 bytes).
+pub(super) const fn flow_key_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    udp: bool,
+    sport: u16,
+    dport: u16,
+) -> [u8; 44] {
+    let [
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        s5,
+        s6,
+        s7,
+        s8,
+        s9,
+        s10,
+        s11,
+        s12,
+        s13,
+        s14,
+        s15,
+    ] = src.octets();
+    let [
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+        d8,
+        d9,
+        d10,
+        d11,
+        d12,
+        d13,
+        d14,
+        d15,
+    ] = dst.octets();
+    let [sp0, sp1] = sport.to_be_bytes();
+    let [dp0, dp1] = dport.to_be_bytes();
+    let proto = if udp { 17 } else { 6 };
+    [
+        s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, d0, d1, d2, d3, d4,
+        d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, proto, 0, 0, 0, sp0, sp1, 0, 0, dp0, dp1,
+        0, 0,
+    ]
+}
+
+pub(super) fn refresh_batch(flows: &[(Flow, u64)]) -> io::Result<RefreshBatch> {
+    let mut keys4 = Vec::new();
+    let mut keys6 = Vec::new();
+    for &(flow, timeout_ms) in flows {
+        if timeout_ms == 0 {
             continue;
         }
-        write!(out, "add element inet mf_priorities bulk{family} {{ ").unwrap_or(());
-        for (f, ms) in entries {
-            let proto = if f.udp { "udp" } else { "tcp" };
-            write!(
-                out,
-                "{} . {} . {proto} . {} . {} timeout {ms}ms, ",
-                f.src, f.dst, f.sport, f.dport
-            )
-            .unwrap_or(());
+        match (flow.src, flow.dst) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                keys4.push((
+                    flow_key_v4(src, dst, flow.udp, flow.sport, flow.dport),
+                    timeout_ms,
+                ));
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                keys6.push((
+                    flow_key_v6(src, dst, flow.udp, flow.sport, flow.dport),
+                    timeout_ms,
+                ));
+            }
+            _ => {}
         }
-        out.push_str("}\n");
     }
-    out
+    let elems4: Vec<Element<'_>> = keys4
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: Some(*ms),
+        })
+        .collect();
+    let elems6: Vec<Element<'_>> = keys6
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: Some(*ms),
+        })
+        .collect();
+    let (bytes, ack_seq) = replace_batch(
+        TABLE,
+        &[
+            SetUpdate {
+                set: "bulk4",
+                elements: &elems4,
+            },
+            SetUpdate {
+                set: "bulk6",
+                elements: &elems6,
+            },
+        ],
+    )?;
+    Ok(RefreshBatch {
+        bytes,
+        ack_seq,
+        v4: elems4.len(),
+        v6: elems6.len(),
+    })
 }

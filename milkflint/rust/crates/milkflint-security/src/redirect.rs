@@ -11,8 +11,27 @@ use indexmap::IndexMap;
 use milkflint_core::uc;
 use milkflint_core::ucjson;
 use milkflint_sys::uci::{Package, Section, UciValue, values};
+use milkflint_sys::{Cmd, Runner};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
+
+// A listing that timed out or hit the capture limit says nothing about
+// absent tables. Keep the previous decision until a complete listing.
+pub(crate) async fn tables(runner: &impl Runner) -> Option<String> {
+    let out = runner
+        .run(Cmd::new("/usr/sbin/nft").args(["list", "tables"]))
+        .await
+        .ok()?;
+    if !out.success() || out.truncated {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+pub(crate) fn has_table(list: &str, name: &str) -> bool {
+    list.lines()
+        .any(|line| line.trim().strip_prefix("table inet ") == Some(name))
+}
 
 /// netifd's interfaces, from its dump over ubus (`.interface ?? []`).
 pub async fn interfaces(bus: &Bus) -> Vec<Value> {
@@ -275,22 +294,35 @@ pub fn zone_devices(firewall: Option<&Package>, ifaces: &[Value]) -> (Vec<String
 pub fn nft_set(name: &str, ty: &str, elems: &[String], interval: bool) -> String {
     let mut s = format!("\tset {name} {{\n\t\ttype {ty}\n");
     if interval {
-        s.push_str("\t\tflags interval\n\t\tauto-merge\n");
+        s.push_str("\t\tflags interval\n");
     }
     if !elems.is_empty() {
-        let items: Vec<String> = elems
-            .iter()
-            .map(|d| {
-                if ty == "ifname" {
-                    ucjson::to_string(&Value::String(d.clone()))
-                } else {
-                    d.clone()
-                }
-            })
-            .collect();
-        s.push_str("\t\telements = { ");
-        s.push_str(&items.join(", "));
-        s.push_str(" }\n");
+        let body = if interval && matches!(ty, "ipv4_addr" | "ipv6_addr") {
+            milkflint_core::inet::coalesce_intervals(
+                elems.iter().map(String::as_str),
+                ty == "ipv6_addr",
+            )
+        } else {
+            elems
+                .iter()
+                .filter(|d| {
+                    ty != "ifname" || (d.len() < 16 && milkflint_core::names::is_device_name(d))
+                })
+                .map(|d| {
+                    if ty == "ifname" {
+                        ucjson::to_string(&Value::String(d.clone()))
+                    } else {
+                        d.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !body.is_empty() {
+            s.push_str("\t\telements = { ");
+            s.push_str(&body);
+            s.push_str(" }\n");
+        }
     }
     s.push_str("\t}\n");
     s
@@ -329,5 +361,54 @@ mod tests {
         assert!(!fw_dns_proto(Some(&UciValue::Single("icmp".into()))));
         assert!(!fw_dns_proto(Some(&UciValue::Single("udp bogus".into()))));
         assert!(fw_accept(Some("acc")) && !fw_accept(Some("")) && !fw_accept(Some("accepts")));
+    }
+
+    #[test]
+    fn interval_sets_coalesce_without_auto_merge() {
+        let v4 = nft_set(
+            "vpn4_wg_out",
+            "ipv4_addr",
+            &[
+                "192.168.1.7".to_owned(),
+                "192.168.1.0/24".to_owned(),
+                "192.168.2.0/24".to_owned(),
+                "10.0.0.5".to_owned(),
+            ],
+            true,
+        );
+        assert!(!v4.contains("auto-merge"));
+        assert!(v4.contains("\t\tflags interval\n"));
+        assert!(v4.contains("elements = { 10.0.0.5, 192.168.1.0-192.168.2.255 }"));
+
+        let v6 = nft_set(
+            "vpn6_wg_out",
+            "ipv6_addr",
+            &[
+                "fd00::1".to_owned(),
+                "fd00::/64".to_owned(),
+                "::1".to_owned(),
+                "::/128".to_owned(),
+            ],
+            true,
+        );
+        assert!(!v6.contains("auto-merge"));
+        assert!(v6.contains("elements = { ::/127, fd00::/64 }"));
+
+        let empty = nft_set("vpn6_empty", "ipv6_addr", &[], true);
+        assert!(!empty.contains("auto-merge") && !empty.contains("elements"));
+
+        let ifaces = nft_set(
+            "home",
+            "ifname",
+            &[
+                "br-lan".to_owned(),
+                "bad\nname".to_owned(),
+                "bad\"quote".to_owned(),
+                "bad*".to_owned(),
+            ],
+            false,
+        );
+        assert!(!ifaces.contains("bad"));
+        assert!(ifaces.contains("elements = { \"br-lan\" }"));
     }
 }

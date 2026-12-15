@@ -1,0 +1,185 @@
+Subject: [PATCH] Limit interval cache reads to the sets in this transaction
+
+Element updates and table blocks with auto-merge request
+NFT_CACHE_SETELEM_MAYBE. A single get element requests all elements.
+Both copy unrelated blocklists for one address operation. Track
+the affected sets by family, table and name using the existing flush
+index. Retain flush exclusions, full listings and the conservative
+fallback for an unresolved handle.
+
+--- a/include/cache.h
++++ b/include/cache.h
+@@ -45,11 +45,13 @@
+ 	uint32_t	family;
+ 	const char	*table;
+ 	const char	*set;
++	bool		flush;
+ };
+
+ #define NFT_CACHE_HSIZE	8192
+
+ struct nft_cache_filter {
++	bool		all_sets;
+ 	struct {
+ 		uint32_t	family;
+ 		const char	*table;
+--- a/src/cache.c
++++ b/src/cache.c
+@@ -124,23 +124,9 @@
+ 	free(filter);
+ }
+
+-static void cache_filter_add(struct nft_cache_filter *filter,
+-			     const struct cmd *cmd)
+-{
+-	struct nft_filter_obj *obj;
+-	uint32_t hash;
+-
+-	obj = xmalloc(sizeof(struct nft_filter_obj));
+-	obj->family = cmd->handle.family;
+-	obj->table = cmd->handle.table.name;
+-	obj->set = cmd->handle.set.name;
+-
+-	hash = djb_hash(cmd->handle.set.name) % NFT_CACHE_HSIZE;
+-	list_add_tail(&obj->list, &filter->obj[hash].head);
+-}
+-
+-static bool cache_filter_find(const struct nft_cache_filter *filter,
+-			      const struct handle *handle)
++static struct nft_filter_obj *
++cache_filter_find(const struct nft_cache_filter *filter,
++		  const struct handle *handle)
+ {
+ 	struct nft_filter_obj *obj;
+ 	uint32_t hash;
+@@ -151,10 +137,78 @@
+ 		if (obj->family == handle->family &&
+ 		    !strcmp(obj->table, handle->table.name) &&
+ 		    !strcmp(obj->set, handle->set.name))
+-			return true;
+-	}
+-
+-	return false;
++			return obj;
++	}
++
++	return NULL;
++}
++
++static void cache_filter_add(struct nft_cache_filter *filter,
++			     const struct handle *h, bool flush)
++{
++	struct nft_filter_obj *obj;
++	uint32_t hash;
++
++	if (!h->family || !h->table.name || !h->set.name) {
++		filter->all_sets = true;
++		return;
++	}
++
++	obj = cache_filter_find(filter, h);
++	if (obj) {
++		obj->flush |= flush;
++		return;
++	}
++
++	obj = xmalloc(sizeof(*obj));
++	obj->family = h->family;
++	obj->table = h->table.name;
++	obj->set = h->set.name;
++	obj->flush = flush;
++	hash = djb_hash(obj->set) % NFT_CACHE_HSIZE;
++	list_add_tail(&obj->list, &filter->obj[hash].head);
++}
++
++static bool cache_filter_skip(const struct nft_cache_filter *filter,
++			      const struct handle *h)
++{
++	const struct nft_filter_obj *obj = cache_filter_find(filter, h);
++
++	if (obj)
++		return obj->flush;
++
++	return !filter->all_sets;
++}
++
++/* Collect the whole batch before fetching any intervals. Table blocks
++ * have not been expanded yet, so their sets inherit the outer handle.
++ */
++static void cache_filter_targets(struct nft_cache_filter *filter,
++				struct list_head *cmds)
++{
++	struct cmd *cmd;
++	struct set *set;
++
++	list_for_each_entry(cmd, cmds, list) {
++		struct handle h = cmd->handle;
++
++		if (cmd->obj == CMD_OBJ_ELEMENTS) {
++			cache_filter_add(filter, &h, false);
++			continue;
++		}
++		if (cmd->op != CMD_ADD && cmd->op != CMD_CREATE &&
++		    cmd->op != CMD_INSERT)
++			continue;
++
++		if (cmd->obj == CMD_OBJ_TABLE && cmd->table) {
++			list_for_each_entry(set, &cmd->table->sets, list) {
++				h.set.name = set->handle.set.name;
++				cache_filter_add(filter, &h, false);
++			}
++		} else if (cmd->obj == CMD_OBJ_SET || cmd->obj == CMD_OBJ_MAP) {
++			cache_filter_add(filter, &h, false);
++		}
++	}
+ }
+
+ static unsigned int evaluate_cache_flush(struct cmd *cmd, unsigned int flags,
+@@ -165,7 +219,7 @@
+ 	case CMD_OBJ_MAP:
+ 	case CMD_OBJ_METER:
+ 		flags |= NFT_CACHE_SET;
+-		cache_filter_add(filter, cmd);
++		cache_filter_add(filter, &cmd->handle, true);
+ 		break;
+ 	case CMD_OBJ_RULESET:
+ 		flags |= NFT_CACHE_FLUSHED;
+@@ -531,8 +585,20 @@
+ 		default:
+ 			break;
+ 		}
++		/* Listings, resets, monitoring and indexed rules still
++		 * require the usual complete or explicitly filtered cache.
++		 */
++		if ((flags & NFT_CACHE_SETELEM_BIT) && cmd->op != CMD_GET)
++			filter->all_sets = true;
+ 		batch_flags |= flags;
+ 	}
++	if (!filter->all_sets &&
++	    (batch_flags & (NFT_CACHE_SETELEM_MAYBE | NFT_CACHE_SETELEM_BIT))) {
++		cache_filter_targets(filter, cmds);
++		/* A subsequent call on this context may name other sets. */
++		batch_flags |= NFT_CACHE_REFRESH;
++	}
++
+ 	*pflags = batch_flags;
+
+ 	return 0;
+@@ -1172,7 +1238,7 @@
+ 		}
+ 		if (flags & NFT_CACHE_SETELEM_BIT) {
+ 			list_for_each_entry(set, &table->set_cache.list, cache.list) {
+-				if (cache_filter_find(filter, &set->handle))
++				if (cache_filter_skip(filter, &set->handle))
+ 					continue;
+ 				if (!set_is_anonymous(set->flags) &&
+ 				    flags & NFT_CACHE_TERSE)
+@@ -1185,7 +1251,7 @@
+ 			}
+ 		} else if (flags & NFT_CACHE_SETELEM_MAYBE) {
+ 			list_for_each_entry(set, &table->set_cache.list, cache.list) {
+-				if (cache_filter_find(filter, &set->handle))
++				if (cache_filter_skip(filter, &set->handle))
+ 					continue;
+
+ 				if (!set_is_non_concat_range(set))

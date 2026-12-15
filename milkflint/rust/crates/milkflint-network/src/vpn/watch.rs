@@ -67,7 +67,7 @@ const CONFIGS: [&str; 5] = ["network", "firewall", "milkflint", "dhcp", "openvpn
 /// milkflint-vpn's reload, at most.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Where a tunnel's down table goes for `nft -f`.
+/// Where a tunnel's down table goes for diagnostics.
 pub fn table_file(name: &str) -> String {
     format!("{RUN_DIR}/vpn-down-{name}.nft")
 }
@@ -354,9 +354,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
     async fn load_table(&mut self, text: &str) {
         let file = table_file(&self.tun.name);
         let table = self.tun.down_table();
-        self.env.mkdir(RUN_DIR, 0o755);
-        drop(self.env.root.write_atomic(&file, text.as_bytes(), 0o644));
-        let out = self.env.run(Env::<R>::nft(["-f", &file])).await;
+        let out = self.env.install_table(&file, text).await;
         if let Some(o) = &out {
             service::pass_output(o, true, !self.owed.load_failing);
         }
@@ -385,12 +383,17 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
 
     async fn delete_table(&mut self) {
         let table = self.tun.down_table();
-        drop(
-            self.env
-                .run(Env::<R>::nft(["delete", "table", "inet", &table]))
-                .await,
-        );
-        self.table_text = None;
+        // Keep an unknown table pending after a failed cleanup. A
+        // subsequent down transition must replace it from scratch.
+        self.table_text = if self
+            .env
+            .ok(Env::<R>::nft(["destroy", "table", "inet", &table]))
+            .await
+        {
+            None
+        } else {
+            Some(String::new())
+        };
     }
 
     async fn table_there(&self) -> bool {
@@ -403,16 +406,18 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         if !self.legacy || (!self.st.up && self.table_text.as_deref().is_none_or(str::is_empty)) {
             return;
         }
-        drop(
-            self.env
-                .run(Env::<R>::nft([
-                    "delete",
-                    "table",
-                    "inet",
-                    LEGACY_DOWN_TABLE,
-                ]))
-                .await,
-        );
+        if !self
+            .env
+            .ok(Env::<R>::nft([
+                "destroy",
+                "table",
+                "inet",
+                LEGACY_DOWN_TABLE,
+            ]))
+            .await
+        {
+            return;
+        }
         drop(std::fs::remove_file(self.env.root.path(LEGACY_STATE_FILE)));
         self.legacy = false;
     }
@@ -597,13 +602,19 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         }
         // back up: the table goes only now, with the forwarder back in its
         // normal mode behind its own redirect
-        if a.table == Some(TableAction::Delete) {
-            self.delete_table().await;
+        if self.st.up && (a.table == Some(TableAction::Delete) || self.table_text.is_some()) {
+            if self.owed.reload {
+                self.table_text = Some(String::new());
+            } else {
+                self.delete_table().await;
+            }
         }
         if a.table.is_some() {
             self.tell_agh().await;
         }
-        self.retire_legacy().await;
+        if !self.owed.reload {
+            self.retire_legacy().await;
+        }
         let cuts = if a.cut {
             let addrs =
                 service::vpn_device_addresses(&self.env, &self.bus, &self.cfg, Some(&self.tun))
@@ -703,7 +714,8 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
 
 /// Whether table `inet <name>` is loaded.
 async fn table_loaded<R: Runner>(env: &Env<R>, name: &str) -> bool {
-    env.ok(Env::<R>::nft(["list", "table", "inet", name])).await
+    env.ok(Env::<R>::nft(["-t", "list", "table", "inet", name]))
+        .await
 }
 
 /// The daemon on the router, for tunnel `name`, until `stop`. A name its
@@ -788,7 +800,7 @@ pub async fn tidy<R: Runner>(env: &Env<R>, all: bool) -> Tidied {
         };
         let stale = name.strip_prefix(&prefix).map_or_else(
             || name == LEGACY_DOWN_TABLE && !keep_legacy,
-            |t| !watched.iter().any(|w| w == t),
+            |t| vpn::is_tunnel_name(t) && !watched.iter().any(|w| w == t),
         );
         if stale
             && env
@@ -808,7 +820,7 @@ pub async fn tidy<R: Runner>(env: &Env<R>, all: bool) -> Tidied {
             });
         let stale = tunnel.map_or_else(
             || (f == "vpn-tunnel.json" || f == "vpn-down.nft") && !keep_legacy,
-            |t| !watched.iter().any(|w| w == t),
+            |t| vpn::is_tunnel_name(t) && !watched.iter().any(|w| w == t),
         );
         if stale && std::fs::remove_file(env.root.path(format!("{RUN_DIR}/{f}"))).is_ok() {
             done.files.push(f);

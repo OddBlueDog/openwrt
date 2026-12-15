@@ -34,23 +34,23 @@ start_service() {
 	nft list chain inet mf_priorities lan_0 >/dev/null 2>&1 || plan="$plan $(cut -d' ' -f1 /proc/uptime)"
 	procd_set_param env "PRIORITIES_PLAN=$plan"
 	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 }
 
 # Off: the table goes once procd has been told to stop the worker, so a
 # worker on its way out can't put it back. No status file is left, and a
-# reload while off then runs nothing.
+# reload while off then runs nothing. Keep the uncertain status after a
+# failed clear so the next reload retries it.
 service_started() {
 	on && return 0
 	[ -e "$STATUS" ] || return 0
-	"$TOOL" clear
-	rm -f "$STATUS"
+	"$TOOL" clear && rm -f "$STATUS"
 }
 
 service_stopped() {
-	"$TOOL" clear
-	rm -f "$STATUS"
+	"$TOOL" clear && rm -f "$STATUS"
 }
 
 service_triggers() {

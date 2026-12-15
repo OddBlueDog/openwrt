@@ -8,6 +8,7 @@
 //! length), where Rust prints `::1:0:0:1:1:1`.
 
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// An address's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,6 +235,128 @@ pub fn canonical(text: &str) -> String {
     pton(text).map_or_else(|| text.to_owned(), |ip| ntop(&ip))
 }
 
+fn parse_v4_interval(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim();
+    if let Some((addr, mask)) = text.split_once('/') {
+        let ip: Ipv4Addr = addr.parse().ok()?;
+        let bits: u32 = mask.parse().ok()?;
+        if bits > 32 {
+            return None;
+        }
+        let host_mask = u32::MAX.checked_shr(bits).unwrap_or(0);
+        let base = ip.to_bits() & !host_mask;
+        Some((base, base | host_mask))
+    } else {
+        let ip: Ipv4Addr = text.parse().ok()?;
+        let bits = ip.to_bits();
+        Some((bits, bits))
+    }
+}
+
+fn parse_v6_interval(text: &str) -> Option<(u128, u128)> {
+    let text = text.trim();
+    if let Some((addr, mask)) = text.split_once('/') {
+        let ip: Ipv6Addr = addr.parse().ok()?;
+        let bits: u32 = mask.parse().ok()?;
+        if bits > 128 {
+            return None;
+        }
+        let host_mask = u128::MAX.checked_shr(bits).unwrap_or(0);
+        let base = ip.to_bits() & !host_mask;
+        Some((base, base | host_mask))
+    } else {
+        let ip: Ipv6Addr = text.parse().ok()?;
+        let bits = ip.to_bits();
+        Some((bits, bits))
+    }
+}
+
+fn format_v4_interval(lo: u32, hi: u32) -> String {
+    let start = Ipv4Addr::from_bits(lo);
+    if lo == hi {
+        return start.to_string();
+    }
+    if lo == 0 && hi == u32::MAX {
+        return "0.0.0.0/0".to_owned();
+    }
+    let span = hi.saturating_sub(lo);
+    if let Some(len) = span.checked_add(1)
+        && len.is_power_of_two()
+        && lo & span == 0
+    {
+        let prefix = 32_u32.saturating_sub(len.trailing_zeros());
+        return format!("{start}/{prefix}");
+    }
+    format!("{start}-{}", Ipv4Addr::from_bits(hi))
+}
+
+fn format_v6_interval(lo: u128, hi: u128) -> String {
+    let start = Ipv6Addr::from_bits(lo);
+    if lo == hi {
+        return start.to_string();
+    }
+    if lo == 0 && hi == u128::MAX {
+        return "::/0".to_owned();
+    }
+    let span = hi.saturating_sub(lo);
+    if let Some(len) = span.checked_add(1)
+        && len.is_power_of_two()
+        && lo & span == 0
+    {
+        let prefix = 128_u32.saturating_sub(len.trailing_zeros());
+        return format!("{start}/{prefix}");
+    }
+    format!("{start}-{}", Ipv6Addr::from_bits(hi))
+}
+
+/// Coalesces overlapping and adjacent IP addresses or CIDRs into minimal
+/// disjoint nftables interval elements.
+///
+/// Pre-merging in userspace lets interval sets omit `auto-merge`, which avoids
+/// `nftables` 1.1.x pulling every unrelated kernel interval set (such as
+/// `banIP`'s ~100k-entry blocklists) into its cache on table installation.
+pub fn coalesce_intervals<'a>(entries: impl IntoIterator<Item = &'a str>, v6: bool) -> String {
+    if v6 {
+        let mut ranges: Vec<(u128, u128)> =
+            entries.into_iter().filter_map(parse_v6_interval).collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(lo, hi)| format_v6_interval(lo, hi))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let mut ranges: Vec<(u32, u32)> =
+            entries.into_iter().filter_map(parse_v4_interval).collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(lo, hi)| format_v4_interval(lo, hi))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,
@@ -324,7 +447,7 @@ mod tests {
             let ip = Ip::V6(b);
             prop_assert_eq!(pton(&ntop(&ip)), Some(ip));
             // the same address as Rust prints it reads the same
-            let rust = std::net::Ipv6Addr::from(b).to_string();
+            let rust = Ipv6Addr::from(b).to_string();
             prop_assert_eq!(pton(&rust), Some(ip));
         }
 
@@ -338,5 +461,136 @@ mod tests {
         fn hex_and_colons_never_panic(s in "[0-9a-fA-F:.]{0,45}") {
             let _ = pton(&s);
         }
+
+        #[test]
+        fn coalesced_v4_intervals_are_exact_disjoint_and_non_adjacent(
+            specs in prop::collection::vec((any::<u32>(), 0_u32..=32), 1..24),
+            probes in prop::collection::vec(any::<u32>(), 1..32),
+        ) {
+            let inputs: Vec<String> = specs
+                .iter()
+                .map(|&(ip, bits)| {
+                    let addr = Ipv4Addr::from_bits(ip);
+                    if bits == 32 { addr.to_string() } else { format!("{addr}/{bits}") }
+                })
+                .collect();
+            let expected: Vec<(u32, u32)> = specs
+                .iter()
+                .map(|&(ip, bits)| {
+                    let host = u32::MAX.checked_shr(bits).unwrap_or(0);
+                    let lo = ip & !host;
+                    (lo, lo | host)
+                })
+                .collect();
+            let rendered = coalesce_intervals(inputs.iter().map(String::as_str), false);
+            let got: Vec<(u32, u32)> = rendered.split(", ").map(parse_rendered_v4).collect();
+            for pair in got.windows(2) {
+                prop_assert!(pair[0].0 <= pair[0].1);
+                prop_assert!(pair[0].1 < pair[1].0);
+                prop_assert!(pair[0].1.saturating_add(1) < pair[1].0);
+            }
+            for &(lo, hi) in &expected {
+                for probe in [lo, hi, lo.saturating_sub(1), hi.saturating_add(1)] {
+                    let want = expected.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                    let actual = got.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                    prop_assert_eq!(actual, want, "probe={} rendered={}", probe, rendered);
+                }
+            }
+            for probe in probes {
+                let want = expected.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                let actual = got.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                prop_assert_eq!(actual, want, "probe={} rendered={}", probe, rendered);
+            }
+        }
+
+        #[test]
+        fn coalesced_v6_intervals_are_exact_disjoint_and_non_adjacent(
+            specs in prop::collection::vec((any::<u128>(), 0_u32..=128), 1..24),
+            probes in prop::collection::vec(any::<u128>(), 1..32),
+        ) {
+            let inputs: Vec<String> = specs
+                .iter()
+                .map(|&(ip, bits)| {
+                    let addr = Ipv6Addr::from_bits(ip);
+                    if bits == 128 { addr.to_string() } else { format!("{addr}/{bits}") }
+                })
+                .collect();
+            let expected: Vec<(u128, u128)> = specs
+                .iter()
+                .map(|&(ip, bits)| {
+                    let host = u128::MAX.checked_shr(bits).unwrap_or(0);
+                    let lo = ip & !host;
+                    (lo, lo | host)
+                })
+                .collect();
+            let rendered = coalesce_intervals(inputs.iter().map(String::as_str), true);
+            let got: Vec<(u128, u128)> = rendered.split(", ").map(parse_rendered_v6).collect();
+            for pair in got.windows(2) {
+                prop_assert!(pair[0].0 <= pair[0].1);
+                prop_assert!(pair[0].1 < pair[1].0);
+                prop_assert!(pair[0].1.saturating_add(1) < pair[1].0);
+            }
+            for &(lo, hi) in &expected {
+                for probe in [lo, hi, lo.saturating_sub(1), hi.saturating_add(1)] {
+                    let want = expected.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                    let actual = got.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                    prop_assert_eq!(actual, want, "probe={} rendered={}", probe, rendered);
+                }
+            }
+            for probe in probes {
+                let want = expected.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                let actual = got.iter().any(|&(a, b)| (a..=b).contains(&probe));
+                prop_assert_eq!(actual, want, "probe={} rendered={}", probe, rendered);
+            }
+        }
+    }
+
+    fn parse_rendered_v4(s: &str) -> (u32, u32) {
+        if let Some((a, b)) = s.split_once('-') {
+            let lo: Ipv4Addr = a.parse().unwrap();
+            let hi: Ipv4Addr = b.parse().unwrap();
+            (lo.to_bits(), hi.to_bits())
+        } else {
+            parse_v4_interval(s).unwrap()
+        }
+    }
+
+    fn parse_rendered_v6(s: &str) -> (u128, u128) {
+        if let Some((a, b)) = s.split_once('-') {
+            let lo: Ipv6Addr = a.parse().unwrap();
+            let hi: Ipv6Addr = b.parse().unwrap();
+            (lo.to_bits(), hi.to_bits())
+        } else {
+            parse_v6_interval(s).unwrap()
+        }
+    }
+
+    #[test]
+    fn coalesces_known_boundaries() {
+        assert_eq!(
+            coalesce_intervals(
+                [
+                    "192.168.1.1",
+                    "192.168.1.0/24",
+                    "10.64.1.2",
+                    "192.168.1.255"
+                ],
+                false
+            ),
+            "10.64.1.2, 192.168.1.0/24"
+        );
+        assert_eq!(
+            coalesce_intervals(["221.122.63.0/24", "221.122.64.0/24"], false),
+            "221.122.63.0-221.122.64.255"
+        );
+        assert_eq!(
+            coalesce_intervals(["0.0.0.0/1", "128.0.0.0/1"], false),
+            "0.0.0.0/0"
+        );
+        assert_eq!(
+            coalesce_intervals(["::/128", "::1/128", "fe80::1", "fe80::/10"], true),
+            "::/127, fe80::/10"
+        );
+        assert_eq!(coalesce_intervals(["::/1", "8000::/1"], true), "::/0");
     }
 }

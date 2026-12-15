@@ -468,3 +468,24 @@ async fn the_forwarders_file_holds_a_long_list_and_none_is_made_for_no_list() {
     let _again = sync(&b.env, &b.bus, &b.opts).await;
     assert_eq!(made, file());
 }
+
+#[tokio::test]
+async fn a_failed_set_flush_is_retried_on_the_next_reload() {
+    let runner = FakeRunner::new()
+        .answer("/usr/sbin/nft flush set", Output::ok(""))
+        .answer("/usr/sbin/nft flush set", Output::failed(1, "busy"))
+        .answer("/usr/sbin/nft flush set", Output::ok(""))
+        .answer("/usr/sbin/nft flush set", Output::ok(""));
+    let b = bench(false, "", MARK, Some("a.example\n"), runner.clone()).await;
+    assert!(sync(&b.env, &b.bus, &b.opts).await.plan.flush);
+    assert_eq!(b.env.read(LIST).unwrap(), "a.example\n");
+    assert!(sync(&b.env, &b.bus, &b.opts).await.plan.flush);
+    assert_eq!(b.env.read(LIST).unwrap(), "");
+    assert_eq!(
+        ran(&runner)
+            .iter()
+            .filter(|s| s.contains("nft flush set"))
+            .count(),
+        4
+    );
+}

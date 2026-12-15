@@ -142,6 +142,9 @@ struct Watched {
 enum Table {
     /// Not there.
     Gone,
+    /// A previously loaded, blocking redirect was flushed. Retry until it
+    /// is back, without claiming that a failed install restored it.
+    Lost,
     /// Perhaps there, its zones not known: at the monitor's start, as one
     /// before it that was killed or panicked never took it away (procd
     /// starts the monitor again; nothing runs the init's stop), and when
@@ -332,9 +335,12 @@ impl<R: Runner> Monitor<R> {
                 self.table = Table::Loaded(self.zones.clone());
             }
         } else if self.table != Table::Gone {
-            let cmd = Cmd::new(NFT).args(["delete", "table", "inet", TABLE]);
-            let _: Option<i32> = self.env.run(cmd).await;
-            self.table = Table::Gone;
+            let cmd = Cmd::new(NFT).args(["destroy", "table", "inet", TABLE]);
+            self.table = if self.env.run(cmd).await == Some(0) {
+                Table::Gone
+            } else {
+                Table::Left
+            };
         }
     }
 
@@ -440,14 +446,7 @@ impl<R: Runner> Monitor<R> {
         );
         self.zones.0 = home;
         self.zones.1 = intercept;
-        let out = self
-            .env
-            .runner
-            .run(Cmd::new(NFT).args(["list", "tables"]))
-            .await
-            .ok()
-            .filter(|o| o.code == Some(0));
-        let tables = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let tables = crate::redirect::tables(&*self.env.runner).await;
         if self.seen_tables(tables.as_deref()) {
             self.env
                 .log("AdGuard Home's redirect is there: the filter's stays off")
@@ -459,21 +458,22 @@ impl<R: Runner> Monitor<R> {
     /// AdGuard Home's table is there, and whether ours is. True when
     /// AdGuard Home's has just come.
     fn seen_tables(&mut self, tables: Option<&str>) -> bool {
-        let there = |table: &str| {
-            tables.is_some_and(|t| t.lines().any(|l| l.trim() == format!("table inet {table}")))
+        let Some(tables) = tables else {
+            return false;
         };
-        let yielded = there(AGH_TABLE);
+        let yielded = crate::redirect::has_table(tables, AGH_TABLE);
         let came = yielded && !self.yielded;
         self.yielded = yielded;
-        // a listing that failed says nothing of ours
-        if tables.is_some() {
-            if !there(TABLE) {
-                // gone from under it (fw4 and others leave it, but `nft
-                // flush ruleset` does not)
-                self.table = Table::Gone;
-            } else if self.table == Table::Gone {
-                self.table = Table::Left;
-            }
+        if !crate::redirect::has_table(tables, TABLE) {
+            // If we were deliberately blocking while the front was
+            // away, a firewall flush must not turn fallback on.
+            self.table = if self.block && matches!(self.table, Table::Loaded(_) | Table::Lost) {
+                Table::Lost
+            } else {
+                Table::Gone
+            };
+        } else if self.table == Table::Gone {
+            self.table = Table::Left;
         }
         came
     }
@@ -638,7 +638,7 @@ impl<R: Runner> Monitor<R> {
         };
         let published = Published {
             state,
-            redirect: self.table != Table::Gone,
+            redirect: !matches!(self.table, Table::Gone | Table::Lost),
             block: self.block,
             index: self.index,
             ends: self.exits.len(),
@@ -871,12 +871,17 @@ mod tests {
             .collect()
     }
 
-    const DELETE: &str = "/usr/sbin/nft delete table inet milkflint_dnsfilter";
+    const DELETE: &str = "/usr/sbin/nft destroy table inet milkflint_dnsfilter";
 
     #[tokio::test]
     async fn a_table_a_monitor_before_left_goes_while_the_front_is_away() {
         let dir = tempfile::tempdir().unwrap();
-        let mut m = bare(&dir, FakeRunner::new());
+        let mut m = bare(
+            &dir,
+            FakeRunner::new()
+                .answer(DELETE, Output::ok(""))
+                .answer(DELETE, Output::ok("")),
+        );
         // a new monitor, no front answering: the table perhaps left by one
         // that was killed is deleted, once
         m.apply().await;
@@ -899,6 +904,8 @@ mod tests {
         assert!(m.seen_tables(Some("table inet milkflint_adguardhome\n")));
         assert!(!m.seen_tables(Some("table inet milkflint_adguardhome\n")));
         assert!(m.yielded);
+        assert!(!m.seen_tables(None));
+        assert!(m.yielded);
         // with "block until it is back", one perhaps left is loaded afresh
         let dir = tempfile::tempdir().unwrap();
         let runner = FakeRunner::new().answer("/usr/sbin/nft -f", Output::ok(""));
@@ -906,7 +913,7 @@ mod tests {
         m.block = true;
         m.zones.0 = vec!["br-lan".to_owned()];
         m.apply().await;
-        assert_eq!(ran(&m, "/usr/sbin/nft delete"), Vec::<String>::new());
+        assert_eq!(ran(&m, "/usr/sbin/nft destroy"), Vec::<String>::new());
         assert_eq!(ran(&m, "/usr/sbin/nft -f").len(), 1);
         assert_eq!(m.table, Table::Loaded(m.zones.clone()));
     }
@@ -924,7 +931,12 @@ mod tests {
     #[tokio::test]
     async fn a_front_that_ends_loses_the_redirect_before_anything_is_logged() {
         let dir = tempfile::tempdir().unwrap();
-        let mut m = bare(&dir, FakeRunner::new());
+        let mut m = bare(
+            &dir,
+            FakeRunner::new()
+                .answer(DELETE, Output::failed(1, "busy"))
+                .answer(DELETE, Output::ok("")),
+        );
         m.table = Table::Loaded(m.zones.clone());
         m.front = Some(answering());
         assert!(!m.ended().await);
@@ -934,7 +946,27 @@ mod tests {
             ran.get(1)
                 .is_some_and(|c| c.starts_with("/usr/bin/logger -t dnsfilter the front ended"))
         );
+        assert_eq!(m.table, Table::Left);
+        m.apply().await;
         assert_eq!(m.table, Table::Gone);
+    }
+
+    #[tokio::test]
+    async fn a_flush_during_blocking_restores_the_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .answer("/usr/sbin/nft -f", Output::failed(1, "busy"))
+            .answer("/usr/sbin/nft -f", Output::ok(""));
+        let mut m = bare(&dir, runner);
+        m.block = true;
+        m.table = Table::Loaded(m.zones.clone());
+        assert!(!m.seen_tables(Some("table inet fw4\n")));
+        m.apply().await;
+        assert_eq!(m.table, Table::Lost);
+        assert!(!m.seen_tables(Some("table inet fw4\n")));
+        m.apply().await;
+        assert_eq!(m.table, Table::Loaded(m.zones.clone()));
+        assert_eq!(ran(&m, "/usr/sbin/nft -f").len(), 2);
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ const HOSTAPD = 'feeds/base/network/services/hostapd';
 const db: Pkg[] = [
   { name: 'wpad-basic-mbedtls', version: '2025.08.26~ca266cc2-r6', origin: HOSTAPD },
   { name: 'hostapd-common', version: '2025.08.26~ca266cc2-r6', origin: HOSTAPD },
+  { name: 'nftables-json', version: '1.1.6-r3', origin: 'feeds/base/network/utils/nftables' },
   { name: 'wifi-scripts', version: '1.0-r2', origin: 'feeds/base/network/config/wifi-scripts' },
   { name: 'base-files', version: '1720~981c978eff', origin: 'feeds/base/base-files' },
   // an override, by name: its origin depends on where the build found it (a feed linked in, or the tree)
@@ -74,6 +75,7 @@ const world = [
   'hostapd-common',
   'kmod-mt7915e',
   'kernel=6.12.115~b5431106-r1',
+  'nftables-json',
   'sqm-scripts',
   'busybox',
   'wpad-basic-mbedtls',
@@ -89,6 +91,7 @@ test('what MilkFlint changes is pinned at the version installed, by origin or by
     'wpad-basic-mbedtls=2025.08.26~ca266cc2-r6',
     'hostapd-common=2025.08.26~ca266cc2-r6',
     'gawk=5.3.2-r2',
+    'nftables-json=1.1.6-r3',
     'sqm-scripts=1.8.0-r3',
     'banip=1.9.1-r2',
   ]) {

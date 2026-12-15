@@ -29,7 +29,7 @@ pub use milkflint_sys::vpn::{
 
 /// The forwarders' table.
 pub const TABLE: &str = "milkflint_vpn_dns";
-/// Where its table goes for `nft -f`.
+/// Where its table goes for diagnostics.
 pub const NFT_FILE: &str = "/var/run/milkflint/vpn-dns.nft";
 /// The sites that go direct as every forwarder reads them.
 ///

@@ -260,10 +260,7 @@ async fn the_forwarders_table_loaded_or_taken_away() {
     write(&root, PASSWD, "root:x:0:0:root:/root:/bin/ash\n", 0o644);
     std::fs::create_dir_all(root.path("/var/run")).unwrap();
     let runner = FakeRunner::new()
-        .answer(
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-dns.nft",
-            Output::ok(""),
-        )
+        .answer("/usr/sbin/nft -f -", Output::ok(""))
         .answer(
             "/usr/sbin/nft delete table inet milkflint_vpn_dns",
             Output::ok(""),
@@ -289,6 +286,11 @@ async fn the_forwarders_table_loaded_or_taken_away() {
     ));
     assert!(text.contains("redirect to :5455"));
     assert!(!text.contains("skuid"));
+    assert!(
+        runner
+            .seen()
+            .contains(&Env::<FakeRunner>::nft(["-f", "-"]).stdin(text.as_bytes()))
+    );
     // Use VPN's DNS off: the table goes
     write(&root, "/etc/config/milkflint", "", 0o600);
     assert!(!apply_nft(&env, &bus, &env.configs(), false).await);
@@ -296,8 +298,31 @@ async fn the_forwarders_table_loaded_or_taken_away() {
         runner.seen().iter().map(Cmd::display).collect::<Vec<_>>(),
         [
             "/usr/sbin/nft delete table inet milkflint_vpn_dns",
-            "/usr/sbin/nft -f /var/run/milkflint/vpn-dns.nft",
+            "/usr/sbin/nft -f -",
             "/usr/sbin/nft delete table inet milkflint_vpn_dns"
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_diagnostic_write_never_installs_an_old_rules_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::new().answer("/usr/sbin/nft -f -", Output::ok(""));
+    let env = Env {
+        root: Root::at(dir.path()),
+        runner: Arc::new(runner.clone()),
+        clock: Arc::new(FakeClock::new(1)),
+    };
+    std::fs::create_dir_all(env.root.path(dns::NFT_FILE)).unwrap();
+    let new = "table inet milkflint_vpn_dns {}\n";
+    assert!(
+        env.install_table(dns::NFT_FILE, new)
+            .await
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        runner.seen(),
+        [Env::<FakeRunner>::nft(["-f", "-"]).stdin(new)]
     );
 }

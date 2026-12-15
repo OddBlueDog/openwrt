@@ -11,10 +11,11 @@
 //! (or is past `i64`) is dropped, where ucode kept it and wrote it back.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::io;
 
 use indexmap::IndexMap;
 use milkflint_core::uc::{self, Num};
+use milkflint_sys::nft::{Element, SetDelta, SetUpdate, replace_batch, update_batch};
 use milkflint_sys::uci::{Package, UciValue};
 use serde_json::{Map, Value, json};
 
@@ -188,45 +189,135 @@ pub fn map_to_value(m: &IndexMap<String, i64>) -> Value {
     Value::Object(obj)
 }
 
-fn nft_element(mac: &str, until: i64, now: i64) -> String {
+/// Parses a colon-separated 6-byte MAC address into its raw wire octets.
+pub fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
+    let mut parts = mac.split(':');
+    let mut out = [0_u8; 6];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *slot = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+fn timeout_ms(until: i64, now: i64) -> Option<u64> {
     if until == 0 {
-        mac.to_owned()
+        None
     } else {
-        let left = until.saturating_sub(now).max(1);
-        format!("{mac} timeout {left}s")
+        let left_s = u64::try_from(until.saturating_sub(now).max(1)).unwrap_or(1);
+        Some(left_s.saturating_mul(1000))
     }
 }
 
-/// Full nftables script that replaces both sets from `state`.
-pub fn nft_fill_script(st: &State, now: i64) -> String {
-    let mut text = format!("flush set inet fw4 {PAUSED_SET}\nflush set inet fw4 {EXTRA_SET}\n");
-    for (mac, until) in &st.paused {
-        let elem = nft_element(mac, *until, now);
-        writeln!(text, "add element inet fw4 {PAUSED_SET} {{ {elem} }}").unwrap_or(());
+/// Encodes an atomic `NETLINK_NETFILTER` batch that flushes and repopulates
+/// both `fw4` Device control MAC sets from `st`.
+///
+/// # Errors
+/// Invalid MAC or netlink encoding error.
+pub fn nft_fill_batch(st: &State, now: i64) -> io::Result<(Vec<u8>, u32)> {
+    let mut paused_keys = Vec::with_capacity(st.paused.len());
+    for (mac, &until) in &st.paused {
+        let Some(bytes) = parse_mac_bytes(mac) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
+        };
+        paused_keys.push((bytes, timeout_ms(until, now)));
     }
-    for (mac, until) in &st.extra {
-        let elem = nft_element(mac, *until, now);
-        writeln!(text, "add element inet fw4 {EXTRA_SET} {{ {elem} }}").unwrap_or(());
+    let mut extra_keys = Vec::with_capacity(st.extra.len());
+    for (mac, &until) in &st.extra {
+        let Some(bytes) = parse_mac_bytes(mac) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
+        };
+        extra_keys.push((bytes, timeout_ms(until, now)));
     }
-    text
+    let paused_elems: Vec<Element<'_>> = paused_keys
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: *ms,
+        })
+        .collect();
+    let extra_elems: Vec<Element<'_>> = extra_keys
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: *ms,
+        })
+        .collect();
+    replace_batch(
+        "fw4",
+        &[
+            SetUpdate {
+                set: PAUSED_SET,
+                elements: &paused_elems,
+            },
+            SetUpdate {
+                set: EXTRA_SET,
+                elements: &extra_elems,
+            },
+        ],
+    )
 }
 
-/// Incremental nftables script that updates only `macs` in both sets.
-pub fn nft_put_script(st: &State, macs: &[String], now: i64) -> String {
-    let mut text = String::new();
+/// Encodes an atomic `NETLINK_NETFILTER` batch that updates `macs` in both
+/// `fw4` Device control sets.
+///
+/// Destroys any prior entries for `macs` and inserts any active ones. Returns
+/// `Ok(None)` when `macs` is empty.
+///
+/// # Errors
+/// Invalid MAC or netlink encoding error.
+pub fn nft_put_batch(st: &State, macs: &[String], now: i64) -> io::Result<Option<(Vec<u8>, u32)>> {
+    if macs.is_empty() {
+        return Ok(None);
+    }
+    let mut destroy_buf = Vec::with_capacity(macs.len());
+    let mut add_paused_buf = Vec::new();
+    let mut add_extra_buf = Vec::new();
     for mac in macs {
-        writeln!(text, "destroy element inet fw4 {PAUSED_SET} {{ {mac} }}").unwrap_or(());
-        writeln!(text, "destroy element inet fw4 {EXTRA_SET} {{ {mac} }}").unwrap_or(());
+        let Some(bytes) = parse_mac_bytes(mac) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
+        };
+        destroy_buf.push(bytes);
         if let Some(&until) = st.paused.get(mac) {
-            let elem = nft_element(mac, until, now);
-            writeln!(text, "add element inet fw4 {PAUSED_SET} {{ {elem} }}").unwrap_or(());
+            add_paused_buf.push((bytes, timeout_ms(until, now)));
         }
         if let Some(&until) = st.extra.get(mac) {
-            let elem = nft_element(mac, until, now);
-            writeln!(text, "add element inet fw4 {EXTRA_SET} {{ {elem} }}").unwrap_or(());
+            add_extra_buf.push((bytes, timeout_ms(until, now)));
         }
     }
-    text
+    let destroy_keys: Vec<&[u8]> = destroy_buf.iter().map(<[u8; 6]>::as_slice).collect();
+    let add_paused: Vec<Element<'_>> = add_paused_buf
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: *ms,
+        })
+        .collect();
+    let add_extra: Vec<Element<'_>> = add_extra_buf
+        .iter()
+        .map(|(k, ms)| Element {
+            key: k.as_slice(),
+            timeout_ms: *ms,
+        })
+        .collect();
+    update_batch(
+        "fw4",
+        &[
+            SetDelta {
+                set: PAUSED_SET,
+                destroy: &destroy_keys,
+                add: &add_paused,
+            },
+            SetDelta {
+                set: EXTRA_SET,
+                destroy: &destroy_keys,
+                add: &add_extra,
+            },
+        ],
+    )
 }
 
 // ---- fw4 schedule rules ----
@@ -821,5 +912,80 @@ mod tests {
             json!({ "since": 100, "midnight": 0, "totals": { "aa:bb:cc:dd:ee:01": [100, 50] } });
         let out = compute_today(Some(&base), Some(&totals));
         assert_eq!(out["devices"]["aa:bb:cc:dd:ee:01"], json!([400, 150]));
+    }
+
+    #[test]
+    fn mac_bytes_and_netlink_batches_encode_permanent_and_timed_entries() {
+        assert_eq!(
+            parse_mac_bytes("aa:bb:cc:dd:ee:01"),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
+        );
+        assert_eq!(
+            parse_mac_bytes("AA:BB:CC:DD:EE:FF"),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+        for bad in [
+            "",
+            "aa:bb:cc:dd:ee",
+            "aa:bb:cc:dd:ee:01:02",
+            "zz:bb:cc:dd:ee:01",
+            "a:bb:cc:dd:ee:01",
+        ] {
+            assert_eq!(parse_mac_bytes(bad), None, "{bad}");
+        }
+
+        let mut st = State::default();
+        let _ = st.paused.insert("aa:bb:cc:dd:ee:01".to_owned(), 0);
+        let _ = st
+            .paused
+            .insert("aa:bb:cc:dd:ee:02".to_owned(), 1_700_003_600);
+        let _ = st
+            .extra
+            .insert("aa:bb:cc:dd:ee:03".to_owned(), 1_700_000_000); // clamped to 1s
+
+        let (fill, fill_ack) = nft_fill_batch(&st, 1_700_000_000).unwrap();
+        assert_eq!(fill_ack, 5); // flush + add for each set, then commit
+        assert!(
+            fill.windows(6)
+                .any(|w| w == [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
+        );
+        assert!(fill.windows(8).any(|w| w == 3_600_000_u64.to_be_bytes()));
+        assert!(fill.windows(8).any(|w| w == 1_000_u64.to_be_bytes()));
+
+        assert_eq!(nft_put_batch(&st, &[], 1_700_000_000).unwrap(), None);
+        let (put, put_ack) = nft_put_batch(
+            &st,
+            &[
+                "aa:bb:cc:dd:ee:01".to_owned(),
+                "aa:bb:cc:dd:ee:03".to_owned(),
+            ],
+            1_700_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(put_ack, 5); // destroy + add for each set, then commit
+        assert!(
+            put.windows(6)
+                .any(|w| w == [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
+        );
+        assert!(
+            put.windows(6)
+                .any(|w| w == [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x03])
+        );
+
+        // Max 64 devices fits cleanly in one batch.
+        let mut max_state = State::default();
+        for i in 0..MAX_DEVICES {
+            let _ = max_state
+                .paused
+                .insert(format!("02:00:00:00:00:{i:02x}"), 1_700_003_600);
+        }
+        let (big, _) = nft_fill_batch(&max_state, 1_700_000_000).unwrap();
+        assert!(big.len() < 8192, "len={}", big.len());
+
+        // Invalid MAC in state or argument is rejected cleanly.
+        let _ = st.paused.insert("bad-mac".to_owned(), 0);
+        assert!(nft_fill_batch(&st, 1_700_000_000).is_err());
+        assert!(nft_put_batch(&st, &["bad-mac".to_owned()], 1_700_000_000).is_err());
     }
 }
