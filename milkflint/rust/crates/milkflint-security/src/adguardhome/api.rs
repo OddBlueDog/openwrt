@@ -57,6 +57,10 @@ pub async fn http(
         req.push_str("Content-Type: application/json\r\nContent-Length: ");
         req.push_str(&data.len().to_string());
         req.push_str("\r\n");
+    } else if matches!(method, "POST" | "PUT" | "PATCH") {
+        // AdGuard Home's CSRF middleware requires Content-Length: 0 with no
+        // Content-Type header for body-less data-modifying requests.
+        req.push_str("Content-Length: 0\r\n");
     }
     req.push_str("\r\n");
     req.push_str(&data);
@@ -183,6 +187,38 @@ mod tests {
             sent,
             format!(
                 "POST /control/login HTTP/1.0\r\nHost: {addr}\r\nAccept: application/json\r\nCookie: c=1\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{{ \"name\": \"m\" }}"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_post_sends_zero_length_without_content_type() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut got = vec![0_u8; 4096];
+            let n = c.read(&mut got).await.unwrap();
+            c.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&got[..n]).into_owned()
+        });
+        let addr = format!("127.0.0.1:{port}");
+        let r = http(
+            &addr,
+            "POST",
+            "/control/querylog_clear",
+            None,
+            Some("agh_session=ab"),
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        let sent = server.await.unwrap();
+        assert_eq!(
+            sent,
+            format!(
+                "POST /control/querylog_clear HTTP/1.0\r\nHost: {addr}\r\nAccept: application/json\r\nCookie: agh_session=ab\r\nContent-Length: 0\r\n\r\n"
             )
         );
     }

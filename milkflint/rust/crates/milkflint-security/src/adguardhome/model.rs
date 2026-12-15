@@ -56,6 +56,10 @@ pub const DNSMASQ: &str = "127.0.0.1:53";
 pub const API_USER: &str = "milkflint";
 /// Its query log, in RAM.
 pub const QUERYLOG_DIR: &str = "/tmp/adguardhome";
+/// Default cap on `/tmp/adguardhome` in MiB, matching `adguardhome.init`.
+pub const QUERYLOG_MAX_MB_DEFAULT: u64 = 64;
+/// One mebibyte in bytes.
+const MIB: u64 = 1 << 20;
 /// Lookups a second from one address, at most.
 pub const RATELIMIT: u32 = 300;
 /// Where the page finds its licence.
@@ -223,6 +227,46 @@ pub fn uses_router_login(milkflint: Option<&Package>, config_exists: bool) -> bo
 /// Whether it's turned on (`adguardhome.config.enabled`).
 pub fn enabled(adguardhome: Option<&Package>) -> bool {
     get_is(adguardhome, "config", "enabled", "1")
+}
+
+/// Cap on [`QUERYLOG_DIR`] in bytes (`adguardhome.config.querylog_max_mb`,
+/// default 64 MiB; `0` disables the cap, invalid values fall back to the
+/// default, matching `adguardhome.init`).
+pub fn querylog_max_bytes(adguardhome: Option<&Package>) -> Option<u64> {
+    let default = QUERYLOG_MAX_MB_DEFAULT.saturating_mul(MIB);
+    let Some(raw) = adguardhome
+        .and_then(|p| p.get("config", "querylog_max_mb"))
+        .and_then(UciValue::as_str)
+    else {
+        return Some(default);
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(default);
+    }
+    let Ok(mb) = raw.parse::<u64>() else {
+        return Some(default);
+    };
+    if mb == 0 {
+        return None;
+    }
+    Some(mb.checked_mul(MIB).unwrap_or(default))
+}
+
+/// Soft byte threshold (80% of `max_bytes`) at which the monitor clears the
+/// query log via AdGuard Home's API before it hits the `tmpfs` ceiling.
+pub const fn querylog_trim_bytes(max_bytes: u64) -> u64 {
+    let Some(fifth) = max_bytes.checked_div(5) else {
+        return 0;
+    };
+    max_bytes.saturating_sub(fifth)
+}
+
+/// Whether AdGuard Home's YAML writes its query log into [`QUERYLOG_DIR`].
+pub fn uses_ram_querylog(yaml_text: &str) -> bool {
+    let tree = yaml::parse(yaml_text);
+    yaml::value(tree.as_ref(), "querylog.dir_path")
+        .as_str()
+        .is_some_and(|p| p.trim_end_matches('/') == QUERYLOG_DIR)
 }
 
 /// The installed package's version, from apk's database.
@@ -2146,6 +2190,59 @@ mod tests {
             ),
             Some("854".into())
         );
+    }
+
+    #[test]
+    fn querylog_cap_parsing_and_thresholds() {
+        let mib = 1_u64 << 20;
+        // Missing config or option defaults to 64 MiB
+        assert_eq!(querylog_max_bytes(None), Some(64 * mib));
+        let empty = pkg(
+            "adguardhome",
+            "config adguardhome 'config'\n\toption enabled '1'\n",
+        );
+        assert_eq!(querylog_max_bytes(Some(&empty)), Some(64 * mib));
+        // Explicit 0 disables the cap
+        let off = pkg(
+            "adguardhome",
+            "config adguardhome 'config'\n\toption querylog_max_mb '0'\n",
+        );
+        assert_eq!(querylog_max_bytes(Some(&off)), None);
+        let off_zeros = pkg(
+            "adguardhome",
+            "config adguardhome 'config'\n\toption querylog_max_mb '00'\n",
+        );
+        assert_eq!(querylog_max_bytes(Some(&off_zeros)), None);
+        // Custom positive values
+        let custom = pkg(
+            "adguardhome",
+            "config adguardhome 'config'\n\toption querylog_max_mb '128'\n",
+        );
+        assert_eq!(querylog_max_bytes(Some(&custom)), Some(128 * mib));
+        // Invalid values fall back to default
+        for bad in ["-5", "abc", "", "64M"] {
+            let p = pkg(
+                "adguardhome",
+                &format!("config adguardhome 'config'\n\toption querylog_max_mb '{bad}'\n"),
+            );
+            assert_eq!(querylog_max_bytes(Some(&p)), Some(64 * mib));
+        }
+        // Soft trim threshold is 80% of cap
+        assert_eq!(querylog_trim_bytes(64 * mib), 64 * mib - (64 * mib) / 5);
+        assert_eq!(querylog_trim_bytes(mib), mib - mib / 5);
+        assert_eq!(querylog_trim_bytes(0), 0);
+        // Only trim when querylog.dir_path points to /tmp/adguardhome
+        assert!(uses_ram_querylog(
+            "querylog:\n  dir_path: /tmp/adguardhome\n"
+        ));
+        assert!(uses_ram_querylog(
+            "querylog:\n  dir_path: \"/tmp/adguardhome/\"\n"
+        ));
+        assert!(!uses_ram_querylog("querylog:\n  dir_path: \"\"\n"));
+        assert!(!uses_ram_querylog(
+            "querylog:\n  dir_path: /mnt/usb/adguardhome\n"
+        ));
+        assert!(!uses_ram_querylog("dns:\n  port: 3053\n"));
     }
 
     mod props {

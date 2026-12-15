@@ -40,7 +40,8 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use super::api::{self, Alive};
 use super::model::{
-    self, AGH_INIT, CONFIG, DEVCTL_PREFIX, PAUSE, ROUTER_CLIENT, STATE, TABLE, VPN_PORT, WEB_PORT,
+    self, AGH_INIT, CONFIG, DEVCTL_PREFIX, PAUSE, QUERYLOG_DIR, ROUTER_CLIENT, STATE, TABLE,
+    VPN_PORT, WEB_PORT,
 };
 use super::service::{Env, RUN, time_of};
 use super::yaml::{self, Repl};
@@ -57,6 +58,10 @@ const RETRY_S: i64 = 300;
 const BLOCK_RETRY_S: i64 = 30;
 /// The VPN tunnels' clients kept up this often.
 const VPN_EVERY_S: i64 = 10;
+/// Its RAM query log's size checked this often.
+const QUERYLOG_EVERY_S: i64 = 30;
+/// One mebibyte in bytes.
+const MIB: u64 = 1 << 20;
 /// Its API's replies at most: a hung AdGuard Home mustn't hold up the checks.
 const API_S: u64 = 2;
 /// Where the table goes for `nft -f`.
@@ -71,6 +76,7 @@ pub struct Monitor<R: Runner = SystemRunner> {
     vpn_uid: Option<String>,
     redirect_on: bool,
     zones_at: i64,
+    querylog_at: i64,
     stopped_at: Option<i64>,
     last_rules: Option<String>,
     saved: Option<String>,
@@ -113,6 +119,7 @@ impl<R: Runner> Monitor<R> {
             vpn_uid,
             redirect_on: false,
             zones_at: 0,
+            querylog_at: 0,
             stopped_at: None,
             last_rules: None,
             saved: None,
@@ -806,10 +813,58 @@ impl<R: Runner> Monitor<R> {
         }
     }
 
+    /// Bytes currently held by AdGuard Home's RAM query log files.
+    fn querylog_bytes(&self) -> u64 {
+        ["querylog.json", "querylog.json.1"]
+            .into_iter()
+            .filter_map(|name| {
+                std::fs::symlink_metadata(self.env.root.path(format!("{QUERYLOG_DIR}/{name}"))).ok()
+            })
+            .filter(std::fs::Metadata::is_file)
+            .fold(0_u64, |acc, m| acc.saturating_add(m.len()))
+    }
+
+    /// Clears AdGuard Home's RAM query log via its API before it hits the
+    /// `tmpfs` ceiling, avoiding `ENOSPC` errors when a busy network writes
+    /// past the cap.
+    async fn trim_querylog(&mut self) {
+        self.querylog_at = self.env.now();
+        let Some(max_bytes) = model::querylog_max_bytes(self.env.uci("adguardhome").as_ref())
+        else {
+            return;
+        };
+        let used = self.querylog_bytes();
+        if used < model::querylog_trim_bytes(max_bytes) {
+            return;
+        }
+        if !self
+            .env
+            .read(CONFIG)
+            .as_deref()
+            .is_some_and(model::uses_ram_querylog)
+        {
+            return;
+        }
+        if self
+            .api("POST", "/control/querylog_clear", None)
+            .await
+            .is_some()
+        {
+            let used_mb = used.saturating_add(MIB >> 1).checked_div(MIB).unwrap_or(0);
+            let max_mb = max_bytes.checked_div(MIB).unwrap_or(0);
+            self.env
+                .log(&format!(
+                    "AdGuard Home's query log reached {used_mb} MiB (cap {max_mb} MiB): cleared to keep /tmp free"
+                ))
+                .await;
+        }
+    }
+
     /// The zones, networks or mode changed (its init's reload, SIGHUP).
     pub async fn reread(&mut self) {
         self.zones_at = 0;
         self.vpn_at = 0;
+        self.querylog_at = 0;
         self.follow_lan_address().await;
     }
 
@@ -875,6 +930,9 @@ impl<R: Runner> Monitor<R> {
                 self.vpn_sync(bus).await;
             }
             self.redirect(true).await;
+            if self.env.now().saturating_sub(self.querylog_at) >= QUERYLOG_EVERY_S {
+                self.trim_querylog().await;
+            }
         } else {
             let up = self.running(bus).await;
             let since = self.state.get("since").and_then(Value::as_i64).unwrap_or(0);
@@ -1153,5 +1211,126 @@ mod tests {
         // the one that could let go in place kept its settings
         let kept = list.iter().find(|o| o["name"] == json!(two)).unwrap();
         assert_eq!(kept["safe_search"], json!({ "enabled": true }));
+    }
+
+    /// A pretend web interface that enforces AdGuard Home's `ensureContentType`
+    /// check on `POST /control/querylog_clear` and deletes the query log files.
+    async fn querylog_web(
+        root: std::path::PathBuf,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cleared = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&cleared);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else {
+                    return;
+                };
+                let mut b = vec![0_u8; 8192];
+                let n = c.read(&mut b).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]).into_owned();
+                let reply = if req.starts_with("POST /control/login") {
+                    "HTTP/1.0 200 OK\r\nSet-Cookie: agh_session=00ff00ff00ff00ff00ff00ff00ff00ff; Path=/\r\n\r\n"
+                } else if !req.contains("Cookie: agh_session=00ff00ff00ff00ff00ff00ff00ff00ff") {
+                    "HTTP/1.0 401 Unauthorized\r\n\r\n"
+                } else if req.starts_with("POST /control/querylog_clear ") {
+                    // Match AdGuard Home's ensureContentType: empty body must NOT carry Content-Type
+                    let lower = req.to_ascii_lowercase();
+                    if lower.contains("\r\ncontent-type:") {
+                        "HTTP/1.0 415 Unsupported Media Type\r\n\r\n"
+                    } else {
+                        for name in ["querylog.json", "querylog.json.1"] {
+                            drop(std::fs::remove_file(
+                                root.join(QUERYLOG_DIR.trim_start_matches('/')).join(name),
+                            ));
+                        }
+                        seen.lock().unwrap().push(req);
+                        "HTTP/1.0 200 OK\r\n\r\n"
+                    }
+                } else if req.starts_with("GET /control/clients") {
+                    "HTTP/1.0 200 OK\r\n\r\n{\"clients\":[]}"
+                } else {
+                    "HTTP/1.0 200 OK\r\n\r\n"
+                };
+                let _ = c.write_all(reply.as_bytes()).await;
+            }
+        }));
+        (addr, cleared)
+    }
+
+    #[tokio::test]
+    async fn querylog_trimmed_near_cap_and_skipped_when_disabled_or_off_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        router(dir.path(), true, true);
+        // Set a small 1 MiB cap so the test stays fast and light on disk
+        std::fs::write(
+            dir.path().join("etc/config/adguardhome"),
+            "config adguardhome 'config'\n\toption enabled '1'\n\toption querylog_max_mb '1'\n",
+        )
+        .unwrap();
+        let qdir = dir.path().join(QUERYLOG_DIR.trim_start_matches('/'));
+        std::fs::create_dir_all(&qdir).unwrap();
+        let (web, cleared) = querylog_web(dir.path().to_path_buf()).await;
+        let fake = FakeUbusd::start().unwrap();
+        let sys = Bus::start_at(fake.path(), system_objects(true));
+        sys.connected(Duration::from_secs(5)).await.unwrap();
+        let bus = Bus::start_at(fake.path(), Vec::new());
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let runner = FakeRunner::new()
+            .answer("/usr/sbin/nft delete", Output::ok(""))
+            .answer("/usr/sbin/nft -f", Output::ok(""))
+            .answer("/usr/bin/logger", Output::ok(""))
+            .answer("/usr/bin/logger", Output::ok(""));
+        let mut e = env(dir.path(), runner, Some(web));
+        e.dns = echo_dns().await;
+        let seen_cmds = Arc::clone(&e.runner);
+        let mut m = Monitor::new(e);
+        m.start().await;
+
+        // 1. Below 80% of 1 MiB (500 KiB total): no clear
+        std::fs::write(qdir.join("querylog.json"), vec![b'x'; 500 * 1024]).unwrap();
+        m.tick(&bus).await;
+        assert!(cleared.lock().unwrap().is_empty());
+
+        // 2. Across querylog.json + querylog.json.1 >= 80% (900 KiB): clears via API and logs
+        std::fs::write(qdir.join("querylog.json.1"), vec![b'x'; 400 * 1024]).unwrap();
+        m.reread().await;
+        m.tick(&bus).await;
+        assert_eq!(cleared.lock().unwrap().len(), 1);
+        assert!(!qdir.join("querylog.json").exists());
+        assert!(!qdir.join("querylog.json.1").exists());
+        let ran: Vec<String> = seen_cmds.seen().iter().map(Cmd::display).collect();
+        assert!(ran.iter().any(|c| {
+            c == "/usr/bin/logger -t milkflint-adguardhome AdGuard Home's query log reached 1 MiB (cap 1 MiB): cleared to keep /tmp free"
+        }));
+
+        // 3. querylog_max_mb '0' disables trimming even above 900 KiB
+        std::fs::write(
+            dir.path().join("etc/config/adguardhome"),
+            "config adguardhome 'config'\n\toption enabled '1'\n\toption querylog_max_mb '0'\n",
+        )
+        .unwrap();
+        std::fs::write(qdir.join("querylog.json"), vec![b'x'; 900 * 1024]).unwrap();
+        m.reread().await;
+        m.tick(&bus).await;
+        assert_eq!(cleared.lock().unwrap().len(), 1);
+
+        // 4. Custom querylog.dir_path outside /tmp/adguardhome is left alone
+        std::fs::write(
+            dir.path().join("etc/config/adguardhome"),
+            "config adguardhome 'config'\n\toption enabled '1'\n\toption querylog_max_mb '1'\n",
+        )
+        .unwrap();
+        let conf_path = dir.path().join(CONFIG.trim_start_matches('/'));
+        let moved = std::fs::read_to_string(&conf_path).unwrap().replace(
+            "dir_path: /tmp/adguardhome",
+            "dir_path: /mnt/usb/adguardhome",
+        );
+        std::fs::write(&conf_path, moved).unwrap();
+        m.reread().await;
+        m.tick(&bus).await;
+        assert_eq!(cleared.lock().unwrap().len(), 1);
     }
 }

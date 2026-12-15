@@ -14,15 +14,57 @@ USE_PROCD=1
 
 PROG=/usr/bin/AdGuardHome
 QUERYLOG_DIR=/tmp/adguardhome
+QUERYLOG_MAX_MB_DEFAULT=64
+
+querylog_max_mb() {
+	local v
+	config_get v config querylog_max_mb "$QUERYLOG_MAX_MB_DEFAULT"
+	case "$v" in
+		''|*[!0-9]*) v="$QUERYLOG_MAX_MB_DEFAULT" ;;
+	esac
+	# strip leading zeros so tmpfs's size= parser doesn't read octal
+	while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do
+		v="${v#0}"
+	done
+	echo "$v"
+}
+
+querylog_mounted() {
+	awk -v d="$QUERYLOG_DIR" '$2 == d && $3 == "tmpfs" { found = 1; exit } END { exit !found }' /proc/mounts 2> /dev/null
+}
+
+unmount_querylog() {
+	querylog_mounted || return 0
+	umount "$QUERYLOG_DIR" 2> /dev/null || umount -l "$QUERYLOG_DIR" 2> /dev/null || true
+}
+
+mount_querylog() {
+	local max_mb="$1"
+	if [ "$max_mb" = 0 ]; then
+		unmount_querylog
+		return 0
+	fi
+	if querylog_mounted; then
+		mount -t tmpfs -o "remount,size=${max_mb}M,noexec,nosuid,nodev" tmpfs "$QUERYLOG_DIR" 2> /dev/null ||
+			echo "adguardhome: could not resize $QUERYLOG_DIR tmpfs to ${max_mb}M" >&2
+		return 0
+	fi
+	# clear any files sitting on /tmp before mounting over them
+	rm -rf "$QUERYLOG_DIR"
+	mkdir -m 0700 -p "$QUERYLOG_DIR"
+	if ! mount -t tmpfs -o "size=${max_mb}M,mode=0700,noexec,nosuid,nodev" tmpfs "$QUERYLOG_DIR" 2> /dev/null; then
+		echo "adguardhome: could not mount ${max_mb}M tmpfs on $QUERYLOG_DIR" >&2
+	fi
+}
 
 start_service() {
 	config_load adguardhome
 
-	local enabled config_file work_dir user group verbose gc maxprocs memlimit
+	local enabled config_file work_dir user group verbose gc maxprocs memlimit max_mb
 	config_get_bool enabled config enabled 0
-	[ "$enabled" = 1 ] || return 0
+	[ "$enabled" = 1 ] || { unmount_querylog; return 0; }
 	# MilkFlint as an access point: the main router answers DNS
-	[ "$(uci -q get milkflint.mode.mode)" != ap ] || return 0
+	[ "$(uci -q get milkflint.mode.mode)" != ap ] || { unmount_querylog; return 0; }
 	config_get config_file config config_file /etc/adguardhome/AdGuardHome.yaml
 	config_get work_dir config work_dir /srv/adguardhome
 	config_get user config user adguardhome
@@ -31,6 +73,7 @@ start_service() {
 	config_get gc config gc 0
 	config_get maxprocs config maxprocs 0
 	config_get memlimit config memlimit 0
+	max_mb=$(querylog_max_mb)
 
 	# MilkFlint's page writes it before turning the service on: without it,
 	# AdGuard Home would start its setup wizard on every address
@@ -39,6 +82,7 @@ start_service() {
 	local config_dir
 	config_dir=$(dirname "$config_file")
 	[ "$config_dir" != /etc ] || { echo 'adguardhome: its settings need a directory of their own' >&2; return 1; }
+	mount_querylog "$max_mb"
 	mkdir -m 0700 -p "$config_dir" "$work_dir" "$QUERYLOG_DIR"
 	chown -R "$user:$group" "$config_dir" "$work_dir" "$QUERYLOG_DIR"
 	chmod 0600 "$config_file"
@@ -51,6 +95,9 @@ start_service() {
 	[ "$maxprocs" -le 0 ] || procd_append_param env GOMAXPROCS="$maxprocs"
 	# Go reads a bare number as bytes
 	[ "$memlimit" -le 0 ] || procd_append_param env GOMEMLIMIT="${memlimit}MiB"
+	# changes only when toggling tmpfs on/off so procd restarts the jail's
+	# mount namespace on 0 <-> >0, while live resizes need no restart
+	querylog_mounted && procd_append_param env MILKFLINT_QUERYLOG_TMPFS=1
 
 	procd_set_param user "$user"
 	procd_set_param group "$group"
@@ -66,6 +113,15 @@ start_service() {
 	config_list_foreach config jail_mount procd_add_jail_mount
 	config_list_foreach config jail_mount_rw procd_add_jail_mount_rw
 	procd_close_instance
+}
+
+service_stopped() {
+	config_load adguardhome
+	local enabled
+	config_get_bool enabled config enabled 0
+	if [ "$enabled" != 1 ] || [ "$(uci -q get milkflint.mode.mode)" = ap ] || [ "$(querylog_max_mb)" = 0 ]; then
+		unmount_querylog
+	fi
 }
 
 service_triggers() {
