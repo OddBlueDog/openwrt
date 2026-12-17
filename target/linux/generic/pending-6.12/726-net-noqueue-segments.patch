@@ -43,7 +43,7 @@ a single old flow in the wireless backport.
  #include <linux/etherdevice.h>
  #include <linux/ethtool.h>
  #include <linux/skbuff.h>
-@@ -3703,6 +3704,61 @@
+@@ -3703,6 +3704,65 @@
  }
  EXPORT_SYMBOL(netif_skb_features);
  
@@ -52,6 +52,10 @@ a single old flow in the wireless backport.
 + */
 +static const struct netdev_segment_ops __rcu *segment_ops;
 +static DEFINE_STATIC_KEY_FALSE(segment_enabled);
++/* Not RTNL: a module's parameter lock is held here as its switch is
++ * written, and mac80211 takes that one under RTNL as a radio registers.
++ */
++static DEFINE_MUTEX(segment_lock);
 +
 +int netdev_register_segments(const struct netdev_segment_ops *ops)
 +{
@@ -59,26 +63,26 @@ a single old flow in the wireless backport.
 +
 +	if (!ops || !ops->ops || !ops->xmit)
 +		return -EINVAL;
-+	rtnl_lock();
++	mutex_lock(&segment_lock);
 +	if (rcu_access_pointer(segment_ops))
 +		ret = -EBUSY;
 +	else {
 +		rcu_assign_pointer(segment_ops, ops);
 +		static_branch_enable(&segment_enabled);
 +	}
-+	rtnl_unlock();
++	mutex_unlock(&segment_lock);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(netdev_register_segments);
 +
 +void netdev_unregister_segments(const struct netdev_segment_ops *ops)
 +{
-+	rtnl_lock();
++	mutex_lock(&segment_lock);
 +	if (rcu_access_pointer(segment_ops) == ops) {
 +		static_branch_disable(&segment_enabled);
 +		RCU_INIT_POINTER(segment_ops, NULL);
 +	}
-+	rtnl_unlock();
++	mutex_unlock(&segment_lock);
 +	synchronize_net();
 +}
 +EXPORT_SYMBOL_GPL(netdev_unregister_segments);
@@ -105,7 +109,7 @@ a single old flow in the wireless backport.
  static int xmit_one(struct sk_buff *skb, struct net_device *dev,
  		    struct netdev_queue *txq, bool more)
  {
-@@ -4610,10 +4666,24 @@
+@@ -4610,10 +4670,24 @@
  		 */
  		if (READ_ONCE(txq->xmit_lock_owner) != cpu) {
  			bool is_list = false;
@@ -130,7 +134,7 @@ a single old flow in the wireless backport.
  			skb = validate_xmit_skb(skb, dev, &again);
  			if (!skb)
  				goto out;
-@@ -4624,7 +4694,10 @@
+@@ -4624,7 +4698,10 @@
  				is_list = !!skb->next;
  
  				dev_xmit_recursion_inc();
