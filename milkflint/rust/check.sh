@@ -43,9 +43,9 @@ if [[ "${DEEP:-}" == 1 ]]; then
   echo "    $((size / 1024)) KiB"
   ((size <= 4718592)) || { echo "error: over the 4.5 MB budget" >&2; exit 1; }
   cargo bloat --release --target aarch64-unknown-linux-musl -p milkflintd --crates -n 15
-  echo "==> fuzzing (fuzz/: ubus and the JSON reader, ${FUZZ_SECONDS:-60} s each)"
+  echo "==> fuzzing (fuzz/: ubus, JSON, netlink and intervals, ${FUZZ_SECONDS:-60} s each)"
   (cd fuzz && cargo clippy -q --bins -- -D warnings)
-  for t in ubus_message ubus_blobmsg json_parse; do
+  for t in ubus_message ubus_blobmsg json_parse nft_reply inet_intervals; do
     mkdir -p "fuzz/corpus/$t"
     cargo +nightly fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- \
       -max_total_time="${FUZZ_SECONDS:-60}" -timeout=10 -print_final_stats=1 2>&1 |

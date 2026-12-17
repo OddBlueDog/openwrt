@@ -102,3 +102,25 @@ test('one-pass LAN grouping stays hidden and untouched when saving or restoring 
   assert.deepEqual(toChanges(on.form, on), []);
   assert.deepEqual(applied(saved, toChanges(defaults, on))['milkflint'], milkflint);
 });
+
+test('the forwarding settings a first boot turns on outlast a save and Restore defaults', () => {
+  // uci-defaults.sh writes them once: a section dropped here would turn them off for good
+  const milkflint = [
+    section('steering', 'steering', { defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' }),
+    section('wifi', 'wifi', { tx_segments: '1', indexed_tokens: '0' }),
+    section('gro', 'gro', { udp_fraglist: '1' }),
+  ];
+  const base = { network: [], sqm: [], firewall: [] };
+  const data = tuningData({ ...base, milkflint });
+  assert.deepEqual(changedSettings(data.form, data), []);
+  assert.deepEqual(toChanges(data.form, data), []);
+  const changed = { ...data.form, wifiAll: false, retries: '7', gro: 'plain' as const, groMax: '8192' };
+  const saved = applied({ milkflint }, toChanges(changed, data))['milkflint'];
+  assert.deepEqual(saved, [
+    { ...milkflint[0], wifi_all: '0' },
+    { ...milkflint[1], retries: '7' },
+    { ...milkflint[2], mode: 'plain', max_size: '8192' },
+  ]);
+  const on = tuningData({ ...base, milkflint: saved });
+  assert.deepEqual(applied({ milkflint: saved }, toChanges(defaults, on))['milkflint'], milkflint);
+});

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:50:05 +0000
+Subject: [PATCH] wifi: mt76: mt7915: tests: when the indexed TX tokens are
+ used
+
+mt7915_dma_init() swaps the token IDR for the indexed table only where the
+host has every ID of an MT7986 to itself. Check that it does there, and
+that it stays with the IDR with the option off, an ID range that doesn't
+start at zero, fewer IDs than the table has, another chip, or WED attached.
+Each time the allocator in use hands out the first ID and takes it back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt7915/tests/dma-test.c | 99 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 99 insertions(+)
+
+diff --git a/mt7915/tests/dma-test.c b/mt7915/tests/dma-test.c
+index 8d27af7d..ba4cf780 100644
+--- a/mt7915/tests/dma-test.c
++++ b/mt7915/tests/dma-test.c
+@@ -981,6 +981,97 @@ static void mt7915_dma_test_reset_force(struct kunit *test)
+ 			MT7915_RX_RING_SIZE - 1);
+ }
+ 
++/* --- indexed tx tokens ----------------------------------------------------- */
++
++static void mt7915_dma_test_set_tokens(void *on)
++{
++	indexed_tokens = !!on;
++}
++
++struct mt7915_dma_test_tokens {
++	bool off;	/* not asked for */
++	u32 rev;	/* 0: the MT7986 */
++	u16 start;	/* 0: all the IDs from the first */
++	u16 size;	/* 0: as many as the table has */
++	bool wed;
++};
++
++/* The table stands in for the IDR only where the host has every ID of an
++ * MT7986 to itself, since it has no room for another range and WED takes IDs
++ * of its own as flows bind. Whichever is used hands out the first ID, and
++ * takes it back.
++ */
++static void mt7915_dma_test_tokens(struct kunit *test,
++				   struct mt7915_dma_test_tokens c, bool want)
++{
++	struct mt7915_dev *dev = mt7915_dma_test_dev(test);
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt76_txwi_cache slot = {}, *txwi = &slot;
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_dma_test_set_tokens,
++			(void *)(uintptr_t)indexed_tokens), 0);
++	indexed_tokens = !c.off;
++	if (c.rev)
++		mdev->rev = c.rev;
++	mdev->token_start = c.start;
++	mdev->token_size = c.size ?: MT76_INDEXED_TOKENS;
++	if (c.wed)
++		mt76_test_wed_init(test, &mdev->mmio.wed);
++	__mt7915_dma_test_init(test, dev, false);
++
++	KUNIT_EXPECT_EQ(test, !!mdev->tx_tokens, want);
++	KUNIT_ASSERT_EQ(test, mt76_token_consume(mdev, &txwi), c.start);
++	KUNIT_EXPECT_EQ(test, idr_is_empty(&mdev->token), want);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_token_release(mdev, c.start, NULL),
++			    &slot);
++	KUNIT_EXPECT_EQ(test, mdev->token_count, 0);
++}
++
++static void mt7915_dma_test_tokens_indexed(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = {};
++
++	mt7915_dma_test_tokens(test, c, true);
++}
++
++static void mt7915_dma_test_tokens_off(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = { .off = true };
++
++	mt7915_dma_test_tokens(test, c, false);
++}
++
++static void mt7915_dma_test_tokens_range(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = { .start = 4096 };
++
++	mt7915_dma_test_tokens(test, c, false);
++}
++
++static void mt7915_dma_test_tokens_fewer(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = { .size = 4096 };
++
++	mt7915_dma_test_tokens(test, c, false);
++}
++
++static void mt7915_dma_test_tokens_mt7916(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = { .rev = 0x79060000 };
++
++	mt7915_dma_test_tokens(test, c, false);
++}
++
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++static void mt7915_dma_test_tokens_wed(struct kunit *test)
++{
++	struct mt7915_dma_test_tokens c = { .wed = true };
++
++	mt7915_dma_test_tokens(test, c, false);
++}
++#endif
++
+ static struct kunit_case mt7915_dma_test_cases[] = {
+ 	KUNIT_CASE(mt7915_dma_test_config),
+ 	KUNIT_CASE(mt7915_dma_test_prefetch),
+@@ -1001,6 +1092,14 @@ static struct kunit_case mt7915_dma_test_cases[] = {
+ 	KUNIT_CASE(mt7915_dma_test_lifecycle),
+ 	KUNIT_CASE(mt7915_dma_test_dbdc_reset),
+ 	KUNIT_CASE(mt7915_dma_test_reset_force),
++	KUNIT_CASE(mt7915_dma_test_tokens_indexed),
++	KUNIT_CASE(mt7915_dma_test_tokens_off),
++	KUNIT_CASE(mt7915_dma_test_tokens_range),
++	KUNIT_CASE(mt7915_dma_test_tokens_fewer),
++	KUNIT_CASE(mt7915_dma_test_tokens_mt7916),
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++	KUNIT_CASE(mt7915_dma_test_tokens_wed),
++#endif
+ 	{}
+ };
+ 

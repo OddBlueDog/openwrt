@@ -7,8 +7,8 @@
 // - cake.drop_one_segment "1": when CAKE drops from a grouped (GRO) packet
 //   it takes whole, one packet of it rather than the whole group
 //   (drop_one_segment); only with no-split-gso, and only for fraglist GRO
-//   packets: a plain GRO packet has no separate packets to take one from,
-//   and Automatic GRO is plain GRO whenever CAKE takes groups whole;
+//   packets (the default): a plain GRO packet has no separate packets to take
+//   one from;
 // - cake.sparse_ahead: how far ahead of the shaper a new flow's packet may
 //   go on a download, 1 to 1000 µs (sparse_ahead_us); anything else off;
 // - cake.ifb_direct "1": the download's ifb hands what CAKE lets through

@@ -493,4 +493,33 @@ if [ -z "$(uci -q get milkflint.defaults.wifi_dtim)" ]; then
 		UCI
 	fi
 fi
+
+# Forwarding and MT7986 host-path Wi-Fi defaults: UDP GSO bridge deferral,
+# bounded UDP fraglist GRO, wireless FDB cache, connected neighbour header
+# reuse, upload TCP L4 hash reuse, batched mac80211 segment-list enqueue,
+# and indexed MT7986 transmit tokens (mutually exclusive with WED; bin/wed
+# yields automatically whenever WED is enabled). Restricted LAN<->Wi-Fi
+# bridge offload (flow_offloading_bridge_lan) and dsa_gro stay opt-in so
+# WAN-heavy workloads avoid per-packet bridge hook overhead on Wi-Fi RX.
+# Only set options that aren't already chosen, once per router.
+if [ -z "$(uci -q get milkflint.defaults.forwarding)" ]; then
+	uci -q get milkflint.steering > /dev/null || uci set milkflint.steering=steering
+	uci -q get milkflint.wifi > /dev/null || uci set milkflint.wifi=wifi
+	uci -q get milkflint.gro > /dev/null || uci set milkflint.gro=gro
+	for key in \
+		steering.defer_udp \
+		steering.wifi_fdb \
+		steering.cached_xmit \
+		steering.upload_hash \
+		wifi.tx_segments \
+		wifi.indexed_tokens \
+		gro.udp_fraglist; do
+		[ -n "$(uci -q get "milkflint.$key")" ] || uci set "milkflint.$key=1"
+	done
+	uci -q batch <<-UCI
+		set milkflint.defaults=defaults
+		set milkflint.defaults.forwarding='1'
+		commit milkflint
+	UCI
+fi
 exit 0

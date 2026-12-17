@@ -543,6 +543,26 @@ mod tests {
                 prop_assert_eq!(actual, want, "probe={} rendered={}", probe, rendered);
             }
         }
+
+        #[test]
+        fn arbitrary_strings_never_inject_into_coalesced_intervals(
+            entries in prop::collection::vec("\\PC{0,64}", 0..24),
+        ) {
+            for v6 in [false, true] {
+                let rendered = coalesce_intervals(entries.iter().map(String::as_str), v6);
+                if rendered.is_empty() {
+                    continue;
+                }
+                for tok in rendered.split(", ") {
+                    prop_assert!(!tok.is_empty());
+                    prop_assert!(
+                        tok.bytes()
+                            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'/' | b'-')),
+                        "unsafe token: {tok:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn parse_rendered_v4(s: &str) -> (u32, u32) {

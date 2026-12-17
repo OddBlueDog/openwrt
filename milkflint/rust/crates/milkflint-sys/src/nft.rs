@@ -1035,8 +1035,54 @@ mod tests {
 
     proptest! {
         #[test]
-        fn arbitrary_reply_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
-            let _ = parse_reply(&bytes, 1);
+        fn arbitrary_reply_bytes_never_panic_or_contradict(
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+            ack_seq in any::<u32>(),
+        ) {
+            let reply = parse_reply(&bytes, ack_seq);
+            prop_assert!(!(reply.acked && reply.error.is_some()));
+            if reply.acked {
+                prop_assert!(bytes.len() >= 2 * NLMSG_HDRLEN + 4);
+            }
+        }
+
+        #[test]
+        fn arbitrary_batch_inputs_frame_cleanly(
+            table in "\\PC{0,32}",
+            set in "\\PC{0,32}",
+            keys in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..48), 0..10),
+            timeouts in prop::collection::vec(prop_oneof![Just(None), Just(Some(0_u64)), (1_u64..100_000).prop_map(Some)], 0..10),
+        ) {
+            let elems: Vec<Element<'_>> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| Element {
+                    key: k,
+                    timeout_ms: timeouts.get(i).copied().flatten(),
+                })
+                .collect();
+            let destroy: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            if let Ok((batch, ack_seq)) = replace_batch(&table, &[SetUpdate { set: &set, elements: &elems }]) {
+                let msgs = nl_messages(&batch);
+                prop_assert!(msgs.len() >= 3);
+                prop_assert_eq!(msgs[0].0, NFNL_MSG_BATCH_BEGIN);
+                prop_assert_eq!(msgs[0].2, 0);
+                let last = msgs.last().unwrap();
+                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, ack_seq));
+                for &(_, flags, _, _) in &msgs[..msgs.len() - 1] {
+                    prop_assert_eq!(flags & NLM_F_ACK, 0);
+                }
+            }
+            if let Ok(Some((batch, ack_seq))) = update_batch(&table, &[SetDelta { set: &set, destroy: &destroy, add: &elems }]) {
+                let msgs = nl_messages(&batch);
+                prop_assert!(msgs.len() >= 3);
+                prop_assert_eq!(msgs[0].0, NFNL_MSG_BATCH_BEGIN);
+                let last = msgs.last().unwrap();
+                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, ack_seq));
+                for &(_, flags, _, _) in &msgs[..msgs.len() - 1] {
+                    prop_assert_eq!(flags & NLM_F_ACK, 0);
+                }
+            }
         }
     }
 }

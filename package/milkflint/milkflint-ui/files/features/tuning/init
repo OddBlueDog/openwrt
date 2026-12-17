@@ -130,8 +130,13 @@ apply() {
 	put twt "$(uci -q show milkflint.wifi | grep '\.twt_')" /usr/libexec/milkflint/wifi-twt
 	put muru "$(uci -q show milkflint.wifi | grep '\.muru_')" /usr/libexec/milkflint/wifi-muru
 	put retries "$(uci -q get milkflint.wifi.retries)" /usr/libexec/milkflint/wifi-retries
+	# These are independent of GRO. Recheck each time in case the
+	# wireless or flowtable module was reloaded.
+	/usr/libexec/milkflint/forwarding ||
+		logger -t milkflint-tuning -p user.warn "Forwarding setting unavailable or invalid, will retry on reload"
 	# what the GRO settings resolve to: sqm and firewall changes count too
-	put_done gro "$(/usr/libexec/milkflint/gro show)" /usr/libexec/milkflint/gro
+	local udp_list="$(uci -q get milkflint.gro.udp_fraglist)"
+	put_done gro "$(/usr/libexec/milkflint/gro show)${udp_list:+ list=$udp_list}" /usr/libexec/milkflint/gro
 }
 
 # at boot the hotplug and packet_steering have just done the same; after an

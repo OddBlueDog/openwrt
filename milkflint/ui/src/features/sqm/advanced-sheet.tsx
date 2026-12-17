@@ -785,9 +785,8 @@ function ExperimentalGroup({
           <>
             When CAKE drops from a download whose grouped packets it keeps whole, it drops one packet of the group rather than the
             whole group, so the download loses less at once. It needs both: CAKE keeping grouped packets whole (Grouped packets,
-            above), and the internet port grouping with fraglist (Receive grouping on Performance Tuning), as a plain GRO packet
-            has no separate packets to drop one of. Automatic picks plain GRO whenever CAKE keeps them whole. sch_cake’s
-            drop_one_segment.
+            above), and the internet port grouping with fraglist (Receive grouping on Performance Tuning, the default), as a plain
+            GRO packet has no separate packets to drop one of. sch_cake’s drop_one_segment.
             {dropMissing && <Note>{NOT_YET}</Note>}
             {dropIdle.map((line) => (
               <Note key={line}>{line}</Note>

@@ -43,8 +43,8 @@ import { type WedConfig, wedOffChanges, wedOn, wedOnChanges } from './wed';
 // - milkflint.gro.whole ("1", "0"): whether Smart Queue's download CAKE takes
 //   GRO packets whole; unset goes with the speed (../sqm/gso.ts). The page
 //   writes sqm's iqdisc_opts to match, as the Smart Queue page does.
-//   Automatic is plain GRO up to 16 KB when the download CAKE takes GRO
-//   packets whole, fraglist GRO otherwise;
+//   Automatic is fraglist GRO: up to 16 KB when the download CAKE takes GRO
+//   packets whole, up to 64 KB otherwise;
 // - the latency settings in ./knobs.ts: milkflint.steering.wifi_all,
 //   .rings_rt, .lan_rps and .rx_delay, the experimental .pdma_stag, .rx_dim_per_ring and
 //   .qdma_tx_dim, milkflint.cake.ecn_drop and .l4s, milkflint.wifi.retries;

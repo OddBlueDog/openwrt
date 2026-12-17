@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 milkflint-core = { path = "../crates/milkflint-core" }
+milkflint-sys = { path = "../crates/milkflint-sys" }
 milkflint-ubus = { path = "../crates/milkflint-ubus" }
 # as the workspace has it: objects keep their keys' order
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
@@ -35,6 +36,20 @@ bench = false
 [[bin]]
 name = "json_parse"
 path = "fuzz_targets/json_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_reply"
+path = "fuzz_targets/nft_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inet_intervals"
+path = "fuzz_targets/inet_intervals.rs"
 test = false
 doc = false
 bench = false

@@ -94,6 +94,8 @@ function stage(name: string, dir = scripts): string {
     .replaceAll('/sys/module/mt76_connac_lib/parameters', wifiParams)
     .replaceAll('/sys/module/mtk_eth/parameters', ethParams)
     .replaceAll('/sys/module/ifb', ifbModule)
+    .replaceAll('/sys/module/', join(root, 'forward-sys') + '/')
+    .replaceAll('/var/run/milkflint-tuning', join(root, 'forward-run'))
     .replaceAll('/sys/kernel/debug/ieee80211', join(root, 'ieee80211'))
     .replaceAll('. /lib/functions.sh', `. ${join(root, 'lib', 'functions.sh')}`)
     .replaceAll('. /lib/functions/network.sh', `. ${join(root, 'lib', 'functions', 'network.sh')}`);
@@ -909,6 +911,7 @@ function tuningApply(settings: Record<string, string>, force = false, groScript?
     'wifi-muru',
     'wifi-retries',
     'gro',
+    'forwarding',
   ]) {
     writeFileSync(join(libexec, name), name === 'gro' && groScript !== undefined ? groScript : '#!/bin/sh\nexit 0\n');
     chmodSync(join(libexec, name), 0o755);
@@ -1301,6 +1304,45 @@ test('muru hotplug: the radio from DEVPATH when there is no DEVICENAME', () => {
   );
 });
 
+test('forwarding experiments are independent and restore boot and administrator defaults', () => {
+  const controls = [
+    ['steering.defer_udp', 'bridge', 'defer_udp'],
+    ['steering.wifi_fdb', 'bridge', 'wifi_fdb'],
+    ['steering.cached_xmit', 'neighbour', 'cached_xmit'],
+    ['steering.upload_hash', 'nf_flow_table', 'upload_hash'],
+    ['wifi.tx_segments', 'mac80211', 'tx_segments'],
+  ] as const;
+  const files = controls.map(([, module, knob]) => {
+    const dir = join(root, 'forward-sys', module, 'parameters');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, knob);
+    writeFileSync(path, 'N');
+    return path;
+  });
+  const actual = (): string => files.map((f) => readFileSync(f, 'utf8').trim()).join('');
+  const fdb = files[1];
+  const tx = files[4];
+  assert.ok(fdb !== undefined && tx !== undefined);
+  writeFileSync(fdb, 'Y');
+  run('forwarding', {});
+  assert.equal(actual(), 'NYNNN');
+  const settings = Object.fromEntries(controls.map(([key], i) => ['milkflint.' + key, i === 1 ? '0' : '1']));
+  run('forwarding', settings);
+  run('forwarding', settings);
+  assert.equal(actual(), 'YNYYY');
+  run('forwarding', {});
+  assert.equal(actual(), 'NYNNN');
+  assert.throws(() => {
+    run('forwarding', { 'milkflint.wifi.tx_segments': 'invalid' });
+  });
+  assert.equal(actual(), 'NYNNN');
+  rmSync(tx);
+  assert.throws(() => {
+    run('forwarding', { 'milkflint.wifi.tx_segments': '1' });
+  });
+  run('forwarding', {});
+});
+
 /** The real GRO script against a pretend /etc/config/sqm and WAN port. */
 function groScript(queues: Record<string, Record<string, string>>): string {
   const r = join(root, 'gro');
@@ -1310,6 +1352,7 @@ function groScript(queues: Record<string, Record<string, string>>): string {
     'lib/functions',
     'sys/class/net/eth1/device',
     'sys/class/net/br-guest',
+    'proc/sys/net/core',
     'sys/class/net/wg_out',
     'var/run',
   ])
@@ -1321,6 +1364,7 @@ function groScript(queues: Record<string, Record<string, string>>): string {
     .replaceAll('. /lib/functions.sh', `. ${join(r, 'lib/functions.sh')}`)
     .replaceAll('. /lib/functions/network.sh', `. ${join(r, 'lib/functions/network.sh')}`)
     .replaceAll('/sys/class/net', join(r, 'sys/class/net'))
+    .replaceAll('/proc/sys/net/core', join(r, 'proc/sys/net/core'))
     .replaceAll('/var/run/milkflint-tuning', join(r, 'var/run'));
 }
 
@@ -1334,7 +1378,8 @@ function groShow(queues: Record<string, Record<string, string>>, uci: Record<str
 }
 
 const NO_QUEUE = 'dev=eth1 mode=fraglist auto=fraglist udp=0 max=65536 whole=0 offload=0';
-const WHOLE = 'dev=eth1 mode=plain auto=plain udp=1 max=16384 whole=1 offload=0';
+const WHOLE = 'dev=eth1 mode=fraglist auto=fraglist udp=0 max=16384 whole=1 offload=0';
+const WHOLE_PLAIN = 'dev=eth1 mode=plain auto=fraglist udp=1 max=16384 whole=1 offload=0';
 const wanQueue = { enabled: '1', interface: 'eth1', download: '650000', iqdisc_opts: 'no-split-gso' };
 const vpnQueue = { enabled: '1', interface: 'wg_out', download: '70000', iqdisc_opts: 'dual-dsthost nat' };
 const guestQueue = { enabled: '1', interface: 'br-guest', download: '25000', iqdisc_opts: 'dual-srchost' };
@@ -1345,15 +1390,26 @@ test('gro: the internet queue’s download options decide, whatever comes before
   assert.equal(groShow({ guest: guestQueue, vpn: vpnQueue, wan: wanQueue }), WHOLE);
 });
 
-test('gro: plain GRO groups forwarded UDP with flow offloading on too, unless set', () => {
+test('gro: automatic is bounded fraglist; explicit plain groups forwarded UDP unless set', () => {
   const offload = { UCI_firewall__defaults_0__flow_offloading: '1' };
+  const plain = { UCI_milkflint_gro_mode: 'plain' };
   assert.equal(groShow({ wan: wanQueue }, offload), WHOLE.replace('offload=0', 'offload=1'));
+  assert.equal(groShow({ wan: wanQueue }, { ...offload, ...plain }), WHOLE_PLAIN.replace('offload=0', 'offload=1'));
   assert.equal(
-    groShow({ wan: wanQueue }, { ...offload, UCI_milkflint_gro_udp_fwd: '0' }),
-    'dev=eth1 mode=plain auto=plain udp=0 max=16384 whole=1 offload=1',
+    groShow({ wan: wanQueue }, { ...offload, ...plain, UCI_milkflint_gro_udp_fwd: '0' }),
+    'dev=eth1 mode=plain auto=fraglist udp=0 max=16384 whole=1 offload=1',
   );
   // fraglist GRO groups UDP anyway: forwarding stays off
   assert.equal(groShow({}, offload), NO_QUEUE.replace('offload=0', 'offload=1'));
+  // explicit fraglist with whole-group CAKE still defaults to 16 KB unless overridden
+  assert.equal(
+    groShow({ wan: wanQueue }, { UCI_milkflint_gro_mode: 'fraglist' }),
+    'dev=eth1 mode=fraglist auto=fraglist udp=0 max=16384 whole=1 offload=0',
+  );
+  assert.equal(
+    groShow({ wan: wanQueue }, { UCI_milkflint_gro_mode: 'fraglist', UCI_milkflint_gro_max_size: '32768' }),
+    'dev=eth1 mode=fraglist auto=fraglist udp=0 max=32768 whole=1 offload=0',
+  );
 });
 
 test('gro: with the internet queue off, a guest network’s or the VPN’s options don’t count', () => {
@@ -1362,11 +1418,65 @@ test('gro: with the internet queue off, a guest network’s or the VPN’s optio
   assert.equal(groShow({ wan: off, guest: { ...guestQueue, iqdisc_opts: 'no-split-gso' } }), NO_QUEUE);
 });
 
+test('explicit UDP lists follow plain bounded GRO and restore only a managed setting', () => {
+  const script = groScript({ wan: wanQueue });
+  const knob = join(root, 'gro/proc/sys/net/core/gro_udp_fwd_fraglist');
+  const active = { 'milkflint.gro.mode': 'plain', 'milkflint.gro.udp_fraglist': '1' };
+  const get = (): string => readFileSync(knob, 'utf8').trim();
+  for (const tool of ['ip', 'ethtool']) {
+    const path = join(root, 'bin', tool);
+    writeFileSync(path, '#!/bin/sh\nexit 0\n');
+    chmodSync(path, 0o755);
+  }
+  writeFileSync(knob, '0');
+  tuningApply(active, true, script);
+  assert.equal(get(), '1');
+  // switching back to automatic (fraglist) releases the plain-mode sysctl override
+  tuningApply({ 'milkflint.gro.udp_fraglist': '1' }, false, script);
+  assert.equal(get(), '0');
+  tuningApply(active, false, script);
+  assert.equal(get(), '1');
+  tuningApply({ ...active, 'milkflint.gro.max_size': '65536' }, false, script);
+  assert.equal(get(), '0');
+  tuningApply(active, false, script);
+  assert.equal(get(), '1');
+  tuningApply({}, false, script);
+  assert.equal(get(), '0');
+  writeFileSync(knob, '1');
+  tuningApply(active, true, script);
+  tuningApply({}, false, script);
+  assert.equal(get(), '1');
+});
+
+test('gro: a partially applied port change releases the UDP override until a successful retry', () => {
+  const script = groScript({ wan: wanQueue });
+  const knob = join(root, 'gro/proc/sys/net/core/gro_udp_fwd_fraglist');
+  const cache = join(root, 'tuning-run', 'gro');
+  const active = { 'milkflint.gro.mode': 'plain', 'milkflint.gro.udp_fraglist': '1' };
+  for (const tool of ['ip', 'ethtool']) {
+    const path = join(root, 'bin', tool);
+    writeFileSync(path, `#!/bin/sh\n[ "$UCI_reject" != "${tool}" ]\n`);
+    chmodSync(path, 0o755);
+  }
+  writeFileSync(knob, '0');
+  for (const reject of ['ip', 'ethtool']) {
+    tuningApply(active, true, script);
+    assert.equal(readFileSync(knob, 'utf8').trim(), '1');
+    tuningApply({ ...active, reject, 'milkflint.gro.max_size': '8192' }, false, script);
+    assert.equal(existsSync(cache), false);
+    assert.equal(readFileSync(knob, 'utf8').trim(), '0');
+    tuningApply(active, false, script);
+    assert.equal(readFileSync(knob, 'utf8').trim(), '1');
+    tuningApply({}, false, script);
+    assert.equal(readFileSync(knob, 'utf8').trim(), '0');
+  }
+});
+
 test('gro: a rejected change stays pending until a reload succeeds', () => {
   const script = groScript({ wan: wanQueue });
   const cache = join(root, 'tuning-run', 'gro');
   const calls = join(root, 'gro', 'calls');
-  const settings = { 'milkflint.gro.udp_fwd': '0' };
+  const settings = { 'milkflint.gro.mode': 'plain', 'milkflint.gro.udp_fwd': '0' };
   for (const tool of ['ethtool', 'ip']) {
     const file = join(root, 'bin', tool);
     writeFileSync(
@@ -1386,7 +1496,7 @@ esac
   tuningApply({ ...settings, reject: 'size' }, false, script);
   assert.equal(existsSync(cache), false);
   tuningApply(settings, false, script);
-  assert.equal(readFileSync(cache, 'utf8').trim(), WHOLE.replace('udp=1', 'udp=0'));
+  assert.equal(readFileSync(cache, 'utf8').trim(), WHOLE_PLAIN.replace('udp=1', 'udp=0'));
   const applied = readFileSync(calls, 'utf8');
   assert.equal(applied.match(/rx-udp-gro-forwarding off/g)?.length, 3);
   tuningApply(settings, false, script);

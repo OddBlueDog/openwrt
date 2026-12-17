@@ -1,0 +1,46 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] firewall4: restrict optional local forwarding to trusted Flint 2 port pairs
+
+With flow_offloading_bridge_lan, restrict admission to the main wired
+ports and primary AP interfaces on br-lan. Give this mode priority over
+the unrestricted option. Keep the router default off and leave routed
+traffic unchanged.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -578,7 +578,8 @@
+ 	},
+ 
+ 	resolve_bridge_offload: function() {
+-		if (!this.default_option("flow_offloading_bridge"))
++		if (!this.default_option("flow_offloading_bridge") &&
++		    !this.default_option("flow_offloading_bridge_lan"))
+ 			return false;
+ 
+ 		if (!nft_try_bridge_offload()) {
+@@ -2023,6 +2024,7 @@
+ 			flow_offloading: [ "bool", "0" ],
+ 			flow_offloading_hw: [ "bool", "0" ],
+ 			flow_offloading_bridge: [ "bool", "0" ],
++			flow_offloading_bridge_lan: [ "bool", "0" ],
+ 
+ 			auto_includes: [ "bool", "1" ]
+ 		});
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -509,7 +509,14 @@
+ 
+ 	chain forward {
+ 		type filter hook forward priority filter; policy accept;
++{%  if (fw4.default_option("flow_offloading_bridge_lan")): %}
++		# Explicitly selected Flint 2 LAN only. Limit both directions,
++		# even when the wider bridge option is also set.
++		meta ibrname "br-lan" meta obrname "br-lan" iifname { "lan1", "lan2", "lan3", "lan4", "lan5" } oifname { "phy0-ap0", "phy1-ap0" } meta l4proto { tcp, udp } flow add @ft;
++		meta ibrname "br-lan" meta obrname "br-lan" iifname { "phy0-ap0", "phy1-ap0" } oifname { "lan1", "lan2", "lan3", "lan4", "lan5" } meta l4proto { tcp, udp } flow add @ft;
++{%  else %}
+ 		meta l4proto { tcp, udp } flow add @ft;
++{%  endif %}
+ 	}
+ }
+ {% elif (fw4.check_bridge_table()): %}

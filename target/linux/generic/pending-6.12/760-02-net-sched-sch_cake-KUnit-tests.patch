@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit ccc30893a1a0d7b9b2d78a83d65291063d632531 (base..main):
+Generated from cake/ commit 6174485eb28b2ab84030340b632c916d8b9abe72 (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -96,6 +96,11 @@ ff7cd7bf7aae net/sched: sch_cake: reuse a shaped tin across empty flow cleanup
 fcdc72267e02 net/sched: sch_cake: bound unlimited DRR after a shaper change
 9eae312e8215 net/sched: sch_cake: serve an independent singleton during a Bulk hold
 ccc30893a1a0 net/sched: sch_cake: check recovery and tuple changes in ACK shortcuts
+81b7464549d6 net/sched: sch_cake: honour the first COBALT signal deadline
+a3d3aa6130fb net/sched: sch_cake: bound the first receive-window probes
+c02a568a051e net/sched: sch_cake: share startup with queued sparse downloads
+5a275f5d3ee9 net/sched: sch_cake: recover from repeated grouped probe stops
+6174485eb28b net/sched: sch_cake: enable recovery hold and WAN delay tracking
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -126,10 +131,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..712b304
+index 0000000..2f157f6
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,15214 @@
+@@ -0,0 +1,16406 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -2736,6 +2741,9 @@ index 0000000..712b304
 +	/* rwnd_clamp: the switch and its static key */
 +	unsigned int rwnd_clamp;
 +	bool rwnd_on;
++	bool stall_grant;
++	bool recovery_hold;
++	bool group_stop;
 +} cake_test_params;
 +
 +/* COBALT's signals for one flow, each when it comes due: the flow's
@@ -2752,6 +2760,7 @@ index 0000000..712b304
 +static void cake_test_ecn_init(struct cake_test_ecn *e)
 +{
 +	memset(e, 0, sizeof(*e));
++	cobalt_vars_init(&e->v);
 +	e->p.target = 2500 * NSEC_PER_USEC;	/* rtt 50ms */
 +	e->p.interval = 50 * NSEC_PER_MSEC;
 +	e->p.mtu_time = 12 * NSEC_PER_USEC;	/* 1514 bytes at ~1 Gbit/s */
@@ -12436,6 +12445,66 @@ index 0000000..712b304
 +	}
 +}
 +
++/* The first signal waits one interval over target, both on first use and
++ * after the count has decayed and the idle timeout has expired. With the
++ * Q0.32 reciprocal of one the wait rounds down by one ns.
++ */
++static void cake_test_cobalt_first_signal(struct kunit *test)
++{
++	struct sk_buff *skb = cake_test_skb(test, true, IPPROTO_TCP, 2, 40000, 0);
++	const u64 ms = NSEC_PER_MSEC, over = 20 * ms;
++	struct cake_test_ecn e;
++	int pass;
++
++	cake_test_ecn_init(&e);
++	for (pass = 0; pass < 2; pass++) {
++		u8 ecn = pass ? INET_ECN_ECT_0 : INET_ECN_NOT_ECT;
++
++		KUNIT_ASSERT_EQ(test, e.v.count, 0);
++		KUNIT_EXPECT_EQ(test, e.v.rec_inv_sqrt, U32_MAX);
++		cake_test_iv_packet(&e, 1, skb, ecn, over, 80 * ms, 1);
++		KUNIT_EXPECT_TRUE(test, e.v.dropping);
++		KUNIT_EXPECT_EQ(test, e.v.count, 1);
++		KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval - 1));
++		cake_test_iv_packet(&e, 1, skb, ecn, over, NSEC_PER_USEC, 1);
++		cake_test_iv_packet(&e, 1, skb, ecn, over, e.p.interval - NSEC_PER_USEC - 2, 1);
++		KUNIT_EXPECT_EQ(test, e.drops + e.marks, pass);
++		cake_test_iv_packet(&e, 1, skb, ecn, over, 1, 1);
++		KUNIT_EXPECT_EQ(test, e.drops, 1);
++		KUNIT_EXPECT_EQ(test, e.marks, pass);
++		KUNIT_EXPECT_EQ(test, e.v.count, 2);
++		cake_test_iv_packet(&e, 1, skb, ecn, 0, 2 * e.p.interval, 1);
++		KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval));
++	}
++}
++
++/* A brief dip under target can leave a live count. Returning before the
++ * deadline rearms it, returning when due still signals immediately. A late
++ * mark on an already signalling flow still skips the missed deadlines.
++ */
++static void cake_test_cobalt_reentry(struct kunit *test)
++{
++	struct sk_buff *skb = cake_test_skb(test, true, IPPROTO_TCP, 2, 40000, 0);
++	const u64 ms = NSEC_PER_MSEC, over = 20 * ms;
++	struct cake_test_ecn e;
++
++	cake_test_ecn_init(&e);
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
++	KUNIT_EXPECT_FALSE(test, e.v.dropping);
++	KUNIT_EXPECT_EQ(test, e.v.count, 1);
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
++	KUNIT_EXPECT_EQ(test, e.marks, 0);
++	KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval - 1));
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, e.p.interval, 1);
++	KUNIT_EXPECT_EQ(test, e.marks, 1);
++	KUNIT_EXPECT_GT(test, e.v.drop_next, e.now);
++	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, 3 * e.p.interval, 1);
++	KUNIT_EXPECT_EQ(test, e.marks, 2);
++	KUNIT_EXPECT_EQ(test, e.v.drop_next, e.now);
++}
++
 +/* COBALT's timing with a flow's own interval: in step with a COBALT whose
 + * tin has that interval (the first signal an interval over target, the next
 + * at interval / sqrt(count), the switch to drops of a flow that ignores
@@ -12477,8 +12546,7 @@ index 0000000..712b304
 +	KUNIT_EXPECT_GT(test, switched[0], 0);
 +	KUNIT_EXPECT_EQ(test, switched[0], switched[1]);
 +	/* 12.5 ms against 50: the switch a quarter of the time in, to within
-+	 * the steps of a quarter of a millisecond (and the first signal, at the
-+	 * second packet over target for a new flow, at any interval)
++	 * the steps of a quarter of a millisecond
 +	 */
 +	KUNIT_EXPECT_LE(test, switched[0], switched[2] / 4 + ms);
 +	KUNIT_EXPECT_GE(test, switched[0] + ms, switched[2] / 4);
@@ -12545,7 +12613,7 @@ index 0000000..712b304
 +	cake_test_ecn_init(&e[0]);
 +	cake_test_ecn_init(&e[2]);
 +	e[0].v.own_rtt = own;
-+	for (step = 0; step < 400; step++) {
++	for (step = 0; step < 600; step++) {
 +		cake_test_iv_packet(e, 1, skb, INET_ECN_NOT_ECT, 20 * ms, 250 * us, 1);
 +		cake_test_iv_packet(&e[2], 1, skb, INET_ECN_NOT_ECT, 20 * ms, 250 * us, 1);
 +		if (!cake_test_iv_same(test, &e[0], &e[2], step))
@@ -12913,7 +12981,7 @@ index 0000000..712b304
 +		if (f & CAKE_RTT_CB_OUT)
 +			cake_rwnd_out(t, skb, now);
 +		else
-+			cake_rwnd_dequeue(t, skb, now, tag, b, left);
++			cake_rwnd_dequeue(t, skb, now, tag, b, left, false);
 +	}
 +	if (f)
 +		cake_rtt_dequeue(t, skb, now, tag);
@@ -12925,6 +12993,7 @@ index 0000000..712b304
 +{
 +	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
 +
++	cake_init_flowchains(b);
 +	b->tin_rate_bps = rate;
 +	b->cparams.target = 5 * NSEC_PER_MSEC;
 +	b->bulk_flow_count = 1;
@@ -13086,6 +13155,21 @@ index 0000000..712b304
 +		s.probe += c->probe;
 +		s.dry += c->dry;
 +		s.gstop += c->gstop;
++		s.gstall += c->gstall;
++		s.ggrant += c->ggrant;
++		s.gaps += c->gaps;
++		s.local_gaps += c->local_gaps;
++		s.recovery += c->recovery;
++		s.held += c->held;
++		s.stopped += c->stopped;
++		s.observed += c->observed;
++		s.elevated += c->elevated;
++		s.spanned += c->spanned;
++		s.would_hold += c->would_hold;
++		s.single += c->single;
++		s.single_high += c->single_high;
++		s.paired += c->paired;
++		s.pair_hold += c->pair_hold;
 +		s.est += c->est;
 +		s.unshaped += c->unshaped;
 +		s.mode += c->mode;
@@ -13096,6 +13180,15 @@ index 0000000..712b304
 +		s.write += c->write;
 +	}
 +	return s;
++}
++
++/* With all the window counters, returning a complete snapshot for each
++ * assertion can leave several KASAN stack temporaries in the longer
++ * tests. Reuse one destination and keep the temporary in this frame.
++ */
++static noinline void cake_test_rwnd_read(struct cake_rtt_table *t, struct cake_rwnd_stats *st)
++{
++	*st = cake_test_rwnd_stats(t);
 +}
 +
 +/* The parameter: 1 to 4 ms, 0 off; turned on, all that was noted before is
@@ -13728,7 +13821,8 @@ index 0000000..712b304
 +			KUNIT_EXPECT_EQ(test, cake_test_rwnd_ack(test, t, 41003, 5001 + k, 65535,
 +								 t0), 65535);
 +		}
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ws, 2);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.ws, 2);
 +	}
 +
 +	/* TCP-MD5 on the SYN: no NOSIG (and SIG): never written. And an ACK
@@ -13759,7 +13853,8 @@ index 0000000..712b304
 +		KUNIT_EXPECT_EQ(test, cake_test_rwnd_ack(test, t, 41001, 900001, 65535,
 +							 t0 + 30 * ms), 65535);
 +		KUNIT_EXPECT_TRUE(test, cake_test_rwnd_mark(t, c) & CAKE_RWND_H_NEVER);
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).sig, 1);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.sig, 1);
 +	}
 +	for (i = 0; i < 2; i++) {
 +		struct cake_test_rtt ack = { .out = true, .home_port = 41006 + i, .seq = 1001,
@@ -13781,7 +13876,8 @@ index 0000000..712b304
 +							 t0 + 31 * ms), 65535);
 +		KUNIT_EXPECT_TRUE(test, cake_test_rwnd_mark(t, c) & CAKE_RWND_H_NEVER);
 +	}
-+	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).sig, 5);
++	cake_test_rwnd_read(t, &st);
++	KUNIT_EXPECT_EQ(test, st.sig, 5);
 +
 +	/* closing: a FIN, then everything after */
 +	{
@@ -13797,7 +13893,8 @@ index 0000000..712b304
 +		KUNIT_EXPECT_EQ(test, ntohs(tcp_hdr(skb)->window), 65535);
 +		KUNIT_EXPECT_EQ(test, cake_test_rwnd_ack(test, t, 41002, 9000000, 65535,
 +							 t0 + 31 * ms), 65535);
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).closing, 2);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.closing, 2);
 +	}
 +
 +	/* no round trip on the WAN side (the SYN sent twice: Karn, and no
@@ -13818,13 +13915,15 @@ index 0000000..712b304
 +		KUNIT_EXPECT_FALSE(test, cake_test_rwnd_data(test, t, b, 42000, 5001, 1448,
 +							     t0 + 30 * ms, 0, 0) & CAKE_RTT_CB_RWND);
 +		KUNIT_EXPECT_EQ(test, cake_test_rwnd_clamp_of(t, c), 0);
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).est, 1);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.est, 1);
 +
 +		c = cake_test_rwnd_conn(test, t, unshaped, 42001, 7, 9, true, 512);
 +		KUNIT_EXPECT_FALSE(test, cake_test_rwnd_data(test, t, unshaped, 42001, 5001, 1448,
 +							     t0 + 30 * ms, 0, 0) & CAKE_RTT_CB_RWND);
 +		KUNIT_EXPECT_EQ(test, cake_test_rwnd_clamp_of(t, c), 0);
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).unshaped, 1);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.unshaped, 1);
 +		KUNIT_EXPECT_EQ(test, cake_test_rwnd_ack(test, t, 42001, 6449, 65535,
 +							 t0 + 40 * ms), 65535);
 +	}
@@ -13840,7 +13939,7 @@ index 0000000..712b304
 +	cake_test_rwnd_clamp(t, c, 20000);
 +	KUNIT_EXPECT_EQ(test, cake_test_rwnd_ack(test, t, 40000, 7000000, 65535, t0 + 60 * ms),
 +			65535);
-+	st = cake_test_rwnd_stats(t);
++	cake_test_rwnd_read(t, &st);
 +	KUNIT_EXPECT_EQ(test, st.write, 0);
 +}
 +
@@ -14018,6 +14117,419 @@ index 0000000..712b304
 +	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ws, 1);
 +}
 +
++/* At a simultaneous start only other clamped downloads still queued
++ * share the rate. Sparse ACKs, an empty flow, and another data packet
++ * of this very connection mustn't inflate the divisor.
++ */
++static void cake_test_rwnd_startup(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const u64 now = CAKE_TEST_RTT_T0 + 30 * NSEC_PER_MSEC;
++	struct cake_test_rtt data = { .seq = 5001, .ack = 1001, .data = 1448 };
++	struct sk_buff *ack = cake_test_skb(test, false, IPPROTO_TCP, 2, 40000, 0);
++	struct cake_flow *flow;
++	u32 i;
++
++	cake_test_rwnd_set(test, 1);
++	b->bulk_flow_count = 0;
++	/* A SPARSE_WAIT queue has no place on new_flows. */
++	b->sparse_flow_count = 1;
++	KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 1, t, NULL), 1);
++	/* A pure ACK, an upload mark and an empty sparse queue. */
++	for (i = 0; i < 3; i++) {
++		flow = &b->flows[i];
++		if (i < 2) {
++			struct sk_buff *skb = i ? cake_test_rtt_skb(test, &data) : ack;
++
++			flow->head = skb;
++			flow->tail = skb;
++			get_cobalt_cb(skb)->rtt = i ? CAKE_RTT_CB_RWND | CAKE_RTT_CB_OUT : 0;
++		}
++		flow->set = CAKE_SET_SPARSE;
++		list_add_tail(&flow->flowchain, &b->new_flows);
++		b->sparse_flow_count++;
++	}
++	for (i = 0; i < CAKE_RWND_SPARSE_MAX + 2; i++) {
++		u32 n = min_t(u32, i, CAKE_RWND_SPARSE_MAX) + 1;
++		struct cake_rtt_conn *c;
++		struct sk_buff *skb;
++		u32 want;
++
++		data.home_port = 41000 + i;
++		c = cake_test_rwnd_conn(test, t, b, data.home_port, 7, 9, false, 512);
++		skb = cake_test_rtt_skb(test, &data);
++		cake_test_rwnd_in(t, skb, false, now, b, 1);
++		KUNIT_ASSERT_TRUE(test, get_cobalt_cb(skb)->rtt & CAKE_RTT_CB_RWND);
++		want = cake_rwnd_ceiling(b, n, c->rw.frac, 22000, 1000, 14600);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, want, "start %u", i + 1);
++		flow = &b->flows[i + 3];
++		flow->head = skb;
++		flow->tail = skb;
++		flow->set = CAKE_SET_SPARSE;
++		list_add_tail(&flow->flowchain, &b->new_flows);
++		b->sparse_flow_count++;
++		KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 1, t, &c->rw),
++				min_t(u32, i + 1, CAKE_RWND_SPARSE_MAX));
++		if (!i) {
++			struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++			int slot = c - t->conns;
++
++			KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 1, t, NULL), 2);
++			cb->rtt_slot ^= BIT(CAKE_RTT_SLOT_BITS);
++			KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 1, t, NULL), 1);
++			cb->rtt_slot ^= BIT(CAKE_RTT_SLOT_BITS);
++			t->keys[slot]++;
++			KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 1, t, NULL), 1);
++			t->keys[slot]--;
++			/* Promoted: already included in the bulk count. */
++			list_del_init(&flow->flowchain);
++			KUNIT_EXPECT_EQ(test, cake_rwnd_start_flows(b, 2, t, NULL), 2);
++			list_add_tail(&flow->flowchain, &b->new_flows);
++		}
++	}
++}
++
++/* 51 packets per 43 ms interval, each leaving the queue empty. One
++ * allowance (1781 bytes) cuts into the second packet. Check exactly how
++ * much gets through in queue bytes and what reaches the published clamp.
++ */
++static void cake_test_rwnd_ramp(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const u64 ms = NSEC_PER_MSEC, span = 43 * ms;
++	const u32 len = ETH_HLEN + 40 + 1448, target = 51 * len / 43;
++	const u16 frac = (1448ULL << 16) / len;
++	const u32 grants[] = { 0, target, 2 * target, 4 * target, 8 * target,
++			       U32_MAX, U32_MAX };
++	u64 at = CAKE_TEST_RTT_T0 + 30 * ms;
++	struct cake_test_rwnd_fifo q = {};
++	struct cake_rtt_conn *c;
++	u32 seq = 6449, i, j;
++
++	KUNIT_EXPECT_EQ(test, sizeof(struct cake_rwnd), (size_t)64);
++	KUNIT_EXPECT_EQ(test, cake_rwnd_budget(1500, 1460, 0), 0);
++	KUNIT_EXPECT_EQ(test, cake_rwnd_budget(0, 1460, 1), 1460);
++	KUNIT_EXPECT_EQ(test, cake_rwnd_budget(U32_MAX / 2 + 1, 1460, 2), U32_MAX);
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, false, 512);
++	cake_test_rwnd_data(test, t, b, 40000, 5001, 1448, at, at, 0);
++	for (i = 0; i < ARRAY_SIZE(grants); i++, at += span) {
++		u32 take = min(grants[i], 51 * len);
++		u32 w = c->rw.win;
++
++		KUNIT_EXPECT_EQ(test, c->rw.probe_left, grants[i]);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, min(i, 5U));
++		/* A hit arms the next probe. End with a HOLD. */
++		if (i + 1 < ARRAY_SIZE(grants))
++			c->rw.state |= CAKE_RWND_S_HIT;
++		for (j = 1; j <= 51; j++, seq += 1448) {
++			u64 now = at + div_u64(j * span, 51);
++
++			/* After the first allowance, a burst ends this probe.
++			 * A dry interval with another hit still earns two.
++			 */
++			if (i == 1 && j >= 40 && j <= 42) {
++				cake_test_rwnd_push(test, t, b, &q, 40000, seq, now);
++				if (j == 42) {
++					while (q.n)
++						cake_test_rwnd_pop(test, t, b, &q, now);
++					KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++				}
++				continue;
++			}
++			cake_test_rwnd_data(test, t, b, 40000, seq, 1448, now, now, 0);
++			if (j == 2 && i == 1)
++				KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
++		}
++		w += (take / len) * ((len * frac) >> 16) + (((take % len) * frac) >> 16);
++		KUNIT_EXPECT_EQ(test, c->rw.qtarget, target);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, w, "probe %u", i);
++		KUNIT_EXPECT_EQ(test, cake_test_rwnd_clamp_of(t, c), w & ~CAKE_RWND_GEN);
++	}
++	KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).probe, 6);
++}
++
++/* Sparse echoes must be separated, fresh, and independent of a 32-bit
++ * clock wrap. The freshness limit applies even on very long paths.
++ */
++static void cake_test_rwnd_echo_distance(struct kunit *test)
++{
++	u32 base = U32_MAX - 10;
++
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_echo_pair(base + 21, base, 43000));
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_echo_pair(base + 22, base, 43000));
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_echo_pair(base + 172, base, 43000));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_echo_pair(base + 173, base, 43000));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_echo_pair(400, 401, 43000));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_echo_pair(401, 400, 0));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_echo_pair(3001, 1000, 2000000));
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_echo_pair(3000, 1000, 2000000));
++}
++
++/* The same high echo in two different intervals can qualify a pair.
++ * No echo is not an observation. Any low echo, two echoes together,
++ * a restart or a handshake-only interval breaks the chain.
++ */
++static void cake_test_rwnd_echo_chain(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	struct cake_rtt_conn *c;
++	struct cake_rwnd_stats st;
++	const u8 pairs[] = { 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2 };
++	u32 pass, slot;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	slot = c - t->conns;
++	cake_rwnd_start(c, 200000, U16_MAX, 1460, cake_test_rtt_gen(t, c), 5001);
++	cake_rwnd_begin(t, slot, &i, 0, 1000, 0);
++	for (pass = 0; pass < ARRAY_SIZE(pairs); pass++) {
++		u32 ms = 500 + pass * 43;
++		u16 state = CAKE_RWND_S_RUN | CAKE_RWND_S_HIT;
++
++		if (pass == 9)
++			cake_rwnd_begin(t, slot, &i, pass * 43000, 1000, 0);
++		i.flags = pass == 7 ? CAKE_RTT_F_HS_ONLY : CAKE_RTT_F_TS;
++		if (pass != 1)
++			cake_rwnd_observe_wan(&c->far, pass == 3 ? 23000 : 26000, ms, 43000);
++		if (pass == 5)
++			cake_rwnd_observe_wan(&c->far, 27000, ms + 24, 43000);
++		if (pass == 10)
++			state |= CAKE_RWND_S_RECOVERY;
++		c->rw.qmin = 0;
++		c->rw.bytes = 86000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, (pass + 1) * 43000, 1000, state);
++		local_bh_enable();
++		st = cake_test_rwnd_stats(t);
++		KUNIT_EXPECT_EQ_MSG(test, st.paired, pairs[pass], "pass %u", pass);
++		KUNIT_EXPECT_EQ(test, c->rw.win, 200000);
++	}
++	KUNIT_EXPECT_EQ(test, st.single, 8);
++	KUNIT_EXPECT_EQ(test, st.single_high, 7);
++	KUNIT_EXPECT_EQ(test, st.pair_hold, 1);
++	KUNIT_EXPECT_EQ(test, st.observed, 1);
++	KUNIT_EXPECT_EQ(test, st.spanned, 1);
++	KUNIT_EXPECT_EQ(test, st.would_hold, 1);
++	KUNIT_EXPECT_EQ(test, st.probe, 10);
++	KUNIT_EXPECT_EQ(test, st.held, 1);
++}
++
++/* Exercise the real sample admission path. Handshakes, LAN echoes, late
++ * timestamps and a replaced connection cannot supply WAN evidence.
++ */
++static void cake_test_rwnd_wan_samples(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_conn *c;
++	struct cake_rtt_stats *st;
++	u32 slot, ms;
++	u64 key;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	slot = c - t->conns;
++	key = t->keys[slot];
++	ms = c->home.seen + 30;
++	KUNIT_ASSERT_EQ(test, c->far.excess_n, 0);
++	c->rw.span = 43000;
++	local_bh_disable();
++	st = this_cpu_ptr(t->stats);
++	cake_rtt_sample(t, slot, key, &c->far, &c->home, 26000, ms, false, true, st);
++	cake_rtt_sample(t, slot, key, &c->home, &c->far, 26000, ms, true, false, st);
++	cake_rtt_sample(t, slot, key + 1, &c->far, &c->home, 26000, ms, false, false, st);
++	cake_rtt_sample(t, slot, key, &c->far, &c->home, CAKE_RTT_ECHO_US + 1, ms,
++			false, false, st);
++	cake_rtt_sample(t, slot, key, &c->far, &c->home, 26000, ms + CAKE_RTT_FRESH_MS,
++			false, false, st);
++	local_bh_enable();
++	KUNIT_EXPECT_EQ(test, c->far.excess_n, 0);
++	KUNIT_EXPECT_EQ(test, c->home.rcv, 5001);
++	local_bh_disable();
++	st = this_cpu_ptr(t->stats);
++	cake_rtt_sample(t, slot, key, &c->far, &c->home, 27000, ms, false, false, st);
++	cake_rtt_sample(t, slot, key, &c->far, &c->home, 26000, ms + 25, false, false, st);
++	local_bh_enable();
++	KUNIT_EXPECT_EQ(test, c->far.excess_n, 2);
++	KUNIT_EXPECT_EQ(test, c->far.excess_min, 6000);
++	KUNIT_EXPECT_TRUE(test, c->far.wan_marks & CAKE_WAN_SPREAD);
++	KUNIT_EXPECT_EQ(test, c->home.rcv, 5001);
++	KUNIT_EXPECT_EQ(test, c->home.snd, 1001);
++}
++
++/* The echo timestamps can straddle 32-bit ms wrap. Two near-simultaneous
++ * echoes qualify for the minimum, but do not span half of a 43 ms interval.
++ * A later low sample must still veto the excess.
++ */
++static void cake_test_rwnd_wan_spacing(struct kunit *test)
++{
++	struct cake_rtt_end e = { .cur = 20000, .prev = CAKE_RTT_NONE };
++	u32 at = U32_MAX - 10;
++
++	KUNIT_EXPECT_EQ(test, sizeof(e), (size_t)64);
++	cake_rwnd_observe_wan(&e, 130000, at, 43000);
++	KUNIT_EXPECT_EQ(test, e.excess_min, U16_MAX);
++	cake_rwnd_observe_wan(&e, 28001, at + 21, 43000);
++	KUNIT_EXPECT_EQ(test, e.excess_n, 2);
++	KUNIT_EXPECT_FALSE(test, e.wan_marks & CAKE_WAN_SPREAD);
++	cake_rwnd_observe_wan(&e, 28002, at + 22, 43000);
++	KUNIT_EXPECT_TRUE(test, e.wan_marks & CAKE_WAN_SPREAD);
++	KUNIT_EXPECT_EQ(test, e.excess_min, 8001);
++	cake_rwnd_observe_wan(&e, 20000, at + 23, 43000);
++	KUNIT_EXPECT_EQ(test, e.excess_min, 0);
++	e.excess_n = 0;
++	cake_rwnd_observe_wan(&e, 25000, 600, 43000);
++	KUNIT_EXPECT_FALSE(test, e.wan_marks & CAKE_WAN_SPREAD);
++	KUNIT_EXPECT_EQ(test, e.excess_min, 5000);
++}
++
++/* Real decisions, including rounding, a queue that must tighten and a
++ * growth decision already withheld by the loss guard. The WAN observer
++ * must not change any of them. A 4 ms allowance sets an 8 ms threshold.
++ */
++static void cake_test_rwnd_wan_decisions(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u32 q[] = { 2000, 1999, 1998, 0, 4000, 0, 0, 0 };
++	const u32 want[] = { 0, 0, 1, 2, 2, 2, 2, 3 };
++	struct cake_rtt_conn *c;
++	struct cake_rwnd_stats st;
++	u32 slot, pass;
++	u8 gen;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	gen = cake_test_rtt_gen(t, c);
++	slot = c - t->conns;
++	for (pass = 0; pass < ARRAY_SIZE(q); pass++) {
++		u32 a = pass >= 6 ? 4000 : 1000;
++		u32 us = pass == 6 ? 28000 : 28001;
++		u16 state = CAKE_RWND_S_RUN | CAKE_RWND_S_HIT;
++
++		if (pass == 5)
++			state |= CAKE_RWND_S_RECOVERY;
++		cake_rwnd_start(c, 200000, U16_MAX, 1460, gen, 5001);
++		cake_rwnd_begin(t, slot, &i, 0, a, 0);
++		cake_rwnd_observe_wan(&c->far, us, 42, c->rw.span);
++		cake_rwnd_observe_wan(&c->far, us, 70, c->rw.span);
++		c->rw.qmin = q[pass];
++		c->rw.bytes = 86000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, 43000, a, state);
++		local_bh_enable();
++		st = cake_test_rwnd_stats(t);
++		KUNIT_EXPECT_EQ_MSG(test, st.would_hold, want[pass], "pass %u", pass);
++		KUNIT_EXPECT_EQ(test, c->far.excess_n, 0);
++		KUNIT_EXPECT_EQ(test, c->rw.win, pass == 2 ? 200001 : pass == 4 ? 199000 : 200000);
++	}
++	KUNIT_EXPECT_EQ(test, st.observed, 8);
++	KUNIT_EXPECT_EQ(test, st.elevated, 7);
++	KUNIT_EXPECT_EQ(test, st.spanned, 7);
++	KUNIT_EXPECT_EQ(test, st.held, 1);
++	KUNIT_EXPECT_EQ(test, st.tighten, 1);
++	KUNIT_EXPECT_EQ(test, st.grow, 3);
++	KUNIT_EXPECT_EQ(test, st.probe, 3);
++}
++
++/* Confirm that the timing observer does not change the selected probe.
++ * Only two or more WAN echoes with sustained excess are evidence.
++ */
++static void cake_test_rwnd_wan_excess(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	struct cake_rtt_conn *c;
++	struct cake_rwnd_stats st;
++	u32 slot, pass;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	slot = c - t->conns;
++	cake_rwnd_start(c, 200000, U16_MAX, 1460, cake_test_rtt_gen(t, c), 5001);
++	cake_rwnd_begin(t, slot, &i, 0, 1000, 0);
++	for (pass = 0; pass < 5; pass++) {
++		KUNIT_EXPECT_EQ(test, c->far.excess_n, 0);
++		cake_rwnd_observe_wan(&c->far, 27000, 500, 43000);
++		if (pass)
++			cake_rwnd_observe_wan(&c->far, pass == 1 ? 21500 :
++					      pass == 2 ? 23000 : 26000, 501, 43000);
++		if (pass == 4)
++			i.flags = CAKE_RTT_F_HS_ONLY;
++		c->rw.qmin = 0;
++		c->rw.bytes = 172000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, (pass + 1) * 43000, 1000,
++			      CAKE_RWND_S_RUN | CAKE_RWND_S_HIT);
++		local_bh_enable();
++		KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
++		KUNIT_EXPECT_EQ(test, c->rw.win, 200000);
++	}
++	st = cake_test_rwnd_stats(t);
++	KUNIT_EXPECT_EQ(test, st.observed, 3);
++	KUNIT_EXPECT_EQ(test, st.elevated, 1);
++	KUNIT_EXPECT_EQ(test, st.spanned, 0);
++	KUNIT_EXPECT_EQ(test, st.would_hold, 1);
++	KUNIT_EXPECT_EQ(test, st.probe, 5);
++
++	/* A new filter baseline after two bins gives zero excess. */
++	cake_rtt_filter(&c->far, 27000, c->far.at + 2 * CAKE_RTT_BIN_MS);
++	cake_rwnd_observe_wan(&c->far, 27000, c->far.at, 43000);
++	KUNIT_EXPECT_EQ(test, c->far.excess_min, 0);
++}
++
++/* A positive minimum ends the streak even if a hit grows the window.
++ * The next dry hit starts again at one allowance in either case.
++ */
++static void cake_test_rwnd_ramp_reset(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	struct cake_rtt_conn *c;
++	u32 now = 0, slot;
++	int pass;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, false, 512);
++	slot = c - t->conns;
++	cake_rwnd_start(c, 200000, U16_MAX, 1460, cake_test_rtt_gen(t, c), 5001);
++	for (pass = 0; pass < 2; pass++) {
++		/* 172,000 bytes in 43 ms gives Q = 4,000 queue bytes. */
++		c->rw.probe_streak = CAKE_RWND_PROBE_FULL;
++		c->rw.probe_left = U32_MAX;
++		c->rw.qmin = pass ? 9000 : 2000;
++		c->rw.bytes = 172000;
++		now += 43000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, now, 1000, CAKE_RWND_S_RUN |
++			      CAKE_RWND_S_HIT | CAKE_RWND_S_PROBE);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++		c->rw.qmin = 0;
++		c->rw.bytes = 172000;
++		now += 43000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, now, 1000, CAKE_RWND_S_RUN | CAKE_RWND_S_HIT);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 1);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_left, 4000);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).grow, 1);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).tighten, 1);
++}
++
 +/* The download side's intervals, packet by packet, its own queue that of a
 + * FIFO here (no timestamps: the handshake's round trips): the ceiling at
 + * the first data, an MSS-sized packet's payload share whatever this one's;
@@ -14062,7 +14574,8 @@ index 0000000..712b304
 +	KUNIT_EXPECT_EQ(test, c->rw.mss, 1460);
 +	KUNIT_EXPECT_EQ(test, c->rw.span, 2 * 20000 + 2000 + 4000);
 +	KUNIT_EXPECT_EQ(test, c->rw.state, CAKE_RWND_S_RUN);
-+	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).start, 1);
++	cake_test_rwnd_read(t, &st);
++	KUNIT_EXPECT_EQ(test, st.start, 1);
 +
 +	/* its ACK: lowered to W, the edge then W's */
 +	want = DIV_ROUND_UP(w0 & ~CAKE_RWND_GEN, 128);
@@ -14087,7 +14600,7 @@ index 0000000..712b304
 +	qtarget = div_u64(rate * 4000, USEC_PER_SEC);
 +	w = max_t(u64, w0 - (qb - qtarget) / 2,
 +		  min_t(u64, w0, div_u64(rate * 26000, USEC_PER_SEC)));
-+	st = cake_test_rwnd_stats(t);
++	cake_test_rwnd_read(t, &st);
 +	KUNIT_EXPECT_EQ(test, st.tighten, 1);
 +	KUNIT_EXPECT_EQ(test, c->rw.frac, frac);
 +	KUNIT_EXPECT_EQ(test, c->rw.win, w);
@@ -14107,7 +14620,7 @@ index 0000000..712b304
 +	for (i = 79; i <= 123; i++)
 +		cake_test_rwnd_data(test, t, b, 40000, i == 90 ? edge - 1448 - 2 * 1460 : 5101,
 +				    1448, t0 + i * ms, t0 + i * ms, 0);
-+	st = cake_test_rwnd_stats(t);
++	cake_test_rwnd_read(t, &st);
 +	KUNIT_EXPECT_EQ(test, st.probe, 1);
 +	KUNIT_EXPECT_EQ(test, c->rw.win, w);
 +	KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
@@ -14124,12 +14637,13 @@ index 0000000..712b304
 +		cake_test_rwnd_push(test, t, b, &q, 40000, 5101, t0 + 125 * ms);
 +	cake_test_rwnd_pop(test, t, b, &q, t0 + 125 * ms);
 +	KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 1);
 +	while (q.n)
 +		cake_test_rwnd_pop(test, t, b, &q, t0 + 126 * ms);
 +	KUNIT_EXPECT_EQ(test, c->rw.win, w);
 +	cake_test_rwnd_data(test, t, b, 40000, 5101, 1448, t0 + 127 * ms, t0 + 127 * ms, 0);
 +	KUNIT_EXPECT_EQ(test, c->rw.win, w);
-+	KUNIT_EXPECT_EQ(test, c->rw.dry, 0);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(CAKE_RWND_S_DRY, c->rw.state), 0);
 +
 +	/* the rest of it, and the next: up to the edge only 37 ms in, later
 +	 * than its deadline (27 ms), the queue dry: no hit; the first time W
@@ -14138,17 +14652,18 @@ index 0000000..712b304
 +	for (i = 128; i <= 169; i++)
 +		cake_test_rwnd_data(test, t, b, 40000, i == 160 ? edge : 5101, 1448, t0 + i * ms,
 +				    t0 + i * ms, 0);
-+	st = cake_test_rwnd_stats(t);
++	cake_test_rwnd_read(t, &st);
 +	KUNIT_EXPECT_EQ(test, st.tighten + st.grow + st.probe + st.dry, 2);
 +	KUNIT_EXPECT_EQ(test, c->rw.win, w);
-+	KUNIT_EXPECT_EQ(test, c->rw.dry, 1);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(CAKE_RWND_S_DRY, c->rw.state), 1);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
 +	KUNIT_EXPECT_EQ(test, c->rw.start, cake_rtt_us(t0 + 169 * ms));
 +	for (i = 170; i <= 215; i++)
 +		cake_test_rwnd_data(test, t, b, 40000, i == 200 ? edge : 5101, 1448, t0 + i * ms,
 +				    t0 + i * ms, 0);
-+	st = cake_test_rwnd_stats(t);
++	cake_test_rwnd_read(t, &st);
 +	KUNIT_EXPECT_EQ(test, st.dry, 1);
-+	KUNIT_EXPECT_EQ(test, c->rw.dry, 2);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(CAKE_RWND_S_DRY, c->rw.state), 2);
 +	KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
 +	/* the probe's first: one more */
 +	cake_test_rwnd_data(test, t, b, 40000, 5101, 1448, t0 + 216 * ms, t0 + 216 * ms, 0);
@@ -14161,7 +14676,10 @@ index 0000000..712b304
 +	KUNIT_EXPECT_EQ(test, c->rw.win,
 +			div_u64(((CAKE_TEST_RWND_RATE * frac0) >> 16) * 26000, USEC_PER_SEC));
 +	KUNIT_EXPECT_EQ(test, c->rw.state, 0);
-+	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).start, 2);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
++	cake_test_rwnd_read(t, &st);
++	KUNIT_EXPECT_EQ(test, st.start, 2);
 +
 +	/* marked, then the switch off and on: the packet counts for nothing,
 +	 * and the next one starts afresh
@@ -14179,7 +14697,8 @@ index 0000000..712b304
 +		KUNIT_EXPECT_EQ(test, c->rw.win, 0);
 +		cake_test_rwnd_data(test, t, b, 40000, 6549, 1448, at + 3 * ms, 0, 0);
 +		KUNIT_EXPECT_GT(test, c->rw.win, 0);
-+		KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).start, 3);
++		cake_test_rwnd_read(t, &st);
++		KUNIT_EXPECT_EQ(test, st.start, 3);
 +	}
 +}
 +
@@ -14247,6 +14766,283 @@ index 0000000..712b304
 +	KUNIT_EXPECT_EQ(test, c->rw.in_len, i + len);
 +}
 +
++/* A retransmission is only an inference. Reordered data (even well over
++ * two MSS), already acknowledged bytes, a stale or impossible sender
++ * clock and data with no clock never qualify.
++ */
++static void cake_test_rwnd_reordering(struct kunit *test)
++{
++	const u32 now_ms = 4000;
++	const u64 now = now_ms * (u64)NSEC_PER_MSEC;
++	struct cake_rtt_conn c = {
++		.rw.mss = 1460, .home.flags = CAKE_RTT_E_ACK, .home.rcv = U32_MAX - 300,
++		.home.gen = 3, .far.gen = 3,
++		.far.last = cake_rtt_last(800, 3, now_ms - 100),
++	};
++	struct cake_rtt_pkt p = { .seq = U32_MAX - 500, .end = 900, .ts = true };
++	u16 run = CAKE_RWND_S_RUN;
++
++	p.tsval = 801;
++	c.home.gen++;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2921, run, 3, now));
++	c.home.gen--;
++	c.far.gen++;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2921, run, 3, now));
++	c.far.gen--;
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_recovery(&c, &p, 2921, run, 3, now));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2920, run, 3, now));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 1460, run, 3, now));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 4, now));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now + NSEC_PER_SEC));
++	p.ts = false;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	p.ts = true;
++	p.tsval = 799;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	p.tsval = 800;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	p.tsval = 10000000;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	p.tsval = 801;
++	c.rw.qown = 1502;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	c.rw.qown = 0;
++	c.home.rcv = p.end;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++	c.home.rcv = p.seq - 1;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 6000, run, 3, now));
++}
++
++/* The sender clock and CAKE's 24-bit age can both wrap during recovery.
++ * A previous local drop or an already recognised recovery excludes a
++ * second action, even for a credible new timestamp at the missing byte.
++ */
++static void cake_test_rwnd_guard_edges(struct kunit *test)
++{
++	const u32 ms = (1U << 24) + 37;
++	const u64 now = (u64)ms * NSEC_PER_MSEC;
++	struct cake_rtt_conn c = {
++		.home.gen = 7, .far.gen = 7, .rw.mss = 1440,
++		.home.rcv = 4999, .home.flags = CAKE_RTT_E_ACK,
++		.far.last = cake_rtt_last(U32_MAX - 2, 7, ms - 100),
++	};
++	struct cake_rtt_pkt p = { .seq = 4800, .end = 5000, .ts = true, .tsval = 2 };
++	const u16 skip[] = { CAKE_RWND_S_DROP, CAKE_RWND_S_PREV_DROP, CAKE_RWND_S_RECOVERY };
++	const u8 flags[] = { TCPHDR_FIN, TCPHDR_SYN, TCPHDR_RST };
++	u16 run = CAKE_RWND_S_RUN | CAKE_RWND_S_PROBE;
++	u32 i;
++
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_recovery(&c, &p, 2881, run, 7, now));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2881, 0, 7, now));
++	for (i = 0; i < ARRAY_SIZE(skip); i++)
++		KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2881, run | skip[i], 7, now));
++	for (i = 0; i < ARRAY_SIZE(flags); i++) {
++		p.tcp_flags = TCPHDR_ACK | flags[i];
++		KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2881, run, 7, now));
++	}
++	p.tcp_flags = TCPHDR_ACK;
++	c.home.flags = 0;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2881, run, 7, now));
++	c.home.flags = CAKE_RTT_E_ACK;
++	c.far.last = cake_rtt_last(1, 7, ms - CAKE_RTT_TS_STALE_MS);
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_recovery(&c, &p, 2881, run, 7, now));
++	c.far.last = cake_rtt_last(1, 7, ms - CAKE_RTT_TS_STALE_MS + 2);
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_recovery(&c, &p, 2881, run, 7, now));
++}
++
++/* At 2 MB/s in queue bytes with frac 65535 the target is 1999 payload
++ * bytes. Zero or one byte of headroom does not grow the clamp. Two do.
++ * Neither a probe nor ordinary growth has room at the maximum.
++ */
++static void cake_test_rwnd_guard_accounting(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u32 q[] = { 2000, 1999, 1998, 0, 1998, 0 };
++	const u32 holds[] = { 0, 0, 1, 2, 2, 2 };
++	struct cake_rtt_conn *c;
++	u32 slot, pass;
++	u8 gen;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	slot = c - t->conns;
++	gen = cake_test_rtt_gen(t, c);
++	for (pass = 0; pass < ARRAY_SIZE(q); pass++) {
++		u32 w = pass < 4 ? 200000 : CAKE_RWND_MAX_WIN;
++
++		cake_rwnd_start(c, w, U16_MAX, 1460, gen, 5001);
++		cake_rwnd_begin(t, slot, &i, 0, 1000, 0);
++		c->rw.qmin = q[pass];
++		c->rw.bytes = 86000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, 43000, 1000,
++			      CAKE_RWND_S_RUN | CAKE_RWND_S_HIT | CAKE_RWND_S_RECOVERY);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ_MSG(test, cake_test_rwnd_stats(t).held, holds[pass], "#%u", pass);
++		KUNIT_EXPECT_EQ(test, c->rw.win, w);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++	}
++}
++
++/* A real gap at the cumulative ACK. Local drops excuse this and the
++ * following interval, then a retransmission stops an active probe,
++ * withholds positive adjustments for one interval and never overrides
++ * evidence of a standing local queue.
++ */
++static void cake_test_rwnd_recovery(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_test_rtt p = { .home_port = 40000, .seq = 15001, .ack = 1001,
++				   .data = 1448, .ts = true, .tsval = 901 };
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u64 ms = NSEC_PER_MSEC;
++	u64 now = CAKE_TEST_RTT_T0 + 30 * ms;
++	struct cake_rtt_conn *c;
++	struct cake_rwnd_stats st;
++	struct sk_buff *skb;
++	u32 slot, w, step;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 40000, 7, 9, true, 512);
++	slot = c - t->conns;
++	skb = cake_test_rtt_skb(test, &p);
++	cake_test_rwnd_in(t, skb, false, now, b, 1);
++	cake_test_rwnd_out(t, skb, false, now, b, 0);
++	KUNIT_ASSERT_EQ(test, c->rw.hi, p.seq + p.data);
++	KUNIT_ASSERT_EQ(test, c->home.rcv, 5001);
++	w = c->rw.win;
++
++	/* CAKE drops a packet of this connection. */
++	p.seq = 5001;
++	skb = cake_test_rtt_skb(test, &p);
++	cake_test_rwnd_in(t, skb, false, now, b, 1);
++	local_bh_disable();
++	cake_rwnd_dropped(skb);
++	local_bh_enable();
++	KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_DROP);
++	for (step = 0; step < 2; step++) {
++		p.tsval++;
++		skb = cake_test_rtt_skb(test, &p);
++		cake_test_rwnd_in(t, skb, false, now, b, 1);
++		cake_test_rwnd_out(t, skb, false, now, b, 0);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_RECOVERY);
++		now += 43 * ms;
++		cake_rwnd_begin(t, slot, &i, cake_rtt_us(now), 1000, c->rw.state);
++		KUNIT_EXPECT_EQ(test, c->rw.state & CAKE_RWND_S_PREV_DROP,
++				step ? 0 : CAKE_RWND_S_PREV_DROP);
++	}
++	for (step = 0; step < 4; step++) {
++		/* End the interval with a hit or, on the last pass, a dry
++		 * fallback. Q = 2000 bytes, qmin in queue bytes as below.
++		 */
++		c->rw.state |= CAKE_RWND_S_PROBE;
++		c->rw.probe_streak = 2;
++		c->rw.probe_left = 4000;
++		c->rw.qtarget = 2000;
++		p.tsval++;
++		skb = cake_test_rtt_skb(test, &p);
++		cake_test_rwnd_in(t, skb, false, now, b, 1);
++		cake_test_rwnd_out(t, skb, false, now, b, 0);
++		KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_RECOVERY);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++		KUNIT_EXPECT_EQ(test, c->rw.win, w);
++		c->rw.bytes = 86000;
++		c->rw.qmin = step == 1 ? 1000 : step == 2 ? 8000 : 0;
++		if (step == 3) {
++			c->rw.state |= FIELD_PREP(CAKE_RWND_S_DRY, 1);
++			c->rw.state |= CAKE_RWND_S_EDGE;
++		} else {
++			c->rw.state |= CAKE_RWND_S_HIT;
++		}
++		now += 43 * ms;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now), 1000, c->rw.state);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, c->rw.state, CAKE_RWND_S_RUN);
++		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
++		KUNIT_EXPECT_EQ(test, FIELD_GET(CAKE_RWND_S_DRY, c->rw.state), 0);
++		if (step == 2)
++			KUNIT_EXPECT_LT(test, c->rw.win, w);
++		else
++			KUNIT_EXPECT_EQ(test, c->rw.win, w);
++		w = c->rw.win;
++	}
++	st = cake_test_rwnd_stats(t);
++	KUNIT_EXPECT_EQ(test, st.gaps, 7);
++	KUNIT_EXPECT_EQ(test, st.local_gaps, 2);
++	KUNIT_EXPECT_EQ(test, st.recovery, 4);
++	KUNIT_EXPECT_EQ(test, st.held, 3);
++	KUNIT_EXPECT_EQ(test, st.stopped, 4);
++	KUNIT_EXPECT_EQ(test, st.tighten, 1);
++	KUNIT_EXPECT_EQ(test, st.grow + st.probe + st.dry, 0);
++	/* Clean interval, and the next probe is back at one allowance. */
++	c->rw.bytes = 86000;
++	c->rw.qmin = 0;
++	local_bh_disable();
++	cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now + 43 * ms), 1000,
++		      c->rw.state | CAKE_RWND_S_HIT);
++	local_bh_enable();
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 1);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_left, 2000);
++}
++
++/* A retransmission after a tail stop cancels the pending second grant.
++ * With the recovery hold off, the gap still vetoes that grant, but the
++ * ordinary controller can arm another probe. With it on, recovery wins.
++ */
++static void cake_test_rwnd_recovery_after_stop(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u64 now = CAKE_TEST_RTT_T0 + 30 * NSEC_PER_MSEC;
++	struct cake_rwnd_stats st;
++	int on;
++
++	cake_test_rwnd_set(test, 1);
++	for (on = 0; on <= 1; on++) {
++		struct cake_test_rtt p = { .home_port = 41870 + on, .seq = 15001, .ack = 1001,
++					   .data = 1448, .ts = true, .tsval = 901 };
++		struct cake_rtt_conn *c;
++		struct sk_buff *skb;
++		u32 slot;
++
++		WRITE_ONCE(rwnd_recovery_hold, on);
++		c = cake_test_rwnd_conn(test, t, b, p.home_port, 7, 9, true, 512);
++		slot = c - t->conns;
++		skb = cake_test_rtt_skb(test, &p);
++		cake_test_rwnd_in(t, skb, false, now, b, 1);
++		cake_test_rwnd_out(t, skb, false, now, b, 0);
++		cake_rwnd_set(c, 46336, cake_test_rtt_gen(t, c));
++		c->rw.state |= CAKE_RWND_S_TAIL | CAKE_RWND_S_STALL | CAKE_RWND_S_HIT;
++		p.seq = 5001;
++		p.tsval++;
++		skb = cake_test_rtt_skb(test, &p);
++		cake_test_rwnd_in(t, skb, false, now, b, 1);
++		cake_test_rwnd_out(t, skb, false, now, b, 0);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & (CAKE_RWND_S_STALL | CAKE_RWND_S_TAIL));
++		KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_RECOVERY), on);
++		c->rw.bytes = 86000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now) + 43000, 1000, c->rw.state);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_PROBE), !on);
++		KUNIT_EXPECT_EQ(test, c->rw.win, 46336);
++	}
++	st = cake_test_rwnd_stats(t);
++	KUNIT_EXPECT_EQ(test, st.gaps, 2);
++	KUNIT_EXPECT_EQ(test, st.recovery, 1);
++	KUNIT_EXPECT_EQ(test, st.held, 1);
++	KUNIT_EXPECT_EQ(test, st.probe, 1);
++	KUNIT_EXPECT_EQ(test, st.gstall, 0);
++	KUNIT_EXPECT_EQ(test, st.ggrant, 0);
++}
++
 +/* A connection without timestamps (all it has, its handshake's round
 + * trips) kept busy a minute and a half: clamped all through
 + */
@@ -14278,16 +15074,16 @@ index 0000000..712b304
 + * @rtt_us, its sender's own window @cwnd (0: none), starting at W @win.
 + * Each interval, what it has in flight is the lesser of W and its window;
 + * over the pipe's worth it is queued (its least queue), under it the rate
-+ * falls short; a probe grows W at slow start's pace (three times over in
-+ * an interval of two round trips) until its queue passes the allowance.
++ * falls short; a probe grows W by the lesser of its budget and two
++ * flights, until its queue passes the allowance.
 + * @late: never a hit (the deadline missed each time), so that only the
 + * dry intervals open W.
 + */
 +struct cake_test_rwnd_model {
 +	u64	share;
 +	u32	pipe_us, rtt_us, cwnd, win;
-+	bool	probe, late;
-+	u8	dry;
++	bool	late;
++	u8	dry, streak;
 +	u64	rate, q;	/* the last interval's */
 +};
 +
@@ -14296,10 +15092,13 @@ index 0000000..712b304
 +	u64 bdp = div_u64(m->share * m->pipe_us, USEC_PER_SEC), flight, use;
 +	struct cake_rwnd_iv iv;
 +
-+	if (m->probe) {
++	if (m->streak) {
 +		u64 stop = bdp + div_u64(m->share * allow_us, USEC_PER_SEC) + 1500;
++		u32 target = div_u64(m->rate * allow_us, USEC_PER_SEC);
++		u32 budget = cake_rwnd_budget(target, 1460, m->streak);
 +
-+		m->win = min_t(u64, 3ULL * m->win, max_t(u64, m->win, stop));
++		m->win = min_t(u64, m->win + min_t(u64, budget, 2ULL * m->win),
++			       max_t(u64, m->win, stop));
 +	}
 +	flight = m->cwnd ? min(m->win, m->cwnd) : m->win;
 +	m->q = flight > bdp ? flight - bdp : 0;
@@ -14315,7 +15114,8 @@ index 0000000..712b304
 +	use = max_t(u64, div_u64(CAKE_TEST_RWND_RATE * (m->rtt_us + allow_us), USEC_PER_SEC),
 +		    div_u64(CAKE_RWND_DRY_RATE * iv.rate * (m->rtt_us + allow_us), USEC_PER_SEC));
 +	iv.dry = m->dry >= CAKE_RWND_DRY && m->win < use;
-+	m->probe = cake_rwnd_law(&m->win, &iv, floor) == CAKE_RWND_PROBE;
++	m->streak = cake_rwnd_law(&m->win, &iv, floor) == CAKE_RWND_PROBE ?
++		    min_t(u32, m->streak + 1, CAKE_RWND_PROBE_FULL) : 0;
 +}
 +
 +static void cake_test_rwnd_law(struct kunit *test)
@@ -14344,6 +15144,23 @@ index 0000000..712b304
 +		  true },
 +	};
 +	int i, step;
++
++	/* Seven of eight downloads leave. A fixed one-allowance budget
++	 * can't reclaim the pipe this soon at 30 or 80 ms WAN RTT.
++	 */
++	for (i = 0; i < 3; i++) {
++		static const u32 wan[] = { 7000, 30000, 80000 };
++		u32 rtt = wan[i] + 3000;
++		struct cake_test_rwnd_model m = {
++			.share = share, .pipe_us = rtt, .rtt_us = rtt,
++			.win = div_u64(share * (rtt + 1000), 8 * USEC_PER_SEC),
++		};
++
++		for (step = 0; step < 8; step++)
++			cake_test_rwnd_step(&m, 1000, floor);
++		KUNIT_EXPECT_EQ_MSG(test, m.rate, share, "WAN %u us", wan[i]);
++		KUNIT_EXPECT_LE(test, m.q, div_u64(share, 1000) + 1500);
++	}
 +
 +	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 +		struct cake_test_rwnd_model m = { .share = share, .pipe_us = cases[i].pipe_us,
@@ -14606,7 +15423,7 @@ index 0000000..712b304
 +
 +	KUNIT_EXPECT_GT(test, cake_rwnd_stats_get(buf, NULL), 0);
 +	KUNIT_EXPECT_STREQ(test, buf,
-+			   "conns=1 acks=1 rewritten=1 start=1 tighten=0 grow=0 probe=0 dry=0 gstop=0 est=0 unshaped=0 mode=0 ws=0 sig=0 closing=0 stale=0 write=0\n");
++			   "conns=1 acks=1 rewritten=1 start=1 tighten=0 grow=0 probe=0 dry=0 gstop=0 est=0 unshaped=0 mode=0 ws=0 sig=0 closing=0 stale=0 write=0 gstall=0 ggrant=0 gaps=0 local_gaps=0 recovery=0 held=0 stopped=0 observed=0 elevated=0 spanned=0 would_hold=0 single=0 single_high=0 paired=0 pair_hold=0\n");
 +	{
 +		u32 hp, fp, wan, lan, wn, ln, idle, cl, fl, seen = 0;
 +		int len = cake_rtt_conns_get(buf, NULL);
@@ -14770,7 +15587,8 @@ index 0000000..712b304
 +				cake_rtt_mark_skb(data, &m);
 +				marked += !!(m.flags & CAKE_RTT_CB_RWND);
 +				if (m.flags & CAKE_RTT_CB_RWND)
-+					cake_rwnd_dequeue(t, data, at, CAKE_TEST_RTT_DOWN, b, 0);
++					cake_rwnd_dequeue(t, data, at, CAKE_TEST_RTT_DOWN,
++							  b, 0, false);
 +				if (m.flags)
 +					cake_rtt_dequeue(t, data, at, CAKE_TEST_RTT_DOWN);
 +			}
@@ -14836,6 +15654,12 @@ index 0000000..712b304
 +	 */
 +	cake_test_params.rwnd_clamp = READ_ONCE(rwnd_clamp);
 +	cake_test_params.rwnd_on = static_key_enabled(&cake_rwnd_on);
++	cake_test_params.recovery_hold = READ_ONCE(rwnd_recovery_hold);
++	WRITE_ONCE(rwnd_recovery_hold, true);
++	cake_test_params.stall_grant = READ_ONCE(rwnd_stall_grant);
++	cake_test_params.group_stop = READ_ONCE(rwnd_group_stop);
++	WRITE_ONCE(rwnd_group_stop, true);
++	WRITE_ONCE(rwnd_stall_grant, true);
 +	static_branch_disable(&cake_rwnd_on);
 +	WRITE_ONCE(rwnd_clamp, 0);
 +
@@ -14880,17 +15704,14 @@ index 0000000..712b304
 +		static_branch_enable(&cake_rtt_iv_on);
 +	else
 +		static_branch_disable(&cake_rtt_iv_on);
++	WRITE_ONCE(rwnd_group_stop, cake_test_params.group_stop);
++	WRITE_ONCE(rwnd_stall_grant, cake_test_params.stall_grant);
++	WRITE_ONCE(rwnd_recovery_hold, cake_test_params.recovery_hold);
 +	WRITE_ONCE(rwnd_clamp, cake_test_params.rwnd_clamp);
 +	if (cake_test_params.rwnd_on)
 +		static_branch_enable(&cake_rwnd_on);
 +	else
 +		static_branch_disable(&cake_rwnd_on);
-+}
-+
-+/* rwnd_group_stop back as it was, when the test ends */
-+static void cake_test_rwnd_group_restore(void *was)
-+{
-+	WRITE_ONCE(rwnd_group_stop, !!was);
 +}
 +
 +struct cake_test_rwnd_group {
@@ -14899,6 +15720,7 @@ index 0000000..712b304
 +	bool	bare;			/* its length the packet's alone */
 +	bool	split;			/* as cake_enqueue()'s split leaves it */
 +	bool	second;			/* a second, whole, behind it, dropped */
++	bool	first;			/* first probe with a budget of Q */
 +	u32	qt;			/* the probe's Q */
 +};
 +
@@ -14942,6 +15764,9 @@ index 0000000..712b304
 +	cake_test_rwnd_data(test, t, b, g->port, 5001, 1448, t0 + 30 * ms, t0 + 31 * ms, 0);
 +	KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_RUN);
 +	WRITE_ONCE(c->rw.qtarget, g->qt);
++	/* Unless testing the first interval, isolate the stop at full speed. */
++	WRITE_ONCE(c->rw.probe_streak, g->first ? 1 : CAKE_RWND_PROBE_FULL);
++	WRITE_ONCE(c->rw.probe_left, cake_rwnd_budget(g->qt, c->rw.mss, c->rw.probe_streak));
 +	WRITE_ONCE(c->rw.state, c->rw.state | CAKE_RWND_S_PROBE);
 +	w = c->rw.win;
 +	*frac = c->rw.frac;
@@ -14982,7 +15807,346 @@ index 0000000..712b304
 +	for (j = 0; q.n; j++)
 +		cake_test_rwnd_pop(test, t, b, &q, t0 + 32 * ms + j * 120 * us);
 +	*on = c->rw.state & CAKE_RWND_S_PROBE;
++	/* After the last segment, neither representation leaves a queue. */
++	KUNIT_EXPECT_EQ(test, c->rw.qmin, 0);
++	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, g->first ? 1 : CAKE_RWND_PROBE_FULL);
++	if (g->first)
++		KUNIT_EXPECT_EQ(test, c->rw.probe_left, 0);
 +	return c->rw.win - w;
++}
++
++/* Exercise repeated probes through the data, dequeue and ACK hooks.
++ * Four groups per 44 ms leave Q = 2184 bytes (1 ms). Each group leaves
++ * zero actual backlog, yet its first segment would leave 22530 bytes.
++ * Supply an ACK after each group, then use the resulting right edge to
++ * decide whether the next interval actually hits the advertised window.
++ */
++static void cake_test_rwnd_stall_cycles(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_test_rwnd_group g = { .port = 41800, .mss = 1448, .segs = 16,
++					 .payload = 16 * 1448 };
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	u64 now = CAKE_TEST_RTT_T0 + 32 * NSEC_PER_MSEC;
++	struct cake_rtt_conn *c;
++	u32 grants = 0;
++	const u32 initial = 2 * g.payload;
++	struct cake_rwnd_stats st;
++	struct sk_buff *skb;
++	u32 slot, n, j, seq = 5001, ack, credit;
++
++	cake_test_rwnd_set(test, 1);
++	WRITE_ONCE(rwnd_stall_grant, false);
++	c = cake_test_rwnd_conn(test, t, b, g.port, 7, 9, false, 64);
++	slot = c - t->conns;
++	cake_rwnd_start(c, initial, U16_MAX, 1460, cake_test_rtt_gen(t, c), seq);
++	ack = cake_test_rwnd_ack(test, t, g.port, seq, 65535, now);
++	KUNIT_ASSERT_EQ(test, ack << 7, initial);
++	c->rw.qtarget = 2184;
++	cake_rwnd_begin(t, slot, &i, cake_rtt_us(now), 1000, CAKE_RWND_S_RUN | CAKE_RWND_S_PROBE);
++
++	for (n = 0; n < 11; n++) {
++		/* Five disabled intervals reproduce the stall at full credit.
++		 * A peer arriving after two grants breaks the streak.
++		 */
++		if (n == 5)
++			WRITE_ONCE(rwnd_stall_grant, true);
++		b->sparse_flow_count = n == 8;
++		if (n == 6 || n == 7 || n == 10)
++			grants++;
++		KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
++		KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_EDGE);
++		credit = c->rw.probe_left;
++		KUNIT_ASSERT_GT(test, credit, 0);
++		if (n >= 4)
++			KUNIT_EXPECT_EQ(test, credit, U32_MAX);
++		for (j = 0; j < 4; j++) {
++			now += 11 * NSEC_PER_MSEC;
++			skb = cake_test_rwnd_group_skb(test, &g, seq);
++			cake_test_rwnd_in(t, skb, false, now, b, 1);
++			seq += g.payload;
++			if (j == 1)
++				KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_HIT);
++			cake_test_rwnd_out(t, skb, false, now, b, 0);
++			kunit_release_action(test, cake_test_free_skb, skb);
++			if (!j) {
++				KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_PROBE);
++				KUNIT_EXPECT_EQ(test, c->rw.probe_left, credit);
++				KUNIT_EXPECT_EQ(test, c->rw.qmin, 0);
++			}
++			ack = cake_test_rwnd_ack(test, t, g.port, seq, 65535, now);
++		}
++		KUNIT_EXPECT_EQ(test, c->rw.qtarget, 2184);
++		KUNIT_EXPECT_EQ(test, c->rw.win, initial + grants * 1460);
++		KUNIT_EXPECT_EQ(test, ack << 7, c->rw.win & ~CAKE_RWND_GEN);
++		KUNIT_EXPECT_EQ(test, c->rw.qown, 0);
++	}
++	st = cake_test_rwnd_stats(t);
++	KUNIT_EXPECT_EQ(test, st.probe, 11);
++	KUNIT_EXPECT_EQ(test, st.gstop, 11);
++	KUNIT_EXPECT_EQ(test, st.gstall, 5);
++	KUNIT_EXPECT_EQ(test, st.ggrant, 3);
++	KUNIT_EXPECT_EQ(test, st.tighten, 0);
++	KUNIT_EXPECT_EQ(test, st.grow, 0);
++	KUNIT_EXPECT_EQ(test, st.dry, 0);
++
++	/* Same connection, same Q. Two segments now leave 1502 bytes,
++	 * so ordinary growth can proceed without a grant or a restart.
++	 */
++	g.segs = 2;
++	g.payload = 2 * g.mss;
++	skb = cake_test_rwnd_group_skb(test, &g, seq);
++	now += NSEC_PER_MSEC;
++	cake_test_rwnd_in(t, skb, false, now, b, 1);
++	cake_test_rwnd_out(t, skb, false, now, b, 0);
++	KUNIT_EXPECT_GT(test, c->rw.win, initial + grants * 1460);
++	KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 3);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).gstop, 11);
++}
++
++/* Begin with one qualifying interval already behind us. Even when the
++ * queue drains and the sender hits the edge, each of these observations
++ * must prevent the extra grant and break the streak.
++ */
++static void cake_test_rwnd_stall_guards(struct kunit *test)
++{
++	enum {
++		BACKLOG, SMALL_BACKLOG, PROGRESS, GAP, DUP, CE_MARK, DROP, BULK,
++		OTHER_TIN, MQ_PEER, MQ_UNKNOWN, LONG_WAIT, SWITCH_OFF, GROUP_OFF, CASES
++	};
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	u64 now = CAKE_TEST_RTT_T0 + 32 * NSEC_PER_MSEC;
++	u32 start = cake_rtt_us(now), seq = 5001;
++	int k;
++
++	cake_test_rwnd_set(test, 1);
++	q->config = cake_test_alloc(test, sizeof(*q->config));
++	for (k = 0; k < CASES; k++) {
++		struct cake_test_rwnd_group g = { .port = 41810 + k, .mss = 1448,
++						  .segs = 16, .payload = 16 * 1448 };
++		struct cake_test_rwnd_group small = g;
++		struct cake_rtt_conn *c;
++		struct sk_buff *a, *z;
++		u32 slot, next, win;
++
++		small.segs = 0;
++		small.payload = g.mss;
++		c = cake_test_rwnd_conn(test, t, b, g.port, 7, 9, false, 64);
++		slot = c - t->conns;
++		cake_rwnd_start(c, 46336, U16_MAX, 1460, cake_test_rtt_gen(t, c), seq);
++		c->rw.qtarget = 2184;
++		cake_rwnd_begin(t, slot, &i, start, 1000, CAKE_RWND_S_PROBE | CAKE_RWND_S_STALL);
++		c->rw.state |= CAKE_RWND_S_EDGE | CAKE_RWND_S_HIT;
++		a = cake_test_rwnd_group_skb(test, k == PROGRESS ? &small : &g, seq);
++		cake_test_rwnd_in(t, a, false, now, b, 1);
++		next = seq + (k == PROGRESS ? small.payload : g.payload);
++		z = cake_test_rwnd_group_skb(test, k == SMALL_BACKLOG ? &small : &g,
++					     k == DUP ? seq : next + (k == GAP));
++
++		if (k == BACKLOG || k == SMALL_BACKLOG) {
++			cake_test_rwnd_in(t, z, false, now, b, 1);
++			cake_test_rwnd_out(t, a, false, now, b, qdisc_pkt_len(z));
++			KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_TAIL);
++		} else {
++			cake_test_rwnd_out(t, a, false, now, b, 0);
++			KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_TAIL), k != PROGRESS);
++			cake_test_rwnd_in(t, z, false, now, b, 1);
++		}
++		if (k == PROGRESS)
++			KUNIT_EXPECT_GT(test, c->rw.win, 46336);
++		win = c->rw.win;
++		if (k == CE_MARK)
++			cake_test_ecn_set(z, INET_ECN_CE);
++		if (k == BULK)
++			b->bulk_flow_count++;
++		if (k == LONG_WAIT)
++			get_cobalt_cb(z)->enqueue_time = now - b->cparams.target - 1;
++		q->config->is_shared = k == MQ_PEER || k == MQ_UNKNOWN;
++		q->active_queues = k == MQ_PEER ? 2 : 0;
++		q->config->rate_bps = CAKE_TEST_RWND_RATE;
++		q->synced_rate = CAKE_TEST_RWND_RATE / 2;
++		c->far.owner = cake_rtt_tag(q->config);
++		local_bh_disable();
++		if (k == DROP)
++			cake_rwnd_dropped(z);
++		else
++			cake_rtt_dequeue_skb(q, b, z, now, 0, k == OTHER_TIN ? 1500 : 0);
++		local_bh_enable();
++		b->bulk_flow_count = 1;
++		KUNIT_EXPECT_EQ(test, c->rw.qmin, 0);
++		KUNIT_EXPECT_EQ(test, c->rw.qown, 0);
++		WRITE_ONCE(rwnd_stall_grant, k != SWITCH_OFF);
++		WRITE_ONCE(rwnd_group_stop, k != GROUP_OFF);
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, start + 44000, 1000, c->rw.state);
++		local_bh_enable();
++		WRITE_ONCE(rwnd_stall_grant, true);
++		WRITE_ONCE(rwnd_group_stop, true);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, win, "case %d", k);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.state, CAKE_RWND_S_RUN | CAKE_RWND_S_PROBE |
++				    (k == DROP ? CAKE_RWND_S_PREV_DROP : 0), "case %d", k);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).gstall, 0);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 0);
++}
++
++/* A second burst from the same flow, after the stop. If it has drained
++ * before the decision it need not spoil the grant. At the decision a
++ * nonempty queue always wins, even with the same zero minimum.
++ */
++static void cake_test_rwnd_stall_burst(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u64 now = CAKE_TEST_RTT_T0 + 32 * NSEC_PER_MSEC;
++	int pass;
++
++	cake_test_rwnd_set(test, 1);
++	for (pass = 0; pass < 2; pass++) {
++		struct cake_test_rwnd_group g = { .port = 41840 + pass, .mss = 1448,
++						  .segs = 16, .payload = 16 * 1448 };
++		struct sk_buff *a, *x, *y;
++		struct cake_rtt_conn *c;
++		u64 at = now + (pass ? 44 : 42) * NSEC_PER_MSEC;
++		u32 slot;
++
++		c = cake_test_rwnd_conn(test, t, b, g.port, 7, 9, false, 64);
++		slot = c - t->conns;
++		cake_rwnd_start(c, 46336, U16_MAX, 1460, cake_test_rtt_gen(t, c), 5001);
++		c->rw.qtarget = 2184;
++		cake_rwnd_begin(t, slot, &i, cake_rtt_us(now), 1000,
++				CAKE_RWND_S_PROBE | CAKE_RWND_S_STALL);
++		c->rw.state |= CAKE_RWND_S_EDGE | CAKE_RWND_S_HIT;
++		a = cake_test_rwnd_group_skb(test, &g, 5001);
++		cake_test_rwnd_in(t, a, false, now, b, 1);
++		cake_test_rwnd_out(t, a, false, now, b, 0);
++		KUNIT_ASSERT_TRUE(test, c->rw.state & CAKE_RWND_S_TAIL);
++		x = cake_test_rwnd_group_skb(test, &g, 5001 + g.payload);
++		y = cake_test_rwnd_group_skb(test, &g, 5001 + 2 * g.payload);
++		cake_test_rwnd_in(t, x, false, at, b, 1);
++		cake_test_rwnd_in(t, y, false, at, b, 1);
++		cake_test_rwnd_out(t, x, false, at, b, qdisc_pkt_len(y));
++		KUNIT_EXPECT_EQ(test, c->rw.win, 46336);
++		cake_test_rwnd_out(t, y, false, at + NSEC_PER_MSEC, b, 0);
++		KUNIT_EXPECT_EQ(test, c->rw.win, pass ? 46336 : 46336 + 1460);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).gstall, 1);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 1);
++}
++
++/* A clamped sender can have reached the edge by the time the probe is
++ * armed. No new packet need arrive by hit_by. Only count this evidence
++ * if a group actually stalls the probe. Include sequence wrap.
++ */
++static void cake_test_rwnd_stall_edge(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u64 now = CAKE_TEST_RTT_T0 + 32 * NSEC_PER_MSEC;
++	const u32 gap[] = { 0, 2 * 1460, 2 * 1460 + 1, U32_MAX, 0 };
++	int k;
++
++	cake_test_rwnd_set(test, 1);
++	for (k = 0; k < ARRAY_SIZE(gap); k++) {
++		struct cake_test_rwnd_group g = { .port = 41850 + k, .mss = 1448,
++						  .segs = 16, .payload = 16 * 1448 };
++		struct cake_rtt_conn *c;
++		struct sk_buff *skb;
++		u32 slot, hi = 100 - gap[k];
++		u8 gen;
++
++		c = cake_test_rwnd_conn(test, t, b, g.port, 7, 9, false, 64);
++		slot = c - t->conns;
++		gen = cake_test_rtt_gen(t, c);
++		cake_rwnd_start(c, 46336, U16_MAX, 1460, gen, hi);
++		c->rw.qtarget = 2184;
++		c->home.right_edge = 100;
++		t->rw_home[slot] = (gen & CAKE_RWND_H_GEN) | CAKE_RWND_H_SET |
++				   (k == 4 ? 0 : CAKE_RWND_H_CLAMPED);
++		cake_rwnd_begin(t, slot, &i, cake_rtt_us(now), 1000,
++				CAKE_RWND_S_PROBE | CAKE_RWND_S_STALL);
++		KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_AT_EDGE), k < 2);
++		skb = cake_test_rwnd_group_skb(test, &g, hi);
++		cake_test_rwnd_in(t, skb, false, now + 44 * NSEC_PER_MSEC, b, 1);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_HIT);
++		cake_test_rwnd_out(t, skb, false, now + 44 * NSEC_PER_MSEC, b, 0);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, k < 2 ? 46336 + 1460 : 46336, "case %d", k);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).gstall, 2);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 2);
++}
++
++/* A sibling that costs less than a resync can just be the sparse ping
++ * stream. A real rate change, or a missing sample, must veto a grant.
++ */
++static void cake_test_rwnd_stall_mq(struct kunit *test)
++{
++	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	u64 rate = CAKE_TEST_RWND_RATE;
++
++	q->config = cake_test_alloc(test, sizeof(*q->config));
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_mq_busy(q));
++	q->config->is_shared = true;
++	q->config->rate_bps = rate;
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_mq_busy(q));
++	q->active_queues = 2;
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_mq_busy(q));
++	q->synced_rate = rate;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_mq_busy(q));
++	q->synced_rate -= rate >> 8;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_mq_busy(q));
++	q->synced_rate--;
++	KUNIT_EXPECT_TRUE(test, cake_rwnd_mq_busy(q));
++	q->active_queues = 1;
++	KUNIT_EXPECT_FALSE(test, cake_rwnd_mq_busy(q));
++}
++
++/* Dry decisions can arm probes, but only a hit can earn a grant. The
++ * ceiling applies even to a fractional final MSS, and a restart forgets
++ * the previous connection's evidence.
++ */
++static void cake_test_rwnd_stall_limits(struct kunit *test)
++{
++	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	u16 state = CAKE_RWND_S_RUN | CAKE_RWND_S_EDGE | CAKE_RWND_S_TAIL |
++		   CAKE_RWND_S_STALL;
++	u32 cap = cake_rwnd_ceiling(b, 1, U16_MAX, 22000, 1000, 14600);
++	struct cake_rtt_conn *c;
++	u32 slot, now = 0;
++	u8 gen;
++	int k;
++
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, b, 41830, 7, 9, false, 64);
++	slot = c - t->conns;
++	gen = cake_test_rtt_gen(t, c);
++	cake_rwnd_start(c, cap - 333, U16_MAX, 1460, gen, 5001);
++	state |= FIELD_PREP(CAKE_RWND_S_DRY, CAKE_RWND_DRY);
++	for (k = 0; k < 3; k++) {
++		c->rw.qmin = 0;
++		c->rw.bytes = 96000;
++		now += 44000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, b, now, 1000, state | (k ? CAKE_RWND_S_HIT : 0));
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, c->rw.win, k ? cap : cap - 333);
++		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_STALL);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).dry, 1);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).gstall, 1);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 1);
++	c->rw.state = state;
++	cake_rwnd_start(c, 65536, U16_MAX, 1460, gen, 8001);
++	KUNIT_EXPECT_EQ(test, c->rw.state, 0);
 +}
 +
 +/* A probe ends as its connection's queue passes Q. A GSO packet CAKE kept
@@ -15002,11 +16166,22 @@ index 0000000..712b304
 +	u16 frac, f2;
 +	bool on, on2;
 +
-+	KUNIT_ASSERT_EQ(test, 0,
-+			kunit_add_action_or_reset(test, cake_test_rwnd_group_restore,
-+						  (void *)(uintptr_t)READ_ONCE(rwnd_group_stop)));
 +	cake_test_rwnd_set(test, 1);
-+	WRITE_ONCE(rwnd_group_stop, true);
++
++	/* The first segment leaves 13,518 bytes, within Q. Growth must
++	 * still stop at 14,000 of the 15,020 bytes, even if kept whole.
++	 * Split segments round to payload bytes once per dequeue.
++	 */
++	g = full; g.first = true; g.qt = 14000; g.port = port++;
++	grown = cake_test_rwnd_group_one(test, t, &g, &on, &frac);
++	g.split = true; g.port = port++;
++	split = cake_test_rwnd_group_one(test, t, &g, &on2, &f2);
++	KUNIT_EXPECT_EQ(test, frac, f2);
++	KUNIT_EXPECT_EQ(test, grown, (14000 * (u32)frac) >> 16);
++	KUNIT_EXPECT_EQ(test, split, 9 * ((1502 * (u32)frac) >> 16) +
++			     ((482 * (u32)frac) >> 16));
++	KUNIT_EXPECT_TRUE(test, on);
++	KUNIT_EXPECT_TRUE(test, on2);
 +
 +	/* Q under what its first segment leaves: the probe ends with
 +	 * nothing gained, whole as split
@@ -15305,6 +16480,8 @@ index 0000000..712b304
 +	KUNIT_CASE(cake_test_iv_no_estimate),
 +	KUNIT_CASE(cake_test_iv_age),
 +	KUNIT_CASE(cake_test_iv_bucket),
++	KUNIT_CASE(cake_test_cobalt_first_signal),
++	KUNIT_CASE(cake_test_cobalt_reentry),
 +	KUNIT_CASE(cake_test_iv_cobalt),
 +	KUNIT_CASE(cake_test_iv_live),
 +	KUNIT_CASE(cake_test_iv_param),
@@ -15322,8 +16499,22 @@ index 0000000..712b304
 +	KUNIT_CASE(cake_test_rwnd_takeover),
 +	KUNIT_CASE(cake_test_rwnd_switch),
 +	KUNIT_CASE(cake_test_rwnd_reclaim),
++	KUNIT_CASE(cake_test_rwnd_startup),
++	KUNIT_CASE(cake_test_rwnd_ramp),
++	KUNIT_CASE(cake_test_rwnd_ramp_reset),
++	KUNIT_CASE(cake_test_rwnd_wan_excess),
++	KUNIT_CASE(cake_test_rwnd_wan_samples),
++	KUNIT_CASE(cake_test_rwnd_wan_spacing),
++	KUNIT_CASE(cake_test_rwnd_echo_distance),
++	KUNIT_CASE(cake_test_rwnd_echo_chain),
++	KUNIT_CASE(cake_test_rwnd_wan_decisions),
 +	KUNIT_CASE(cake_test_rwnd_interval),
 +	KUNIT_CASE(cake_test_rwnd_own),
++	KUNIT_CASE(cake_test_rwnd_reordering),
++	KUNIT_CASE(cake_test_rwnd_guard_edges),
++	KUNIT_CASE(cake_test_rwnd_guard_accounting),
++	KUNIT_CASE(cake_test_rwnd_recovery),
++	KUNIT_CASE(cake_test_rwnd_recovery_after_stop),
 +	KUNIT_CASE(cake_test_rwnd_long),
 +	KUNIT_CASE(cake_test_rwnd_law),
 +	KUNIT_CASE(cake_test_rwnd_late),
@@ -15333,6 +16524,12 @@ index 0000000..712b304
 +#endif
 +	KUNIT_CASE(cake_test_rwnd_cost),
 +	KUNIT_CASE(cake_test_rwnd_group),
++	KUNIT_CASE(cake_test_rwnd_stall_cycles),
++	KUNIT_CASE(cake_test_rwnd_stall_guards),
++	KUNIT_CASE(cake_test_rwnd_stall_burst),
++	KUNIT_CASE(cake_test_rwnd_stall_edge),
++	KUNIT_CASE(cake_test_rwnd_stall_mq),
++	KUNIT_CASE(cake_test_rwnd_stall_limits),
 +	{}
 +};
 +

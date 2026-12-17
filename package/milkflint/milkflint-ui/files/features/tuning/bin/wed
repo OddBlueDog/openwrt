@@ -50,6 +50,7 @@ CONF=$R/etc/modules.conf
 PARAM=$R/sys/module/mt7915e/parameters/wed_enable
 LOCK=$R/var/run/milkflint-wed-flowtable.lock
 LINE='options mt7915e wed_enable=Y'
+TOKENS='options mt7915e indexed_tokens=Y'
 
 log() {
 	logger -t milkflint-wed "$*"
@@ -174,6 +175,7 @@ guard() {
 without_option() {
 	[ -f "$CONF" ] || return 0
 	sed -e '/^[[:space:]]*options[[:space:]][[:space:]]*mt7915e[[:space:]]/s/[[:space:]][[:space:]]*wed_enable=[^[:space:]]*//g' \
+		-e '/^options mt7915e indexed_tokens=Y$/d' \
 		-e '/^[[:space:]]*options[[:space:]][[:space:]]*mt7915e[[:space:]]*$/d' "$CONF"
 }
 
@@ -181,7 +183,13 @@ conf() {
 	local new
 	new=$(
 		without_option
-		! wanted || echo "$LINE"
+		if wanted; then
+			echo "$LINE"
+		elif [ "$(uci -q get milkflint.wifi.indexed_tokens)" = 1 ]; then
+			# Early module parameter. The driver checks WED ownership,
+			# chip and token range again before allocating anything.
+			echo "$TOKENS"
+		fi
 	)
 	[ "$new" = "$(cat "$CONF" 2> /dev/null)" ] && return 0
 	[ -n "$new" ] || [ -f "$CONF" ] || return 0

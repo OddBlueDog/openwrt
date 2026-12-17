@@ -434,6 +434,22 @@ test('wed guard on an access point turns WED off again and puts back what it had
   );
 });
 
+test('indexed tokens are opt-in, idempotent and exclusive with WED', () => {
+  const conf = join(root, 'etc/modules.conf');
+  const state = household();
+  const wifi = state.milkflint['wifi'];
+  assert.ok(wifi);
+  wifi['indexed_tokens'] = '1';
+  writeFileSync(conf, 'options mt7915e foo=2\n');
+  run(['conf'], state);
+  run(['conf'], state);
+  assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\noptions mt7915e indexed_tokens=Y\n');
+  run(['conf'], withWed(state));
+  assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\noptions mt7915e wed_enable=Y\n');
+  run(['conf'], household());
+  assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\n');
+});
+
 test('wed conf: the driver’s line follows the setting and leaves the rest of the file alone', () => {
   const conf = join(root, 'etc/modules.conf');
   const on = withWed(household());

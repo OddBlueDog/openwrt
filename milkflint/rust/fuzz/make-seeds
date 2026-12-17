@@ -91,6 +91,36 @@ def write(target, items):
         (d / f"seed-{i:02d}").write_bytes(b if isinstance(b, bytes) else b.encode())
     print(f"{target}: {len(items)} seeds")
 
+def nlmsg_err(seq, code, inner_ty=0x11, inner_seq=None, declared_len=36):
+    if inner_seq is None:
+        inner_seq = seq
+    hdr = struct.pack("=IHHII", declared_len, 2, 0, seq, 0)
+    err = struct.pack("=i", code)
+    inner = struct.pack("=IHHII", 20, inner_ty, 1, inner_seq, 0)
+    return hdr + err + inner
+
+NFT_REPLIES = [
+    struct.pack("=I", 3) + nlmsg_err(3, 0),
+    struct.pack("=I", 3) + nlmsg_err(2, -2),
+    struct.pack("=I", 3) + nlmsg_err(3, 0) + nlmsg_err(1, -2),
+    struct.pack("=I", 3) + nlmsg_err(1, -28, declared_len=40000),
+    struct.pack("=I", 4) + nlmsg_err(4, 0, inner_ty=0x0a09),
+    # Valid structured batch inputs for replace_batch / update_batch
+    b"\x03fw4\x0ddevctl_paused\x0cdevctl_extra\x06\x06\x02\x00\x00\x00\x00\x01",
+    b"\x0dmf_priorities\x05bulk4\x05bulk6\x02\x14" + b"\xc0\xa8\x01\x01\x01\x02\x03\x04\x06\x00\x00\x00\xd4\x31\x00\x00\x01\xbb\x00\x00",
+]
+
+INET_INTERVALS = [
+    "192.168.1.1\n192.168.1.0/24\n10.64.1.2\n192.168.1.255",
+    "221.122.63.0/24,221.122.64.0/24",
+    "0.0.0.0/1\n128.0.0.0/1\n::/1\n8000::/1",
+    "::/128,::1/128,fe80::1,fe80::/10,2001:db8::/64",
+    "192.0.2.1; flush ruleset }\n\"bad\"\n192.0.2.2/33\n2001:db8::1/129\n::ffff:192.0.2.1",
+    "",
+]
+
 write("ubus_blobmsg", [table(t) for t in TABLES])
 write("ubus_message", MESSAGES)
 write("json_parse", JSONS)
+write("nft_reply", NFT_REPLIES)
+write("inet_intervals", INET_INTERVALS)

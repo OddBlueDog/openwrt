@@ -1,0 +1,38 @@
+#!/bin/sh
+# Reversible experiments. Keep admin-selected boot values unless a UCI
+# option explicitly takes ownership. All names and paths are fixed here.
+# If a module is still loading the next tuning reload tries again.
+
+run=/var/run/milkflint-tuning
+mkdir -p "$run" || exit 1
+
+knob() {
+	local key=$1 path=/sys/module/$2/parameters/$3 state=$run/forward-$3
+	local want current previous
+	want=$(uci -q get "milkflint.$key")
+	case "$want" in
+	1) want=Y ;;
+	0) want=N ;;
+	'') [ -f "$state" ] || return 0 ;;
+	*) return 1 ;;
+	esac
+	current=$(cat "$path" 2>/dev/null) || return 1
+	case "$current" in Y|N) ;; *) return 1 ;; esac
+	if [ -z "$want" ]; then
+		previous=$(cat "$state") || return 1
+		case "$previous" in Y|N) ;; *) return 1 ;; esac
+		[ "$current" = "$previous" ] || echo "$previous" > "$path" || return 1
+		rm -f "$state"
+	elif [ "$current" != "$want" ]; then
+		[ -f "$state" ] || echo "$current" > "$state" || return 1
+		echo "$want" > "$path"
+	fi
+}
+
+rc=0
+knob steering.defer_udp bridge defer_udp || rc=1
+knob steering.wifi_fdb bridge wifi_fdb || rc=1
+knob steering.cached_xmit neighbour cached_xmit || rc=1
+knob steering.upload_hash nf_flow_table upload_hash || rc=1
+knob wifi.tx_segments mac80211 tx_segments || rc=1
+exit "$rc"

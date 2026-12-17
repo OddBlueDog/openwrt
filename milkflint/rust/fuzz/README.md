@@ -10,6 +10,8 @@ A workspace of its own, built with nightly Rust; the router build and
 | `ubus_message` | a message from ubusd: the 12-byte start (`proto::parse_start`), then its attributes (`proto::Fields::parse`) | no panic, no hang |
 | `ubus_blobmsg` | call arguments and replies (`from_table_bytes`, `from_reply_bytes`) | no panic; what decodes encodes and decodes to the same value |
 | `json_parse` | the JSON reader every state file goes through (`ucjson::parse`, ucode's lenient `json()`) | no panic; what parses prints as JSON that parses and prints the same |
+| `nft_reply` | netlink batch replies (`nft::parse_reply`) and batch encoders (`replace_batch`, `update_batch`) | no panic; never both acked and errored; valid netlink framing with `NLM_F_ACK` only on `BATCH_END` |
+| `inet_intervals` | IPv4/IPv6 interval coalescing (`inet::coalesce_intervals`) on untrusted strings | no panic; nft-safe tokens only (`[0-9a-fA-F.:/-]`); sorted, disjoint, non-adjacent coverage |
 
 ## Running
 

@@ -281,11 +281,11 @@ export function GroCard({
   const dev = port?.dev ?? 'the internet port';
   const q = data.sqm;
   const groHint: Record<Gro, string> = {
-    auto: `Plain GRO, up to 16 KB a group, when Smart Queue keeps grouped packets whole; fraglist GRO otherwise.${
+    auto: `Fraglist GRO: up to 16 KB a group when Smart Queue keeps grouped packets whole, up to 64 KB otherwise.${
       port === undefined ? '' : ` Now ${port.auto === 'plain' ? 'plain' : 'fraglist'}: ${groReason(port)}.`
     }`,
     fraglist:
-      'OpenWrt’s default: a group keeps its packets, so the Wi-Fi port only has to unchain them again, and groups up to 64 KB (or the largest GRO packet below). Taken whole, a group that size holds Smart Queue’s queue longer, and a ping waits behind it.',
+      'A group keeps its packets, so the Wi-Fi port only has to unchain them again instead of copying and checksumming each group apart. Groups up to 16 KB when Smart Queue keeps grouped packets whole (or the largest GRO packet below), and up to 64 KB otherwise.',
     plain:
       'The packets are merged into one, in groups no bigger than the largest GRO packet below. Smaller groups let pings and games through Smart Queue sooner. Forwarded UDP (QUIC) is grouped too, so a ping waits less behind a QUIC download; for a Wi-Fi client it costs some CPU, as the Wi-Fi port copies and checksums each group apart.',
     off: 'Every packet goes through Smart Queue and the firewall on its own: far more CPU. For troubleshooting.',
