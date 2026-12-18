@@ -1,6 +1,9 @@
 #!/bin/sh
 # Hardware flow offloading with Wireless Ethernet Dispatch (WED), from
 # milkflint.wifi.wed: "1" on, unset (or anything else) off.
+# mt7915e also indexes host TX tokens by default on eligible MT7986 radios.
+# Only milkflint.wifi.indexed_tokens=0 overrides it. Keep that choice even
+# with WED requested, since WED may fail to attach.
 #
 # With it on, the SoC's packet engine forwards an established connection by
 # itself, Wi-Fi included: its packets no longer reach a CPU, so they pass by
@@ -30,10 +33,9 @@
 #                  services take the change (reload_config). Also keeps
 #                  /etc/modules.conf in step (wed conf). milkflint-tuning
 #                  runs it on every start and reload
-#   wed conf       /etc/modules.conf's line for the driver, from the setting:
-#                  kmodloader loads mt7915e with it. A sysupgrade doesn't keep
-#                  that file, so preinit writes it again from the setting
-#                  before the modules load (81_milkflint-tuning)
+#   wed conf       sync both boot options in /etc/modules.conf. After a
+#                  sysupgrade 81_milkflint-tuning runs this from the restored
+#                  settings before kmodloader loads mt7915e.
 #   wed flowtable  a Wi-Fi interface appeared (the net hotplug,
 #                  30-milkflint-flowtable): with hardware offloading on, the
 #                  firewall's flow table lists every interface by itself, and
@@ -50,7 +52,7 @@ CONF=$R/etc/modules.conf
 PARAM=$R/sys/module/mt7915e/parameters/wed_enable
 LOCK=$R/var/run/milkflint-wed-flowtable.lock
 LINE='options mt7915e wed_enable=Y'
-TOKENS='options mt7915e indexed_tokens=Y'
+TOKENS='options mt7915e indexed_tokens=N'
 
 log() {
 	logger -t milkflint-wed "$*"
@@ -171,23 +173,25 @@ guard() {
 	reload_config
 }
 
-# /etc/modules.conf without the driver's WED option, wherever it was written
+# Leave other modules and unrelated mt7915e options in place.
 without_option() {
 	[ -f "$CONF" ] || return 0
 	sed -e '/^[[:space:]]*options[[:space:]][[:space:]]*mt7915e[[:space:]]/s/[[:space:]][[:space:]]*wed_enable=[^[:space:]]*//g' \
-		-e '/^options mt7915e indexed_tokens=Y$/d' \
+		-e '/^[[:space:]]*options[[:space:]][[:space:]]*mt7915e[[:space:]]/s/[[:space:]][[:space:]]*indexed_tokens=[^[:space:]]*//g' \
 		-e '/^[[:space:]]*options[[:space:]][[:space:]]*mt7915e[[:space:]]*$/d' "$CONF"
 }
 
 conf() {
-	local new
+	local kept new
+	# Refuse to replace a file we couldn't read. A hand-edited last
+	# line may lack the newline that separates it from our options.
+	kept=$(without_option) || return 1
 	new=$(
-		without_option
+		[ -z "$kept" ] || printf '%s\n' "$kept"
 		if wanted; then
 			echo "$LINE"
-		elif [ "$(uci -q get milkflint.wifi.indexed_tokens)" = 1 ]; then
-			# Early module parameter. The driver checks WED ownership,
-			# chip and token range again before allocating anything.
+		fi
+		if [ "$(uci -q get milkflint.wifi.indexed_tokens)" = 0 ]; then
 			echo "$TOKENS"
 		fi
 	)

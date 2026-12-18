@@ -340,6 +340,7 @@ export function meaning(f: TuningForm, data: TuningData | undefined): string {
     f.l4s,
     f.retries,
     f.voAggr,
+    f.indexedTokens,
   ]);
 }
 
@@ -373,8 +374,15 @@ export function toChanges(f: TuningForm, data: TuningData): Change[] {
   const knobsChanged = knobSectionsChanged(f, was);
   const total = aqlTotalValue(f.aqlTotal, f.aqlTotalCustom);
   if (aqlValue(f) !== aqlValue(was) || total !== aqlTotalValue(was.aqlTotal, was.aqlTotalCustom) || knobsChanged.has('wifi')) {
+    // Preserve legacy explicit enables when editing unrelated Wi-Fi settings.
+    const { indexed_tokens, ...wifi } = knobs.wifi;
     changes.push(
-      ...sectionChanges('milkflint', data.milkflint, 'wifi', { aql_be: aqlValue(f), aql_threshold: total, ...knobs.wifi }),
+      ...sectionChanges('milkflint', data.milkflint, 'wifi', {
+        aql_be: aqlValue(f),
+        aql_threshold: total,
+        ...wifi,
+        ...(f.indexedTokens === was.indexedTokens ? {} : { indexed_tokens }),
+      }),
     );
   }
   if (f.steering !== was.steering || knobsChanged.has('steering')) {
@@ -532,6 +540,7 @@ export function changedSettings(f: TuningForm, data: Pick<TuningData, 'firewall'
     ['expert', 'Wi-Fi radio’s total', aqlTotalValue(f.aqlTotal, f.aqlTotalCustom) !== undefined],
     ['expert', 'Sends per frame', f.retries !== defaults.retries],
     ['expert', 'Voice queue aggregation', f.voAggr !== defaults.voAggr],
+    ['expert', 'Indexed Wi-Fi TX tokens', f.indexedTokens !== defaults.indexedTokens],
   ];
   return all.filter(([, , changed]) => changed).map(([tier, label]) => ({ tier, label }));
 }

@@ -11,11 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { changedSettings, defaults, meaning, toChanges, tuningData } from '../src/features/tuning/model.ts';
 import type { Change, Section } from '../src/lib/api/uci.ts';
 import {
   queuesTurnedOff,
   speedsText,
-  type WedConfig,
   wedEffects,
   wedNeedsRestart,
   wedNow,
@@ -69,7 +69,7 @@ function sections(state: State, config: Config): Section[] {
   return Object.entries(state[config]).map(([name, options]) => ({ ...options, '.name': name, '.type': options['.type'] ?? '' }));
 }
 
-function configOf(state: State): WedConfig {
+function configOf(state: State): Record<Config, Section[]> {
   return { milkflint: sections(state, 'milkflint'), sqm: sections(state, 'sqm'), firewall: sections(state, 'firewall') };
 }
 
@@ -434,20 +434,75 @@ test('wed guard on an access point turns WED off again and puts back what it had
   );
 });
 
-test('indexed tokens are opt-in, idempotent and exclusive with WED', () => {
+test('wed conf reconciles both boot options independently and idempotently', () => {
+  const conf = join(root, 'etc/modules.conf');
+  const other = '# options mt7915e indexed_tokens=Y\noptions mt76 indexed_tokens=N\noptions mt7915ex wed_enable=1\n';
+  const cases: [string | undefined, string][] = [
+    [undefined, ''],
+    ...['Y', 'N', '0', '1'].map((v): [string, string] => [`options mt7915e indexed_tokens=${v}\n`, '']),
+    ['options mt7915e foo=2 indexed_tokens=Y wed_enable=Y bar=3\n', 'options mt7915e foo=2 bar=3\n'],
+    ['options mt7915e indexed_tokens=1 last=2', 'options mt7915e last=2\n'],
+    ['  options  mt7915e\t indexed_tokens=0   wed_enable=1 indexed_tokens=N  \n', ''],
+    [other + 'options\tmt7915e  wed_enable=0\tfoo=1 indexed_tokens=1\n', other + 'options\tmt7915e\tfoo=1\n'],
+  ];
+  for (const tokens of [undefined, '1', '0']) {
+    for (const wed of [undefined, '0', '1']) {
+      const state = household();
+      const wifi = sec(state, 'milkflint', 'wifi');
+      if (tokens !== undefined) wifi['indexed_tokens'] = tokens;
+      if (wed !== undefined) wifi['wed'] = wed;
+      for (const [initial, kept] of cases) {
+        if (initial === undefined) rmSync(conf, { force: true });
+        else writeFileSync(conf, initial);
+        const expected =
+          kept +
+          (wed === '1' ? 'options mt7915e wed_enable=Y\n' : '') +
+          (tokens === '0' ? 'options mt7915e indexed_tokens=N\n' : '');
+        for (let i = 0; i < 2; i++) {
+          run(['conf'], state);
+          assert.equal(
+            existsSync(conf) ? readFileSync(conf, 'utf8') : undefined,
+            expected !== '' ? expected : initial === undefined ? undefined : '\n',
+            JSON.stringify({ tokens, wed, initial, i }),
+          );
+        }
+      }
+    }
+  }
+});
+
+test('the indexed token opt-out alone enables Restore defaults and guard clears the boot override', () => {
   const conf = join(root, 'etc/modules.conf');
   const state = household();
-  const wifi = state.milkflint['wifi'];
-  assert.ok(wifi);
-  wifi['indexed_tokens'] = '1';
+  state.sqm = {};
+  state.milkflint = { wifi: { '.type': 'wifi', indexed_tokens: '0', tx_segments: '1' } };
+  const data = tuningData({ ...configOf(state), network: [] });
+  assert.notEqual(meaning(data.form, data), meaning(defaults, data));
+  assert.deepEqual(changedSettings(data.form, data), [{ tier: 'expert', label: 'Indexed Wi-Fi TX tokens' }]);
+  const changes = toChanges(defaults, data);
+  assert.deepEqual(changes, [{ op: 'unset', config: 'milkflint', section: 'wifi', options: ['indexed_tokens'] }]);
   writeFileSync(conf, 'options mt7915e foo=2\n');
   run(['conf'], state);
-  run(['conf'], state);
-  assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\noptions mt7915e indexed_tokens=Y\n');
-  run(['conf'], withWed(state));
-  assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\noptions mt7915e wed_enable=Y\n');
-  run(['conf'], household());
+  assert.match(readFileSync(conf, 'utf8'), /indexed_tokens=N/);
+  const restored = run(['guard'], applied(state, changes));
   assert.equal(readFileSync(conf, 'utf8'), 'options mt7915e foo=2\n');
+  assert.deepEqual(restored.state.milkflint['wifi'], { '.type': 'wifi', tx_segments: '1' });
+  const after = tuningData({ ...configOf(restored.state), network: [] });
+  assert.equal(meaning(after.form, after), meaning(defaults, after));
+  assert.deepEqual(toChanges(defaults, after), []);
+});
+
+test('saving another Wi-Fi setting preserves both legacy enables and opt-outs', () => {
+  for (const tokens of ['1', '0']) {
+    const state = household();
+    state.sqm = {};
+    state.milkflint = { wifi: { '.type': 'wifi', indexed_tokens: tokens } };
+    const data = tuningData({ ...configOf(state), network: [] });
+    assert.equal(meaning(data.form, data) === meaning(defaults, data), tokens === '1');
+    assert.deepEqual(toChanges({ ...data.form, retries: '7' }, data), [
+      { op: 'set', config: 'milkflint', section: 'wifi', values: { retries: '7' } },
+    ]);
+  }
 });
 
 test('wed conf: the driver’s line follows the setting and leaves the rest of the file alone', () => {

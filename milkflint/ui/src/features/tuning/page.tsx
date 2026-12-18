@@ -50,7 +50,7 @@ import { WedNotice } from './wed-notice';
 
 const TITLE = 'Performance tuning';
 const DESCRIPTION =
-  'How the router handles heavy traffic. Changes apply at once and Wi-Fi and the internet stay up, except hardware offloading (WED), which takes a restart.';
+  'How the router handles heavy traffic. Most changes apply immediately. Hardware offloading (WED) and Wi-Fi TX token settings take effect when the router restarts.';
 
 /** The diagnostics' switches this page edits, of the Logs page's settings. */
 const diagnosticsSchema = z.object({ counters: z.boolean(), snapshot: z.boolean(), kfence: z.boolean() });

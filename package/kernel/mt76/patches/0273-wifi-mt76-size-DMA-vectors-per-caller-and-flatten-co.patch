@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:08:14 +0000
+Subject: [PATCH] wifi: mt76: size DMA vectors per caller and flatten complex
+ TX frames
+
+Keep the 32-entry vector in the generic DMA path. The indexed
+path needs only the TXWI and six payload entries. Initialize the
+callback metadata and validate nonlinear skbs before the first DMA
+map. Linearize fragment lists that cannot be directly represented.
+
+Test nested lists, page-backed children, exact capacity, oversize
+frames and the descriptor failure path.
+
+Signed-off-by: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+---
+ dma.c                   | 54 +++++++++++++++++++------
+ mt76.h                  |  5 ++-
+ mt7915/tests/mac-test.c | 23 ++++++-----
+ tests/dma-test.c        | 88 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 146 insertions(+), 24 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index a7b5c531..ec207579 100644
+--- a/dma.c
++++ b/dma.c
+@@ -873,6 +873,23 @@ static dma_addr_t mt76_dma_map_payload(struct device *dev, void *ptr, size_t len
+ 	return dma_map_single(dev, ptr, len, DMA_TO_DEVICE);
+ }
+ 
++/* Validate the whole list before mapping any of it. Linearizing afterwards
++ * would invalidate the DMA addresses already recorded for the head.
++ */
++static bool mt76_dma_slab_needs_linearize(struct sk_buff *skb)
++{
++	struct sk_buff *frag;
++	unsigned int n = 1;
++
++	if (skb_shinfo(skb)->nr_frags || skb_headlen(skb) < MT_CT_PARSE_LEN)
++		return true;
++	skb_walk_frags(skb, frag) {
++		if (++n > MT_TXP_MAX_BUF_NUM || skb_is_nonlinear(frag) || !frag->len)
++			return true;
++	}
++	return false;
++}
++
+ /* Only the MT7986 host path selects this table. The descriptor is always
+  * one TXD/TXP and one partial payload header, even for a frag list.
+  */
+@@ -885,7 +902,12 @@ mt76_dma_prepare_slab(struct mt76_phy *phy, enum mt76_txq_id qid,
+ 	struct mt76_token_table *t = dev->tx_tokens;
+ 	struct mt76_token_meta *m = &t->meta[id];
+ 	struct mt76_txwi_chunk *c = &t->chunks[id >> MT76_TXWI_CHUNK_SHIFT];
+-	struct mt76_tx_info info;
++	struct mt76_queue_buf buf[1 + MT_TXP_MAX_BUF_NUM];
++	struct mt76_tx_info info = {
++		.buf = buf,
++		.skb = skb,
++		.token = id,
++	};
+ 	struct sk_buff *iter;
+ 	int n = 1, ret;
+ 
+@@ -896,15 +918,22 @@ mt76_dma_prepare_slab(struct mt76_phy *phy, enum mt76_txq_id qid,
+ 		return ret;
+ 
+ 	skb->prev = skb->next = NULL;
+-	if (unlikely(skb_shinfo(skb)->nr_frags) && skb_linearize(skb))
+-		return -ENOMEM;
++	if (unlikely(skb_is_nonlinear(skb)) && mt76_dma_slab_needs_linearize(skb)) {
++		if (skb->len > 0x7fff)
++			return -EINVAL;
++		if (skb_linearize(skb))
++			return -ENOMEM;
++	}
++	buf[0] = (struct mt76_queue_buf) {
++		.addr = mt76_token_txwi_dma(t, id),
++		.len = dev->drv->txwi_size,
++	};
+ 	iter = skb;
+ 	do {
+ 		unsigned int len = skb_headlen(iter);
+ 		dma_addr_t addr;
+ 
+-		if (unlikely(n > MT_TXP_MAX_BUF_NUM || !len || len > 0x7fff ||
+-			     (iter != skb && skb_is_nonlinear(iter)))) {
++		if (unlikely(n >= ARRAY_SIZE(buf) || !len || len > 0x7fff)) {
+ 			ret = -EINVAL;
+ 			goto unmap;
+ 		}
+@@ -913,21 +942,19 @@ mt76_dma_prepare_slab(struct mt76_phy *phy, enum mt76_txq_id qid,
+ 			ret = -ENOMEM;
+ 			goto unmap;
+ 		}
+-		info.buf[n++] = (struct mt76_queue_buf) { .addr = addr, .len = len };
++		buf[n++] = (struct mt76_queue_buf) { .addr = addr, .len = len };
+ 		iter = iter == skb ? skb_shinfo(skb)->frag_list : iter->next;
+ 	} while (iter);
+ 
+-	m->buf0_dma = info.buf[1].addr;
+-	m->buf0_len = info.buf[1].len;
++	m->buf0_dma = buf[1].addr;
++	m->buf0_len = buf[1].len;
+ 	m->phy_idx = phy->band_idx;
+ 	m->qid = qid;
+ 	m->flags = qid == MT_TXQ_PSD ? MT76_META_F_MGMT : 0;
+ 	if (n > 2)
+ 		m->flags |= MT76_META_F_MULTI_BUF;
+ 
+-	info.skb = skb;
+ 	info.nbuf = n;
+-	info.token = id;
+ 	dma_sync_single_range_for_cpu(dev->dma_dev, c->dma_addr,
+ 				      mt76_token_offset(id), dev->drv->txwi_size,
+ 				      DMA_TO_DEVICE);
+@@ -942,8 +969,7 @@ mt76_dma_prepare_slab(struct mt76_phy *phy, enum mt76_txq_id qid,
+ 
+ unmap:
+ 	while (--n)
+-		dma_unmap_single(dev->dma_dev, info.buf[n].addr,
+-				 info.buf[n].len, DMA_TO_DEVICE);
++		dma_unmap_single(dev->dma_dev, buf[n].addr, buf[n].len, DMA_TO_DEVICE);
+ 	return ret;
+ }
+ 
+@@ -1119,7 +1145,9 @@ mt76_dma_tx_legacy(struct mt76_phy *phy, struct mt76_queue *q,
+ 		      enum mt76_txq_id qid, struct sk_buff *skb,
+ 		      struct mt76_wcid *wcid, struct ieee80211_sta *sta)
+ {
++	struct mt76_queue_buf buf[32] = {};
+ 	struct mt76_tx_info tx_info = {
++		.buf = buf,
+ 		.skb = skb,
+ 	};
+ 	struct mt76_dev *dev = phy->dev;
+@@ -1156,7 +1184,7 @@ mt76_dma_tx_legacy(struct mt76_phy *phy, struct mt76_queue *q,
+ 	tx_info.buf[n++].len = len;
+ 
+ 	skb_walk_frags(skb, iter) {
+-		if (n == ARRAY_SIZE(tx_info.buf))
++		if (n == ARRAY_SIZE(buf))
+ 			goto unmap;
+ 
+ 		addr = dma_map_single(dev->dma_dev, iter->data, iter->len,
+diff --git a/mt76.h b/mt76.h
+index 085f96d8..f1ef3b8e 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -222,7 +222,10 @@ struct mt76_queue_buf {
+ };
+ 
+ struct mt76_tx_info {
+-	struct mt76_queue_buf buf[32];
++	/* DMA caller owns the vector for the duration of tx_prepare_skb().
++	 * Entry zero is the TXWI. USB and SDIO do not use DMA entries.
++	 */
++	struct mt76_queue_buf *buf;
+ 	struct sk_buff *skb;
+ 	int nbuf;
+ 	u32 info;
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index 8823fafc..b43823b3 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -2747,12 +2747,15 @@ static struct sk_buff *mt7915_test_tx_skb(struct kunit *test, const void *data,
+ 	return skb;
+ }
+ 
+-static void mt7915_test_tx_info(struct mt76_tx_info *tx_info,
++static void mt7915_test_tx_info(struct kunit *test, struct mt76_tx_info *tx_info,
+ 				struct sk_buff *skb, int nbuf)
+ {
+ 	int i;
+ 
+ 	memset(tx_info, 0, sizeof(*tx_info));
++	tx_info->buf = kunit_kcalloc(test, 1 + MT_TXP_MAX_BUF_NUM, sizeof(*tx_info->buf),
++				     GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, tx_info->buf);
+ 	tx_info->skb = skb;
+ 	tx_info->nbuf = nbuf;
+ 	tx_info->buf[0].len = MT_TXD_SIZE + sizeof(struct mt76_connac_fw_txp);
+@@ -2819,7 +2822,7 @@ static void mt7915_test_tx_prepare_data(struct kunit *test)
+ 	skb = mt7915_test_tx_skb(test, &f, sizeof(f));
+ 	info = IEEE80211_SKB_CB(skb);
+ 	info->control.vif = mt7915_test_to_vif(mvif);
+-	mt7915_test_tx_info(&tx_info, skb, 3);
++	mt7915_test_tx_info(test, &tx_info, skb, 3);
+ 	txwi = mt7915_test_txwi(test, dev);
+ 	txd = (__le32 *)txwi;
+ 	msta->jiffies = jiffies - HZ;
+@@ -2869,7 +2872,7 @@ static void mt7915_test_tx_prepare_data(struct kunit *test)
+ 	idr_remove(&msta->wcid.pktid, pid);
+ 	list_del_init(&msta->wcid.list);
+ 	spin_unlock_bh(&dev->mt76.status_lock);
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	KUNIT_ASSERT_EQ(test, mt7915_test_prepare(dev, txwi, &msta->wcid,
+ 				mt7915_test_to_sta(msta), &tx_info), 0);
+ 	KUNIT_EXPECT_FALSE(test, info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS);
+@@ -2906,7 +2909,7 @@ static void mt7915_test_tx_prepare_key_4addr(struct kunit *test)
+ 	info = IEEE80211_SKB_CB(skb);
+ 	info->control.hw_key = &key;
+ 	set_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	txwi = mt7915_test_txwi(test, dev);
+ 	txd = (__le32 *)txwi;
+ 
+@@ -2943,7 +2946,7 @@ static void mt7915_test_tx_prepare_mgmt(struct kunit *test)
+ 	u8 *txwi;
+ 
+ 	skb = mt7915_test_tx_skb(test, &mgmt, 24 + 6);
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	txwi = mt7915_test_txwi(test, dev);
+ 	txd = (__le32 *)txwi;
+ 	KUNIT_ASSERT_EQ(test, mt7915_test_prepare(dev, txwi, NULL, NULL,
+@@ -2963,7 +2966,7 @@ static void mt7915_test_tx_prepare_mgmt(struct kunit *test)
+ 				 sizeof(mt7915_test_eth));
+ 	info = IEEE80211_SKB_CB(skb);
+ 	info->flags = IEEE80211_TX_CTL_HW_80211_ENCAP;
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	KUNIT_ASSERT_EQ(test, mt7915_test_prepare(dev, txwi, NULL, NULL,
+ 						  &tx_info), 0);
+ 	KUNIT_EXPECT_FALSE(test, le16_to_cpu(txp->flags) &
+@@ -2992,7 +2995,7 @@ static void mt7915_test_tx_prepare_refused(struct kunit *test)
+ 
+ 	txwi = mt7915_test_txwi(test, dev);
+ 	skb = mt7915_test_tx_skb(test, mt7915_test_eth, ETH_HLEN);
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	KUNIT_EXPECT_EQ(test, mt7915_test_prepare(dev, txwi, &msta->wcid, NULL,
+ 						  &tx_info), -EINVAL);
+ 	KUNIT_EXPECT_PTR_EQ(test, tx_info.skb, skb);
+@@ -3010,7 +3013,7 @@ static void mt7915_test_tx_prepare_refused(struct kunit *test)
+ 				 sizeof(mt7915_test_eth));
+ 	IEEE80211_SKB_CB(skb)->flags = IEEE80211_TX_CTL_HW_80211_ENCAP |
+ 				       IEEE80211_TX_CTL_REQ_TX_STATUS;
+-	mt7915_test_tx_info(&tx_info, skb, 1);
++	mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 	KUNIT_EXPECT_LT(test, mt7915_test_prepare(dev, txwi, &msta->wcid, NULL,
+ 						  &tx_info), 0);
+ 	KUNIT_EXPECT_PTR_EQ(test, tx_info.skb, skb);
+@@ -3436,7 +3439,7 @@ static void mt7915_test_tx_free_slab_aggr(struct kunit *test)
+ 		IEEE80211_SKB_CB(skb)->flags = IEEE80211_TX_CTL_HW_80211_ENCAP;
+ 		skb->protocol = cpu_to_be16(i ? ETH_P_IP : ETH_P_PAE);
+ 		mtxq->aggr = i == 2;
+-		mt7915_test_tx_info(&tx_info, skb, 2);
++		mt7915_test_tx_info(test, &tx_info, skb, 2);
+ 		tx_info.token = i;
+ 		dma_sync_single_range_for_cpu(mdev->dma_dev, t->chunks[0].dma_addr,
+ 					      mt76_token_offset(i), mdev->drv->txwi_size,
+@@ -4069,7 +4072,7 @@ static void mt7915_test_tx_status_lifecycle(struct kunit *test)
+ 		IEEE80211_SKB_CB(skb)->flags = IEEE80211_TX_CTL_HW_80211_ENCAP |
+ 					       IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 		skb_get(skb);
+-		mt7915_test_tx_info(&tx_info, skb, 1);
++		mt7915_test_tx_info(test, &tx_info, skb, 1);
+ 		txwi = mt7915_test_txwi(test, dev);
+ 		KUNIT_ASSERT_EQ(test, mt7915_test_prepare(dev, txwi, wcid, NULL,
+ 							  &tx_info), 0);
+diff --git a/tests/dma-test.c b/tests/dma-test.c
+index 0015b49c..aae9772e 100644
+--- a/tests/dma-test.c
++++ b/tests/dma-test.c
+@@ -102,6 +102,12 @@ static int mt76_dma_test_prepare(struct mt76_dev *dev, void *txwi_ptr,
+ 	t->prepare_sta = sta;
+ 	t->prepare_txwi = txwi_ptr;
+ 	t->prepare_nbuf = tx_info->nbuf;
++	if (dev->tx_tokens) {
++		KUNIT_EXPECT_EQ(t->test, tx_info->info, 0);
++		KUNIT_EXPECT_EQ(t->test, tx_info->buf[0].addr,
++				mt76_token_txwi_dma(dev->tx_tokens, tx_info->token));
++		KUNIT_EXPECT_LE(t->test, tx_info->nbuf, MT_TXP_MAX_BUF_NUM + 1);
++	}
+ 	if (t->prepare_ret)
+ 		return t->prepare_ret;
+ 
+@@ -3109,6 +3115,86 @@ static void mt76_dma_test_token_map_error(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&dev->txwi_cache));
+ }
+ 
++/* Neither a nested frag_list nor a seventh buffer fits the firmware TXP.
++ * The mapping must cover the flattened bytes, in their original order.
++ */
++static void mt76_dma_test_token_linearize(struct kunit *test)
++{
++	struct mt76_dma_test *ctx = mt76_dma_test_init(test, &mt76_dma_test_drv_no_free);
++	struct mt76_dev *dev = ctx->dev;
++	struct mt76_token_table *t = kvzalloc(sizeof(*t), GFP_KERNEL);
++	u8 expected[256];
++	int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	KUNIT_ASSERT_EQ(test, mt76_token_table_init(dev, t), 0);
++	for (i = 0; i < 3; i++) {
++		struct sk_buff *skb = mt76_dma_test_skb(ctx, 96, 0x44);
++		struct mt76_token_meta *m = &t->meta[i];
++		struct sk_buff *child;
++		int len, ret;
++
++		mt76_dma_test_add_frags(ctx, skb, i ? 1 : MT_TXP_MAX_BUF_NUM, 24);
++		child = skb_shinfo(skb)->frag_list;
++		if (i == 1) {
++			mt76_dma_test_add_frags(ctx, child, 1, 16);
++		} else if (i == 2) {
++			struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++
++			KUNIT_ASSERT_NOT_NULL(test, page);
++			skb_add_rx_frag(child, 0, page, 0, 16, PAGE_SIZE);
++		}
++		skb->len += child->data_len;
++		skb->data_len += child->data_len;
++		len = skb->len;
++		KUNIT_ASSERT_LE(test, len, (int)sizeof(expected));
++		KUNIT_ASSERT_EQ(test, skb_copy_bits(skb, 0, expected, len), 0);
++		ret = mt76_dma_prepare_slab(&dev->phy, MT_TXQ_BE, NULL, NULL, skb, i);
++		KUNIT_ASSERT_EQ(test, ret, 0);
++		KUNIT_EXPECT_EQ(test, ctx->prepare_nbuf, 2);
++		KUNIT_EXPECT_FALSE(test, m->flags & MT76_META_F_MULTI_BUF);
++		KUNIT_EXPECT_EQ(test, m->buf0_len, len);
++		mt76_connac2_token_unmap(dev, i, false);
++		KUNIT_EXPECT_FALSE(test, skb_is_nonlinear(skb));
++		KUNIT_EXPECT_MEMEQ(test, skb->data, expected, len);
++		kfree_skb(skb);
++	}
++	KUNIT_EXPECT_EQ(test, ctx->n_freed, 3);
++}
++
++/* Exactly six buffers fit. Rejecting the descriptor after the map must
++ * unwind all six entries. A frame that cannot fit one length field after
++ * flattening must fail before the driver prepares a TXWI.
++ */
++static void mt76_dma_test_token_frag_limit(struct kunit *test)
++{
++	struct mt76_dma_test *ctx = mt76_dma_test_init(test, &mt76_dma_test_drv_no_free);
++	struct mt76_dev *dev = ctx->dev;
++	struct mt76_token_table *t = kvzalloc(sizeof(*t), GFP_KERNEL);
++	struct sk_buff *skb;
++
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	KUNIT_ASSERT_EQ(test, mt76_token_table_init(dev, t), 0);
++	ctx->prepare_ret = -EIO;
++	skb = mt76_dma_test_skb(ctx, 96, 0x44);
++	mt76_dma_test_add_frags(ctx, skb, MT_TXP_MAX_BUF_NUM - 1, 40);
++	KUNIT_EXPECT_EQ(test, mt76_dma_prepare_slab(&dev->phy, MT_TXQ_BE, NULL, NULL,
++						    skb, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->prepare_nbuf, MT_TXP_MAX_BUF_NUM + 1);
++	KUNIT_EXPECT_TRUE(test, skb_is_nonlinear(skb));
++	KUNIT_EXPECT_TRUE(test, t->meta[0].flags & MT76_META_F_MULTI_BUF);
++	kfree_skb(skb);
++
++	skb = mt76_dma_test_skb(ctx, 96, 0x44);
++	mt76_dma_test_add_frags(ctx, skb, MT_TXP_MAX_BUF_NUM, 5500);
++	KUNIT_EXPECT_EQ(test, mt76_dma_prepare_slab(&dev->phy, MT_TXQ_BE, NULL, NULL,
++						    skb, 0), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->n_prepare, 1);
++	KUNIT_EXPECT_TRUE(test, skb_is_nonlinear(skb));
++	KUNIT_EXPECT_NULL(test, t->meta[0].skb);
++	kfree_skb(skb);
++}
++
+ static void mt76_dma_test_token_chunks(struct kunit *test)
+ {
+ 	struct mt76_dev *dev = mt76_dma_test_init(test, NULL)->dev;
+@@ -3163,6 +3249,8 @@ static struct kunit_case mt76_dma_test_cases[] = {
+ 	KUNIT_CASE(mt76_dma_test_token_chunks),
+ 	KUNIT_CASE(mt76_dma_test_token_nomem),
+ 	KUNIT_CASE(mt76_dma_test_token_map_error),
++	KUNIT_CASE(mt76_dma_test_token_linearize),
++	KUNIT_CASE(mt76_dma_test_token_frag_limit),
+ 	KUNIT_CASE(mt76_dma_test_sync_size),
+ 	KUNIT_CASE(mt76_dma_test_alloc_tx_queue),
+ 	KUNIT_CASE(mt76_dma_test_alloc_rx_queue),

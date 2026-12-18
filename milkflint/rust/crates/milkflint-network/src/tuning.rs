@@ -385,6 +385,7 @@ impl<R: Runner> Tuning<R> {
             "ifb_loaded": self.root.exists("/sys/module/ifb"),
             "wifi_retries": self.param(&mt76("data_tx_count")),
             "wifi_vo_aggr": self.flag(&mt76("vo_aggr")),
+            "wifi_indexed_tokens": self.flag("/sys/module/mt7915e/parameters/indexed_tokens"),
         })
     }
 
@@ -461,6 +462,30 @@ pub fn objects() -> Vec<Object> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn indexed_tokens_reports_the_loaded_request() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = Tuning {
+            root: Root::at(dir.path()),
+            runner: milkflint_sys::FakeRunner::default(),
+            hz: Mutex::new(None),
+        };
+        let params = tuning.root.path("/sys/module/mt7915e/parameters");
+        std::fs::create_dir_all(&params)?;
+        let key = "wifi_indexed_tokens";
+        assert_eq!(tuning.knobs().get(key), Some(&Value::Null));
+        std::fs::write(params.join("wed_enable"), "Y\n")?;
+        for (loaded, want) in [
+            ("N\n", json!(false)),
+            ("Y\n", json!(true)),
+            ("?", Value::Null),
+        ] {
+            std::fs::write(params.join("indexed_tokens"), loaded)?;
+            assert_eq!(tuning.knobs().get(key), Some(&want));
+        }
+        Ok(())
+    }
 
     #[test]
     fn cpus() {

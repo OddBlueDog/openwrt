@@ -496,9 +496,9 @@ fi
 
 # Forwarding and MT7986 host-path Wi-Fi defaults: UDP GSO bridge deferral,
 # bounded UDP fraglist GRO, wireless FDB cache, connected neighbour header
-# reuse, upload TCP L4 hash reuse, batched mac80211 segment-list enqueue,
-# and indexed MT7986 transmit tokens (mutually exclusive with WED; bin/wed
-# yields automatically whenever WED is enabled). Restricted LAN<->Wi-Fi
+# reuse, upload TCP L4 hash reuse and batched mac80211 segment-list enqueue.
+# Indexed TX tokens default on in mt7915e when the host owns the full pool.
+# Preinit applies an existing opt-out before the driver loads. Restricted LAN<->Wi-Fi
 # bridge offload (flow_offloading_bridge_lan) and dsa_gro stay opt-in so
 # WAN-heavy workloads avoid per-packet bridge hook overhead on Wi-Fi RX.
 # Only set options that aren't already chosen, once per router.
@@ -512,7 +512,6 @@ if [ -z "$(uci -q get milkflint.defaults.forwarding)" ]; then
 		steering.cached_xmit \
 		steering.upload_hash \
 		wifi.tx_segments \
-		wifi.indexed_tokens \
 		gro.udp_fraglist; do
 		[ -n "$(uci -q get "milkflint.$key")" ] || uci set "milkflint.$key=1"
 	done

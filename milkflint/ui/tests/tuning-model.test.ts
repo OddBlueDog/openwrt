@@ -104,10 +104,12 @@ test('one-pass LAN grouping stays hidden and untouched when saving or restoring 
 });
 
 test('the forwarding settings a first boot turns on outlast a save and Restore defaults', () => {
-  // uci-defaults.sh writes them once: a section dropped here would turn them off for good
+  // uci-defaults.sh writes them once: a section dropped here would turn them off for good.
+  // indexed_tokens=1 is what an earlier first boot wrote. The driver's default is on now,
+  // so the page reads it as the default and leaves it alone.
   const milkflint = [
     section('steering', 'steering', { defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' }),
-    section('wifi', 'wifi', { tx_segments: '1', indexed_tokens: '0' }),
+    section('wifi', 'wifi', { tx_segments: '1', indexed_tokens: '1' }),
     section('gro', 'gro', { udp_fraglist: '1' }),
   ];
   const base = { network: [], sqm: [], firewall: [] };

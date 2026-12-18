@@ -187,7 +187,7 @@ export function RestoreDialog({
         <DialogHeader>
           <DialogTitle>Restore the defaults?</DialogTitle>
           <DialogDescription>
-            They go back to what MilkFlint ships with, and the router applies them straight away. Wi-Fi and the internet stay up.
+            Wi-Fi and the internet stay up. The router applies the defaults straight away unless a setting below needs a restart.
           </DialogDescription>
         </DialogHeader>
         {data !== undefined && (
@@ -249,6 +249,9 @@ export function RestoreDialog({
             )}
             {data.form.wed && (
               <RestoreItem label="Hardware offloading (WED)" to="Off, with a restart: you’re asked first" from="On" />
+            )}
+            {!data.form.indexedTokens && (
+              <RestoreItem label="Indexed Wi-Fi TX tokens" to="On at the next router restart when WED is inactive" from="Off" />
             )}
             {queueSwitch(defaults, data) !== undefined && (
               <RestoreItem label="Smart Queue" to="multi-queue CAKE" from="single-queue CAKE" />

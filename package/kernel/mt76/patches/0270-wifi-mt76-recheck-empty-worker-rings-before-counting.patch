@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:08:13 +0000
+Subject: [PATCH] wifi: mt76: recheck empty worker rings before counting
+ exhaustion
+
+Use the same budget check before dequeue and token allocation. Count
+exhaustion only if the tail still equals the head under the pressure
+lock. Keep pressure thresholds exact and sample small worker peaks
+less often. Limit debugfs retries to idle-sized samples and tolerate
+a missing TX queue during setup.
+
+Exercise the empty-ring race, pre-dequeue stop, tail sampling and
+live ID reporting in KUnit.
+
+Signed-off-by: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+---
+ debugfs.c       | 21 +++++++------
+ mt76.h          |  1 +
+ tests/tx-test.c | 79 +++++++++++++++++++++++++++++++++++++++++++++++++
+ tx.c            | 52 ++++++++++++++++++--------------
+ 4 files changed, 121 insertions(+), 32 deletions(-)
+
+diff --git a/debugfs.c b/debugfs.c
+index de851bca..3436e25a 100644
+--- a/debugfs.c
++++ b/debugfs.c
+@@ -132,9 +132,9 @@ const char *mt76_token_reason(enum mt76_token_mode mode)
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_reason);
+ 
+-/* Scan outside the locks. Retry a moving sample. A slot being prepared
+- * or completed can count against its pool with skb == NULL. Compare
+- * live_scan with in_use at idle.
++/* Scan outside the locks. Retry only near idle, when individual live
++ * IDs help diagnose leaks. A slot being prepared or completed can count
++ * against its pool with skb == NULL. Compare live_scan with in_use at idle.
+  */
+ int mt76_tx_tokens_show(struct seq_file *s, void *data)
+ {
+@@ -153,6 +153,9 @@ int mt76_tx_tokens_show(struct seq_file *s, void *data)
+ 			tail = mt76_token_tail(t);
+ 			head = READ_ONCE(t->prod.head);
+ 			rsv = READ_ONCE(t->rsv.in_use);
++			worker = MT76_WORKER_TOKENS -
++				 min_t(u32, tail - head, MT76_WORKER_TOKENS);
++			used = worker + rsv;
+ 			live = 0;
+ 			for (id = 0; id < MT76_INDEXED_TOKENS; id++) {
+ 				if (!READ_ONCE(t->meta[id].skb))
+@@ -161,12 +164,11 @@ int mt76_tx_tokens_show(struct seq_file *s, void *data)
+ 					ids[live] = id;
+ 				live++;
+ 			}
+-		} while (--tries && (tail != READ_ONCE(t->cons.tail) ||
+-				     head != READ_ONCE(t->prod.head) ||
+-				     rsv != READ_ONCE(t->rsv.in_use)));
++		} while (used <= ARRAY_SIZE(ids) && --tries &&
++			 (tail != READ_ONCE(t->cons.tail) ||
++			  head != READ_ONCE(t->prod.head) ||
++			  rsv != READ_ONCE(t->rsv.in_use)));
+ 		size = MT76_INDEXED_TOKENS;
+-		worker = MT76_WORKER_TOKENS - min_t(u32, tail - head, MT76_WORKER_TOKENS);
+-		used = worker + rsv;
+ 		peak_worker = READ_ONCE(t->prod.peak_worker);
+ 		peak_rsv = READ_ONCE(t->rsv.peak);
+ 		chunks = READ_ONCE(t->chunks_alloc);
+@@ -179,13 +181,14 @@ int mt76_tx_tokens_show(struct seq_file *s, void *data)
+ 		bad = t->cons.bad_free;
+ 		spin_unlock_bh(&t->cons.retire_lock);
+ 	} else {
++		struct mt76_queue *q = READ_ONCE(dev->phy.q_tx[0]);
+ 		struct mt76_txwi_cache *txwi;
+ 
+ 		spin_lock_bh(&dev->token_lock);
+ 		size = dev->token_size;
+ 		used = dev->token_count;
+ 		peak_idr = dev->token_stats.peak;
+-		blocked = dev->phy.q_tx[0]->blocked;
++		blocked = q && READ_ONCE(q->blocked);
+ 		blocks = dev->token_stats.block_events;
+ 		enospc = dev->token_stats.enospc;
+ 		bad = dev->token_stats.bad_free;
+diff --git a/mt76.h b/mt76.h
+index ae06eb45..7d21bafe 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1044,6 +1044,7 @@ struct mt76_phy {
+ #define MT76_WORKER_TOKENS	(MT76_INDEXED_TOKENS - MT76_RSV_TOKENS)
+ #define MT76_WORKER_HIGH_THR	(MT76_WORKER_TOKENS - MT76_TOKEN_FREE_THR)
+ #define MT76_WORKER_LOW_THR	(MT76_WORKER_HIGH_THR - MT76_TOKEN_FREE_THR)
++#define MT76_TOKEN_PEAK_FLOOR	256
+ #define MT76_TXWI_CHUNK_SHIFT	6
+ #define MT76_TXWI_CHUNK_SIZE	BIT(MT76_TXWI_CHUNK_SHIFT)
+ #define MT76_TXWI_CHUNKS	(MT76_INDEXED_TOKENS / MT76_TXWI_CHUNK_SIZE)
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index af098189..8058a072 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -3227,6 +3227,7 @@ static struct sk_buff *mt76_tx_test_cookie(struct mt76_token_table *t, int id)
+ static void mt76_tx_test_token_debugfs(struct kunit *test)
+ {
+ 	struct mt76_dev *dev = mt76_tx_test_init(test, NULL)->dev;
++	struct mt76_queue *q = dev->phy.q_tx[0];
+ 	struct mt76_token_batch batch = {};
+ 	struct mt76_txwi_cache slot = {}, *p = &slot;
+ 	struct mt76_claimed_meta out[4];
+@@ -3238,6 +3239,10 @@ static void mt76_tx_test_token_debugfs(struct kunit *test)
+ 
+ 	dev->token_size = MT76_INDEXED_TOKENS;
+ 	dev->token_mode = MT76_TOKEN_DISABLED;
++	dev->phy.q_tx[0] = NULL;
++	s = mt76_tx_test_token_status(test, dev);
++	dev->phy.q_tx[0] = q;
++	KUNIT_EXPECT_NOT_NULL(test, strstr(s, "blocked 0\n"));
+ 	KUNIT_ASSERT_EQ(test, mt76_token_consume(dev, &p), 0);
+ 	s = mt76_tx_test_token_status(test, dev);
+ 	KUNIT_EXPECT_NOT_NULL(test, strstr(s, "mode idr\nreason disabled\n"));
+@@ -3269,6 +3274,56 @@ static void mt76_tx_test_token_debugfs(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, strstr(mt76_tx_test_token_status(test, dev), "live_ids"));
+ }
+ 
++static void mt76_tx_test_indexed_sample(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_tx_test_init(test, NULL)->dev;
++	struct mt76_token_table *t = mt76_tx_test_ring(test, dev);
++	struct mt76_token_batch batch = { .worker_ids = { 0 }, .n_worker = 1 };
++	int i;
++
++	mt76_token_commit_worker(dev, 1);
++	mt76_token_finish(dev, &batch);
++	for (i = 1; i <= MT76_TOKEN_PEAK_FLOOR; i++) {
++		mt76_token_commit_worker(dev, 1);
++		mt76_token_publish(&t->meta[i], mt76_tx_test_cookie(t, i));
++		if (i == 16)
++			KUNIT_EXPECT_NOT_NULL(test, strstr(mt76_tx_test_token_status(test, dev),
++							  "live_ids 1 2 3 4 "));
++		if (i == 17)
++			KUNIT_EXPECT_NULL(test, strstr(mt76_tx_test_token_status(test, dev),
++						       "live_ids"));
++		if (i < MT76_TOKEN_PEAK_FLOOR)
++			KUNIT_EXPECT_EQ(test, t->prod.tail_cache, MT76_WORKER_TOKENS);
++	}
++	KUNIT_EXPECT_EQ(test, t->prod.tail_cache, MT76_WORKER_TOKENS + 1);
++	KUNIT_EXPECT_EQ(test, t->prod.peak_worker, MT76_TOKEN_PEAK_FLOOR);
++	KUNIT_EXPECT_NOT_NULL(test, strstr(mt76_tx_test_token_status(test, dev),
++					  "in_use 256\nlive_scan 256\n"));
++}
++
++/* A completion won the race between the first empty observation and
++ * taking bp.lock. Pressure is real, but the allocation can succeed.
++ */
++static void mt76_tx_test_indexed_empty_race(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_tx_test_init(test, NULL)->dev;
++	struct mt76_token_table *t = mt76_tx_test_ring(test, dev);
++	struct mt76_token_batch batch = { .worker_ids = { 17 }, .n_worker = 1 };
++	u16 id;
++
++	t->prod.head = MT76_WORKER_TOKENS;
++	mt76_token_finish(dev, &batch);
++	mt76_token_block(dev, true);
++	KUNIT_EXPECT_TRUE(test, t->bp.blocked);
++	KUNIT_EXPECT_EQ(test, t->bp.enospc, 0);
++	KUNIT_EXPECT_EQ(test, mt76_token_alloc_worker(dev, &id, 1), 1);
++	KUNIT_EXPECT_EQ(test, id, 17);
++	mt76_token_commit_worker(dev, 1);
++	KUNIT_EXPECT_EQ(test, mt76_token_alloc_worker(dev, &id, 1), 0);
++	KUNIT_EXPECT_EQ(test, t->bp.enospc, 1);
++	KUNIT_EXPECT_EQ(test, t->bp.block_events, 1);
++}
++
+ /* Hold a full worker pool and a full reserve. One reserve claim belongs to
+  * a second NAPI until it has actually finished reporting the frame.
+  */
+@@ -3675,6 +3730,28 @@ static void mt76_tx_test_indexed_burst(struct kunit *test)
+ 		atomic_set(&wcid->non_aql_packets, 0);
+ 		mt76_token_reset(t);
+ 	}
++
++	/* An empty ring must engage backpressure before the first dequeue. */
++	clear_bit(MT76_RESET, &dev->phy.state);
++	t->prod.head = MT76_WORKER_TOKENS;
++	q->queued = 0;
++	ctx->n_kick = 0;
++	mt76_tx_test_taken = 0;
++	__skb_queue_tail(&ctx->queued, mt76_tx_test_data(ctx, MT_TXQ_BE));
++	dev->tx_worker.task = current;
++	local_bh_disable();
++	rcu_read_lock();
++	i = mt76_txq_send_burst(&dev->phy, q, mtxq, wcid);
++	rcu_read_unlock();
++	local_bh_enable();
++	dev->tx_worker.task = saved;
++	KUNIT_EXPECT_EQ(test, i, 0);
++	KUNIT_EXPECT_EQ(test, mt76_tx_test_taken, 0);
++	KUNIT_EXPECT_EQ(test, ctx->n_kick, 0);
++	KUNIT_EXPECT_TRUE(test, t->bp.blocked);
++	KUNIT_EXPECT_TRUE(test, dev->phy.q_tx[0]->blocked);
++	KUNIT_EXPECT_EQ(test, t->bp.enospc, 1);
++	skb_queue_purge(&ctx->queued);
+ }
+ 
+ static struct kunit_case mt76_tx_test_cases[] = {
+@@ -3736,6 +3813,8 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_pace_hold),
+ 	KUNIT_CASE(mt76_tx_test_token),
+ 	KUNIT_CASE(mt76_tx_test_token_debugfs),
++	KUNIT_CASE(mt76_tx_test_indexed_sample),
++	KUNIT_CASE(mt76_tx_test_indexed_empty_race),
+ 	KUNIT_CASE(mt76_tx_test_indexed_wrap),
+ 	KUNIT_CASE(mt76_tx_test_indexed_pressure),
+ 	KUNIT_CASE(mt76_tx_test_indexed_concurrent),
+diff --git a/tx.c b/tx.c
+index a5c95e45..4edd53fc 100644
+--- a/tx.c
++++ b/tx.c
+@@ -1291,7 +1291,7 @@ mt76_sta_ac_txq(struct ieee80211_sta *sta, u8 ac)
+ 	return NULL;
+ }
+ 
+-static unsigned int mt76_token_available(struct mt76_token_table *t, unsigned int need);
++static unsigned int mt76_token_worker_budget(struct mt76_dev *dev, unsigned int need);
+ 
+ static int
+ mt76_txq_send_indexed(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -1308,7 +1308,9 @@ mt76_txq_send_indexed(struct mt76_phy *phy, struct mt76_queue *q,
+ 	cap = clamp(cap, 1, MT76_TX_BURST_MAX);
+ 	if (limit)
+ 		cap = min(cap, limit - atomic_read(&primary->tx_inflight));
+-	cap = min_t(int, cap, mt76_token_available(phy->dev->tx_tokens, MT76_TX_BURST_MAX));
++	if (cap <= 0)
++		return 0;
++	cap = mt76_token_worker_budget(phy->dev, cap);
+ 	while (n < cap) {
+ 		struct ieee80211_tx_info *info;
+ 		struct sk_buff *skb;
+@@ -2080,17 +2082,6 @@ void mt76_token_reset(struct mt76_token_table *t)
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_reset);
+ 
+-/* One producer for both bands. All index arithmetic is modulo 2^32,
+- * including the subtraction at counter wrap. Only array indices wrap
+- * at 8192. Retiring NAPIs are serialized on their own side of the ring.
+- */
+-static unsigned int mt76_token_available(struct mt76_token_table *t, unsigned int need)
+-{
+-	if (unlikely(t->prod.tail_cache - t->prod.head < need))
+-		t->prod.tail_cache = mt76_token_tail(t);
+-	return t->prod.tail_cache - t->prod.head;
+-}
+-
+ /* Publish the wait before the final tail check. Paired with the barrier
+  * after retirement: either we observe the freed IDs, or that NAPI sees
+  * the wait. Never make the worker acquire the completion lock.
+@@ -2102,14 +2093,15 @@ static void mt76_token_block(struct mt76_dev *dev, bool empty)
+ 	u32 used;
+ 
+ 	spin_lock_bh(&t->bp.lock);
+-	if (empty)
+-		t->bp.enospc++;
+ 	t->bp.prod_head_snap = t->prod.head;
+ 	was_blocked = t->bp.blocked;
+ 	WRITE_ONCE(t->bp.blocked, true);
+ 	/* Order the wait before reading the tail, paired with finish. */
+ 	smp_mb();
+ 	t->prod.tail_cache = mt76_token_tail(t);
++	/* A completion may have returned IDs while we waited for bp.lock. */
++	if (empty && t->prod.tail_cache == t->prod.head)
++		t->bp.enospc++;
+ 	used = MT76_WORKER_TOKENS - (t->prod.tail_cache - t->prod.head);
+ 	if (used < (was_blocked ? MT76_WORKER_LOW_THR : MT76_WORKER_HIGH_THR)) {
+ 		WRITE_ONCE(t->bp.blocked, false);
+@@ -2122,6 +2114,22 @@ static void mt76_token_block(struct mt76_dev *dev, bool empty)
+ 	spin_unlock_bh(&t->bp.lock);
+ }
+ 
++/* Both the pre-dequeue limit and the actual allocation must participate
++ * in the empty-ring handshake. Counters wrap at 2^32, array indices at
++ * 8192. A concurrent completion can only increase the worker's budget.
++ */
++static unsigned int mt76_token_worker_budget(struct mt76_dev *dev, unsigned int need)
++{
++	struct mt76_token_table *t = dev->tx_tokens;
++
++	if (unlikely(t->prod.tail_cache - t->prod.head < need)) {
++		t->prod.tail_cache = mt76_token_tail(t);
++		if (unlikely(t->prod.tail_cache == t->prod.head))
++			mt76_token_block(dev, true);
++	}
++	return min(need, t->prod.tail_cache - t->prod.head);
++}
++
+ /* Peek now, advance once at commit. Nobody else can take these IDs.
+  * On failure the uncommitted suffix is already in the right place.
+  */
+@@ -2129,12 +2137,8 @@ unsigned int mt76_token_alloc_worker(struct mt76_dev *dev, u16 *ids,
+ 				    unsigned int need)
+ {
+ 	struct mt76_token_table *t = dev->tx_tokens;
+-	unsigned int i, n = min(need, mt76_token_available(t, need));
++	unsigned int i, n = mt76_token_worker_budget(dev, need);
+ 
+-	if (unlikely(!n && need)) {
+-		mt76_token_block(dev, true);
+-		n = min(need, t->prod.tail_cache - t->prod.head);
+-	}
+ 	for (i = 0; i < n; i++)
+ 		ids[i] = t->free_ids[(t->prod.head + i) & MT76_RING_MASK];
+ 	return n;
+@@ -2147,10 +2151,12 @@ void mt76_token_commit_worker(struct mt76_dev *dev, unsigned int n)
+ 
+ 	WRITE_ONCE(t->prod.head, t->prod.head + n);
+ 	used = MT76_WORKER_TOKENS - (t->prod.tail_cache - t->prod.head);
+-	/* A cached tail gives only an upper bound. Verify a new peak
+-	 * before recording it or entering the pressure handshake.
++	/* Sample the first burst, then avoid pulling the completion CPU's
++	 * tail line over for every small potential peak. A cached tail is
++	 * an upper bound, so pressure checks must always refresh it.
+ 	 */
+-	if (unlikely(used > t->prod.peak_worker || used >= MT76_WORKER_HIGH_THR)) {
++	if (unlikely(!t->prod.peak_worker || used >= MT76_WORKER_HIGH_THR ||
++		     used > max_t(u32, t->prod.peak_worker, MT76_TOKEN_PEAK_FLOOR))) {
+ 		t->prod.tail_cache = mt76_token_tail(t);
+ 		used = MT76_WORKER_TOKENS - (t->prod.tail_cache - t->prod.head);
+ 		if (used > t->prod.peak_worker)

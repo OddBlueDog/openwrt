@@ -89,6 +89,8 @@ const statusSchema = z.object({
       wifi_retries: z.number().nullable(),
       /** whether the Wi-Fi driver aggregates the voice queue; null without the setting, or on an older router */
       wifi_vo_aggr: z.boolean().nullable().default(null),
+      /** Request at driver load. The actual allocator also depends on WED and the chip. */
+      wifi_indexed_tokens: z.boolean().nullable().default(null),
     })
     .default({
       rx_delay: null,
@@ -107,6 +109,7 @@ const statusSchema = z.object({
       ifb_loaded: false,
       wifi_retries: null,
       wifi_vo_aggr: null,
+      wifi_indexed_tokens: null,
     }),
   /** hardware offloading with WED (./wed.ts); an older router doesn't say */
   wed: z

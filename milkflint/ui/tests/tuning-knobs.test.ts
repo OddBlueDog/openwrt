@@ -46,7 +46,7 @@ test('nothing set is the image’s defaults, and writes nothing', () => {
       qdma_tx_dim: undefined,
     },
     cake: { ecn_drop: undefined, l4s: undefined },
-    wifi: { retries: undefined, vo_aggr: undefined },
+    wifi: { retries: undefined, vo_aggr: undefined, indexed_tokens: undefined },
   });
 });
 
@@ -83,7 +83,7 @@ test('each setting read back as set', () => {
       qdma_tx_dim: undefined,
     },
     cake: { ecn_drop: '0', l4s: '0' },
-    wifi: { retries: '7', vo_aggr: undefined },
+    wifi: { retries: '7', vo_aggr: undefined, indexed_tokens: undefined },
   });
 });
 

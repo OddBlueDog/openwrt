@@ -26,6 +26,8 @@
 //   before it gives up, 1 to 31; unset 15;
 // - wifi.vo_aggr: whether the Wi-Fi driver aggregates the voice queue, "0" not,
 //   as stock OpenWrt's mt76; unset or anything else, it does.
+// - wifi.indexed_tokens "0" opts out of indexed TX tokens at driver load.
+//   Restore defaults clears this UCI override. WED owns its own token range.
 // And the Wi-Fi queue's total, which goes with its limits (aql_be, on the page):
 // - wifi.aql_threshold: the radio's total that holds devices to their low
 //   limit, from the high limit to 50,000 µs; unset 1.2 times the high limit,
@@ -54,6 +56,7 @@ export const knobFields = z.object({
   retries: z.string(),
   /** '1' on, '0' off; '' for automatic, on with Smart Queue's restored DSCP */
   voAggr: z.string(),
+  indexedTokens: z.boolean(),
 });
 
 export type Knobs = z.infer<typeof knobFields>;
@@ -70,6 +73,7 @@ export const knobDefaults: Knobs = {
   l4s: '',
   retries: '',
   voAggr: '',
+  indexedTokens: true,
 };
 
 export const RX_DELAY_DEFAULT = 80;
@@ -147,6 +151,7 @@ export function readKnobs(get: Get): Knobs {
     l4s: l4sOf(get('cake', 'l4s')),
     retries: numberOrDefault(get('wifi', 'retries'), 1, 31, RETRIES_DEFAULT),
     voAggr: voAggrOf(get('wifi', 'vo_aggr')),
+    indexedTokens: get('wifi', 'indexed_tokens') !== '0',
   };
 }
 
@@ -162,7 +167,7 @@ export interface KnobOptions {
     qdma_tx_dim: string | undefined;
   };
   cake: { ecn_drop: string | undefined; l4s: string | undefined };
-  wifi: { retries: string | undefined; vo_aggr: string | undefined };
+  wifi: { retries: string | undefined; vo_aggr: string | undefined; indexed_tokens: string | undefined };
 }
 
 export function knobOptions(k: Knobs): KnobOptions {
@@ -177,7 +182,11 @@ export function knobOptions(k: Knobs): KnobOptions {
       qdma_tx_dim: k.qdmaTxDim ? '1' : undefined,
     },
     cake: { ecn_drop: k.ecnDrop === '' ? undefined : k.ecnDrop, l4s: k.l4s === '' ? undefined : k.l4s },
-    wifi: { retries: k.retries === '' ? undefined : k.retries, vo_aggr: k.voAggr === '' ? undefined : k.voAggr },
+    wifi: {
+      retries: k.retries === '' ? undefined : k.retries,
+      vo_aggr: k.voAggr === '' ? undefined : k.voAggr,
+      indexed_tokens: k.indexedTokens ? undefined : '0',
+    },
   };
 }
 

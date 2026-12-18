@@ -156,12 +156,17 @@ export function OffloadCard({
   data: TuningData;
   status: TuningStatus | undefined;
   set: SetForm;
-  /** restart the router, for a WED setting the Wi-Fi driver hasn't taken yet */
+  /** Restart to apply pending Wi-Fi module options. */
   onRestart: () => void;
 }): ReactElement {
   // an older router has no WED status, and so no setting to offer
   const wed = status?.wed;
   const pending = wedNeedsRestart(data.form.wed, wed);
+  const loadedTokens = status?.knobs.wifi_indexed_tokens;
+  // An attached WED owns the pool. A pending WED transition already has
+  // its own notice, and the saved token preference travels with it.
+  const tokensPending =
+    !data.form.wed && wed?.active !== true && typeof loadedTokens === 'boolean' && loadedTokens !== data.form.indexedTokens;
   return (
     <Card>
       <CardHeading
@@ -226,18 +231,6 @@ export function OffloadCard({
             {wed !== undefined && (data.form.wed || wed.loaded === true) && (
               <NowRow label="WED in use now">{wedNow(data.form.wed, wed)}</NowRow>
             )}
-            {pending && (
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
-                <Note tone="warning" icon={<RotateCwIcon />} className="min-w-0 flex-1">
-                  {data.form.wed
-                    ? 'The Wi-Fi driver takes WED when the router restarts. Until then only wired connections are forwarded in hardware.'
-                    : 'The Wi-Fi driver lets go of WED when the router restarts. Until then the Wi-Fi’s fairness and the hold of a silent phone work only in part.'}
-                </Note>
-                <Button size="sm" variant="outline" onClick={onRestart}>
-                  Restart the router
-                </Button>
-              </div>
-            )}
             {!data.form.wed && data.firewall.hardware && (
               <p className="py-3.5 text-sm text-muted-foreground">
                 Hardware offloading without WED is on in the{' '}
@@ -247,6 +240,20 @@ export function OffloadCard({
                 : wired connections are forwarded in hardware, past Smart Queue.
               </p>
             )}
+          </div>
+        )}
+        {(pending || tokensPending) && (
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
+            <Note tone="warning" icon={<RotateCwIcon />} className="min-w-0 flex-1">
+              {pending &&
+                (data.form.wed
+                  ? 'The Wi-Fi driver takes WED when the router restarts. Until then only wired connections are forwarded in hardware. '
+                  : 'The Wi-Fi driver lets go of WED when the router restarts. Until then the Wi-Fi’s fairness and the hold of a silent phone work only in part. ')}
+              {tokensPending && 'The Wi-Fi driver applies the indexed TX token setting when the router restarts.'}
+            </Note>
+            <Button size="sm" variant="outline" onClick={onRestart}>
+              Restart the router
+            </Button>
           </div>
         )}
       </CardContent>

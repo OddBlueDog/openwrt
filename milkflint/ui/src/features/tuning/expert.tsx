@@ -525,6 +525,7 @@ export function AqlCard({
   const high = aqlHighOf(form);
   const retriesNow = status?.knobs.wifi_retries ?? null;
   const voAggrNow = status?.knobs.wifi_vo_aggr ?? null;
+  const tokensLoaded = status?.knobs.wifi_indexed_tokens ?? null;
   return (
     <Card>
       <CardHeading
@@ -721,6 +722,27 @@ export function AqlCard({
           </Select>
         </Field>
         {voAggrNow !== null && <NowRow label="Voice queue aggregation in use now">{voAggrNow ? 'On' : 'Off'}</NowRow>}
+        <Field
+          id="indexedTokens"
+          label="Indexed Wi-Fi TX tokens"
+          {...explain(
+            'Lets the Wi-Fi driver look up transmitted frames directly. Leave this on unless you’re troubleshooting. The driver reads your choice when the router starts. WED uses its own pool while active.',
+            [mf('wifi', 'indexed_tokens')],
+          )}
+        >
+          <Switch
+            id="indexedTokens"
+            checked={form.indexedTokens}
+            onCheckedChange={(on) => {
+              set('indexedTokens', on);
+            }}
+          />
+        </Field>
+        {status?.wed?.active === true ? (
+          <NowRow label="Indexed tokens in use now">Off while WED is active</NowRow>
+        ) : tokensLoaded !== null ? (
+          <NowRow label="Token setting at driver load">{tokensLoaded ? 'On' : 'Off'}</NowRow>
+        ) : null}
       </CardContent>
     </Card>
   );

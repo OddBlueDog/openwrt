@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:08:14 +0000
+Subject: [PATCH] wifi: mt76: allocate indexed TXWI chunks with order-zero
+ pages
+
+Map 32 slots at a time to avoid higher-order GFP_ATOMIC allocations.
+Preserve the initial 256 slots and test the page transition, final
+reserve ID, allocation failure and cleanup.
+
+Signed-off-by: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+---
+ dma.c                   |  4 +++-
+ mt76.h                  |  3 ++-
+ mt7915/tests/dma-test.c |  4 ++--
+ tests/dma-test.c        | 28 +++++++++++++++++++---------
+ 4 files changed, 26 insertions(+), 13 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index a2ef3e14..a7b5c531 100644
+--- a/dma.c
++++ b/dma.c
+@@ -198,6 +198,7 @@ int mt76_token_table_init(struct mt76_dev *dev, struct mt76_token_table *t)
+ 	unsigned int i;
+ 
+ 	BUILD_BUG_ON(MT_TXD_SIZE + sizeof(struct mt76_connac_fw_txp) > MT76_TXWI_STRIDE);
++	BUILD_BUG_ON(MT76_TXWI_ORDER != 0);
+ 	if (dev->drv->txwi_size > MT76_TXWI_STRIDE ||
+ 	    dma_get_cache_alignment() > MT76_TXWI_STRIDE)
+ 		return -EINVAL;
+@@ -207,7 +208,8 @@ int mt76_token_table_init(struct mt76_dev *dev, struct mt76_token_table *t)
+ 	spin_lock_init(&t->rsv.lock);
+ 	spin_lock_init(&t->chunk_lock);
+ 	mt76_token_reset(t);
+-	for (i = 0; i < 4; i++) {
++	/* Keep 256 slots ready without requiring contiguous page pairs. */
++	for (i = 0; i < MT76_TXWI_PREALLOC; i++) {
+ 		int ret = mt76_token_alloc_chunk(dev, t, &t->chunks[i], GFP_KERNEL);
+ 
+ 		if (ret) {
+diff --git a/mt76.h b/mt76.h
+index 7d21bafe..085f96d8 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1045,11 +1045,12 @@ struct mt76_phy {
+ #define MT76_WORKER_HIGH_THR	(MT76_WORKER_TOKENS - MT76_TOKEN_FREE_THR)
+ #define MT76_WORKER_LOW_THR	(MT76_WORKER_HIGH_THR - MT76_TOKEN_FREE_THR)
+ #define MT76_TOKEN_PEAK_FLOOR	256
+-#define MT76_TXWI_CHUNK_SHIFT	6
++#define MT76_TXWI_CHUNK_SHIFT	5
+ #define MT76_TXWI_CHUNK_SIZE	BIT(MT76_TXWI_CHUNK_SHIFT)
+ #define MT76_TXWI_CHUNKS	(MT76_INDEXED_TOKENS / MT76_TXWI_CHUNK_SIZE)
+ #define MT76_TXWI_STRIDE	128
+ #define MT76_TXWI_CHUNK_BYTES	(MT76_TXWI_CHUNK_SIZE * MT76_TXWI_STRIDE)
++#define MT76_TXWI_PREALLOC	(256 / MT76_TXWI_CHUNK_SIZE)
+ #define MT76_TOKEN_CHUNK	64
+ #define MT76_TOKEN_BOUNDARY	BIT(15)
+ #define MT76_TX_BURST_MAX	16
+diff --git a/mt7915/tests/dma-test.c b/mt7915/tests/dma-test.c
+index faaeef08..18b946ee 100644
+--- a/mt7915/tests/dma-test.c
++++ b/mt7915/tests/dma-test.c
+@@ -1039,7 +1039,7 @@ static void mt7915_dma_test_tokens_mixed(struct kunit *test)
+ 		KUNIT_EXPECT_PTR_EQ(test, t->meta[MT76_WORKER_TOKENS].skb, skb[1]);
+ 		KUNIT_EXPECT_EQ(test, t->meta[MT76_WORKER_TOKENS].flags, MT76_META_F_MGMT);
+ 		KUNIT_EXPECT_PTR_EQ(test, t->meta[MT76_WORKER_TOKENS + 1].skb, skb[2]);
+-		KUNIT_EXPECT_EQ(test, t->chunks_alloc, 5);
++		KUNIT_EXPECT_EQ(test, t->chunks_alloc, MT76_TXWI_PREALLOC + 1);
+ 		KUNIT_EXPECT_EQ(test, t->prod.head, 1);
+ 		KUNIT_EXPECT_EQ(test, t->rsv.in_use, 2);
+ 		KUNIT_EXPECT_EQ(test, atomic_read(&mdev->phy.mgmt_tx_pending), 1);
+@@ -1116,7 +1116,7 @@ static void mt7915_dma_test_tokens(struct kunit *test,
+ 	KUNIT_EXPECT_EQ(test, mdev->token_mode, mode);
+ 	KUNIT_EXPECT_EQ(test, !!mdev->tx_tokens, want);
+ 	if (mdev->tx_tokens) {
+-		KUNIT_EXPECT_EQ(test, mdev->tx_tokens->chunks_alloc, 4);
++		KUNIT_EXPECT_EQ(test, mdev->tx_tokens->chunks_alloc, MT76_TXWI_PREALLOC);
+ 		KUNIT_EXPECT_EQ(test, mdev->tx_tokens->free_ids[0], 0);
+ 		KUNIT_EXPECT_EQ(test, mdev->tx_tokens->cons.tail, MT76_WORKER_TOKENS);
+ 		KUNIT_EXPECT_TRUE(test, idr_is_empty(&mdev->token));
+diff --git a/tests/dma-test.c b/tests/dma-test.c
+index fa2fa758..0015b49c 100644
+--- a/tests/dma-test.c
++++ b/tests/dma-test.c
+@@ -3035,7 +3035,7 @@ static void mt76_dma_test_token_nomem(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 0);
+ 	KUNIT_EXPECT_NULL(test, t->chunks[0].va);
+ 	KUNIT_EXPECT_NULL(test, t->chunks[1].va);
+-	mt76_dma_test_pages_left = 4;
++	mt76_dma_test_pages_left = MT76_TXWI_PREALLOC;
+ 	KUNIT_ASSERT_EQ(test, mt76_token_table_init(dev, t), 0);
+ 	kunit_activate_static_stub(test, ieee80211_tx_status_ext, mt76_dma_test_tx_status_ext);
+ 	skb = mt76_dma_test_skb(ctx, 100, 0x01);
+@@ -3116,15 +3116,25 @@ static void mt76_dma_test_token_chunks(struct kunit *test)
+ 
+ 	KUNIT_ASSERT_NOT_NULL(test, t);
+ 	KUNIT_ASSERT_EQ(test, mt76_token_table_init(dev, t), 0);
+-	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 4);
+-	KUNIT_EXPECT_NULL(test, t->chunks[4].va);
++	KUNIT_EXPECT_EQ(test, MT76_TXWI_ORDER, 0);
++	KUNIT_EXPECT_EQ(test, MT76_TXWI_CHUNK_BYTES, 4096);
++	KUNIT_EXPECT_EQ(test, MT76_TXWI_CHUNKS, 256);
++	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 8);
++	KUNIT_EXPECT_NOT_NULL(test, t->chunks[7].va);
++	KUNIT_EXPECT_NULL(test, t->chunks[8].va);
+ 	KUNIT_ASSERT_EQ(test, mt76_token_ensure_chunk(dev, t, 256), 0);
+-	KUNIT_ASSERT_EQ(test, mt76_token_ensure_chunk(dev, t, 319), 0);
+-	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 5);
+-	KUNIT_EXPECT_PTR_EQ(test, mt76_token_txwi_va(t, 319),
+-			    t->chunks[4].va + 63 * MT76_TXWI_STRIDE);
+-	KUNIT_EXPECT_EQ(test, mt76_token_txwi_dma(t, 319),
+-			t->chunks[4].dma_addr + 63 * MT76_TXWI_STRIDE);
++	KUNIT_ASSERT_EQ(test, mt76_token_ensure_chunk(dev, t, 287), 0);
++	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 9);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_token_txwi_va(t, 287),
++			    t->chunks[8].va + 31 * MT76_TXWI_STRIDE);
++	KUNIT_EXPECT_EQ(test, mt76_token_txwi_dma(t, 287),
++			t->chunks[8].dma_addr + 31 * MT76_TXWI_STRIDE);
++	KUNIT_ASSERT_EQ(test, mt76_token_ensure_chunk(dev, t, 288), 0);
++	KUNIT_EXPECT_PTR_EQ(test, mt76_token_txwi_va(t, 288), t->chunks[9].va);
++	KUNIT_ASSERT_EQ(test, mt76_token_ensure_chunk(dev, t, 8191), 0);
++	KUNIT_EXPECT_EQ(test, mt76_token_txwi_dma(t, 8191),
++			t->chunks[255].dma_addr + 31 * MT76_TXWI_STRIDE);
++	KUNIT_EXPECT_EQ(test, t->chunks_alloc, 11);
+ 	mt76_token_table_free(dev);
+ 	KUNIT_EXPECT_NULL(test, dev->tx_tokens);
+ }

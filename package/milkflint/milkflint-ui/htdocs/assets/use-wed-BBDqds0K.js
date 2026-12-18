@@ -1,1 +1,0 @@
-import{i as e,t}from"./react-DB-4Zxce.js";import{t as n}from"./useQuery-CQjb3_wH.js";import{O as r,k as i,t as a}from"./queries-Bpby5iJk.js";var o=e(t(),1);function s(){let{data:e,refetch:t}=n(a.wed()),s=(0,o.useCallback)(t=>e===void 0?[]:r(e,t),[e]),c=(0,o.useCallback)(()=>{t()},[t]);return{on:e!==void 0&&i(e.milkflint),known:e!==void 0,offChanges:s,reload:c}}export{s as t};
