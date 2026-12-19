@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -11,6 +11,16 @@ PKG_SOURCE_PROTO:=git
 PKG_SOURCE_DATE:=2026-10-08
 PKG_SOURCE_VERSION:=467ae2e3f190baf737e15e318906da0dc7d0ab91
 PKG_MIRROR_HASH:=2456aeba71bcda19445d539c11f165ab79f5c253345e0c6f6b3b506de01c0fdb
+
+# A git-src checkout skips the stock tarball and its patches. When the
+# builder supplies the fork's base, use it for the module versions too.
+ifdef CONFIG_SRC_TREE_OVERRIDE
+  mt76_base:=$(file <./git-src/milkflint-base)
+  ifneq ($(mt76_base),)
+    PKG_SOURCE_DATE:=$(word 1,$(mt76_base))
+    PKG_SOURCE_VERSION:=$(word 2,$(mt76_base))
+  endif
+endif
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
