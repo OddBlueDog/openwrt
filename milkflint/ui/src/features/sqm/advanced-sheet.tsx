@@ -447,7 +447,7 @@ function DirectionTab({
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Kept on for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under Traffic priorities, Queue settings, to change this.'
+                  ? 'Kept on for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under More settings to change this.'
                   : 'After sorting downloads into tins, CAKE clears the marks they came with: your provider’s mean nothing on your network.'
               }
               onChange={(v) => {
@@ -463,7 +463,7 @@ function DirectionTab({
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Follows Prioritise by traffic type while Keep devices’ priorities on downloads is on: on, downloads go into tins by their connection’s own mark. Change either under Traffic priorities, Queue settings.'
+                  ? 'Follows Prioritise by traffic type while Keep devices’ priorities on downloads is on: on, downloads go into tins by their connection’s own mark. Change either under More settings.'
                   : 'With layer_cake, downloads get tins by the marks they arrive with; off, they share one tin (sqm-scripts’ default).'
               }
               onChange={(v) => {
@@ -484,7 +484,7 @@ function DirectionTab({
                 ? 'Overrides Clear DSCP marks above; usually left as it is.'
                 : d.wash === 'nowash'
                   ? 'Keep devices’ priorities on downloads can’t work with this: it puts each connection’s own mark back where CAKE clears the provider’s. Choose Same as Clear DSCP marks.'
-                  : 'Kept as Clear DSCP marks for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under Traffic priorities, Queue settings, to change this.'
+                  : 'Kept as Clear DSCP marks for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under More settings to change this.'
           }
         >
           <Pick

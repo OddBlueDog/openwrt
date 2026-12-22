@@ -749,6 +749,10 @@ function tunnelWanted(t: TunnelForm, share: ReadonlyMap<SourceZone, DeviceSet>, 
           mtu: t.mtu === '' ? undefined : t.mtu,
           ip4table: table,
           ip6table: table,
+          // netifd's own route to the server would hold the tunnel to one
+          // line, dead or not, where Multi-WAN has moved on to another. The
+          // tunnel's default route is in its own table, so it needs none.
+          nohostroute: '1',
           disabled,
         },
       },

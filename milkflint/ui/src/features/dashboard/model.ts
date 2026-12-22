@@ -95,6 +95,16 @@ export interface BusyDevice {
   signal: number | undefined;
 }
 
+/** One entry for each: a device that has just moved can still be listed where it was; it's where it joined last. */
+function whereTheyAre(clients: readonly Client[]): Client[] {
+  const byMac = new Map<string, Client>();
+  for (const c of clients) {
+    const other = byMac.get(c.mac);
+    if (other === undefined || (c.connectedSeconds ?? Infinity) < (other.connectedSeconds ?? Infinity)) byMac.set(c.mac, c);
+  }
+  return [...byMac.values()];
+}
+
 /** The devices for a filter, busiest first: the Wi-Fi's from their stations, the rest from their connections. */
 export function busyDevices(
   clients: readonly Client[],
@@ -112,7 +122,7 @@ export function busyDevices(
   const wifi =
     filter === 'lan'
       ? []
-      : clients.map((c): BusyDevice => ({
+      : whereTheyAre(clients).map((c): BusyDevice => ({
           key: c.mac,
           name: c.name,
           ip: c.ip,

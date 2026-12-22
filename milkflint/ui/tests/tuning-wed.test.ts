@@ -52,6 +52,9 @@ function unset(options: Options, option: string): Options {
 }
 
 /** A household's: Smart Queue on the internet port, a guest speed limit, a VPN's queue, software offloading. */
+/** The forwarding settings a router's first start writes. */
+const FIRST = { '.type': 'steering', defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' };
+
 function household(): State {
   return {
     milkflint: { wifi: { '.type': 'wifi', aql_be: '3000 8000' }, steering: { '.type': 'steering', rx_delay: '20' } },
@@ -320,7 +323,7 @@ exe('logger', '#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\necho "log $1" >> "
 exe('reload_config', '#!/bin/sh\necho reload_config >> "$CALLS"\n');
 // fw4 print: the flow table the firewall would load; fw4 -q reload: noted
 exe('fw4', '#!/bin/sh\nif [ "$1" = print ]; then cat "$WED_ROOT/fw4-print"; else echo "fw4 $*" >> "$CALLS"; fi\n');
-exe('nft', '#!/bin/sh\ncat "$WED_ROOT/nft-flowtable"\n');
+exe('nft', '#!/bin/sh\n[ "$3" = bridge ] && exec cat "$WED_ROOT/nft-bridge"\ncat "$WED_ROOT/nft-flowtable"\n');
 
 /** Runs the script on these settings; the settings after it, and what it called. */
 function run(args: string[], state: State): { state: State; calls: string[]; out: string } {
@@ -475,7 +478,7 @@ test('the indexed token opt-out alone enables Restore defaults and guard clears 
   const conf = join(root, 'etc/modules.conf');
   const state = household();
   state.sqm = {};
-  state.milkflint = { wifi: { '.type': 'wifi', indexed_tokens: '0', tx_segments: '1' } };
+  state.milkflint = { steering: { ...FIRST }, wifi: { '.type': 'wifi', indexed_tokens: '0', tx_segments: '1' } };
   const data = tuningData({ ...configOf(state), network: [] });
   assert.notEqual(meaning(data.form, data), meaning(defaults, data));
   assert.deepEqual(changedSettings(data.form, data), [{ tier: 'expert', label: 'Indexed Wi-Fi TX tokens' }]);
@@ -496,7 +499,7 @@ test('saving another Wi-Fi setting preserves both legacy enables and opt-outs', 
   for (const tokens of ['1', '0']) {
     const state = household();
     state.sqm = {};
-    state.milkflint = { wifi: { '.type': 'wifi', indexed_tokens: tokens } };
+    state.milkflint = { steering: { ...FIRST }, wifi: { '.type': 'wifi', indexed_tokens: tokens, tx_segments: '1' } };
     const data = tuningData({ ...configOf(state), network: [] });
     assert.equal(meaning(data.form, data) === meaning(defaults, data), tokens === '1');
     assert.deepEqual(toChanges({ ...data.form, retries: '7' }, data), [
@@ -560,6 +563,24 @@ test('wed flowtable: the firewall loads again only when its flow table would lis
   writeFileSync(join(root, 'nft-flowtable'), table('"eth1"'));
   assert.deepEqual(run(['flowtable'], household()).calls, []);
   assert.equal(existsSync(join(root, 'var/run/milkflint-wed-flowtable.lock')), false);
+});
+
+test('wed flowtable: with only the bridge’s own offloading on, a network that wasn’t there when the firewall loaded gets its rules', () => {
+  const lan = structuredClone(household());
+  const fw = Object.values(lan.firewall).find((x) => x['.type'] === 'defaults');
+  assert.ok(fw);
+  const loaded = (state: State): string[] => run(['flowtable'], state).calls.filter((c) => !c.startsWith('log '));
+  const rule = (wired: string, wifi: string): string =>
+    `\t\tmeta ibrname "br-lan" meta obrname "br-lan" iifname ${wired} oifname ${wifi} meta l4proto { tcp, udp } flow add @ft;\n`;
+  writeFileSync(join(root, 'fw4-print'), rule('{ "lan1", "lan2" }', '{ "phy1-ap0" }'));
+  // at boot: no access point yet, so no rule
+  writeFileSync(join(root, 'nft-bridge'), 'table bridge fw4 {\n}\n');
+  assert.deepEqual(loaded(lan), []);
+  fw['flow_offloading_bridge_lan'] = '1';
+  assert.deepEqual(loaded(lan), ['fw4 -q reload']);
+  // nft writes a set of one without its braces, and in its own order
+  writeFileSync(join(root, 'nft-bridge'), rule('{ "lan2", "lan1" }', '"phy1-ap0"'));
+  assert.deepEqual(loaded(lan), []);
 });
 
 test('wed status: the setting, the loaded driver’s parameter, and whether a radio is attached', () => {

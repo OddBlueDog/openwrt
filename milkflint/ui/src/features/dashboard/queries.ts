@@ -16,7 +16,7 @@ import type { Task } from '../schedules/model';
 import { loadVlans } from '../vlans/api';
 import type { VlanData } from '../vlans/model';
 import { loadAllGuests } from '../wifi-guest/api';
-import { getHomeHistory, getSensorHistory, type HomeHistory, type SensorHistory } from './api';
+import { getHomeHistory, getLineSpeed, getSensorHistory, type HomeHistory, type SensorHistory, setLineSpeed } from './api';
 import { type ConnectionsSummary, readConnections } from './connections-summary';
 import { getReadings, NEIGHBORS_MS, type Neighbors, POLL_MS, type Readings } from './readings';
 import {
@@ -31,6 +31,7 @@ import {
   type VpnTunnel,
   vpnTunnels,
 } from './reads';
+import type { LineSpeed } from './traffic-map/model';
 
 type Guests = Awaited<ReturnType<typeof loadAllGuests>>;
 
@@ -43,6 +44,8 @@ export const dashboardQueries = {
   /** the wired devices online (the neighbour table): null when the router can't say */
   neighbors: (): LiveQuery<Neighbors | null> =>
     liveQuery(['dashboard', 'neighbors'], () => getNeighbors().catch(() => null), NEIGHBORS_MS),
+  /** the internet line's speed, as typed on the traffic map */
+  lineSpeed: (): RouterQuery<LineSpeed> => settingsQuery(['dashboard', 'line-speed'], getLineSpeed),
   /** the board's Ethernet ports: null when the router can't say */
   builtinPorts: (): RouterQuery<BuiltinPort[] | null> =>
     staticQuery(['dashboard', 'builtin-ports'], () => getBuiltinPorts().catch(() => null)),
@@ -74,6 +77,15 @@ export const dashboardQueries = {
   sensorHistory: (sample: boolean, load: () => Promise<SensorHistory>): LiveQuery<SensorHistory> =>
     liveQuery(['dashboard', 'sensor-history', sample ? 'sample' : 'router'], sample ? load : getSensorHistory, 10_000),
 };
+
+/** Keep the line's speed; the map measures against it once it went through. */
+export function useSaveLineSpeed(): UseMutationResult<void, Error, LineSpeed> {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: setLineSpeed,
+    onSuccess: () => client.invalidateQueries({ queryKey: dashboardQueries.lineSpeed().queryKey }),
+  });
+}
 
 /** Pause a device or group (Device control), or resume it; the widget's state reads again after. */
 export function usePauseDevice(): UseMutationResult<void, Error, { macs: readonly string[]; until: number | null | 'resume' }> {

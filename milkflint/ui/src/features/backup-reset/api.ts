@@ -40,20 +40,35 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeou
  * page's login (sessions don't survive a restart), so a check that lands
  * before it has gone down can't reload into the old firmware. If it still
  * knows the login after `giveUpMs` it never restarted: the page reloads
- * anyway and can say so.
+ * anyway and can say so, unless `here` says that the user has gone on to
+ * another one. `signal` ends the wait without a reload (the router said it
+ * won't restart after all).
  */
-export async function waitForRouterAndReload(onPhase?: (phase: RestartPhase) => void, giveUpMs = 240_000): Promise<never> {
+export async function waitForRouterAndReload(
+  onPhase?: (phase: RestartPhase) => void,
+  giveUpMs = 240_000,
+  signal?: AbortSignal,
+  here: () => boolean = () => true,
+): Promise<never> {
   const session = getSessionId();
   const start = Date.now();
   let offline = false;
   for (;;) {
     await sleep(2000);
+    signal?.throwIfAborted();
     const health = await routerHealth(session, 3000);
+    signal?.throwIfAborted();
     if (health === 'restarted') break;
     if (health === 'down') {
       if (!offline) onPhase?.('offline');
       offline = true;
-    } else if (Date.now() - start > giveUpMs) {
+      continue;
+    }
+    // it only missed a beat: still the router this page signed in to
+    if (offline) onPhase?.('starting');
+    offline = false;
+    if (Date.now() - start > giveUpMs) {
+      if (!here()) throw new DOMException('Nobody is waiting for it', 'AbortError');
       break;
     }
   }

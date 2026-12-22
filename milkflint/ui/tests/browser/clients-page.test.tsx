@@ -3,10 +3,12 @@
 // answers on a cable), the search by an IPv6 address or a DUID showing what
 // it was found by, a device's sheet with its addresses and their copy
 // buttons (the MAC among them, not under its name), a fixed address on a
-// guest network, and devices that have left removed.
+// guest network, devices that have left removed, and an address that opens on
+// one device (Home's traffic map leads there).
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ClientsPage } from '@/features/clients/page';
@@ -18,6 +20,8 @@ import { extraHosts } from './router';
 const pretend = vi.hoisted(() => ({
   neighbors: [] as { ip: string; mac: string; dev: string; state: number }[],
   forgot: [] as string[][],
+  /** the ports wired devices are on, by MAC */
+  links: {},
   /** told of each uci write call (set, add, delete, apply…) */
   onUci: undefined as ((method: string) => void) | undefined,
   /** the uci writes a save made, each its method and arguments */
@@ -44,6 +48,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       let raw: unknown;
       if (`${object} ${method}` === 'milkflint neighbors') raw = { neighbors: pretend.neighbors };
       else if (`${object} ${method}` === 'uci changes') raw = { changes: {} };
+      else if (`${object} ${method}` === 'milkflint.devices links') raw = { devices: pretend.links };
       else if (`${object} ${method}` === 'milkflint.devices forget') {
         const macs = params['macs'] as string[];
         pretend.forgot.push(macs);
@@ -69,6 +74,7 @@ afterEach(async () => {
   await cleanup();
   pretend.neighbors = [];
   pretend.forgot = [];
+  pretend.links = {};
   pretend.onUci = undefined;
   pretend.writes = [];
   pretend.tvBack = true;
@@ -84,8 +90,8 @@ const TV_ON_GUEST: [string, Record<string, string | string[]>] = [
 const TABLE = 'table[aria-label="Devices"]';
 const rows = (): number => document.querySelectorAll(`${TABLE} tbody tr`).length;
 
-async function draw(): Promise<Awaited<ReturnType<typeof renderWithProviders>>> {
-  window.location.hash = '#/clients';
+async function draw(at = '#/clients'): Promise<Awaited<ReturnType<typeof renderWithProviders>>> {
+  window.location.hash = at;
   const screen = await renderWithProviders(
     <TooltipProvider>
       <div style={{ width: 1200 }}>
@@ -93,7 +99,10 @@ async function draw(): Promise<Awaited<ReturnType<typeof renderWithProviders>>> 
       </div>
     </TooltipProvider>,
   );
-  await expect.element(screen.getByRole('table', { name: 'Devices' })).toBeVisible();
+  // (by its element: a sheet that's open already hides the page behind it from a screen reader)
+  await vi.waitFor(() => {
+    expect(document.querySelector(TABLE)).not.toBeNull();
+  });
   return screen;
 }
 
@@ -109,10 +118,26 @@ test('the list shows all, those on Wi-Fi, or those on a cable; an empty kind say
   await expect.element(screen.getByText(`· 3 of ${String(all)}`)).toBeVisible();
 
   await kinds.getByRole('radio', { name: 'Wired' }).click();
-  await expect.element(screen.getByText('No device is online on a cable right now.')).toBeVisible();
+  await expect.element(screen.getByText('No device is online on Ethernet right now.')).toBeVisible();
   await screen.getByRole('button', { name: 'Show all devices' }).click();
   await expect.element(kinds.getByRole('radio', { name: 'All' })).toBeChecked();
   expect(rows()).toBe(all);
+});
+
+test('a device on a cable shows its port’s speed; one now on Wi-Fi, or gone, isn’t put on the port it was on', async () => {
+  const studio = 'aa:00:00:00:01:20';
+  const link = { port: 'lan2', speed: 1000, shared: false };
+  pretend.neighbors = [{ ip: '192.168.1.20', mac: studio, dev: 'br-lan', state: 2 }];
+  // the last two: on Wi-Fi, and offline
+  pretend.links = { [studio]: link, 'aa:bb:cc:00:00:02': link, '5c:e9:1e:00:00:a0': link };
+  const screen = await draw();
+  const row = screen.getByRole('row').filter({ hasText: 'studio-mac' });
+  await expect.element(row.getByText('Wired · LAN 2')).toBeVisible();
+  await expect.element(row.getByText('1 Gbit/s')).toBeVisible();
+  // (each device also has a phone card, hidden at this width)
+  const cells = [...document.querySelectorAll(`${TABLE} tbody td`)].map((td) => td.textContent);
+  expect(cells.filter((t) => t === 'Wired · LAN 2')).toHaveLength(1);
+  expect(cells.filter((t) => t === '1 Gbit/s')).toHaveLength(1);
 });
 
 test('a search by an IPv6 address, full or shortened, or a DUID with dashes shows what found the device', async () => {
@@ -288,4 +313,30 @@ test('offline devices nobody set up are removed all at once, listed first; one y
   await vi.waitFor(() => {
     expect(rows()).toBe(all - 2);
   });
+});
+
+test('#/clients/<MAC> opens on that device’s sheet; closed, the address is the page’s own', async () => {
+  const screen = await draw('#/clients/5C:E9:1E:00:00:A0');
+  await expect.element(screen.getByRole('dialog', { name: 'lounge-apple-tv-4k' })).toBeVisible();
+  await userEvent.keyboard('{Escape}');
+  await vi.waitFor(() => {
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(window.location.hash).toBe('#/clients');
+  });
+});
+
+test('the address going to another device while a sheet is open: that device’s own sheet, not the first one’s values', async () => {
+  const screen = await draw('#/clients/5C:E9:1E:00:00:A0');
+  const name = screen.getByRole('textbox', { name: 'Name' });
+  await expect.element(name).toHaveValue('lounge-apple-tv-4k');
+  await name.fill('typed-for-the-tv');
+  window.location.hash = '#/clients/aa:00:00:00:01:20';
+  await expect.element(screen.getByRole('dialog', { name: 'studio-mac' })).toBeVisible();
+  await expect.element(name).toHaveValue('studio-mac');
+});
+
+test('#/clients/<MAC> of a device that’s gone is just the list', async () => {
+  const screen = await draw('#/clients/00:00:5e:00:53:99');
+  await expect.element(screen.getByRole('table', { name: 'Devices' })).toBeVisible();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });

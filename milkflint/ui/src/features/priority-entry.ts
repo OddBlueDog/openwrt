@@ -25,7 +25,7 @@ function forget(): void {
 }
 onSignedOut(forget);
 
-function useSendSelection(target: 'sqm' | 'wifi-driver') {
+function useSendSelection(target: 'priorities' | 'wifi-driver', part?: string) {
   const router = useRouter();
   return useCallback(
     (entry: PriorityEntry) => {
@@ -35,20 +35,20 @@ function useSendSelection(target: 'sqm' | 'wifi-driver') {
       const cancelled = () => {
         if (pending?.ticket === ticket) forget();
       };
-      void router.navigate({ ...pageLink(target, 'priorities'), state: { priorityTicket: ticket } }).then(() => {
+      void router.navigate({ ...pageLink(target, part), state: { priorityTicket: ticket } }).then(() => {
         if (router.state.location.state.priorityTicket !== ticket) cancelled();
       }, cancelled);
     },
-    [router, target],
+    [router, target, part],
   );
 }
 
 export function useOpenPriorities(): (entry: PriorityEntry) => void {
-  return useSendSelection('sqm');
+  return useSendSelection('priorities');
 }
 
 export function useOpenWifiMap(): (iface: string) => void {
-  const open = useSendSelection('wifi-driver');
+  const open = useSendSelection('wifi-driver', 'priorities');
   return useCallback(
     (iface: string) => {
       open({ kind: 'wifi', iface });

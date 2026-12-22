@@ -34,6 +34,22 @@ test('wired sums: one device across its addresses, an unknown address by itself,
 const client = (mac: string, name: string, down: number): Client =>
   ({ mac, name, ip: '192.168.1.30', down, up: 0, signal: -60 }) as Client;
 
+test('a device in two networks’ lists, just after it moved, is one device: where it joined last', () => {
+  const on = (band: string, connectedSeconds: number): Client => ({
+    ...client('aa:00:00:00:00:30', 'phone', 50_000),
+    band,
+    connectedSeconds,
+  });
+  for (const both of [
+    [on('2.4 GHz', 900), on('5 GHz', 1)],
+    [on('5 GHz', 1), on('2.4 GHz', 900)],
+  ])
+    assert.deepEqual(
+      busyDevices(both, [], 'all').map((d) => d.wifi?.band),
+      ['5 GHz'],
+    );
+});
+
 test('All, Wi-Fi or LAN, busiest first; a Wi-Fi device’s connections don’t make it wired too', () => {
   const wifi = [client('aa:00:00:00:00:30', 'phone', 50_000), client('aa:00:00:00:00:31', 'tablet', 0)];
   const wired = [

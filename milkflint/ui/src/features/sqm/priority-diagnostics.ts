@@ -1,8 +1,8 @@
+// What the queues' live figures say is wrong: they aren't as saved, a class
+// has more than its share, or traffic waits longer than it should.
 import type { Section } from '@/lib/api/uci';
-import type { PriorityStatus } from './api';
 import type { Direction } from './cake';
-import type { SqmData, SqmForm } from './model';
-import { priorityConflict } from './priorities';
+import type { SqmData } from './model';
 import { type ClassIndex, type Side, classNames, directions } from './priority-classes';
 import type { QueueHistory } from './priority-queues';
 import { intervalSeconds } from './priority-samples';
@@ -19,36 +19,6 @@ export function runningWash(d: Direction | undefined): boolean | undefined {
   if (d === undefined || d.queues.length === 0) return undefined;
   const values = [d.root, ...d.queues].map((q) => q.options?.wash);
   return values.includes(false) ? false : values.every((v) => v === true) ? true : undefined;
-}
-
-export function restoration(
-  data: SqmData,
-  status: PriorityStatus | undefined,
-  down: Direction | undefined,
-): 'Configured' | 'Enabled in kernel' | 'Disabled' | 'Unknown' {
-  if (
-    !data.form.restoreDscp ||
-    data.squash.squash_ingress === '1' ||
-    data.squash.squash_dscp === '0' ||
-    status?.dscp_learn === false ||
-    status?.dscp_restore === false ||
-    runningWash(down) === false
-  )
-    return 'Disabled';
-  if (priorityConflict(data)) return 'Unknown';
-  if (status?.dscp_learn === true && status.dscp_restore === true) return 'Enabled in kernel';
-  return 'Configured';
-}
-
-export type Restoration = ReturnType<typeof restoration>;
-
-/** A device total does not identify the transport of each connection.
- * In particular the download detector can only demote TCP. */
-export function backgroundCount(device: PriorityStatus['devices'][number], saved: SqmForm): number | undefined {
-  if (device.background <= 0 || !saved.automatic) return undefined;
-  const swarm = device.p2p > 0 && saved.p2p === 'background';
-  const large = device.downloads > 0 && saved.downloads === 'background';
-  return swarm || large ? device.background : undefined;
 }
 
 export interface Issue {
@@ -114,17 +84,6 @@ export function shareIssues(lines: Lines): Issue[] {
     }
   }
   return issues;
-}
-
-export function priorityIssue(
-  changed: boolean,
-  queues: { lines: Lines; settling: Settling | undefined },
-  status: PriorityStatus | undefined,
-): Issue | undefined {
-  if (changed) return { action: 'refresh', evidence: 'Priority rules were reloaded. Outgoing matches are paused.' };
-  if (status?.dscp_learn === false || status?.dscp_restore === false)
-    return { side: 'Download', action: 'settings', evidence: 'Reply priority restoration is disabled in the kernel.' };
-  return queues.settling?.confirmed.find((i) => i.side !== undefined) ?? delayIssue(queues.lines);
 }
 
 export function delayIssue(lines: Lines): Issue | undefined {

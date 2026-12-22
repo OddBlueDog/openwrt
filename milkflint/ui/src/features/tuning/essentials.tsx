@@ -237,7 +237,7 @@ export function OffloadCard({
                 <Link {...pageLink('firewall')} className="font-medium link">
                   Firewall
                 </Link>
-                : wired connections are forwarded in hardware, past Smart Queue.
+                : wired connections are forwarded in hardware, past Smart Queue and Traffic priorities.
               </p>
             )}
           </div>

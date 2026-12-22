@@ -46,6 +46,7 @@ const what: Readonly<Record<string, string>> = {
   gpio_switch: 'Sets the board’s switches and pins',
   led: 'Sets the lights',
   log: 'Keeps the system log',
+  mwan3: 'Multi-WAN: checks each internet link and routes new connections',
   mesh11sd: '802.11s wireless mesh backhaul',
   miniupnpd: 'UPnP: lets games and apps open ports',
   network: 'Every network: internet, LAN, Wi-Fi’s bridges, VPNs',
@@ -77,6 +78,7 @@ const what: Readonly<Record<string, string>> = {
   'milkflint-logs': 'Writes the Wi-Fi, debug and DNS logs, and saves the logs when they’re kept after a restart',
   'milkflint-network-quality': 'Network Quality’s probe',
   'milkflint-tuning': 'Puts Performance tuning’s settings into effect',
+  'milkflint-upgrade': 'Puts the packages you added back after a firmware upgrade',
   'milkflint-vpn': 'DNS through the VPN, when the VPN client asks for it',
   'milkflint-wifi': 'Keeps the radar log',
 };

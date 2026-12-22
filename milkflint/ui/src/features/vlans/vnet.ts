@@ -14,6 +14,7 @@ import { ifaceAddress, intToIp, ipToInt, netmaskOf, overlaps } from '@/lib/api/n
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { addressListError, ipv4Error, isIpv4, isPrivateIpv4, leadingZerosError } from '@/lib/schemas';
 import { addIntercept, interceptSection } from '../dns/intercept';
+import { NETWORK_LISTS } from '../tailscale/sections';
 import { defaultExtraLabel, EXTRA_IDS, type ExtraId, extraBridge, extraFirewallSections } from '../networks';
 import { SPEED_ERROR, speedOk } from '../speed-limit';
 import { isGuestNetwork } from '../wifi-guest/guest';
@@ -893,14 +894,15 @@ export function vnetOwned(
 /**
  * Everything a network is made of, for Remove: its own sections, its zone
  * and the firewall's others to or from it, any other access point that's only
- * on it (a second one LuCI added on a band), and its place among a VPN
- * tunnel's networks (or a saved profile's), so the next subnet to take its
- * name isn't sent through that tunnel.
+ * on it (a second one LuCI added on a band), the routing rules for what
+ * comes in from it, and its place among a VPN tunnel's networks (or a saved
+ * profile's) and Tailscale's, so the next subnet to take its name isn't sent
+ * through that tunnel or shared with the tailnet.
  */
 export function vnetRemoval(
   net: VnetData,
   radios: readonly Radio[],
-  present: { wireless: readonly Section[]; milkflint: readonly Section[] },
+  present: { network: readonly Section[]; wireless: readonly Section[]; milkflint: readonly Section[] },
 ): { owned: Owned[]; deleted: { config: string; section: string }[]; changes: Change[] } {
   const onlyHere = (s: Section): boolean => {
     const nets = list(s, 'network');
@@ -915,13 +917,15 @@ export function vnetRemoval(
         section: s['.name'],
       })),
       ...present.wireless.filter(onlyHere).map((s) => ({ config: 'wireless', section: s['.name'] })),
+      ...present.network
+        .filter((s) => ['rule', 'rule6'].includes(s['.type']) && str(s, 'in') === net.id)
+        .map((s) => ({ config: 'network', section: s['.name'] })),
     ],
     changes: present.milkflint.flatMap((s) => {
-      const guests = list(s, 'guests');
-      const values = { guests: guests.filter((g) => g !== net.id) };
-      return guests.includes(net.id)
-        ? sectionChanges({ config: 'milkflint', type: s['.type'], name: s['.name'], values }, s)
-        : [];
+      const naming = ['guests', ...NETWORK_LISTS].filter((option) => list(s, option).includes(net.id));
+      if (naming.length === 0) return [];
+      const values = Object.fromEntries(naming.map((option) => [option, list(s, option).filter((n) => n !== net.id)]));
+      return sectionChanges({ config: 'milkflint', type: s['.type'], name: s['.name'], values }, s);
     }),
   };
 }

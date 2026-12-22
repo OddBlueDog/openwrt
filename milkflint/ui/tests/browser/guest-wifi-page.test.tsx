@@ -2,7 +2,8 @@
 // made shows in the list, on, and its switch turns it off at once (its access
 // points off, the rest kept), and Edit hides its name; with none, Add a guest network opens the same
 // sheet Subnets & VLANs has, on the Guests kind, and one save makes it; a
-// subnet with Wi-Fi of its own shows under Other networks, with its switch.
+// subnet with Wi-Fi of its own shows under Other networks, with its switch;
+// and with no country set, none of it goes on the air.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -125,8 +126,8 @@ beforeEach(() => {
     [
       'wireless',
       sections([
-        ['wifi-device', 'radio0', { band: '2g' }],
-        ['wifi-device', 'radio1', { band: '5g' }],
+        ['wifi-device', 'radio0', { band: '2g', country: 'DE' }],
+        ['wifi-device', 'radio1', { band: '5g', country: 'DE' }],
         ['wifi-iface', 'default_radio0', { device: 'radio0', mode: 'ap', network: ['lan'], ssid: 'Home' }],
         ['wifi-iface', 'default_radio1', { device: 'radio1', mode: 'ap', network: ['lan'], ssid: 'Home' }],
       ]),
@@ -228,6 +229,26 @@ test('none yet: Add a guest network opens the subnet sheet on Guests, and one sa
   expect(cfg('firewall', 'guest')?.['input']).toBe('REJECT');
   expect(cfg('milkflint', 'guest')?.['.type']).toBe('guest_network');
   await expect.element(screen.getByText('Your guest network')).toBeVisible();
+});
+
+test('no country set yet: a guest network’s Wi-Fi waits for one, and says where; without Wi-Fi it can be added', async () => {
+  for (const r of ['radio0', 'radio1']) delete router.configs.get('wireless')?.get(r)?.['country'];
+  router.staged = clone(router.configs);
+  const screen = await openPage();
+  await screen.getByRole('button', { name: 'Add a guest network' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'Add a guest network' });
+  await expect.element(sheet.getByText(/Choose the country the router is in first.*It’s on Networks & radios/)).toBeVisible();
+  await expect
+    .element(sheet.getByRole('link', { name: 'Networks & radios' }))
+    .toHaveAttribute('href', expect.stringMatching(/#\/wifi$/));
+  const save = sheet.getByRole('button', { name: 'Add guest network', exact: true });
+  await expect.element(save).toBeDisabled();
+  await sheet.getByRole('switch', { name: 'Its own Wi-Fi' }).click();
+  await save.click();
+  await vi.waitFor(() => {
+    expect(cfg('network', 'guest')?.['ipaddr']).toEqual(['192.168.9.1/24']);
+  });
+  expect(cfg('wireless', 'guest_radio0')).toBeUndefined();
 });
 
 test('a subnet with Wi-Fi of its own: under Other networks, with its own switch', async () => {

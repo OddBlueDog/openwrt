@@ -10,7 +10,6 @@ export const feature = {
   icon: NetworkIcon,
   group: 'network',
   order: 30,
-  routerOnly: true,
   page: lazyPage(
     () => import('./page'),
     (m) => m.LanPage,

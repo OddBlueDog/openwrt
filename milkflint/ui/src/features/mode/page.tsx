@@ -17,6 +17,8 @@ import {
   Undo2Icon,
   WifiIcon,
 } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { ifaceAddress } from '@/lib/api/network';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { type ReactElement, useCallback, useEffect, useState } from 'react';
@@ -85,7 +87,7 @@ function ModeAnswer({ status }: { status: ModeStatus }): ReactElement {
           )}
         </AnswerCell>
         <AnswerCell title="Main router" value={<Figure>{now?.gateway ?? status.lan.gateway ?? '—'}</Figure>}>
-          Its own settings page runs addresses, the firewall and the internet connection.
+          <GoLink to={pageLink('lan')}>Address and DHCP settings</GoLink>
         </AnswerCell>
       </Answer>
     );
@@ -138,22 +140,43 @@ function ToAccessPoint({
   onSwitch: (form: ApForm) => void;
 }): ReactElement {
   // where it starts: kept as it was first drawn, so a status read meanwhile doesn't move it
-  const [start] = useState(() => initialForm(status.uplink, status.bridge_offload));
+  const editing = status.mode === 'ap';
+  const [start] = useState((): ApForm => {
+    const initial = initialForm(editing ? status.lan_now : status.uplink, status.bridge_offload);
+    if (!editing) return initial;
+    const lan = status.lan;
+    const fixed = ifaceAddress(lan.ipaddr ?? undefined, lan.netmask ?? undefined);
+    return {
+      ...initial,
+      proto: lan.proto === 'static' ? 'static' : 'dhcp',
+      ipaddr: fixed?.ip ?? status.lan_now?.ipaddr ?? '',
+      prefix: String(fixed?.prefix ?? initial.prefix),
+      gateway: lan.gateway ?? initial.gateway,
+      dns: lan.dns.join(' '),
+    };
+  });
   const settings = useSettingsForm({ schema: apFormSchema, saved: start, onSave: onSwitch });
   const { form: fields } = settings;
   const form = useFormValues(fields);
   // the checks as they stand: the switch stays off until they pass
   const valid = Object.keys(formErrors(apFormSchema, form)).length === 0;
   const port = status.wan_port ?? 'WAN';
-  const network = status.uplink?.up === true ? addressText(status.uplink) : undefined;
+  const network = !editing && status.uplink?.up === true ? addressText(status.uplink) : undefined;
   return (
     <Card>
-      <CardHeading title="Switch to access point mode" description="Your other settings stay, for when you switch back." />
+      <CardHeading
+        title={editing ? 'Access point address' : 'Switch to access point mode'}
+        description={
+          editing
+            ? 'Change how you reach MilkFlint. If the main router does not answer within two minutes, the previous settings return.'
+            : 'Your other settings stay, for when you switch back.'
+        }
+      />
       <CardContent className="flex flex-col gap-6">
         <section aria-labelledby="ap-address" className="flex flex-col gap-3">
           <div className="flex flex-col gap-1">
             <h3 id="ap-address" className="text-sm font-medium">
-              Its address after the switch
+              {editing ? 'Management address' : 'Its address after the switch'}
             </h3>
             <p className="text-xs text-muted-foreground">
               Where you’ll open this page.
@@ -250,47 +273,51 @@ function ToAccessPoint({
             </div>
           )}
         </section>
-        <section aria-labelledby="ap-changes" className="flex flex-col gap-1">
-          <h3 id="ap-changes" className="text-sm font-medium">
-            What changes
-          </h3>
-          <ul className="divide-y">
-            <ChangeItem icon={CableIcon}>
-              The WAN port (<span className="font-mono">{port}</span>) becomes one more LAN port. Plug your main router into it,
-              or into any port.
-            </ChangeItem>
-            <ChangeItem icon={ServerOffIcon}>
-              MilkFlint stops handing out addresses and IPv6 settings: your main router does that for every device.
-            </ChangeItem>
-            <ChangeItem icon={RouterIcon}>
-              Smart Queue, UPnP and guest Wi-Fi turn off. Their pages leave the menu, with the others only a router needs:
-              Internet, LAN, IPv6, Firewall, DNS, VPN and Data usage.
-            </ChangeItem>
-            <ChangeItem icon={WifiIcon}>Your Wi-Fi networks keep their names and passwords.</ChangeItem>
-            <ChangeItem icon={Undo2Icon}>
-              If MilkFlint can’t reach your main router within two minutes, it goes back to router mode by itself.
-            </ChangeItem>
-          </ul>
-        </section>
-        <div className="-mt-3">
-          <MoreSettings summary={form.bridgeOffload && status.bridge_offload_available ? 'faster bridging on' : undefined}>
-            <BridgeField
-              checked={form.bridgeOffload}
-              available={status.bridge_offload_available}
-              disabled={busy}
-              onChange={(on) => {
-                fields.setFieldValue('bridgeOffload', on);
-              }}
-            />
-          </MoreSettings>
-        </div>
+        {!editing && (
+          <>
+            <section aria-labelledby="ap-changes" className="flex flex-col gap-1">
+              <h3 id="ap-changes" className="text-sm font-medium">
+                What changes
+              </h3>
+              <ul className="divide-y">
+                <ChangeItem icon={CableIcon}>
+                  The WAN port (<span className="font-mono">{port}</span>) becomes one more LAN port. Plug your main router into
+                  it, or into any port.
+                </ChangeItem>
+                <ChangeItem icon={ServerOffIcon}>
+                  MilkFlint stops handing out addresses and IPv6 settings: your main router does that for every device.
+                </ChangeItem>
+                <ChangeItem icon={RouterIcon}>
+                  Smart Queue, Traffic priorities, UPnP and guest Wi-Fi turn off. Their pages leave the menu, with the others only
+                  a router needs: Internet, Multi-WAN, IPv6, Firewall, DNS, VPN and Data usage.
+                </ChangeItem>
+                <ChangeItem icon={WifiIcon}>Your Wi-Fi networks keep their names and passwords.</ChangeItem>
+                <ChangeItem icon={Undo2Icon}>
+                  If MilkFlint can’t reach your main router within two minutes, it goes back to router mode by itself.
+                </ChangeItem>
+              </ul>
+            </section>
+            <div className="-mt-3">
+              <MoreSettings summary={form.bridgeOffload && status.bridge_offload_available ? 'faster bridging on' : undefined}>
+                <BridgeField
+                  checked={form.bridgeOffload}
+                  available={status.bridge_offload_available}
+                  disabled={busy}
+                  onChange={(on) => {
+                    fields.setFieldValue('bridgeOffload', on);
+                  }}
+                />
+              </MoreSettings>
+            </div>
+          </>
+        )}
       </CardContent>
       <CardFooter className="flex-wrap gap-x-4 gap-y-2">
-        <Button disabled={busy || !valid} onClick={settings.save}>
+        <Button disabled={busy || !valid || (editing && !settings.dirty)} onClick={settings.save}>
           <RadioTowerIcon />
-          Switch to access point mode
+          {editing ? 'Change address' : 'Switch to access point mode'}
         </Button>
-        <p className="text-xs text-muted-foreground">This page loses its connection; it asks first.</p>
+        <p className="text-xs text-muted-foreground">You’ll confirm before the connection changes.</p>
       </CardFooter>
     </Card>
   );
@@ -328,7 +355,7 @@ function ToRouter({ status, busy, onSwitch }: { status: ModeStatus; busy: boolea
             <ChangeItem icon={RouterIcon}>
               {handmade
                 ? 'Faster bridging turns off.'
-                : 'Smart Queue, UPnP and guest Wi-Fi come back as they were. Faster bridging turns off.'}
+                : 'Smart Queue, Traffic priorities, UPnP and guest Wi-Fi come back as they were. Faster bridging turns off.'}
             </ChangeItem>
             <ChangeItem icon={LaptopIcon}>Your device then needs MilkFlint’s Wi-Fi or a LAN port to reach it.</ChangeItem>
           </ul>
@@ -339,7 +366,7 @@ function ToRouter({ status, busy, onSwitch }: { status: ModeStatus; busy: boolea
           <RouterIcon />
           Switch to router mode
         </Button>
-        <p className="text-xs text-muted-foreground">This page loses its connection; it asks first.</p>
+        <p className="text-xs text-muted-foreground">You’ll confirm before the connection changes.</p>
       </CardFooter>
     </Card>
   );
@@ -407,12 +434,13 @@ function SwitchStatus({
   }
   if (progress.phase === 'starting' || (progress.phase === 'started' && last?.state !== 'failed' && last?.state !== 'done')) {
     const target = progress.target;
+    const editing = status.mode === 'ap' && target === 'ap' && status.last?.from === 'ap';
     const left = progress.phase === 'started' ? Math.max(0, Math.ceil(progress.seconds - (now - progress.at) / 1000)) : undefined;
     const url = progress.phase === 'started' ? progress.url : undefined;
     return (
       <Alert variant="info" role="status">
         <LoaderCircleIcon className="animate-spin" />
-        <AlertTitle>Switching to {modeName(target)} mode…</AlertTitle>
+        <AlertTitle>{editing ? 'Updating the access point address…' : `Switching to ${modeName(target)} mode…`}</AlertTitle>
         <AlertDescription>
           <span>
             {reachable ? 'This page stops answering in a moment. ' : 'This page has lost the router, as expected. '}
@@ -430,8 +458,8 @@ function SwitchStatus({
             .{' '}
             {left !== undefined &&
               (left > 0
-                ? `If the new mode doesn’t work, it goes back by itself in about ${String(left)} s, and this page works again.`
-                : 'If the new mode didn’t work, it is back as it was: reload this page.')}
+                ? `If the new settings don’t work, the previous settings return in about ${String(left)} s, and this page works again.`
+                : 'If the new settings didn’t work, reload this page at the old address.')}
           </span>
         </AlertDescription>
       </Alert>
@@ -486,6 +514,11 @@ function RouterOnly({ networks }: { networks: readonly { id: string; name: strin
 }
 
 export function ModePage(): ReactElement {
+  return <ModeControls />;
+}
+
+export function ModeControls({ addressOnly = false }: { addressOnly?: boolean }): ReactElement {
+  const client = useQueryClient();
   const query = useQuery(modeQueries.status());
   const { data, refetch } = query;
   const error = query.error ?? undefined;
@@ -511,13 +544,20 @@ export function ModePage(): ReactElement {
       window.clearInterval(t);
     };
   }, [following]);
-  // once it has ended: the menu follows the mode, and the page reads it again
-  const ended = following && live.data !== undefined && !live.data.switching && live.data.last?.state !== 'switching';
+  // Once it has ended, refresh the menu and the affected pages.
+  const ended =
+    progress.phase === 'started' &&
+    live.data !== undefined &&
+    (live.data.last?.started ?? 0) >= progress.routerAt &&
+    !live.data.switching &&
+    live.data.last?.state !== 'switching';
   useEffect(() => {
     if (!ended) return;
     void refreshRouterMode();
-    reload();
-  }, [ended, live.at, reload]);
+    void client.invalidateQueries().then(() => {
+      setProgress({ phase: 'idle' });
+    });
+  }, [client, ended]);
 
   const status = following ? (live.data ?? data) : data;
   const current = status?.mode ?? 'router';
@@ -530,30 +570,40 @@ export function ModePage(): ReactElement {
     setProgress({ phase: 'starting', target });
     const address =
       target === 'ap' ? (form === undefined ? undefined : apAddress(form)) : (status?.router_address ?? '192.168.1.1');
-    switching.mutateAsync(target === 'ap' && form !== undefined ? toRequest(form) : { mode: 'router' }).then(
-      ({ at, seconds }) => {
-        setNow(Date.now());
-        setProgress({
-          phase: 'started',
-          target,
-          seconds,
-          at: Date.now(),
-          routerAt: at,
-          url: address === undefined ? undefined : routerUrl(address),
-        });
-      },
-      (err: unknown) => {
-        setProgress({ phase: 'error', message: errorMessage(err) });
-      },
-    );
+    switching
+      .mutateAsync(
+        target === 'ap' && form !== undefined
+          ? current === 'ap'
+            ? { ...toRequest(form), mode: 'address' }
+            : toRequest(form)
+          : { mode: 'router' },
+      )
+      .then(
+        ({ at, seconds }) => {
+          setNow(Date.now());
+          setProgress({
+            phase: 'started',
+            target,
+            seconds,
+            at: Date.now(),
+            routerAt: at,
+            url: address === undefined ? undefined : routerUrl(address),
+          });
+        },
+        (err: unknown) => {
+          setProgress({ phase: 'error', message: errorMessage(err) });
+        },
+      );
   };
 
   return (
     <>
-      <PageHeader
-        title="Operating mode"
-        description="MilkFlint as your main router, or as an access point that adds its Wi-Fi to another router’s network."
-      />
+      {!addressOnly && (
+        <PageHeader
+          title="Operating mode"
+          description="MilkFlint as your main router, or as an access point that adds its Wi-Fi to another router’s network."
+        />
+      )}
       <div className="flex flex-col gap-4">
         {status !== undefined && <SwitchStatus progress={progress} status={status} reachable={reachable} now={now} />}
         {error !== undefined && data === undefined ? (
@@ -562,36 +612,51 @@ export function ModePage(): ReactElement {
           <FormSkeleton />
         ) : (
           <>
-            <ModeAnswer status={status} />
-            <Card>
-              <CardHeading
-                title="Router or access point"
-                status={selected === current ? 'Pick the other one to switch.' : 'Nothing changes until you switch, below.'}
-              />
-              <CardContent>
-                <ModeChoice value={selected} current={current} disabled={busy} onChange={setChoice} />
-              </CardContent>
-            </Card>
-            {selected === 'ap' && current === 'router' && blocking.length > 0 && <RouterOnly networks={blocking} />}
-            {selected === 'ap' && current === 'router' && blocking.length === 0 && (
-              <ToAccessPoint
-                status={status}
-                busy={busy}
-                onSwitch={(form) => {
-                  setPending({ target: 'ap', form });
-                }}
-              />
+            {addressOnly ? (
+              current === 'ap' && (
+                <ToAccessPoint
+                  key={JSON.stringify(status.lan)}
+                  status={status}
+                  busy={busy}
+                  onSwitch={(form) => {
+                    setPending({ target: 'ap', form });
+                  }}
+                />
+              )
+            ) : (
+              <>
+                <ModeAnswer status={status} />
+                <Card>
+                  <CardHeading
+                    title="Router or access point"
+                    status={selected === current ? 'Pick the other one to switch.' : 'Nothing changes until you switch, below.'}
+                  />
+                  <CardContent>
+                    <ModeChoice value={selected} current={current} disabled={busy} onChange={setChoice} />
+                  </CardContent>
+                </Card>
+                {selected === 'ap' && current === 'router' && blocking.length > 0 && <RouterOnly networks={blocking} />}
+                {selected === 'ap' && current === 'router' && blocking.length === 0 && (
+                  <ToAccessPoint
+                    status={status}
+                    busy={busy}
+                    onSwitch={(form) => {
+                      setPending({ target: 'ap', form });
+                    }}
+                  />
+                )}
+                {selected === 'router' && current === 'ap' && (
+                  <ToRouter
+                    status={status}
+                    busy={busy}
+                    onSwitch={() => {
+                      setPending({ target: 'router' });
+                    }}
+                  />
+                )}
+                {selected === 'ap' && current === 'ap' && <Bridging status={status} />}
+              </>
             )}
-            {selected === 'router' && current === 'ap' && (
-              <ToRouter
-                status={status}
-                busy={busy}
-                onSwitch={() => {
-                  setPending({ target: 'router' });
-                }}
-              />
-            )}
-            {selected === 'ap' && current === 'ap' && <Bridging status={status} />}
           </>
         )}
       </div>
@@ -603,14 +668,16 @@ export function ModePage(): ReactElement {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Switch to {modeName(pending?.target ?? 'ap')} mode?</DialogTitle>
+            <DialogTitle>
+              {addressOnly ? 'Change access point address?' : <>Switch to {modeName(pending?.target ?? 'ap')} mode?</>}
+            </DialogTitle>
             <DialogDescription>
               {pending?.target === 'ap'
                 ? `This page loses its connection. MilkFlint then answers ${
                     pending.form !== undefined && apAddress(pending.form) !== undefined
                       ? `at ${routerUrl(apAddress(pending.form) ?? '')}`
                       : 'at the address your main router gives it (look for MilkFlint in its list of devices)'
-                  }, once your device has reconnected. If it can’t reach your main router within two minutes, it goes back to router mode by itself.`
+                  }, once your device has reconnected. If it can’t reach your main router within two minutes, it restores the previous settings.`
                 : `This page loses its connection. MilkFlint then answers at ${routerUrl(status?.router_address ?? '192.168.1.1')} on its own Wi-Fi and LAN ports. If its LAN doesn’t come up, it goes back to access point mode by itself.`}
             </DialogDescription>
           </DialogHeader>
@@ -628,7 +695,7 @@ export function ModePage(): ReactElement {
                 if (pending !== undefined) start(pending.target, pending.form);
               }}
             >
-              Switch
+              {addressOnly ? 'Change address' : 'Switch'}
             </Button>
           </DialogFooter>
         </DialogContent>

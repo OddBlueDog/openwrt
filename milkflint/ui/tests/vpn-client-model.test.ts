@@ -534,6 +534,8 @@ test('a WireGuard tunnel: its interface in its own table, one peer, the zone tha
   assert.equal(iface.values['proto'], 'wireguard');
   assert.equal(iface.values['ip4table'], '2101');
   assert.equal(iface.values['ip6table'], '2101');
+  // no route of its own to the server, or Multi-WAN couldn't move it
+  assert.equal(iface.values['nohostroute'], '1');
   assert.equal(iface.values['mtu'], '1380');
   assert.deepEqual(iface.values['addresses'], ['10.64.12.7/32']);
   const peer = get(w, 'wg_out2_server');

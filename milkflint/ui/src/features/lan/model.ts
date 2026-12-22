@@ -4,12 +4,14 @@
 import { z } from 'zod';
 import { intToIp, ipToInt, type NamedRange, netmaskOf, overlaps } from '@/lib/api/network';
 import type { Change } from '@/lib/api/uci';
-import { ipv4, isPrivateIpv4 } from '@/lib/schemas';
+import { ipv4, isIpv4, isPrivateIpv4 } from '@/lib/schemas';
 
-export const prefixes = ['24', '23', '22', '16'] as const;
+export { prefixes } from '../mode/model';
 
 export const leaseTimes = [
+  { value: '30m', label: '30 minutes' },
   { value: '1h', label: '1 hour' },
+  { value: '6h', label: '6 hours' },
   { value: '12h', label: '12 hours' },
   { value: '24h', label: '1 day' },
   { value: '7d', label: '1 week' },
@@ -25,6 +27,17 @@ export const lanFormSchema = z
     ipaddr: ipv4('Enter an IPv4 address, e.g. 192.168.1.1.'),
     prefix: z.string(),
     dhcp: z.boolean(),
+    relay: z.boolean().optional(),
+    target: z.string().optional(),
+    customRelay: z.boolean().optional(),
+    automatic: z.boolean().optional(),
+    gateway: z.string().optional(),
+    pool: z.string().optional(),
+    dhcpOptions: z.array(z.string()).optional(),
+    addedOptions: z.array(z.string()).optional(),
+    apServer: z.boolean().optional(),
+    otherIps: z.array(z.string()).optional(),
+    v4: z.string().optional(),
     start: z.string(),
     limit: z.string(),
     leasetime: z.string(),
@@ -33,10 +46,39 @@ export const lanFormSchema = z
   })
   .superRefine((f, ctx) => {
     const size = 2 ** (32 - Number(f.prefix));
+    if (!Number.isInteger(Number(f.prefix)) || Number(f.prefix) < 8 || Number(f.prefix) > 30)
+      ctx.addIssue({ code: 'custom', path: ['prefix'], message: 'Choose a network size from /8 to /30.' });
+    if (f.dhcp && f.relay === true)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dhcp'],
+        message: 'Turn off the relay in LAN & DHCP before starting a local server.',
+      });
+    if (f.relay ?? false) {
+      const target = f.target ?? '';
+      const first = Number(target.split('.')[0]);
+      const dest = ipToInt(target);
+      const own = ipToInt(f.ipaddr);
+      const invalidHost =
+        dest !== undefined &&
+        own !== undefined &&
+        Math.floor(dest / size) === Math.floor(own / size) &&
+        (dest % size === 0 || dest % size === size - 1);
+      if (
+        !isIpv4(target) ||
+        target === f.ipaddr ||
+        (f.otherIps ?? []).some((ip) => ip.split('/')[0] === target) ||
+        first === 0 ||
+        first === 127 ||
+        first >= 224 ||
+        invalidHost
+      )
+        ctx.addIssue({ code: 'custom', path: ['target'], message: 'Enter the IPv4 address of a different DHCP server.' });
+    }
     const ip = ipToInt(f.ipaddr);
     if (ip !== undefined) {
       const host = ip % size;
-      if (!isPrivateIpv4(ip))
+      if (!isPrivateIpv4(ip) && (f.gateway ?? '') === '')
         ctx.addIssue({ code: 'custom', path: ['ipaddr'], message: 'Use a private address (10.x, 172.16–31.x or 192.168.x).' });
       else if (host === 0 || host === size - 1)
         ctx.addIssue({
@@ -45,11 +87,20 @@ export const lanFormSchema = z
           message: 'That’s the network or broadcast address, not usable by the router.',
         });
     }
+    if (!f.dhcp) return;
     const start = Number(f.start);
     const limit = Number(f.limit);
-    if (!Number.isInteger(start) || start < 1 || start >= size - 1)
+    const gateway = ipToInt(f.gateway ?? '');
+    if (
+      gateway !== undefined &&
+      ip !== undefined &&
+      gateway >= ip - (ip % size) + start &&
+      gateway < ip - (ip % size) + start + limit
+    )
+      ctx.addIssue({ code: 'custom', path: ['limit'], message: 'Leave the main router’s address outside the DHCP range.' });
+    if (!/^\d+$/.test(f.start) || !Number.isInteger(start) || start < 1 || start >= size - 1)
       ctx.addIssue({ code: 'custom', path: ['start'], message: `Use 1 to ${String(size - 2)}.` });
-    if (!Number.isInteger(limit) || limit < 1 || start + limit > size - 1)
+    if (!/^\d+$/.test(f.limit) || !Number.isInteger(limit) || limit < 1 || start + limit > size - 1)
       ctx.addIssue({ code: 'custom', path: ['limit'], message: 'The range would run past the end of the network.' });
   });
 
@@ -96,19 +147,78 @@ export function leaseLabel(value: string): string {
 
 export function toChanges(f: LanForm, before: LanForm): Change[] {
   const changes: Change[] = [];
+  if (before.customRelay === true) throw new Error('Edit this relay in LuCI to keep its settings intact.');
   if (f.ipaddr !== before.ipaddr || f.prefix !== before.prefix) {
     changes.push(
       f.cidrStyle
-        ? { op: 'set', config: 'network', section: 'lan', values: { ipaddr: `${f.ipaddr}/${f.prefix}` } }
-        : { op: 'set', config: 'network', section: 'lan', values: { ipaddr: f.ipaddr, netmask: netmaskOf(Number(f.prefix)) } },
+        ? {
+            op: 'set',
+            config: 'network',
+            section: 'lan',
+            values: {
+              ipaddr:
+                f.otherIps && f.otherIps.length > 0 ? [`${f.ipaddr}/${f.prefix}`, ...f.otherIps] : `${f.ipaddr}/${f.prefix}`,
+            },
+          }
+        : {
+            op: 'set',
+            config: 'network',
+            section: 'lan',
+            values: {
+              ipaddr: f.otherIps && f.otherIps.length > 0 ? [f.ipaddr, ...f.otherIps] : f.ipaddr,
+              netmask: netmaskOf(Number(f.prefix)),
+            },
+          },
     );
   }
-  changes.push({
-    op: 'set',
-    config: 'dhcp',
-    section: 'lan',
-    values: { ignore: f.dhcp ? '0' : '1', start: f.start, limit: f.limit, leasetime: f.leasetime },
-  });
+  const pool = before.pool ?? 'lan';
+  const values: Record<string, string | string[]> = {
+    ignore: f.dhcp || (f.relay ?? false) ? '0' : '1',
+    start: f.start,
+    limit: f.limit,
+    leasetime: f.leasetime,
+  };
+  // ignore=1 would also suppress relayed packets. Only suppress the local range.
+  if ((f.relay ?? false) || (before.relay ?? false) || before.v4 === 'disabled')
+    values['dhcpv4'] = f.dhcp ? 'server' : 'disabled';
+  // Only remove defaults that we added. A router/DNS option set in
+  // LuCI, including one changed while DHCP was running, belongs to it.
+  const options = before.dhcpOptions ?? [];
+  if (f.dhcp && f.gateway !== undefined && f.gateway !== '' && !before.dhcp) {
+    const add = [];
+    if (!options.some((o) => /^(3|option:router)(,|$)/.test(o))) add.push('3,' + f.gateway);
+    if (!options.some((o) => /^(6|option:dns-server)(,|$)/.test(o))) add.push('6,' + f.gateway);
+    if (add.length > 0) {
+      values['dhcp_option'] = [...options, ...add];
+      values['mf_ap_options'] = add;
+    }
+    values['mf_ap_server'] = '1';
+  }
+  if (!f.dhcp && before.apServer === true) {
+    const unset = ['mf_ap_server'];
+    const added = before.addedOptions ?? [];
+    if (added.length > 0) {
+      unset.push('mf_ap_options');
+      const kept = options.filter((o) => !added.includes(o));
+      if (kept.length > 0) values['dhcp_option'] = kept;
+      else if (options.length > 0) unset.push('dhcp_option');
+    }
+    changes.push({ op: 'unset', config: 'dhcp', section: pool, options: unset });
+  }
+  changes.push(
+    pool.length > 0
+      ? { op: 'set', config: 'dhcp', section: pool, values }
+      : { op: 'add', config: 'dhcp', type: 'dhcp', name: 'lan', values: { interface: 'lan', ...values } },
+  );
+  const section = 'mf_lan_relay';
+  if (f.relay ?? false) {
+    const relay = { local_addr: f.ipaddr, server_addr: f.target ?? '' };
+    changes.push(
+      (before.relay ?? false)
+        ? { op: 'set', config: 'dhcp', section, values: relay }
+        : { op: 'add', config: 'dhcp', type: 'relay', name: section, values: relay },
+    );
+  } else if (before.relay ?? false) changes.push({ op: 'delete', config: 'dhcp', section });
   return changes;
 }
 

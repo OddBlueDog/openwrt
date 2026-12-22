@@ -36,9 +36,10 @@ export function providerName(key: string): string | undefined {
 /**
  * The notes under the DNS rows, from the servers' keys (the main one first):
  * the encrypted servers' are asked over plain DNS; which one the score uses;
- * a program on the router answering repeat lookups from its own cache.
+ * a program on the router answering repeat lookups from its own cache; what
+ * it means for a server that its address wasn't found (`unknown`).
  */
-export function dnsNotes(keys: readonly string[]): string[] {
+export function dnsNotes(keys: readonly string[], unknown: readonly string[] = []): string[] {
   const local = keys.map(parseLocalKey);
   // an encrypted server: keyed by its host name
   const encrypted = keys.some((k, i) => local[i] === undefined && k !== 'adguardhome' && !/^[0-9.:#]+$/.test(k));
@@ -53,6 +54,16 @@ export function dnsNotes(keys: readonly string[]): string[] {
     local.flatMap((l) => (l?.program !== undefined && programCaches(l.program) ? [programName(l.program)] : [])),
   );
   for (const name of caching) notes.push(`${name} answers repeat lookups from its own cache, so its times are mostly near zero.`);
+  if (unknown.length > 0)
+    notes.push(
+      `Address not found: the router couldn’t look up the server’s address, so it wasn’t asked. It tries again every minute.${
+        keys.every((k) => unknown.includes(k))
+          ? ' With no server’s address known, DNS counts as failing in the score.'
+          : keys.slice(0, 1).some((k) => unknown.includes(k))
+            ? ' DNS is left out of the score until it’s found.'
+            : ''
+      }`,
+    );
   return notes;
 }
 

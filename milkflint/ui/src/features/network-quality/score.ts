@@ -17,6 +17,8 @@ export interface ProbeSummary {
   peak: number | undefined;
   /** Share of probes with no answer, 0..1. */
   loss: number;
+  /** The probes sent: none while a server's address isn't known. */
+  asked: number;
   answered: number;
 }
 
@@ -27,6 +29,8 @@ export interface Summary {
   score: number | undefined;
   /** The gateway doesn't answer pings (some providers block them): left out of the score. */
   gatewaySilent: boolean;
+  /** The main DNS server's address isn't known, though others answer to theirs: left out of the score. */
+  dnsLeftOut: boolean;
 }
 
 function quantile(sorted: readonly number[], q: number): number | undefined {
@@ -36,7 +40,8 @@ function quantile(sorted: readonly number[], q: number): number | undefined {
 }
 
 function summarizeProbe(samples: readonly Sample[], probe: Probe): ProbeSummary {
-  return summarizeValues(samples.map((s) => s[probe]));
+  const asked = probe === 'dns' ? samples.filter((s) => s.dns_asked !== false) : samples;
+  return summarizeValues(asked.map((s) => s[probe]));
 }
 
 /** A DNS server over the rounds that asked it; the score uses the main one's (Sample.dns). */
@@ -56,6 +61,7 @@ function summarizeValues(values: readonly (number | null)[]): ProbeSummary {
     worst: quantile(answered, 0.95),
     peak: answered[answered.length - 1],
     loss: values.length === 0 ? 0 : 1 - answered.length / values.length,
+    asked: values.length,
     answered: answered.length,
   };
 }
@@ -105,7 +111,11 @@ export function summarize(all: readonly Sample[], gatewayAnswers?: boolean | nul
   if (net.typical !== undefined) parts.push([0.3, scale(net.typical, 20, 200)]);
   else parts.push([0.3, 0]);
   if (jitter !== undefined) parts.push([0.15, scale(jitter, 3, 50)]);
-  parts.push([0.15, probes.dns.typical === undefined ? 0 : scale(probes.dns.typical, 30, 400) * (1 - probes.dns.loss)]);
+  // One server's address that isn't known says nothing of the server or the
+  // line (another's filter, say). With none known, looking names up fails.
+  const dnsLeftOut = probes.dns.asked === 0 && samples.some((s) => Object.keys(s.dns_servers ?? {}).length > 0);
+  if (!dnsLeftOut)
+    parts.push([0.15, probes.dns.typical === undefined ? 0 : scale(probes.dns.typical, 30, 400) * (1 - probes.dns.loss)]);
   if (!gatewaySilent) {
     parts.push([
       0.15,
@@ -115,7 +125,7 @@ export function summarize(all: readonly Sample[], gatewayAnswers?: boolean | nul
   const weight = parts.reduce((w, [x]) => w + x, 0);
   const score = samples.length === 0 ? undefined : Math.round(parts.reduce((s, [w, v]) => s + w * v, 0) / weight);
 
-  return { probes, jitter, score, gatewaySilent };
+  return { probes, jitter, score, gatewaySilent, dnsLeftOut };
 }
 
 export function rating(score: number): { label: string; tone: 'success' | 'warning' | 'destructive' } {

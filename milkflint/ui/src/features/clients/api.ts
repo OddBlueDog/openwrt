@@ -1,6 +1,7 @@
 // Every device the router knows of, from what it already keeps: DHCP leases
-// (IPv4 and DHCPv6), the neighbour table, the host hints, the Wi-Fi stations
-// and the DHCP host sections (names and fixed addresses, one per network).
+// (IPv4 and DHCPv6), the neighbour table, the host hints, the Wi-Fi stations,
+// the ports the wired ones are on and the DHCP host sections (names and
+// fixed addresses, one per network).
 // And the networks it has an address on (the main one, guest networks,
 // subnets), which of them it hands addresses out on, and devices that have
 // left forgotten.
@@ -17,14 +18,18 @@ import {
   type Lease6,
   prefixLength,
 } from '@/lib/api/network';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
+import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
 import { extraLabels, isExtraNetwork } from '../networks';
 import { type DeviceLimit, hwOffloadOn, readLimits } from './limits';
-import { addressLines, networkOf } from './reservations';
+import { addressLines, localPool, networkOf } from './reservations';
 
 export { networkOf } from './reservations';
+
+/** The cable a wired device is on: the router's port, how fast its link runs (Mbit/s), and whether others are on it too. */
+export type WiredLink = MilkflintReply<'milkflint.devices', 'links'>['devices'][string];
 
 export interface Device {
   mac: string;
@@ -53,6 +58,8 @@ export interface Device {
         connected: number | undefined;
       }
     | undefined;
+  /** the port it's on; undefined on Wi-Fi, offline, or when the router hasn't heard it on one lately */
+  wired: WiredLink | undefined;
   online: boolean;
   /** seconds left on the DHCP lease of the address it has now */
   leaseExpires: number | undefined;
@@ -64,6 +71,7 @@ export interface Device {
 
 /** A network the router has an address on: its interface's name, the router's address on it, its size and what the pages call it. */
 export interface Network {
+  gateway?: string | undefined;
   name: string;
   ip: string;
   prefix: number;
@@ -72,6 +80,7 @@ export interface Network {
 }
 
 export interface ClientsData {
+  lanDhcp?: boolean;
   devices: Device[];
   /** the main network first, then the guest networks and subnets with DHCP on */
   networks: Network[];
@@ -103,17 +112,15 @@ export function routerNetworks(
 ): { served: Network[]; unserved: Network[] } {
   const labels = extraLabels(milkflint);
   const lan = network.find((s) => s['.name'] === 'lan');
-  const lanAddr = str(lan, 'ipaddr');
+  const lanAddr = list(lan, 'ipaddr')[0];
   const main: Network = {
     name: 'lan',
+    ...(str(lan, 'gateway') !== undefined ? { gateway: str(lan, 'gateway') } : {}),
     ip: lanAddr?.split('/')[0] ?? '192.168.1.1',
     prefix: lanAddr?.includes('/') === true ? Number(lanAddr.split('/')[1]) : prefixLength(str(lan, 'netmask')),
     label: networkLabel('lan', labels),
   };
-  const pools = dhcp.flatMap((pool) => {
-    const name = str(pool, 'interface');
-    return pool['.type'] !== 'dhcp' || name === undefined || bool(pool, 'ignore') ? [] : [name];
-  });
+  const pools = dhcp.filter(localPool).map((p) => str(p, 'interface') ?? p['.name']);
   const others = network.flatMap((iface): Network[] => {
     const name = iface['.name'];
     if (iface['.type'] !== 'interface' || ['lan', 'loopback', 'wan', 'wan6'].includes(name)) return [];
@@ -218,11 +225,12 @@ export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease
 }
 
 export async function loadClients(): Promise<ClientsData> {
-  const [leases, hints, neighbors, aps, dhcp, network, milkflint] = await Promise.all([
+  const [leases, hints, neighbors, aps, wired, dhcp, network, milkflint] = await Promise.all([
     getDhcpLeases().catch(() => ({ v4: [], v6: [] })),
     getHostHints().catch(() => ({})),
     getNeighbors().catch(() => []),
     getAccessPoints().catch(() => []),
+    call('milkflint.devices', 'links', {}).catch(() => undefined),
     getConfig('dhcp'),
     getConfig('network'),
     // the guest networks' and subnets' labels
@@ -245,6 +253,7 @@ export async function loadClients(): Promise<ClientsData> {
         ipv6: [],
         duids: [],
         wifi: undefined,
+        wired: undefined,
         online: false,
         leaseExpires: undefined,
         hosts: [],
@@ -304,6 +313,8 @@ export async function loadClients(): Promise<ClientsData> {
     }
   }
   for (const d of devices.values()) {
+    // one that has just moved to Wi-Fi is on its port's list for a while yet
+    d.wired = d.online && d.wifi === undefined ? wired?.devices[d.mac] : undefined;
     d.now = currentAddress(d.leases, answering.get(d.mac) ?? [], seen.get(d.mac), networks);
     d.leaseExpires = d.now === undefined ? undefined : expires.get(`${d.mac} ${d.now}`);
     d.fixed = addressLines(d.hosts, networks).map((l) => l.ip);
@@ -324,7 +335,8 @@ export async function loadClients(): Promise<ClientsData> {
     if (a.online !== b.online) return a.online ? -1 : 1;
     return (ipToInt(a.ip ?? '') ?? 1e10) - (ipToInt(b.ip ?? '') ?? 1e10);
   });
-  return { devices: sorted, networks, unserved, hosts };
+  const lanDhcp = dhcp.some((s) => localPool(s) && (str(s, 'interface') ?? s['.name']) === 'lan');
+  return { devices: sorted, networks, unserved, hosts, lanDhcp };
 }
 
 /** The devices' speed limits, and what the sheet says beside them: the configs a subnet's limit and hardware offloading are in. */

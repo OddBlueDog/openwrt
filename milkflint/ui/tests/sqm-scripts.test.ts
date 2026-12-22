@@ -599,7 +599,7 @@ void describe('sqm-scripts', { concurrency: 8 }, () => {
       assertNothing(r, 'eth1');
       assert.ok(
         r.syslog().some((l) => /ERROR: .* failed to start on eth1/.test(l)),
-        r.syslog().join('\n'),
+        `${r.syslog().join('\n')}\n${run.out}`,
       );
       assert.ok(!r.syslog().some((l) => l.includes('started on eth1 successfully')));
     });
@@ -1019,13 +1019,15 @@ void describe('sqm-scripts', { concurrency: 8 }, () => {
     test(`a queue whose start no longer holds is started again by an ifup: ${what}`, { skip }, async () => {
       const r = new Router({ ownScripts: ownScripts === true });
       r.sqm({ eth1: WAN });
-      await r.run('start');
+      const first = await r.run('start');
+      assert.equal(first.status, 0, first.out);
       change(r);
       const mark = r.calls().length;
-      assert.equal((await r.hotplug({ ACTION: 'ifup', INTERFACE: 'wan', DEVICE: 'eth1' })).status, 0);
+      const ifup = await r.hotplug({ ACTION: 'ifup', INTERFACE: 'wan', DEVICE: 'eth1' });
+      assert.equal(ifup.status, 0, ifup.out);
       assert.ok(
         touched(r, mark, 'eth1').some((c) => c.startsWith('tc qdisc add dev eth1 root')),
-        'started again',
+        `started again\n${r.syslog().join('\n')}\n${ifup.out}`,
       );
       assertShaping(r, 'eth1', 'cake', 'cake_mq');
       // and then it holds

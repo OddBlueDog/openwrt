@@ -1,9 +1,10 @@
 // LAN & DHCP's settings as saved: the router's address and network size
 // (network.lan) and the DHCP pool on the LAN (dhcp).
 import { getInterfaces, liveRanges, type NamedRange, prefixLength } from '@/lib/api/network';
-import { bool, getConfig, str } from '@/lib/api/uci';
+import { bool, getConfig, list, str } from '@/lib/api/uci';
+import { localPool } from '../clients/reservations';
 import { extraLabels, isExtraNetwork } from '../networks';
-import { type EndpointContext, endpointContext } from '../sqm/priority-context';
+import { type EndpointContext, endpointContext } from '../priorities/priority-context';
 import type { LanForm } from './model';
 
 /** Every other network's range as it is now, a guest network or subnet by what its page calls it: the LAN's address stays clear of them. */
@@ -28,13 +29,34 @@ export async function loadTaken(): Promise<NamedRange[]> {
 export async function loadLan(): Promise<LanForm> {
   const [network, dhcp] = await Promise.all([getConfig('network'), getConfig('dhcp')]);
   const lan = network.find((s) => s['.name'] === 'lan');
-  const pool = dhcp.find((s) => s['.type'] === 'dhcp' && str(s, 'interface') === 'lan');
-  const raw = str(lan, 'ipaddr') ?? '192.168.1.1';
+  const pools = dhcp.filter((s) => s['.type'] === 'dhcp' && (str(s, 'interface') ?? s['.name']) === 'lan');
+  const pool = pools[0];
+  const automatic = str(lan, 'proto') === 'dhcp';
+  const live = automatic ? (await getInterfaces()).find((i) => i.interface === 'lan')?.['ipv4-address']?.[0] : undefined;
+  const ips = list(lan, 'ipaddr');
+  const raw = automatic ? (live ? `${live.address}/${String(live.mask)}` : '') : (ips[0] ?? '');
+  const relay = dhcp.find((s) => s['.name'] === 'mf_lan_relay');
+  const local = raw.split('/')[0];
   const [ip, cidr] = raw.split('/');
   return {
     ipaddr: ip ?? '192.168.1.1',
     prefix: String(cidr !== undefined ? Number(cidr) : prefixLength(str(lan, 'netmask'))),
-    dhcp: pool !== undefined && !bool(pool, 'ignore'),
+    dhcp: localPool(pool),
+    relay: relay?.['.type'] === 'relay',
+    target: str(relay, 'server_addr') ?? '',
+    customRelay:
+      pools.length > 1 ||
+      (!pool && dhcp.some((s) => s['.name'] === 'lan')) ||
+      (relay !== undefined && relay['.type'] !== 'relay') ||
+      dhcp.some((s) => s['.type'] === 'relay' && s !== relay && str(s, 'local_addr') === local),
+    automatic,
+    gateway: str(lan, 'gateway') ?? '',
+    pool: pool?.['.name'] ?? '',
+    dhcpOptions: list(pool, 'dhcp_option'),
+    apServer: bool(pool, 'mf_ap_server'),
+    addedOptions: list(pool, 'mf_ap_options'),
+    otherIps: ips.slice(1),
+    v4: str(pool, 'dhcpv4') ?? '',
     start: str(pool, 'start') ?? '100',
     limit: str(pool, 'limit') ?? '150',
     leasetime: str(pool, 'leasetime') ?? '12h',

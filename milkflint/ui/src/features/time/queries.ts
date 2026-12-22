@@ -7,8 +7,8 @@ import type { TimeData } from './model';
 export const timeQueries = {
   zoneChosen: (): RouterQuery<boolean> => settingsQuery(['time', 'zone-chosen'], timeZoneChosen),
   settings: (): RouterQuery<TimeData> => settingsQuery(['time', 'settings'], loadTime),
-  /** how far the router's clock is from this device's, every 30 s */
-  clock: (): LiveQuery<ClockOffsets> => liveQuery(['time', 'clock'], clockOffsets, 30_000),
+  /** how far the router's clock is from this device's */
+  clock: (every = 30_000): LiveQuery<ClockOffsets> => liveQuery(['time', 'clock'], clockOffsets, every),
 };
 
 /** Set the router's clock from this device; the clock is read again. */

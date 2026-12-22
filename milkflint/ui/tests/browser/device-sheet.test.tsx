@@ -1,7 +1,7 @@
 // A device's side sheet against the pretend router: the live speed only where it means something (not for a
 // wired device in access point mode, not for an offline one), the same first-seen line as Data usage, and its
 // speed limit: what a save changes (the limit's section, WED and hardware offloading turned off), the
-// subnet's own limit beside it, and a box that isn't a speed.
+// subnet's own limit beside it, and a box that isn't a speed; and its last 24 hours of data usage.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -14,7 +14,7 @@ import type { ClientsData, Device, LimitsData } from '@/features/clients/api';
 import type { Change, Section } from '@/lib/api/uci';
 import type * as Ubus from '@/lib/ubus';
 import { NOW } from './fixtures';
-import { growth, seenRecord } from './router';
+import { growth, seenRecord, usageHistory } from './router';
 import { renderWithProviders } from './render';
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
@@ -42,6 +42,7 @@ const wired: Device = {
   ipv6: [],
   duids: [],
   wifi: undefined,
+  wired: undefined,
   online: true,
   leaseExpires: undefined,
   hosts: [],
@@ -62,6 +63,8 @@ beforeEach(() => {
 afterEach(async () => {
   growth.on = false;
   seenRecord.devices = {};
+  usageHistory.on = false;
+  usageHistory.shape = 'busy';
   await cleanup();
 });
 
@@ -119,6 +122,17 @@ test('a wired device on a router draws its live speed', async () => {
   });
 });
 
+test('a wired device’s port and its speed, and a word about a port others share', async () => {
+  const on = (shared: boolean): Device => ({ ...wired, wired: { port: 'lan2', speed: 1000, shared } });
+  const screen = await open(on(false), false);
+  await expect.element(screen.getByText('Wired · LAN 2')).toBeVisible();
+  await expect.element(screen.getByText('1 Gbit/s')).toBeVisible();
+  expect(screen.getByText(/own cable may be slower/).query()).toBeNull();
+  await cleanup();
+  const shared = await open(on(true), false);
+  await expect.element(shared.getByText(/own cable may be slower/)).toBeVisible();
+});
+
 test('access point mode: a wired device has no live speed (bridged traffic is not counted)', async () => {
   const screen = await open(wired, false);
   await expect.element(screen.getByText('Wired')).toBeVisible();
@@ -144,6 +158,46 @@ test('the sheet shows the first-seen line, with the record start while the recor
   const screen = await open(wired, true);
   await expect.element(screen.getByText(/^First seen .*\(records began .*\)$/)).toBeVisible();
   seenRecord.since = NOW - 40 * 86400;
+});
+
+test('its last 24 hours: how much and when, and the way to its data usage', async () => {
+  usageHistory.on = true;
+  const screen = await open({ ...wired, mac: '5c:e9:1e:00:03:a3' }, true);
+  await expect.element(screen.getByRole('heading', { name: 'Last 24 hours' })).toBeVisible();
+  // 4 * 40 MB in 24 h; 4 * 40 MB / 10 uploaded
+  await vi.waitFor(() => {
+    expect(document.body.textContent).toContain('download 152.6 MB · upload 15.3 MB');
+    const chart = document.querySelector('svg[aria-label^="Download and upload"]');
+    expect(chart?.querySelectorAll('path').length).toBe(2);
+  });
+  expect(document.body.textContent).toMatch(/History since \d\d:\d\d/);
+  await expect
+    .element(screen.getByRole('link', { name: 'Its data usage' }))
+    .toHaveAttribute('href', expect.stringContaining('#/data-statistics/5c'));
+});
+
+test('its last 24 hours while none are kept, just turned on, and with nothing moved', async () => {
+  const off = await open(wired, true);
+  await expect
+    .element(off.getByText(/isn’t keeping a 24-hour history.*turn on “Keep a 24-hour history per device”/))
+    .toBeVisible();
+  await cleanup();
+  usageHistory.on = true;
+  usageHistory.shape = 'fresh';
+  const fresh = await open(wired, true);
+  await expect.element(fresh.getByText(/The first figures come about 5 minutes after/)).toBeVisible();
+  await cleanup();
+  usageHistory.shape = 'idle';
+  const idle = await open(wired, true);
+  await expect.element(idle.getByText('Nothing has moved yet')).toBeVisible();
+  expect(document.body.textContent).toContain('download 0 B · upload 0 B');
+});
+
+test('access point mode, or a list of reservations: no data usage, which only a router counts', async () => {
+  usageHistory.on = true;
+  const screen = await open(phone, false);
+  await expect.element(screen.getByRole('heading', { name: 'phone' })).toBeVisible();
+  expect(screen.getByText('Last 24 hours').query()).toBeNull();
 });
 
 test('a device no Device control rule names: its read holds null, not an error, and the sheet says what it may do', async () => {

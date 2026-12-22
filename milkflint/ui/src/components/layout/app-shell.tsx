@@ -1,10 +1,12 @@
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { componentQueries } from '@/components/queries';
+import { timeQueries } from '@/features/time/queries';
 import { useLive } from '@/lib/query/use-live';
 import { MenuIcon } from 'lucide-react';
 import { lazy, type ReactElement, type ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 import type { Route } from '@/lib/router';
 import { refreshRouterMode } from '@/lib/router-mode';
+import { inSnowSeason } from '@/lib/snow-season';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { DEMO, DemoBar } from './demo-bar';
@@ -18,6 +20,9 @@ import { syncThemes } from '@/lib/theme';
 // (the mode written out, so the router's build folds it away and drops the file)
 const DemoDownload = import.meta.env.MODE === 'demo' ? lazy(() => import('@/demo/download')) : null;
 
+/** How often the logo asks what day it is on the router. */
+const DATE_MS = 600_000;
+
 /**
  * The frame around every page. Where the menu sits is the theme's to say: a
  * rail at the side (left or right) or a bar along the top, on wide screens.
@@ -25,6 +30,9 @@ const DemoDownload = import.meta.env.MODE === 'demo' ? lazy(() => import('@/demo
  */
 export function AppShell({ route, title, children }: { route: Route; title: string; children: ReactNode }): ReactElement {
   const board = useLive(componentQueries.board()).data;
+  // the router's date, for the logo: read again now and then, as midnight passes or its clock is put right
+  const { data: clock, at } = useLive(timeQueries.clock(DATE_MS));
+  const snow = clock !== undefined && at !== undefined && inSnowSeason(at + clock.drift + clock.zone);
   const [menuOpen, setMenuOpen] = useState(false);
   const phoneBar = useRef<HTMLElement>(null);
   useStickyOffset(phoneBar, 'top');
@@ -50,11 +58,11 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
         <aside
           className={cn('sticky top-0 hidden h-dvh border-sidebar-border lg:block', right ? 'order-last border-l' : 'border-r')}
         >
-          <Sidebar active={route} board={board} />
+          <Sidebar active={route} board={board} snow={snow} />
         </aside>
       ) : (
         <div className="hidden lg:block">
-          <TopBar active={route} board={board} />
+          <TopBar active={route} board={board} snow={snow} />
         </div>
       )}
 
@@ -70,7 +78,7 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
           >
             <MenuIcon className="size-5" />
           </DialogPrimitive.Trigger>
-          <Logo className="size-6 shrink-0" />
+          <Logo snow={snow} className="size-6 shrink-0" />
           <span className="min-w-0 truncate text-base font-semibold">{title}</span>
         </header>
         <DialogPrimitive.Portal>
@@ -81,6 +89,7 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
             <Sidebar
               active={route}
               board={board}
+              snow={snow}
               onNavigate={() => {
                 setMenuOpen(false);
               }}

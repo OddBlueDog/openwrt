@@ -1,7 +1,7 @@
 // Lists anything in the demo's recording (ui/demo/recording.json) that could
 // be private before it's published: public addresses, MACs that aren't the
 // VM's made-up ones, e-mail addresses, keys and secrets. Each is printed with
-// where it was found; nothing printed means nothing found. A VM reaches the
+// where it was found. Findings stop the demo build. A VM reaches the
 // internet through this Mac, so its own address on the internet, or a
 // lookup's answer, can end up in what it recorded.
 //
@@ -26,7 +26,7 @@ const SAFE_V4 = [
   /^22[4-9]\.|^23\d\./,
   /^192\.0\.2\.|^198\.51\.100\.|^203\.0\.113\./,
   // the test bench's and Network Quality's Vultr ping hosts (lon-gb, fra-de, nj-us)
-  /^108\.61\./,
+  /^108\.61\.(196\.101|210\.117|149\.182)$/,
   /^(1\.1\.1\.[13]|1\.0\.0\.[13]|8\.8\.[48]\.[48]|9\.9\.9\.(9|10|11)|149\.112\.112\.(112|10|11)|208\.67\.(222|220)\.(222|220|123)|94\.140\.1[45]\.(14|15|140|141)|76\.76\.(2|10)\.\d+|185\.228\.16[89]\.\d+)$/,
 ];
 const V4 = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
@@ -51,6 +51,7 @@ function scanText(text: string, where: string): void {
     if (!/^(02:00:00|52:54:00|52:55:|52:56:|00:00:00|ff:ff:ff|33:33:|01:00:5e)/.test(m)) note('MAC', m, where);
   }
   for (const mail of text.match(EMAIL) ?? []) if (!/@(example\.|localhost)/.test(mail)) note('e-mail', mail, where);
+  if (/-----BEGIN .*KEY-----/.test(text)) note('embedded key', 'PEM', where);
   if (KEY44.test(text)) note('key-like value', `${text.slice(0, 6)}...`, where);
   // public IPv6 (2000::/3)
   for (const v6 of text.match(/\b[23][0-9a-f]{3}:[0-9a-f:]{4,}\b/gi) ?? [])
@@ -68,6 +69,15 @@ function walk(v: unknown, where: string): void {
       const at = `${where}.${k}`;
       // a key can be an address too (a device's MAC, as host hints are keyed)
       scanText(k, at);
+      // These exact settings are a switch and a file path, not passwords.
+      if (at === '.uci.dropbear.main.PasswordAuth' && (x === 'on' || x === 'off')) continue;
+      if (at === '.uci.luci.flash_keep.passwd' && x === '/etc/passwd') continue;
+      if (
+        k === 'key' &&
+        (where.startsWith('.uci.wireless.') || where.startsWith('.calls.luci-rpc.getWirelessDevices')) &&
+        x !== 'demo-wifi-only'
+      )
+        note('wireless key', k, at);
       if (SECRET.test(k) && typeof x === 'string' && x !== '' && !/^(0|1|none|sae|psk2?|sae-mixed)$/i.test(x))
         note('secret-named value', k, at);
       walk(x, at);
@@ -85,3 +95,4 @@ for (const [what, wheres] of [...found.entries()].sort()) {
   );
 }
 if (found.size === 0) console.log('nothing found');
+else process.exitCode = 1;

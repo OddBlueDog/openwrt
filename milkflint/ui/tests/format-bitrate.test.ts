@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { shapingShare } from '@/features/dashboard/model';
-import { formatBitrate, formatBitrateOf } from '@/lib/format';
+import { formatBitrate, formatBitrateOf, formatBitratePair } from '@/lib/format';
 
 test('a rate takes the largest unit it reaches one of, at most a decimal under 100', () => {
   assert.equal(formatBitrate(0), '0 bit/s');
@@ -32,4 +32,12 @@ test('Smart Queue’s share of its limit: none without a rate or a limit', () =>
   assert.equal(shapingShare({ rate: 250e6, bandwidth: undefined }), 0);
   assert.equal(shapingShare({ rate: 250e6, bandwidth: 0 }), 0);
   assert.equal(shapingShare(undefined), 0);
+});
+
+test('down and up in one unit, said once: the larger one’s; a trickle is never "0"', () => {
+  assert.deepEqual(formatBitratePair(271e6, 8.2e6), { down: '271', up: '8.2', unit: 'Mbit/s' });
+  assert.deepEqual(formatBitratePair(1.2e6, 12.6e6), { down: '1.2', up: '12.6', unit: 'Mbit/s' });
+  assert.deepEqual(formatBitratePair(1.4e9, 90e6), { down: '1.4', up: '0.1', unit: 'Gbit/s' });
+  assert.deepEqual(formatBitratePair(27e6, 9_000), { down: '27', up: '<0.1', unit: 'Mbit/s' });
+  assert.deepEqual(formatBitratePair(68_500, 0), { down: '68.5', up: '0', unit: 'kbit/s' });
 });

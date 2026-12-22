@@ -269,6 +269,15 @@ export function SubnetSheet({
                 }}
               />
             </Field>
+            {err('wifi.enabled') !== undefined && (
+              <Note tone="destructive" icon={<TriangleAlertIcon />}>
+                {err('wifi.enabled')} It’s on{' '}
+                <Link {...pageLink('wifi')} className="font-medium link">
+                  Networks &amp; radios
+                </Link>
+                . Or turn this off to add the network without Wi-Fi.
+              </Note>
+            )}
             {f.wifi.enabled && (
               <>
                 {f.wifi.same ? (

@@ -12,6 +12,7 @@ import {
   getLeases,
   globalIpv6,
   inSubnet,
+  isReachable,
   isPrivateMac,
   type getNeighbors,
   type NetworkInterface,
@@ -189,6 +190,8 @@ export interface Dashboard {
   clients: Client[];
   /** Devices online on the LAN's cables (answering, and not on the Wi-Fi); undefined when the router can't say. */
   wired: number | undefined;
+  /** The MACs that answer the router, on any of its networks; undefined when it can't say. */
+  answering: ReadonlySet<string> | undefined;
   /** The router's Ethernet ports: the WAN port first. */
   ports: Port[];
   /** A failed or ambiguous read says nothing about whether shaping is on. */
@@ -418,6 +421,12 @@ export function nextDashboard(
     new Set(gateway === undefined ? [] : [gateway]),
   );
 
+  // an empty table is a router without the reader: nothing is known
+  const answering =
+    neighbors === undefined || neighbors.length === 0
+      ? undefined
+      : new Set(neighbors.filter(isReachable).map((n) => n.mac.toLowerCase()));
+
   const ports = portsOf(portList(builtin, devices, wan), devices, interfaces, rateOf);
 
   // the internet line's: the queue on the WAN's device, a PPPoE session's or its port
@@ -487,6 +496,7 @@ export function nextDashboard(
       radios,
       clients,
       wired,
+      answering,
       ports,
       cake,
       queuesOk,

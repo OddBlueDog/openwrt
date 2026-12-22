@@ -12,9 +12,7 @@ import { cakeEffect, RTT_PRESETS } from './advanced';
 import { type SqmDscpOption, sqmDscpOptions } from './dscp';
 import { cakeRttMs, cakeTargetMs, GSO, optValue, takesWhole, type Whole, wholeOf, withOpts, words } from './gso';
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
-import { prioritiesOf, priorityChanges, priorityFields, SWARM, swarmKbit, swarmPeers, trustProblem } from './priorities';
-import { libraryProblem, rulesProblem } from './priority-presets';
-import { isLineQueue, priorityContext, type PriorityContext } from './priority-context';
+import { manageQueue, type Priorities, prioritiesFor, type QueueEdits } from './managed';
 import { rttOf, rttOptions, rwndTooHigh } from './rtt';
 
 // Link-layer presets: how much each packet grows on the wire, so CAKE's
@@ -153,7 +151,6 @@ const FAIR_EGRESS = ['nat', 'dual-srchost'];
 // unless Performance Tuning sets it (milkflint.gro.whole): ./gso.ts.
 
 const sqmFields = z.object({
-  ...priorityFields,
   section: z.union([z.string(), z.undefined()]),
   enabled: z.boolean(),
   device: z.string(),
@@ -180,7 +177,10 @@ export type SqmForm = z.infer<typeof sqmFields>;
 
 export interface SqmData {
   form: SqmForm;
-  priorityContext: PriorityContext;
+  /** Traffic priorities as saved: while it's on, it sets some of the queue's options (./managed.ts) */
+  priorities: Priorities;
+  /** milkflint's settings couldn't be read, so neither page can tell what a save would undo */
+  loadIssue: string | undefined;
   devices: string[];
   /** the internet connection's device: with PPPoE, its session's */
   wanDevice: string | undefined;
@@ -331,6 +331,11 @@ export function rttWan(firewall: readonly Section[], network: { config: Section[
   return { devices: [...devices].filter((d) => !ports.has(d)), pppoePorts: [...ports] };
 }
 
+export function isLineQueue(s: Section): boolean {
+  const dev = str(s, 'interface');
+  return s['.type'] === 'queue' && !isDeviceShaper(dev) && !isSubnetShaper(dev) && !isVpnShaper(dev);
+}
+
 /** The internet's queue in sqm's config: Guest Wi-Fi's speed limits and the VPN's queue are queues too. */
 export function internetQueue(sqm: readonly Section[] | undefined): Section | undefined {
   return sqm?.find(isLineQueue);
@@ -352,7 +357,6 @@ export function sqmData(sources: SqmSources): SqmData {
   const link = presetOf(queue, device);
 
   const form: SqmForm = {
-    ...prioritiesOf(milkflint).fields,
     section: queue?.['.name'],
     enabled: bool(queue, 'enabled'),
     device,
@@ -382,7 +386,8 @@ export function sqmData(sources: SqmSources): SqmData {
   };
   return {
     form,
-    priorityContext: priorityContext(sources),
+    priorities: prioritiesFor(sqm, milkflint, sqm?.filter(isLineQueue) ?? []),
+    loadIssue: milkflint === undefined ? 'Couldn’t read the saved MilkFlint settings. Reload before making changes.' : undefined,
     // not the VPN's tunnel nor a guest network's: a queue there is theirs; nor a device's speed limit's ifb
     devices: devices.filter(
       (d) =>
@@ -438,35 +443,12 @@ export function downloadTargetMs(latency: SqmForm['latency'], iqdiscOpts: string
   return cakeTargetMs((RTT_PRESETS as readonly string[]).includes(rtt) ? rtt : `rtt ${rtt}`);
 }
 
-export type SqmErrors = Partial<
-  Record<'downloadMbit' | 'uploadMbit' | 'multiQueue' | 'rwndClamp' | 'rules' | 'p2pPeers' | 'p2pMinMbit', string>
->;
+export type SqmErrors = Partial<Record<'downloadMbit' | 'uploadMbit' | 'multiQueue' | 'rwndClamp', string>>;
 
 /** The page's form and its checks, which need the queue as saved (`data`). */
 export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
   return sqmFields.superRefine((f, ctx) => {
     const e: SqmErrors = {};
-    if (f.automatic && f.p2p !== 'off') {
-      // a swarm's size and pace, checked when changed (as saved, they were the worker's to accept)
-      if (f.p2pPeers !== data.form.p2pPeers && swarmPeers(f.p2pPeers) === undefined)
-        e.p2pPeers = `A whole number from ${String(SWARM.peers.min)} to ${String(SWARM.peers.max)}.`;
-      if (f.p2pMinMbit !== data.form.p2pMinMbit && swarmKbit(f.p2pMinMbit) === undefined)
-        e.p2pMinMbit = `From ${String(SWARM.kbit.min / 1000)} to ${String(SWARM.kbit.max / 1000)} Mbit/s.`;
-    }
-    if (f.automatic || f.custom) {
-      const { invalid } = prioritiesOf(data.milkflint);
-      const edited = f.rules !== data.form.rules && JSON.stringify(f.rules) !== JSON.stringify(data.form.rules);
-      const checkCustom = f.custom || edited || JSON.stringify(f.presets) !== JSON.stringify(data.form.presets);
-      const trustError = trustProblem(f.trustExceptions);
-      if (invalid.shared || (f.automatic && invalid.automatic) || (checkCustom && invalid.custom))
-        e.rules = 'Invalid saved priorities. Check milkflint.priorities before saving.';
-      else if (trustError !== undefined) e.rules = trustError;
-      else if (checkCustom) {
-        const problem = rulesProblem(f.rules) ?? libraryProblem(f.presets);
-        if (problem !== undefined)
-          e.rules = f.custom ? problem : 'Turn on Custom rules and presets to fix your edits. ' + problem;
-      }
-    }
     for (const key of ['downloadMbit', 'uploadMbit'] as const) {
       // with Smart Queue off, a speed is checked when it's written: a new
       // queue's, or one that changed. sqm takes 0 or a word for "don't shape",
@@ -644,25 +626,43 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
     ...(changed('multiQueue') ? { multi_queue: multiQueueValue(f.multiQueue) } : {}),
     ...rttOptions(f, was, isNew),
   };
-  const priority = priorityChanges(f, data, values, unset, cake);
+  // Traffic priorities on: a queue made or moved here is still the one it sorts. Which of several is the
+  // internet's isn't guessed, as on its own page.
+  const edits: QueueEdits = { values, unset, cake };
+  const managed =
+    data.priorities.on && !data.priorities.several
+      ? manageQueue(data, edits, { on: true, queue: { name: f.section ?? 'wan', device: f.device, isNew } })
+      : {};
   const changes: Change[] = [];
   if (isNew) changes.push({ op: 'add', config: 'sqm', type: 'queue', name: 'wan', values });
-  else if (f.section !== undefined) {
-    if (Object.keys(values).length > 0) changes.push({ op: 'set', config: 'sqm', section: f.section, values });
-    if (unset.length > 0) changes.push({ op: 'unset', config: 'sqm', section: f.section, options: unset });
-  }
-  changes.push(...priority);
-  if (Object.keys(cake).length > 0) changes.push(...sectionChanges('milkflint', data.milkflint, 'cake', cake));
-  // hardware offloading only: CAKE still shapes software-offloaded packets
-  if (f.offloadOff && data.offloading !== undefined) {
-    changes.push({
-      op: 'set',
-      config: 'firewall',
-      section: data.offloading.section,
-      values: { flow_offloading_hw: '0' },
-    });
-  }
+  else changes.push(...queueChanges(f.section, edits));
+  changes.push(...sectionChanges('milkflint', data.milkflint, 'priorities', managed));
+  changes.push(...sectionChanges('milkflint', data.milkflint, 'cake', cake));
+  if (f.offloadOff) changes.push(...hardwareOffloadOff(data));
   return changes;
+}
+
+/** The edits to a queue that's there. */
+export function queueChanges(name: string | undefined, { values, unset }: QueueEdits): Change[] {
+  if (name === undefined) return [];
+  const changes: Change[] = [];
+  if (Object.keys(values).length > 0) changes.push({ op: 'set', config: 'sqm', section: name, values });
+  if (unset.length > 0) changes.push({ op: 'unset', config: 'sqm', section: name, options: unset });
+  return changes;
+}
+
+/** The queue's own multi-queue, changed on its own by another page. */
+export function multiQueueEdits(data: SqmData, { values, cake }: QueueEdits, choice: MultiQueue): void {
+  const download = kbit(data.form.downloadMbit);
+  values['use_mq'] = usesMultiQueue(download, choice, data.pppoe !== undefined) ? '1' : '0';
+  cake['multi_queue'] = multiQueueValue(choice);
+}
+
+/** Hardware offloading only: CAKE and the priorities still see software-offloaded packets. */
+export function hardwareOffloadOff(data: SqmData): Change[] {
+  return data.offloading === undefined
+    ? []
+    : [{ op: 'set', config: 'firewall', section: data.offloading.section, values: { flow_offloading_hw: '0' } }];
 }
 
 /**

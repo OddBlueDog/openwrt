@@ -21,7 +21,7 @@ export interface ApplyOptions {
 }
 
 /** Every UCI save shares this scope: one runs after the other, never interleaved. */
-const APPLY_SCOPE = { id: 'uci-apply' };
+export const APPLY_SCOPE = { id: 'uci-apply' };
 
 /**
  * How long a save waits for the pages' reads to come back before it's done.

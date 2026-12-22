@@ -23,6 +23,8 @@ their own.
   names and switches Tailwind's own palette and scales off, so only the
   theme's values exist.
 - `dtcg.ts` exports a theme in the W3C Design Tokens format, for design tools.
+- `file.ts` is a custom theme as a file: what the Themes page exports and the
+  one reader of what it imports.
 - `src/lib/theme.ts` is the runtime: the router's theme and custom themes,
   with a copy in the browser so the first paint is right, and each device's
   light or dark.
@@ -78,6 +80,14 @@ rpcd object). `css.ts` writes them in the browser (`themeCss(…, { root:
 false })`), and the editor checks them against the same contrast pairs as the
 tests (`checks.ts`). The theme in use is the router's, for every device; light
 or dark is each device's own.
+
+One of your themes can be exported as a file and imported on another router
+(`file.ts`): `format: "milkflint-theme"`, `version: 1`, and the theme's name,
+base and changed colours. The reader treats a file as a stranger's: it's capped
+at 64 KB, and an unknown colour role, a colour that isn't `#rrggbb` or a base
+this version doesn't have is refused with a sentence that says so. There's no
+id in it; the router it's added to gives it one, so an import never replaces a
+theme. A change to the format takes a new version number.
 
 ## Rules for components
 

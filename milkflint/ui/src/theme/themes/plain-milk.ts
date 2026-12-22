@@ -197,6 +197,8 @@ export const plainMilk = {
   dashboard: {
     // four columns: each line below is a row of them
     widgets: [
+      // what's flowing now, from the internet to each device: the whole width, first
+      { id: 'traffic-map', size: { w: 4, h: 2 } },
       // the status tiles beside Responsiveness, two rows tall
       { id: 'responsiveness', size: { w: 2, h: 2 } },
       { id: 'internet', size: { w: 2, h: 1 } },

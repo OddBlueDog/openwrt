@@ -2,22 +2,29 @@
 // device that opens the interface shows it; light or dark is each device's
 // own. Built-in themes can be customised into your own, kept on the router.
 // #/themes lists them; #/themes/new/<id> customises one (a built-in, or a
-// copy of your own); #/themes/edit/<id> changes one of yours.
-import { TriangleAlertIcon } from 'lucide-react';
-import { type ReactElement, useState } from 'react';
+// copy of your own); #/themes/edit/<id> changes one of yours. One of yours can
+// be saved as a file, and added from one (src/theme/file.ts).
+import { Link } from '@tanstack/react-router';
+import { TriangleAlertIcon, UploadIcon } from 'lucide-react';
+import { type ReactElement, useRef, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
 import { PageHeader } from '@/components/layout/page-header';
 import { Note } from '@/components/note';
+import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/segmented';
 import type { ApplyState } from '@/hooks/use-apply';
-import { useSubPath } from '@/lib/router';
+import { pageLink, useSubPath } from '@/lib/router';
 import { type SchemeChoice, setTheme, useTheme, useThemes } from '@/lib/theme';
+import { errorMessage } from '@/lib/utils';
+import { contrastFailures } from '@/theme/checks';
 import type { Theme } from '@/theme/contract';
-import { baseOf } from '@/theme/custom';
+import { schemesOf } from '@/theme/css';
+import { baseOf, type CustomTheme, resolveCustom } from '@/theme/custom';
 import { themes as builtIn } from '@/theme/themes';
 import { type EditorSource, ThemeEditor } from './editor';
+import { openThemeFile, saveThemeFile } from './files';
 import { ThemeGrid } from './gallery';
-import { useDeleteTheme, useUseTheme } from './queries';
+import { useAddTheme, useDeleteTheme, useUseTheme } from './queries';
 
 /** What #/themes/new/<id> or #/themes/edit/<id> opens, if that theme exists. */
 function sourceFor(path: string, view: ReturnType<typeof useThemes>): EditorSource | undefined {
@@ -32,6 +39,12 @@ function sourceFor(path: string, view: ReturnType<typeof useThemes>): EditorSour
   return theme === undefined
     ? undefined
     : { name: `My ${theme.name}`.slice(0, 40), base: theme, colors: { light: {}, dark: {} } };
+}
+
+/** How many pairs of an imported theme are below WCAG 2.2 AA, counted as the editor counts them. */
+function pairsBelow(theme: CustomTheme): number {
+  const { light, dark } = schemesOf(resolveCustom(theme, builtIn));
+  return contrastFailures(light.color).length + contrastFailures(dark.color).length;
 }
 
 function SchemePicker(): ReactElement {
@@ -61,6 +74,10 @@ export function ThemesPage(): ReactElement {
   const [state, setState] = useState<ApplyState>({ phase: 'idle' });
   const pickTheme = useUseTheme();
   const deleteTheme = useDeleteTheme();
+  const addTheme = useAddTheme();
+  const filePicker = useRef<HTMLInputElement>(null);
+  // the last imported theme, when some of its text or lines are hard to see
+  const [hardToSee, setHardToSee] = useState<string>();
   const busy = state.phase === 'applying';
   const source = path === '' ? undefined : sourceFor(path, view);
 
@@ -76,6 +93,28 @@ export function ThemesPage(): ReactElement {
   const pick = (theme: Theme): void => {
     void run(() => pickTheme.mutateAsync(theme.id), `${theme.name} is in use.`);
   };
+
+  const importFile = async (file: File): Promise<void> => {
+    setState({ phase: 'applying' });
+    const failed = (message: string): void => {
+      setState({ phase: 'failed', title: 'Couldn’t import that file', message });
+    };
+    const read = await openThemeFile(file);
+    if (!read.ok) {
+      failed(read.error);
+      return;
+    }
+    try {
+      const added = await addTheme.mutateAsync(read.value);
+      setHardToSee(pairsBelow(added) > 0 ? added.id : undefined);
+      setState({ phase: 'done', nothingChanged: false, title: 'Theme imported', note: `${added.name} is with your themes.` });
+    } catch (e) {
+      failed(errorMessage(e));
+    }
+  };
+  // the import's warning goes with the theme, once it's deleted or its colours are changed
+  const warned = view.custom.find((c) => c.saved.id === hardToSee)?.saved;
+  const below = warned === undefined ? 0 : pairsBelow(warned);
 
   if (source !== undefined) {
     return (
@@ -123,12 +162,46 @@ export function ThemesPage(): ReactElement {
           />
         </section>
         <section aria-labelledby="themes-yours" className="flex flex-col gap-3">
-          <h2 id="themes-yours" className="text-base font-semibold">
-            Your themes
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="themes-yours" className="text-base font-semibold">
+              Your themes
+            </h2>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                filePicker.current?.click();
+              }}
+            >
+              <UploadIcon />
+              Import a theme
+            </Button>
+            <input
+              ref={filePicker}
+              type="file"
+              aria-label="Theme file"
+              accept=".json,application/json"
+              hidden
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (file !== undefined) void importFile(file);
+              }}
+            />
+          </div>
+          {warned !== undefined && below > 0 && (
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={`Some text or lines in ${warned.name} are hard to see`}>
+              {below} colour {below === 1 ? 'pair is' : 'pairs are'} below WCAG 2.2 AA.{' '}
+              <Link {...pageLink('themes', `edit/${warned.id}`)} className="link">
+                Edit it
+              </Link>{' '}
+              to see which.
+            </Note>
+          )}
           {view.custom.length === 0 ? (
             <p className="max-w-prose text-sm text-muted-foreground">
-              None yet. Customise a theme above to change its colours and keep it as your own.
+              None yet. Customise a theme above to change its colours and keep it as your own, or import one from a file.
             </p>
           ) : (
             <ThemeGrid
@@ -142,6 +215,10 @@ export function ThemesPage(): ReactElement {
                 },
                 customise: `#/themes/new/${t.id}`,
                 edit: `#/themes/edit/${t.id}`,
+                onExport: () => {
+                  const mine = view.custom.find((c) => c.saved.id === t.id);
+                  if (mine !== undefined) saveThemeFile(mine.saved);
+                },
                 onDelete: () => {
                   void run(() => deleteTheme.mutateAsync(t.id), `${t.name} is gone from the router.`);
                 },

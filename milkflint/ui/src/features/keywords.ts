@@ -6,6 +6,7 @@ import type { FeatureId } from './ids';
 
 export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
   dashboard: 'overview status dashboard home',
+  'multi-wan': 'backup failover second internet wan mwan3 multiwan link health load balancing routing policies',
   internet: 'wan pppoe dhcp vlan provider isp connection',
   dns: 'resolver nameserver doh dot quad9 cloudflare pi-hole encrypted',
   ddns: 'dynamic dns duckdns desec dedyn dynu cloudflare hostname domain remote ip update',
@@ -22,16 +23,20 @@ export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
   'wifi-scan': 'scan neighbours nearby interference channel survey radar dfs weather',
   clients: 'devices dhcp leases reserve block rename hostname mac ipv6 duid wired wifi speed limit throttle bandwidth cap',
   'device-control': 'parental controls kids children family bedtime schedule pause internet block screen time safesearch youtube',
-  lan: 'lan dhcp range subnet router address ip leases dhcpv6 duid connections conntrack',
+  lan: 'lan access point management ip relay reservations import dhcp range subnet router address ip leases dhcpv6 duid connections conntrack',
   subnets:
     'subnet subnets vlan vlans gateway netmask dhcp range lan network 802.1q tagged untagged trunk access port pvid native iot cameras smart home work switch managed access point bridge vlan filtering isolate segment',
   ipv6: 'ipv6 slaac dhcpv6 prefix delegation ula',
   'remote-access': 'wireguard openvpn vpn server phone laptop away from home tunnelblick ovpn certificate',
   'vpn-client': 'wireguard vpn client provider privacy',
+  tailscale:
+    'tailnet mesh vpn headscale wireguard magicdns subnet router exit node remote access away from home site to site ssh cgnat',
   'network-quality': 'ping jitter loss latency monitor quality',
   'test-bench': 'test speed devices together benchmark',
   'data-statistics': 'bandwidth usage traffic data totals nlbwmon',
-  sqm: 'qos sqm cake bufferbloat shaping latency speed limit traffic priorities dscp',
+  sqm: 'qos sqm cake bufferbloat shaping latency speed limit diffserv4 queue',
+  priorities:
+    'traffic priorities dscp qos wmm prioritisation prioritization prioritise prioritize gaming games calls voip video p2p torrents background presets find traffic connections',
   tuning: 'performance rss rps gro offload steering irq cores',
   firewall: 'rules ports zones nat block forward allow drop reject',
   adguardhome: 'ads adblock filtering dns blocklist trackers',
@@ -45,11 +50,13 @@ export const keywords: Partial<Readonly<Record<FeatureId, string>>> = {
   'admin-password':
     'root login password ssh luci https certificate tls ssl router access dropbear keys authorized_keys ed25519 ecdsa p-384 p-521 apk repository package keys',
   upgrade: 'firmware update sysupgrade flash image',
+  packages: 'software apk install reinstall restore upgrade retry packages luci',
   time: 'hostname name time zone ntp clock',
   schedules: 'cron crontab reboot restart schedule wifi off command job timer',
   startup: 'init initscripts init.d services daemons boot rc.local local startup start stop restart enable disable',
   processes: 'top ps pid cpu memory ram threads kill signal terminate hangup sighup sigterm sigkill daemon running',
-  themes: 'theme appearance look colour color colours colors palette dark light mode honey plain custom accent contrast',
+  themes:
+    'theme appearance look colour color colours colors palette dark light mode honey plain custom accent contrast okabe ito blind blindness colourblind colorblind import export share file',
   logs: 'syslog kernel log crash kfence debug',
   'backup-reset': 'backup restore factory reset restart reboot',
 };

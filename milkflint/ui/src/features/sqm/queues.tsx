@@ -189,7 +189,7 @@ export function QueuesCard({
             <p className="text-xs text-muted-foreground">
               Arrived counts bytes entering each priority since the queue started, including packets later dropped. Waits show the
               highest average and peak across queues. Q identifies the queue with the peak. Idle queues can keep their last
-              reading. Priority activity shows current averages only for active queues.
+              reading. Traffic priorities shows current averages only for active queues.
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t pt-4 text-sm">

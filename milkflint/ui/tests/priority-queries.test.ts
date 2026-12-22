@@ -3,7 +3,10 @@ import { afterEach, test } from 'node:test';
 import { QueryObserver } from '@tanstack/react-query';
 import { z } from 'zod';
 import { readPrioritySnapshot } from '../src/features/lan/queries.ts';
-import { feature } from '../src/features/sqm/feature.ts';
+import { feature as priorities } from '../src/features/priorities/feature.ts';
+import { priorityData } from '../src/features/priorities/model.ts';
+import { priorityQueries } from '../src/features/priorities/queries.ts';
+import { feature as sqm } from '../src/features/sqm/feature.ts';
 import { sqmData } from '../src/features/sqm/model.ts';
 import { sqmQueries } from '../src/features/sqm/queries.ts';
 import { createQueryClient } from '../src/lib/query/client.ts';
@@ -112,25 +115,29 @@ test('a failed connection read does not retry and uses the five second cooldown 
   assert.equal(retry.length, 1);
 });
 
-test('SQM prefetch skips stale but observed settings, preserving the active form and counter version on tab changes', async () => {
-  const client = createQueryClient();
-  const settings = sqmQueries.settings();
-  let calls = 0;
-  globalThis.fetch = () => {
-    calls++;
-    return Promise.resolve(Response.json([]));
-  };
-  const data = sqmData({ sqm: [], milkflint: [], firewall: [], wanDevice: 'eth1', wanProto: 'dhcp', devices: [] });
-  client.setQueryData(settings.queryKey, data, { updatedAt: 1 });
-  const observer = new QueryObserver(client, { ...settings, refetchOnMount: false });
-  const stop = observer.subscribe(() => undefined);
-  feature.prefetch(client);
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  assert.equal(calls, 0);
-  assert.equal(client.getQueryState(settings.queryKey)?.dataUpdatedAt, 1);
-  stop();
-  feature.prefetch(client);
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  assert.equal(calls, 1);
-  client.clear();
-});
+const empty = { sqm: [], milkflint: [], firewall: [], wanDevice: 'eth1', wanProto: 'dhcp', devices: [] };
+const pages = [
+  ['Smart Queue', sqm, sqmQueries.settings().queryKey, sqmData(empty)],
+  ['Traffic priorities', priorities, priorityQueries.settings().queryKey, priorityData(empty)],
+] as const;
+for (const [name, feature, queryKey, data] of pages)
+  test(name + ' prefetch skips stale but observed settings, preserving the active form and counter version', async () => {
+    const client = createQueryClient();
+    let calls = 0;
+    globalThis.fetch = () => {
+      calls++;
+      return Promise.resolve(Response.json([]));
+    };
+    client.setQueryData(queryKey, data, { updatedAt: 1 });
+    const observer = new QueryObserver(client, { queryKey, queryFn: () => Promise.resolve(data), refetchOnMount: false });
+    const stop = observer.subscribe(() => undefined);
+    feature.prefetch(client);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(calls, 0);
+    assert.equal(client.getQueryState(queryKey)?.dataUpdatedAt, 1);
+    stop();
+    feature.prefetch(client);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(calls, 1);
+    client.clear();
+  });

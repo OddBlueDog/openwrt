@@ -85,7 +85,7 @@
   --color-ramp-5: var(--ramp-5);
   --color-brand-stone: var(--brand-stone);
   --color-brand-milk: var(--brand-milk);
-  /* The wordmark's dot over the i: the same orange in every theme. */
+  /* The wordmark's dot over the i, and the December snowman's scarf and nose: the same orange in every theme. */
   --color-brand-spark: oklch(70% 0.19 47);
 
   --font-sans: var(--font-sans);
@@ -402,4 +402,41 @@
   --ts-chart-tooltip-active-row-border-radius: 0;
   --ts-chart-tooltip-active-row-font-weight: 600;
   @apply mt-1 min-w-28 border-t pt-1;
+}
+
+/*
+ * The snow in the menu's logo in December (components/layout/snowman.tsx).
+ * The lengths are the logo's own units, 64 to its height: a flake starts
+ * above the stone and ends under the snow, out of sight both times, drifting
+ * from side to side on the way. One animation a flake, long and with the
+ * drift in it: React listens for every animation's rounds, and each round's
+ * end has the browser lay out the page again.
+ */
+.logo-flake {
+  animation: logo-flake linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .logo-flake {
+    animation-play-state: paused;
+  }
+}
+@keyframes logo-flake {
+  0% {
+    transform: translate(-1.8px, -4px);
+  }
+  20% {
+    transform: translate(1.8px, 8.2px);
+  }
+  40% {
+    transform: translate(-1.8px, 20.4px);
+  }
+  60% {
+    transform: translate(1.8px, 32.6px);
+  }
+  80% {
+    transform: translate(-1.8px, 44.8px);
+  }
+  100% {
+    transform: translate(1.8px, 57px);
+  }
 }

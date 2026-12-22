@@ -1,5 +1,5 @@
 // Several pages on one router: Subnets & VLANs, Send through a VPN, Remote
-// access, DNS and Device control each save with their own loader and model
+// access, Tailscale, DNS and Device control each save with their own loader and model
 // onto one config (a pretend Flint 2, tests/fake-router.ts), the way a
 // household sets a router up over an evening. After every save three things
 // hold: the config is sound (nothing names a zone, network or device that
@@ -30,6 +30,9 @@ import { lanSchema, toChanges as lanChanges } from '../src/features/lan/model.ts
 import { EXTRA_IDS } from '../src/features/networks.ts';
 import { loadServer } from '../src/features/remote-access/api.ts';
 import { drift as remoteDrift, removal as remoteRemoval } from '../src/features/remote-access/model.ts';
+import { loadTailscale } from '../src/features/tailscale/api.ts';
+import { drift as tailscaleDrift } from '../src/features/tailscale/build.ts';
+import type { TailscaleForm } from '../src/features/tailscale/model.ts';
 import { loadVlans } from '../src/features/vlans/api.ts';
 import { l2Wanted, vlanOf } from '../src/features/vlans/bridge.ts';
 import { toForm } from '../src/features/vlans/model.ts';
@@ -69,8 +72,8 @@ function flint(): Record<string, Section[]> {
       section('interface', 'wan6', { device: 'eth1', proto: 'dhcpv6' }),
     ],
     wireless: [
-      section('wifi-device', 'radio0', { band: '2g' }),
-      section('wifi-device', 'radio1', { band: '5g' }),
+      section('wifi-device', 'radio0', { band: '2g', country: 'DE' }),
+      section('wifi-device', 'radio1', { band: '5g', country: 'DE' }),
       section('wifi-iface', 'default_radio0', { device: 'radio0', mode: 'ap', network: ['lan'], ssid: 'Home', dtim_period: '1' }),
       section('wifi-iface', 'default_radio1', { device: 'radio1', mode: 'ap', network: ['lan'], ssid: 'Home' }),
     ],
@@ -92,10 +95,12 @@ function flint(): Record<string, Section[]> {
       }),
       section('forwarding', 'cfg04ad58', { src: 'lan', dest: 'wan' }),
     ],
-    milkflint: [],
+    milkflint: [section('tailscale', 'tailscale', { enabled: '0' })],
     sqm: [],
     // the image has OpenVPN: its config, with no instance yet
     openvpn: [],
+    // and Tailscale, off
+    tailscale: [section('settings', 'settings', { port: '41641', fw_mode: 'nftables' })],
   };
 }
 
@@ -137,7 +142,7 @@ function sound(r: FakeRouter, after: string): void {
 
   for (const s of of(firewall, 'zone'))
     for (const n of list(s, 'network')) ok(interfaces.has(n), `zone ${str(s, 'name') ?? ''} has network ${n}, which isn't there`);
-  for (const s of firewall.filter((x) => ['forwarding', 'rule', 'redirect'].includes(x['.type'])))
+  for (const s of firewall.filter((x) => ['forwarding', 'rule', 'redirect', 'nat'].includes(x['.type'])))
     for (const end of ['src', 'dest']) {
       const zone = str(s, end);
       ok(
@@ -180,6 +185,11 @@ function sound(r: FakeRouter, after: string): void {
       interfaces.has(str(s, 'interface') ?? ''),
       `network.${s['.name']} routes through ${str(s, 'interface') ?? ''}, which isn't there`,
     );
+  for (const s of [...of(network, 'rule'), ...of(network, 'rule6')])
+    ok(
+      str(s, 'in') === undefined || interfaces.has(str(s, 'in') ?? ''),
+      `the routing rule ${s['.name']} is for ${str(s, 'in') ?? ''}, which isn't there`,
+    );
   for (const s of of(sqm, 'queue'))
     ok(devices.has(str(s, 'interface') ?? ''), `the queue ${s['.name']} is on ${str(s, 'interface') ?? ''}, which nothing makes`);
   for (const s of milkflint)
@@ -213,6 +223,7 @@ async function settled(r: FakeRouter, after: string): Promise<void> {
   }
   assert.deepEqual(vpnDrift(await loadClient()), [], `after ${after}: Send through a VPN would put parts back`);
   assert.deepEqual(remoteDrift(await loadServer()), [], `after ${after}: Remote access would put parts back`);
+  assert.deepEqual(tailscaleDrift(await loadTailscale()), [], `after ${after}: Tailscale would put parts back`);
   const dns = await loadDns();
   assert.deepEqual(
     applied(r.configs, dnsChanges(dns.form, dns)),
@@ -260,6 +271,27 @@ const sam = (guest: boolean): PersonForm => ({
   safeSearch: false,
   guest,
 });
+
+/** Tailscale on, with home and `networks` in the tailnet, both ways, and out through its exit node. */
+const everythingOn =
+  (networks: string[]) =>
+  (f: TailscaleForm): TailscaleForm => ({
+    ...f,
+    enabled: true,
+    share: true,
+    shareNets: ['lan', ...networks],
+    serveDns: true,
+    admin: true,
+    reach: true,
+    reachNets: ['lan', ...networks],
+    names: true,
+    offerExit: false,
+    useExit: true,
+    exitNode: '100.64.0.9',
+    exitName: 'server',
+    exitNets: networks,
+    exitRouter: true,
+  });
 
 const names = (sections: readonly Section[] | undefined): string[] => (sections ?? []).map((s) => s['.name']);
 const intercepts = (r: FakeRouter): string[] => names(r.configs['firewall']).filter((n) => INTERCEPT_SECTIONS.includes(n));
@@ -429,6 +461,41 @@ test('the main network moved to another address: its subnets, tunnel and people 
   assert.deepEqual(formErrors(lanSchema(before, taken), moved), {});
   r.apply(lanChanges(moved, before));
   await check(r, 'the main network moved to 10.0.0.1');
+});
+
+test('Tailscale beside the other pages: every block with a subnet in it, an exit node each way, off, and the subnet removed', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+  const cameras = await p.addSubnet('cameras', '30', ['lan3']);
+  await p.dnsIntercept(true);
+  await p.addTunnel(PROVIDER, { who: 'only', macs: [IPAD], killSwitch: true });
+  await p.tailscale(everythingOn([cameras]));
+  await check(r, 'Tailscale on with everything, an exit node for the cameras');
+  // the DNS page's save, and a tunnel's, leave Tailscale's parts as they are
+  await p.dnsIntercept(false);
+  await check(r, 'the intercept off');
+  await p.remoteAccess(serverOn([cameras], [PHONE], KEY));
+  await check(r, 'Remote access on beside it');
+
+  await p.tailscale((f) => ({ ...f, useExit: false, offerExit: true, shareRanges: ['192.168.100.1'], snat: false }));
+  await check(r, 'the router an exit node itself, devices’ own addresses kept');
+  await p.tailscale((f) => ({ ...f, enabled: false }));
+  await check(r, 'Tailscale off');
+  const left = [...(r.configs['firewall'] ?? []), ...(r.configs['network'] ?? [])].filter((s) =>
+    s['.name'].startsWith('tailscale'),
+  );
+  assert.deepEqual(names(left), []);
+
+  // on again with the cameras in every part, then the cameras removed
+  await p.tailscale(everythingOn([cameras]));
+  await check(r, 'Tailscale on again');
+  await p.removeSubnet(cameras);
+  await check(r, 'the cameras removed');
+  const next = await p.addSubnet('devices', '20');
+  assert.equal(next, cameras);
+  await check(r, 'a new subnet under the old name');
+  const f = (await loadTailscale()).form;
+  assert.deepEqual([f.shareNets, f.reachNets, f.exitNets], [['lan'], ['lan'], []]);
 });
 
 test('five tunnels, three WireGuard and two OpenVPN, for different devices: each off in turn, then on again', async () => {

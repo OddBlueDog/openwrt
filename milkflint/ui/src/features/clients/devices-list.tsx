@@ -17,7 +17,7 @@ import { RowButton } from '../firewall/table-parts';
 import { DeviceAddresses } from './addresses';
 import type { Device } from './api';
 import { type DeviceLimit, limitText } from './limits';
-import { connectionText, deviceLabel, type HiddenMatch } from './model';
+import { connectionText, deviceLabel, type HiddenMatch, linkRate, SHARED_PORT } from './model';
 
 function KindIcon({ d }: { d: Device }): ReactElement {
   const Icon = d.wifi !== undefined ? WifiIcon : d.online ? CableIcon : MonitorSmartphoneIcon;
@@ -68,6 +68,22 @@ function Connection({ d }: { d: Device }): ReactElement {
   );
 }
 
+/** "1 Gbit/s", and that it's the port's when others share it; nothing known: `none`. */
+function LinkSpeed({ d, none }: { d: Device; none?: string }): ReactElement {
+  const rate = linkRate(d);
+  return (
+    <>
+      {rate === undefined ? none : formatBitrate(rate)}
+      {d.wired?.shared === true && (
+        <span className="text-xs text-muted-foreground" title={SHARED_PORT}>
+          {' '}
+          shared port
+        </span>
+      )}
+    </>
+  );
+}
+
 function Address({ d, found }: { d: Device; found: HiddenMatch | undefined }): ReactElement {
   return <DeviceAddresses name={d.name} ip={d.ip} mac={d.mac} noIp="no address" found={found} />;
 }
@@ -111,8 +127,8 @@ function deviceColumns(
     },
     {
       label: 'Link speed',
-      cell: (d) => (d.wifi?.rate === undefined ? '—' : formatBitrate(d.wifi.rate)),
-      sort: (d) => d.wifi?.rate,
+      cell: (d) => <LinkSpeed d={d} none="—" />,
+      sort: linkRate,
       sortDescFirst: true,
       sortLabel: 'Fastest link first',
       className: 'text-right whitespace-nowrap tabular',
@@ -195,10 +211,14 @@ export function DevicesList({
             <Connection d={d} />
             {d.wifi !== undefined && <SignalReading dbm={d.wifi.signal} snr={d.wifi.snr} />}
           </span>
-          {d.wifi !== undefined && (d.wifi.rate !== undefined || d.wifi.connected !== undefined) && (
+          {(linkRate(d) !== undefined || d.wifi?.connected !== undefined) && (
             <span className="flex flex-wrap gap-x-4 pl-6.5 text-xs text-muted-foreground tabular">
-              {d.wifi.rate !== undefined && <span>Link {formatBitrate(d.wifi.rate)}</span>}
-              {d.wifi.connected !== undefined && <span>Connected {formatDuration(d.wifi.connected)}</span>}
+              {linkRate(d) !== undefined && (
+                <span>
+                  Link <LinkSpeed d={d} />
+                </span>
+              )}
+              {d.wifi?.connected !== undefined && <span>Connected {formatDuration(d.wifi.connected)}</span>}
             </span>
           )}
         </div>

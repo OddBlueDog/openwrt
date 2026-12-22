@@ -309,10 +309,11 @@ export interface RadioCountry {
  * the kernel has one for the whole router (the last radio to start sets
  * it). `country` is the one they all have; otherwise '' and the page fills
  * in `fill`: the country the radios that have one agree on (a radio added
- * since, or one LuCI left out), GB when none has one, nothing when they
- * differ (LuCI sets each radio's apart), as any choice could undo one made
- * on purpose. `mixed` lists each radio's country when they differ, for the
- * page to say so.
+ * since, or one LuCI left out). Nothing when none has one (a fresh
+ * install): the page asks, as nobody has said where the router is; and
+ * nothing when they differ (LuCI sets each radio's apart), as any choice
+ * could undo one made on purpose. `mixed` lists each radio's country when
+ * they differ, for the page to say so.
  */
 export function radiosCountry(radios: readonly RadioCountry[]): { country: string; fill: string; mixed: RadioCountry[] } {
   const norm = radios.map((r) => {
@@ -322,7 +323,7 @@ export function radiosCountry(radios: readonly RadioCountry[]): { country: strin
   const codes = [...new Set(norm.map((r) => r.code).filter((c) => c !== ''))];
   const all = codes.length === 1 && norm.every((r) => r.code === codes[0]);
   if (all) return { country: codes[0] ?? '', fill: '', mixed: [] };
-  if (codes.length === 0) return { country: '', fill: 'GB', mixed: [] };
+  if (codes.length === 0) return { country: '', fill: '', mixed: [] };
   if (codes.length === 1) return { country: '', fill: codes[0] ?? '', mixed: [] };
   // each band and country once (two radios on one band with the same one are one line)
   const seen = new Set<string>();
@@ -335,6 +336,34 @@ export function radiosCountry(radios: readonly RadioCountry[]): { country: strin
     })
     .sort((a, b) => bandOrder(a.band) - bandOrder(b.band));
   return { country: '', fill: '', mixed };
+}
+
+/** Whether a band is being turned on while no radio has a country and none is chosen: that waits for one. */
+export function needsCountry(
+  country: string,
+  mixed: readonly RadioCountry[],
+  forms: readonly RadioForm[],
+  saved: readonly RadioForm[],
+): boolean {
+  return country === '' && mixed.length === 0 && forms.some((f, i) => f.enabled && saved[i]?.enabled !== true);
+}
+
+/**
+ * The country this browser's time zone is in, to offer and never to fill
+ * in: undefined where the browser can't say, or the zone is no country's
+ * (UTC) or several's.
+ */
+export function countryHere(
+  countries: readonly Country[],
+  zone: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): Country | undefined {
+  const here = countries.filter(({ code }) => {
+    if (!/^[A-Z]{2}$/.test(code)) return false;
+    // a method in the standard now, a property in browsers from before that
+    const place = new Intl.Locale('und', { region: code }) as { getTimeZones?: () => string[]; timeZones?: string[] };
+    return (place.getTimeZones?.() ?? place.timeZones ?? []).includes(zone);
+  });
+  return here.length === 1 ? here[0] : undefined;
 }
 
 /** Radios can list channels of every band they support; keep this radio's band. */

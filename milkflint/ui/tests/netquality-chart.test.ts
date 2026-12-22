@@ -25,7 +25,7 @@ const us: LineSpec = {
   key: 'us',
   label: 'US',
   color: 'red',
-  sample: (s) => (s.routes === undefined ? undefined : (s.routes['us'] ?? null)),
+  sample: (s) => s.routes?.['us'],
   bucket: (b) => b.routes?.['us'],
 };
 const sample = (t: number, us?: number | null): Sample => ({

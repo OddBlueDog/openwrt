@@ -285,7 +285,7 @@ function StatsTable({
         className: cn(FIGURE, 'w-[17%]'),
         cell: ({ line, stats }) => (
           <span className={cn('text-xs sm:text-sm', line.countLoss && stats.loss > 0 && 'text-warning')}>
-            {line.countLoss ? formatLoss(stats.loss) : '—'}
+            {line.countLoss && stats.rounds > 0 ? formatLoss(stats.loss) : '—'}
           </span>
         ),
       },

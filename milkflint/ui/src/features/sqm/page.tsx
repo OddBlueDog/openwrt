@@ -1,17 +1,12 @@
-import { evaluate } from '@tanstack/react-form';
-import { useBlocker, useNavigate } from '@tanstack/react-router';
+import { Link, useBlocker, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { SlidersHorizontalIcon, TriangleAlertIcon } from 'lucide-react';
-import { lazy, type ReactElement, Suspense, useCallback, useMemo, useRef, useState } from 'react';
+import { ChevronRightIcon, SlidersHorizontalIcon, TriangleAlertIcon } from 'lucide-react';
+import { lazy, type ReactElement, Suspense, useEffect, useMemo, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
-import { Tabs, TabPanel } from '@/components/ui/tabs';
-import { routeOf, tabFrom, tabLink, useSubPath } from '@/lib/router';
+import { focusAfterRender, whenPresent } from '@/lib/focus';
+import { pageLink, routeOf, useSubPath } from '@/lib/router';
 import { ConfirmDialog } from '../firewall/parts';
-import { prioritiesField } from './priorities';
-import { PrioritySave } from './priority-save';
-import { focusAfterRender, whenPresent } from './use-rule-workspace';
-import type { Side } from './priority-classes';
-import { omittedFields, severalIssue } from './priority-context';
+import { ReviewSave } from './review-save';
 import { PageHeader } from '@/components/layout/page-header';
 import { FormSkeleton, LoadError } from '@/components/page-states';
 import { PowerSwitch } from '@/components/power-switch';
@@ -21,7 +16,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useApply } from '@/hooks/use-apply';
 import type { Change } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
-import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
+import { keepEdits, useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { cpuText } from '@/lib/network-text';
 import { cn } from '@/lib/utils';
 import { useWed } from '../tuning/use-wed';
@@ -29,21 +24,45 @@ import { WedNotice } from '../tuning/wed-notice';
 import { advancedData } from './advanced';
 import type { TabId } from './advanced-sheet';
 import { ShapingNow } from './answer';
+import { loadSqm } from './api';
 import { useSqmLive } from './live';
+import { SEVERAL_QUEUES } from './managed';
 import { type SqmData, type SqmForm, type SqmErrors, sqmFormSchema, toChanges } from './model';
 import { multiQueueThresholdKbit, usesMultiQueue } from './multi-queue';
-import { PriorityCard } from './priority-settings';
 import { sqmQueries } from './queries';
 import { QueuesCard } from './queues';
 import { SettingsCard } from './settings';
 
 const AdvancedSheet = lazy(async () => ({ default: (await import('./advanced-sheet')).AdvancedSheet }));
-const tabs = [
-  { id: 'line', label: 'Your line' },
-  { id: 'priorities', label: 'Traffic priorities' },
-] as const;
 const TITLE = 'Smart Queue';
 const DESCRIPTION = 'Keep calls and games responsive when someone else is downloading or uploading.';
+
+const labels: Record<keyof SqmForm, string> = {
+  enabled: 'Smart Queue',
+  section: 'Queue section',
+  device: 'Internet device',
+  downloadMbit: 'Download limit',
+  uploadMbit: 'Upload limit',
+  prioritise: 'Queue mode',
+  link: 'Connection type',
+  latency: 'Latency target',
+  uploadMemory: 'Upload memory',
+  ackFilter: 'ACK filter',
+  perDevice: 'Fair share per device',
+  multiQueue: 'Multi-queue',
+  restoreDscp: 'Reply restoration',
+  offloadOff: 'Turn off hardware offloading',
+  rttTrack: 'Round-trip measurement',
+  rwndClamp: 'Download allowance',
+};
+
+/** What keeps a draft from being saved, besides its fields' own errors. */
+function savedProblem({ loadIssue, priorities, installed }: SqmData, enabled: boolean): string | undefined {
+  if (loadIssue !== undefined) return loadIssue;
+  if (priorities.issue !== undefined) return priorities.issue;
+  if (!installed) return 'Install SQM before saving.';
+  return priorities.on && priorities.several && (enabled || priorities.othersShape) ? SEVERAL_QUEUES : undefined;
+}
 
 // The header's way into the advanced sheet; why it can't open, when it can't
 function AdvancedButton({ why, onClick }: { why: string | undefined; onClick: () => void }): ReactElement {
@@ -70,7 +89,17 @@ function AdvancedButton({ why, onClick }: { why: string | undefined; onClick: ()
   );
 }
 
-export function SqmPage(): ReactElement {
+// Traffic priorities was a tab here. Old links and bookmarks still open it.
+export function SqmPage(): ReactElement | null {
+  const moved = useSubPath().split('/')[0] === 'priorities';
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (moved) void navigate({ ...pageLink('priorities'), replace: true });
+  }, [moved, navigate]);
+  return moved ? null : <SmartQueue />;
+}
+
+function SmartQueue(): ReactElement {
   const { data, dataUpdatedAt, error, refetch } = useQuery(sqmQueries.settings());
   if (data !== undefined)
     return (
@@ -111,109 +140,53 @@ function SqmSettings({
   refresh: () => void;
   failed: boolean;
 }): ReactElement {
-  const tab = tabFrom(useSubPath(), tabs, 'line');
-  const navigate = useNavigate();
-  const workspace = useRef<{ reveal: (field: keyof SqmErrors) => void; discard: () => void; forget: () => void }>(null);
-  const changeTab = useCallback((id: typeof tab) => navigate(tabLink('sqm', id, 'line')), [navigate]);
-  const setupLine = useCallback(() => {
-    void changeTab('line').then(() => {
-      focusAfterRender(() => document.getElementById('downloadMbit'));
-    });
-  }, [changeTab]);
+  const sub = useSubPath();
   const [changed, explain] = useState(false);
-  const viewQueues = (side: Side, queue?: number) => {
-    void changeTab('line').then(() => {
-      // Traffic priorities reads the queues alone. Your line's cards come
-      // with its own first reading, a moment after the tab.
-      whenPresent(
-        () => document.getElementById('sqm-queues'),
-        () => {
-          focusAfterRender(() => {
-            const id = 'queues-' + side;
-            const block = document.getElementById('sqm-queues') as HTMLDetailsElement | null;
-            if (block) block.open = true;
-            const group = document.getElementById(id);
-            const target = (queue ?? 0) > 0 ? document.getElementById(id + '-' + String(queue)) : group;
-            explain(!target);
-            return target ?? group ?? block?.querySelector('summary') ?? document.getElementById('sqm-tab-line');
-          });
-        },
-      );
-    });
-  };
-  const reveal = (field: keyof SqmErrors) => {
-    const priority = prioritiesField(field);
-    void changeTab(priority ? 'priorities' : 'line').then(() => {
-      if (priority) workspace.current?.reveal(field);
-      else focusAfterRender(() => document.getElementById(field));
-    });
-  };
   // hardware offloading with WED turns Smart Queue off; turning it on here turns WED off
   const wed = useWed();
   const { state, apply } = useApply(wed.reload);
   const schema = useMemo(() => sqmFormSchema(data), [data]);
-  const changes = (draft: SqmForm) => [...(wed.on && draft.enabled ? wed.offChanges() : []), ...toChanges(draft, data)];
-  const loadProblem = failed
-    ? 'Saved settings could not be refreshed. Reload before saving.'
-    : (data.priorityContext.loadIssue ??
-      data.priorityContext.queueIssue ??
-      (!data.installed ? 'Install SQM before saving.' : !wed.known ? 'Waiting for hardware offloading settings.' : undefined));
-  const [base, setBase] = useState(data.form.rules);
-  // The list this page last saved itself. When the saved list comes back as
-  // that, nobody else changed it, whatever has been edited here since.
-  const [own, setOwn] = useState<SqmForm['rules']>();
-  const rulesConflict = (draftRules: SqmForm['rules']) =>
-    !evaluate(base, data.form.rules) &&
-    !(own !== undefined && evaluate(own, data.form.rules)) &&
-    !evaluate(base, draftRules) &&
-    !evaluate(data.form.rules, draftRules);
+  const changes = (draft: SqmForm, from = data) => [
+    ...(wed.on && draft.enabled ? wed.offChanges() : []),
+    ...toChanges(draft, from),
+  ];
+  const problemWith = (now: SqmData, draft: SqmForm): string | undefined =>
+    failed
+      ? 'Saved settings could not be refreshed. Reload before saving.'
+      : (savedProblem(now, draft.enabled) ?? (wed.known ? undefined : 'Waiting for hardware offloading settings.'));
   const settings = useSettingsForm({
     schema,
     saved: data.form,
     // Smart Queue on is WED off: its changes first, so this page's own stand
-    onSave: (values) =>
-      loadProblem !== undefined ||
-      severalIssue(data.priorityContext, values) !== undefined ||
-      omittedFields(values, data.form).length > 0 ||
-      rulesConflict(values.rules)
-        ? { phase: 'failed' }
-        : apply(changes(values)).then((end) => {
-            if (end.phase === 'done') setOwn(values.rules);
-            return end;
-          }),
+    onSave: async (draft) => {
+      // Traffic priorities saves to the same queue, from another page and
+      // perhaps another browser: start from what the router has now.
+      const now = await loadSqm().catch(() => data);
+      const next = keepEdits(draft, data.form, now.form);
+      if (problemWith(now, next) !== undefined) {
+        refresh();
+        return { phase: 'failed' };
+      }
+      return apply(changes(next, now));
+    },
   });
   const { form } = settings;
   const values = useFormValues(form);
   // what stops a save as the draft stands
-  const unavailable = loadProblem ?? severalIssue(data.priorityContext, values);
-  const conflict = settings.dirty && state.phase !== 'applying' && rulesConflict(values.rules);
-  if (!conflict && state.phase !== 'applying' && base !== data.form.rules) setBase(data.form.rules);
+  const unavailable = problemWith(data, values);
   const blocker = useBlocker({
     shouldBlockFn: ({ next }) => routeOf(next.pathname) !== 'sqm',
     disabled: !settings.dirty,
     withResolver: true,
   });
-  const priorityEdited = useMemo(
-    () => (Object.keys(values) as (keyof SqmForm)[]).some((k) => prioritiesField(k) && !evaluate(values[k], data.form[k])),
-    [values, data.form],
-  );
   // the advanced sheet, open at a tab
   const [advanced, setAdvanced] = useState<TabId>();
-  const live = useSqmLive(
-    data,
-    version,
-    settings.dirty,
-    state.phase === 'applying',
-    tab === 'priorities',
-    !failed && data.priorityContext.loadIssue === undefined && data.priorityContext.queueIssue === undefined,
-    // Your line's cards and the advanced sheet's note show where the queues run
-    tab === 'line' || advanced !== undefined,
-  );
+  const live = useSqmLive(data, version, state.phase === 'applying');
   // the checks as they stand: the multi-queue note and the save bar's
   const errors: SqmErrors = useMemo(() => formErrors(schema, values), [schema, values]);
   // what tc runs against what's saved, once it has lasted past a restart
   const problems =
-    live.readings.queues.settling?.confirmed.filter((issue) => issue.side === undefined).map((issue) => issue.evidence) ?? [];
+    live.queues.settling?.confirmed.filter((issue) => issue.side === undefined).map((issue) => issue.evidence) ?? [];
   // Hardware offloading forwards connections in the Ethernet's PPE, past CAKE. Software offloading's
   // fast path still goes through the qdiscs, and MilkFlint's kernel keeps CAKE's per-device fairness
   // with it.
@@ -227,6 +200,34 @@ function SqmSettings({
         : state.phase === 'applying'
           ? 'Saving…'
           : undefined);
+  // Links from Traffic priorities to a part of this page.
+  const canOpen = advancedWhy === undefined;
+  const [arrived, arrive] = useState<string>();
+  if (arrived !== sub && (sub !== 'advanced' || canOpen)) {
+    arrive(sub);
+    if (sub === 'advanced') setAdvanced('down');
+  }
+  useEffect(() => {
+    const [part, side, queue] = sub.split('/');
+    if (part === 'setup') focusAfterRender(() => document.getElementById('downloadMbit'));
+    else if (part === 'mode') focusAfterRender(() => document.getElementById('mode'));
+    else if (part === 'queues')
+      // The cards come with the page's first reading, a moment after it.
+      whenPresent(
+        () => document.getElementById('sqm-queues'),
+        () => {
+          focusAfterRender(() => {
+            const block = document.getElementById('sqm-queues') as HTMLDetailsElement | null;
+            if (block) block.open = true;
+            const id = 'queues-' + (side ?? '');
+            const group = document.getElementById(id);
+            const target = queue !== undefined && queue !== '0' ? document.getElementById(id + '-' + queue) : group;
+            explain(!target);
+            return target ?? group ?? block?.querySelector('summary') ?? null;
+          });
+        },
+      );
+  }, [sub]);
   // multi-queue as saved, and why its queues don't spread over the CPUs now
   const saved = data.form;
   const pppoeLine = data.pppoe !== undefined;
@@ -292,7 +293,7 @@ function SqmSettings({
           onClose={blocker.reset}
           onConfirm={blocker.proceed}
         >
-          <p>Leaving Smart Queue discards edits on both tabs. Cancel to keep editing.</p>
+          <p>Leaving Smart Queue discards your edits. Cancel to keep editing.</p>
         </ConfirmDialog>
       )}
       {advanced !== undefined && sheetData !== undefined && unavailable === undefined && (
@@ -310,15 +311,6 @@ function SqmSettings({
       )}
       <div className="flex flex-col gap-4">
         <ApplyStatus state={state} />
-        <Tabs
-          label="Smart Queue"
-          prefix="sqm"
-          items={tabs}
-          value={tab}
-          onChange={(id) => {
-            void changeTab(id);
-          }}
-        />
         {data.installed && unavailable !== undefined && (
           <Alert variant="warning">
             <TriangleAlertIcon />
@@ -335,41 +327,6 @@ function SqmSettings({
               >
                 Retry
               </Button>
-            </AlertDescription>
-          </Alert>
-        )}
-        {conflict && (
-          <Alert variant="warning">
-            <TriangleAlertIcon />
-            <AlertTitle>Priority rules changed elsewhere</AlertTitle>
-            <AlertDescription>
-              Check the saved list before replacing it. Other edits are kept.
-              <div className="flex flex-wrap gap-3">
-                <Button
-                  variant="outline"
-                  type="button"
-                  onClick={() => {
-                    form.setFieldValue('rules', saved.rules);
-                    setBase(saved.rules);
-                    workspace.current?.forget();
-                  }}
-                >
-                  Use saved rules
-                </Button>
-                <Button
-                  variant="outline"
-                  type="button"
-                  onClick={() => {
-                    setBase(saved.rules);
-                  }}
-                >
-                  Keep my rule list
-                </Button>
-              </div>
-              <details>
-                <summary className="cursor-pointer">Saved rules in order</summary>
-                <pre className="font-mono text-xs wrap-anywhere whitespace-pre-wrap">{JSON.stringify(saved.rules, null, 2)}</pre>
-              </details>
             </AlertDescription>
           </Alert>
         )}
@@ -431,98 +388,81 @@ function SqmSettings({
             </AlertDescription>
           </Alert>
         )}
-        <TabPanel prefix="sqm" id="line" value={tab}>
-          {tab === 'line' && (
-            <div className="flex flex-col gap-4">
-              <ShapingNow
-                advanced={
-                  advancedWhy === undefined
-                    ? () => {
-                        setAdvanced('down');
-                      }
-                    : undefined
+        <ShapingNow
+          advanced={
+            canOpen
+              ? () => {
+                  setAdvanced('down');
                 }
-                live={live}
-                problems={problems}
-                savedOn={data.form.enabled}
-                enabled={values.enabled}
-              />
-              <SettingsCard form={form} values={values} data={data} errors={errors} />
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-5 py-3 text-sm shadow-xs">
-                <span>
-                  Saved · Automatic {saved.automatic ? 'on' : 'off'} · Custom rules {saved.custom ? 'on' : 'off'}
-                  {priorityEdited ? ' · Unsaved priority changes' : ''}
-                </span>
-                <Button
-                  variant="link"
-                  type="button"
-                  onClick={() => {
-                    void changeTab('priorities');
-                  }}
-                >
-                  Traffic priorities
-                </Button>
-              </div>
-              {changed && (
-                <p role="status" className="text-sm">
-                  The selected queue is no longer shown. Check the current queues below.
-                </p>
-              )}
-              {live.data !== undefined && (live.data.directions.length > 0 || live.readings.queues.state === 'Unavailable') && (
-                <QueuesCard
-                  live={live.data}
-                  multiQueue={multiQueueText}
-                  spread={spreadBy !== undefined}
-                  rssNote={live.data.directions.length > 0 ? rssNote : undefined}
-                  advanced={{
-                    why: advancedWhy,
-                    open: () => {
-                      setAdvanced('down');
-                    },
-                  }}
-                />
-              )}
-            </div>
-          )}
-        </TabPanel>
-        <TabPanel prefix="sqm" id="priorities" value={tab}>
-          <div className="flex flex-col gap-4">
-            <PriorityCard
-              ref={workspace}
-              visible={tab === 'priorities'}
-              viewQueues={viewQueues}
-              setup={setupLine}
-              advanced={
-                advancedWhy === undefined
-                  ? () => {
-                      setAdvanced('down');
-                    }
-                  : undefined
-              }
-              readings={live.readings}
-              refresh={refresh}
-              form={form}
-              values={values}
-              data={data}
-              errors={errors}
-            />
-          </div>
-        </TabPanel>
+              : undefined
+          }
+          live={live}
+          problems={problems}
+          savedOn={data.form.enabled}
+          enabled={values.enabled}
+        />
+        <SettingsCard form={form} values={values} data={data} errors={errors} showMode={sub === 'mode'} />
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-xl border bg-card px-5 py-3 text-sm shadow-xs">
+          <span>
+            {data.priorities.on
+              ? values.enabled
+                ? 'Traffic priorities is on. Calls, games and your own rules go through this queue by their marks.'
+                : 'Traffic priorities is on, and keeps marking traffic without Smart Queue.'
+              : 'To choose what goes first on a busy line, turn on Traffic priorities.'}
+          </span>
+          <Link {...pageLink('priorities')} className="inline-flex items-center gap-0.5 font-medium link">
+            Traffic priorities <ChevronRightIcon aria-hidden className="size-4" />
+          </Link>
+        </div>
+        {changed && (
+          <p role="status" className="text-sm">
+            The selected queue is no longer shown. Check the current queues below.
+          </p>
+        )}
+        {live.data !== undefined && (live.data.directions.length > 0 || live.queues.state === 'Unavailable') && (
+          <QueuesCard
+            live={live.data}
+            multiQueue={multiQueueText}
+            spread={spreadBy !== undefined}
+            rssNote={live.data.directions.length > 0 ? rssNote : undefined}
+            advanced={{
+              why: advancedWhy,
+              open: () => {
+                setAdvanced('down');
+              },
+            }}
+          />
+        )}
       </div>
-      <PrioritySave
+      <ReviewSave
         settings={settings}
         values={values}
         saved={saved}
+        labels={labels}
         errors={errors}
-        wed={wed.on && values.enabled}
-        problem={conflict ? 'Resolve the changed rule list before saving.' : unavailable}
+        problem={unavailable}
+        effects={
+          <>
+            {data.priorities.on && !data.priorities.attached && (
+              <p>
+                Traffic priorities is on, so the queue sorts both directions by its marks and puts them back on replies. Turning
+                Traffic priorities off undoes that.
+              </p>
+            )}
+            {wed.on && values.enabled && (
+              <p>
+                Turning off WED also restores previously enabled queues and remembered firewall offload settings. Device limits
+                apply again. Restart the router for the Wi-Fi driver change.
+              </p>
+            )}
+          </>
+        }
         changes={() => changes(schema.parse(values))}
-        reveal={reveal}
-        discard={() => {
-          workspace.current?.discard();
-          settings.discard();
+        reveal={(field) => {
+          focusAfterRender(() => document.getElementById(field));
         }}
-        busy={state.phase === 'applying'}
+        discard={settings.discard}
+        busy={state.phase === 'applying' || settings.saving}
       />
     </>
   );

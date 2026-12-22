@@ -1,8 +1,6 @@
-// Sample temperature sensors for `pnpm dev` only. The QEMU VM has no sensors,
-// so Home's Temperatures card would never show there; when the router
-// reports none, the dashboard fills in these (behind import.meta.env.DEV, so
-// the built UI leaves this file out). Readings drift slowly and the same way
-// on every poll, so the card's graphs, lows and highs look like a router's.
+// Sample sensors for the development VM and the demo. Readings drift
+// slowly, so the current values agree with the last hour's history.
+// The firmware build leaves this file out.
 import { SAMPLE_SENSOR, type SensorHistory } from '@/features/dashboard/api';
 import type { Stats } from '@/lib/api/stats';
 

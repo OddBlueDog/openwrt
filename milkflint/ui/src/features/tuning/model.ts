@@ -57,7 +57,8 @@ import { type WedConfig, wedOffChanges, wedOn, wedOnChanges } from './wed';
 //   they were in milkflint.wed, and turning it off puts them back. The page
 //   says what a save will change before it's made, and the Wi-Fi driver takes
 //   the setting when the router restarts, which the save offers.
-// Unset everywhere is what the image does: Restore defaults unsets them.
+// The five live forwarding switches are set to "1" on first boot. Restoring
+// them writes "1" explicitly since removing the option releases the override.
 // A change of layout can also switch Smart Queue's multi-queue CAKE (sqm's
 // use_mq), which only spreads over CPUs where each CPU feeds its own
 // sub-queue: with RSS, and in the RPS layout too (sqm-scripts gives the ifb
@@ -73,7 +74,50 @@ export type SteeringInUse = Exclude<Steering, 'auto'>;
 export type Gro = 'auto' | 'fraglist' | 'plain' | 'off';
 export type UdpFwd = 'auto' | 'on' | 'off';
 
+export const forwardingSettings = [
+  {
+    id: 'deferUdp',
+    section: 'steering',
+    option: 'defer_udp',
+    label: 'Keep UDP packets grouped',
+    hint: 'Lets the bridge pass a group of UDP packets to the outgoing port before splitting it. This saves work on busy downloads.',
+  },
+  {
+    id: 'wifiFdb',
+    section: 'steering',
+    option: 'wifi_fdb',
+    label: 'Cache Wi-Fi destinations',
+    hint: 'Speeds up repeated bridge lookups for the same Wi-Fi device. The bridge still checks which port the device uses.',
+  },
+  {
+    id: 'cachedXmit',
+    section: 'steering',
+    option: 'cached_xmit',
+    label: 'Reuse Ethernet headers',
+    hint: 'Reuses the saved Ethernet header when forwarding packets to a known neighbour.',
+  },
+  {
+    id: 'uploadHash',
+    section: 'steering',
+    option: 'upload_hash',
+    label: 'Reuse TCP upload hashes',
+    hint: 'Lets software flow offloading reuse the value that identifies a TCP upload for packet steering.',
+  },
+  {
+    id: 'txSegments',
+    section: 'wifi',
+    option: 'tx_segments',
+    label: 'Queue Wi-Fi packets together',
+    hint: 'Passes packets from the same group to the Wi-Fi queue in one go. Each packet still counts towards the queue limit.',
+  },
+] as const;
+
 const tuningFields = knobFields.extend({
+  deferUdp: z.boolean(),
+  wifiFdb: z.boolean(),
+  cachedXmit: z.boolean(),
+  uploadHash: z.boolean(),
+  txSegments: z.boolean(),
   aql: z.custom<Aql>(),
   /** the custom AQL limits, µs */
   aqlLow: z.string(),
@@ -122,6 +166,11 @@ export interface TuningData {
 
 export const defaults: TuningForm = {
   ...knobDefaults,
+  deferUdp: true,
+  wifiFdb: true,
+  cachedXmit: true,
+  uploadHash: true,
+  txSegments: true,
   aql: 'default',
   aqlLow: '2500',
   aqlHigh: '5000',
@@ -260,6 +309,12 @@ export function tuningData({
       offload: bool(fwDefaults, 'flow_offloading'),
       wed: wedOn(milkflint),
       ...readKnobs((name, option) => str(section(name), option)),
+      // the first start writes them; without one the kernel's own is used, which is off
+      deferUdp: str(steering, 'defer_udp') === '1',
+      wifiFdb: str(steering, 'wifi_fdb') === '1',
+      cachedXmit: str(steering, 'cached_xmit') === '1',
+      uploadHash: str(steering, 'upload_hash') === '1',
+      txSegments: str(section('wifi'), 'tx_segments') === '1',
     },
     milkflint,
     globals: globals?.['.name'],
@@ -341,6 +396,7 @@ export function meaning(f: TuningForm, data: TuningData | undefined): string {
     f.retries,
     f.voAggr,
     f.indexedTokens,
+    ...forwardingSettings.map(({ id }) => f[id]),
   ]);
 }
 
@@ -372,30 +428,36 @@ export function toChanges(f: TuningForm, data: TuningData): Change[] {
   const changes: Change[] = [];
   const knobs = knobOptions(f);
   const knobsChanged = knobSectionsChanged(f, was);
+  // Preserve absent overrides and unrelated options in the same UCI section.
+  const updates: Record<'steering' | 'wifi', Record<string, string | undefined>> = { steering: {}, wifi: {} };
+  for (const { id, section, option } of forwardingSettings) {
+    if (f[id] === was[id]) continue;
+    updates[section][option] = f[id] ? '1' : '0';
+  }
   const total = aqlTotalValue(f.aqlTotal, f.aqlTotalCustom);
   if (aqlValue(f) !== aqlValue(was) || total !== aqlTotalValue(was.aqlTotal, was.aqlTotalCustom) || knobsChanged.has('wifi')) {
     // Preserve legacy explicit enables when editing unrelated Wi-Fi settings.
     const { indexed_tokens, ...wifi } = knobs.wifi;
-    changes.push(
-      ...sectionChanges('milkflint', data.milkflint, 'wifi', {
-        aql_be: aqlValue(f),
-        aql_threshold: total,
-        ...wifi,
-        ...(f.indexedTokens === was.indexedTokens ? {} : { indexed_tokens }),
-      }),
-    );
+    Object.assign(updates.wifi, {
+      aql_be: aqlValue(f),
+      aql_threshold: total,
+      ...wifi,
+      ...(f.indexedTokens === was.indexedTokens ? {} : { indexed_tokens }),
+    });
   }
+  // WED shares the wifi section. Combine the edits so a single save
+  // cannot create it twice or delete the other options along with WED.
+  if (f.wed === was.wed) changes.push(...sectionChanges('milkflint', data.milkflint, 'wifi', updates.wifi));
   if (f.steering !== was.steering || knobsChanged.has('steering')) {
     // Older images saved "1" for LAN spreading. Leave it in place on unrelated saves.
     const { lan_rps, ...other } = knobs.steering;
-    changes.push(
-      ...sectionChanges('milkflint', data.milkflint, 'steering', {
-        ...steeringValues(f.steering),
-        ...other,
-        ...(f.lanRps === was.lanRps ? {} : { lan_rps }),
-      }),
-    );
+    Object.assign(updates.steering, {
+      ...steeringValues(f.steering),
+      ...other,
+      ...(f.lanRps === was.lanRps ? {} : { lan_rps }),
+    });
   }
+  changes.push(...sectionChanges('milkflint', data.milkflint, 'steering', updates.steering));
   // Smart Queue's multi-queue CAKE goes with the steering: back to following
   // the speed with RSS, off without it (the Smart Queue page's setting)
   const queue = queueSwitch(f, data);
@@ -434,7 +496,10 @@ export function toChanges(f: TuningForm, data: TuningData): Change[] {
     );
   }
   // WED first: a change of software offloading made with it comes after and stands
-  if (f.wed !== was.wed) changes.push(...(f.wed ? wedOnChanges(data.wed) : wedOffChanges(data.wed)));
+  if (f.wed !== was.wed) {
+    const options = { wifi: updates.wifi };
+    changes.push(...(f.wed ? wedOnChanges(data.wed, options) : wedOffChanges(data.wed, options)));
+  }
   // turning WED off puts the firewall's offloading back as it was before it; software offloading is this
   // page's own switch, which WED had on, so it ends as the switch shows
   if (!f.wed && was.wed && f.offload && data.firewall !== undefined) {
@@ -495,8 +560,13 @@ export function holdMs(bytes: number, kbit: number): string {
   return `${ms < 1 ? ms.toFixed(2) : ms.toFixed(1)} ms`;
 }
 
-export function groReason(port: GroPort): string {
-  return port.whole ? 'Smart Queue keeps grouped packets whole' : 'Smart Queue splits grouped packets up';
+export function automaticGroHint(port: GroPort | undefined, max: string): string {
+  if (max !== '') return `Fraglist GRO uses the group limit you chose below, up to ${sizeLabel(max)} per group.`;
+  if (port === undefined)
+    return 'Fraglist GRO groups up to 16 KB when Smart Queue keeps packets together and up to 64 KB otherwise.';
+  return port.whole
+    ? 'Fraglist GRO groups up to 16 KB because Smart Queue keeps grouped packets whole.'
+    : 'Fraglist GRO groups up to 64 KB when Smart Queue doesn’t keep groups whole.';
 }
 
 export function groNow(port: GroPort): string {
@@ -541,6 +611,7 @@ export function changedSettings(f: TuningForm, data: Pick<TuningData, 'firewall'
     ['expert', 'Sends per frame', f.retries !== defaults.retries],
     ['expert', 'Voice queue aggregation', f.voAggr !== defaults.voAggr],
     ['expert', 'Indexed Wi-Fi TX tokens', f.indexedTokens !== defaults.indexedTokens],
+    ...forwardingSettings.map(({ id, label }): [Tier, string, boolean] => ['expert', label, f[id] !== defaults[id]]),
   ];
   return all.filter(([, , changed]) => changed).map(([tier, label]) => ({ tier, label }));
 }

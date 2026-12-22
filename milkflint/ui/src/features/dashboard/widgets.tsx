@@ -31,6 +31,7 @@ import {
   ServerIcon,
   ShieldXIcon,
   SmartphoneIcon,
+  SplineIcon,
   ThermometerIcon,
   UsersIcon,
   WaypointsIcon,
@@ -58,6 +59,7 @@ import { SystemCard } from './system-card';
 import { TemperaturesCard } from './temperatures-card';
 import { BusiestTile, CpuTile, DevicesTile, InternetTile, ResponsivenessTile, SqmTile, TemperatureTile, WifiTile } from './tiles';
 import { TrafficCard } from './traffic-card';
+import { TrafficMapCard } from './traffic-map/card';
 import { UsageCard } from './usage-card';
 import type { Dashboard } from './use-dashboard';
 import { RemoteAccessCard, VpnCard } from './vpn-cards';
@@ -97,6 +99,14 @@ export interface WidgetDef {
 const size = (w: Width, h: Height): Size => ({ w, h });
 
 export const widgets = {
+  'traffic-map': {
+    title: 'Traffic map',
+    description: 'What’s flowing now, to and from each device: how full the line is, and how the router’s keeping up.',
+    icon: SplineIcon,
+    group: 'Internet',
+    sizes: [size(4, 2), size(3, 2), size(2, 2)],
+    render: ({ d, live, ap }) => <TrafficMapCard d={d} live={live} ap={ap} />,
+  },
   responsiveness: {
     title: 'Responsiveness',
     description: 'How quickly the internet answers, at rest and under load, with the hour’s pings.',
@@ -163,7 +173,7 @@ export const widgets = {
   },
   'busiest-devices': {
     title: 'Busiest devices',
-    description: 'The devices moving the most data now, on the Wi-Fi (with their signal) and on a cable.',
+    description: 'The devices moving the most data now, on the Wi-Fi (with their signal) and on Ethernet.',
     icon: ChartBarDecreasingIcon,
     group: 'Devices',
     sizes: [size(3, 2), size(2, 2), size(4, 1), size(4, 2), size(1, 1)],

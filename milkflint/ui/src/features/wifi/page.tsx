@@ -4,7 +4,7 @@
 // a 5 GHz band waiting to start. The driver's knobs (airtime, wake times,
 // spatial reuse…) are on the Wi-Fi driver page under Advanced, which each
 // band's card links to.
-import { WifiIcon, WifiOffIcon } from 'lucide-react';
+import { GlobeIcon, WifiIcon, WifiOffIcon } from 'lucide-react';
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
@@ -24,6 +24,7 @@ import {
   bandOrder,
   impactLines,
   keepsRadarChecks,
+  needsCountry,
   networkChanged,
   networkChanges,
   networkImpacts,
@@ -42,11 +43,40 @@ const RADAR_CARD = 'wifi-radar';
 
 /**
  * Every band is off (a fresh install starts so): say how to turn Wi-Fi on.
- * The button turns every band on here, with WPA2/WPA3 for one left open, so
+ * The country comes first, as nobody has said yet where the router is. The
+ * button turns every band on here, with WPA2/WPA3 for one left open, so
  * saving asks for a password first.
  */
-function WifiOffNotice({ forms, onTurnOn }: { forms: readonly RadioForm[]; onTurnOn: () => void }): ReactElement {
+function WifiOffNotice({
+  forms,
+  noCountry,
+  onTurnOn,
+}: {
+  forms: readonly RadioForm[];
+  /** None is set or chosen. */
+  noCountry: boolean;
+  onTurnOn: () => void;
+}): ReactElement {
   const turningOn = forms.every((f) => f.enabled);
+  if (noCountry)
+    return (
+      <Alert variant="info">
+        <WifiOffIcon />
+        <AlertTitle>Wi-Fi is off</AlertTitle>
+        <AlertDescription className="gap-3">
+          <p>Choose the country the router is in, below: it sets the channels and power each band may use. Then turn on Wi-Fi.</p>
+          <Button
+            size="sm"
+            onClick={() => {
+              document.getElementById('wifi-country')?.focus();
+            }}
+          >
+            <GlobeIcon />
+            Choose a country
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
   return (
     <Alert variant="info">
       <WifiOffIcon />
@@ -84,9 +114,9 @@ function WifiSettings(): ReactElement {
   const live = useWifiLive();
   const { state, apply } = useApply();
 
-  // not set on every radio: the radios' own country (GB if none has one) is
-  // filled in, so saving sets it everywhere (Discard leaves it as it is);
-  // nothing when the radios have different ones
+  // not set on every radio: the country the others agree on is filled in, so
+  // saving sets it everywhere (Discard leaves it as it is); nothing when
+  // they have different ones, or none has one: the page asks
   const saved = useMemo(
     (): WifiForm => ({
       country: data.country === '' ? data.fill : data.country,
@@ -111,7 +141,9 @@ function WifiSettings(): ReactElement {
   // a radar check outlasts a restart on the same channels under ETSI rules, until the country changes
   const keepsChecks = !countryDirty && keepsRadarChecks(regulatory?.dfs_region);
   const dirty = countryDirty || forms.some((f, i) => networkChanged(f, saved.radios[i]));
-  const invalid = forms.some((f) => Object.keys(networkErrors(f)).length > 0);
+  // no radio has a country (a fresh install): a band only turns on once one is chosen
+  const countryNeeded = needsCountry(country, data.mixed, forms, saved.radios);
+  const invalid = countryNeeded || forms.some((f) => Object.keys(networkErrors(f)).length > 0);
 
   // what the save does to devices, said beside Save before it's pressed
   const impacts = networkImpacts(forms, saved.radios, countryDirty, data.options, keepsChecks);
@@ -164,6 +196,7 @@ function WifiSettings(): ReactElement {
         {data.forms.length > 0 && data.forms.every((f) => !f.enabled) && (
           <WifiOffNotice
             forms={forms}
+            noCountry={country === '' && data.mixed.length === 0}
             onTurnOn={() => {
               formApi.setFieldValue(
                 'radios',
@@ -179,6 +212,8 @@ function WifiSettings(): ReactElement {
             countries={data.countries}
             value={country}
             saved={data.country}
+            filled={data.fill}
+            needed={countryNeeded}
             mixed={data.mixed}
             radios={data.radios}
             bandsHere={[...new Set(forms.map((f) => f.band))]}
@@ -214,7 +249,8 @@ function WifiSettings(): ReactElement {
         visible={dirty}
         busy={state.phase === 'applying'}
         invalid={invalid}
-        warnings={warnings}
+        warnings={countryNeeded ? ['Choose the country the router is in first, at the top of this page.'] : warnings}
+        {...(countryNeeded ? { warningTitle: 'Wi-Fi needs a country to turn on' } : {})}
         confirm={confirm}
         onSave={settings.save}
         onRevert={() => {

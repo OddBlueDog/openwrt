@@ -157,3 +157,10 @@ test('the home side’s networks come main first, whatever order the router list
   const [nas] = firewallDevices({}, [], [...TWO].reverse(), nets);
   assert.deepEqual(nas?.reserved, ['192.168.1.20', '192.168.9.20']);
 });
+
+test('A port forward cannot create a local reservation on a relayed network', () => {
+  const d = data([], [{ mac: NEW, ip: '192.168.1.50' }]);
+  d.networks = d.networks.map((n) => ({ ...n, localDhcp: n.name !== 'lan' }));
+  assert.equal(unreservedDevice(d, '192.168.1.50'), undefined);
+  assert.deepEqual(kept(d, '192.168.1.50', []), []);
+});

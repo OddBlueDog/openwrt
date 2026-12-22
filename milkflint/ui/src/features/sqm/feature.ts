@@ -16,7 +16,7 @@ export const feature = {
     (m) => m.SqmPage,
   ),
   prefetch: (client) => {
-    // Navigating between tabs runs the splat loader too. Keep the current
+    // Going to a part of the page runs the splat loader too. Keep the current
     // form and the reading version until a save or an explicit refresh.
     const settings = sqmQueries.settings();
     if (client.getQueryCache().find(settings)?.isActive() === true) return;

@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { ipToInt, isIpv6, prefixLength } from '@/lib/api/network';
 import { sectionChanges } from '@/lib/api/owned';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
+import { isWanPort, wanTable } from '../multi-wan/sections';
 import { isTunnelName, route6Section, routeSection } from '../vpn-client/sections';
 
 export type Family = 'ipv4' | 'ipv6';
@@ -79,7 +80,7 @@ export function routesOf(network: readonly Section[]): Route[] {
 const DECIMAL = /^(0|[1-9]\d{0,2})$/;
 
 /** An address, or an address with its prefix length, of the family. */
-function isNetwork(v: string, family: Family): boolean {
+export function isNetwork(v: string, family: Family): boolean {
   const [ip = '', prefix, extra] = v.split('/');
   if (extra !== undefined || !isAddress(ip, family)) return false;
   return prefix === undefined || (DECIMAL.test(prefix) && Number(prefix) <= (family === 'ipv6' ? 128 : 32));
@@ -101,7 +102,13 @@ const routeFields = z.object({
 export type RouteForm = z.infer<typeof routeFields>;
 
 /** The route's form; `interfaces`: the ones it can go out on. */
-export function routeFormSchema(interfaces: readonly string[]): z.ZodType<RouteForm, RouteForm> {
+export function routeFormSchema(
+  interfaces: readonly string[],
+  network: readonly Section[] = [],
+): z.ZodType<RouteForm, RouteForm> {
+  const links = network.filter(
+    (s) => s['.type'] === 'interface' && (str(s, 'mf_metric') !== undefined || (isWanPort(s['.name']) && bool(s, 'mf_managed'))),
+  ).length;
   return routeFields.superRefine((f, ctx) => {
     const issue = (path: string, message: string): void => {
       ctx.addIssue({ code: 'custom', path: [path], message });
@@ -123,6 +130,7 @@ export function routeFormSchema(interfaces: readonly string[]): z.ZodType<RouteF
     const number = (v: string, min: number): boolean =>
       /^(0|[1-9]\d{0,9})$/.test(v) && Number(v) >= min && Number(v) <= 4294967295;
     if (f.metric !== '' && !number(f.metric, 0)) issue('metric', 'A whole number, 0 or more.');
+    if (wanTable(Number(f.table), links)) issue('table', 'Multi-WAN uses this routing table. Choose another number.');
     if (f.table !== '' && !number(f.table, 1) && !/^[a-z][\w-]*$/i.test(f.table)) {
       issue('table', 'A table’s number, or its name, such as main.');
     }

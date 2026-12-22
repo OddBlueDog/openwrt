@@ -9,6 +9,7 @@ import {
   aqlLabel,
   aqlTotalLabel,
   defaults,
+  forwardingSettings,
   groChanged,
   groLabels,
   queueSwitch,
@@ -34,6 +35,7 @@ function devicesLimited(n: number): string {
 /** What connections the hardware forwards pass by, in the words of the pages that set it. */
 const passedBy = [
   'Smart Queue: shaping, fairness between devices, ECN and L4S marking, the ACK filter and restored DSCP.',
+  'Traffic priorities: its rules see nothing of these connections, so they aren’t marked.',
   'The Wi-Fi’s queue limits (AQL) and its queues that send small flows first, on the way to a device.',
   'Airtime fairness: each device’s weight, limit, tries and pacing. It also can’t tell delivered frames from failed ones while WED is on, so it judges devices by less.',
   'The Wi-Fi priority map: the Wi-Fi chip picks the priority class of a download by itself.',
@@ -249,6 +251,9 @@ export function RestoreDialog({
             )}
             {data.form.wed && (
               <RestoreItem label="Hardware offloading (WED)" to="Off, with a restart: you’re asked first" from="On" />
+            )}
+            {forwardingSettings.map(({ id, label }) =>
+              data.form[id] ? null : <RestoreItem key={id} label={label} to="On" from="Off" />,
             )}
             {!data.form.indexedTokens && (
               <RestoreItem label="Indexed Wi-Fi TX tokens" to="On at the next router restart when WED is inactive" from="Off" />

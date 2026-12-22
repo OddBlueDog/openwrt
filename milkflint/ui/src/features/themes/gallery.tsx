@@ -1,7 +1,7 @@
 // The Themes page's list: every theme as a card with a picture of it in
 // light and dark, the one in use marked; built-in themes first, then your
 // own. More themes only add cards: the grid takes as many as come.
-import { CopyIcon, PencilIcon, Trash2Icon } from 'lucide-react';
+import { CopyIcon, DownloadIcon, PencilIcon, Trash2Icon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -15,6 +15,8 @@ export interface CardActions {
   customise: string;
   /** a custom theme's own page */
   edit?: string;
+  /** save it as a file */
+  onExport?: () => void;
   onDelete?: () => void;
 }
 
@@ -66,24 +68,37 @@ function ThemeCard({
                 Edit
               </a>
             </Button>
-            <Button size="sm" variant="ghost" asChild>
-              <a href={actions.customise} aria-label={`Copy ${theme.name}`} title="Copy">
-                <CopyIcon />
-              </a>
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive"
-              aria-label={`Delete ${theme.name}`}
-              title="Delete"
-              disabled={busy}
-              onClick={() => {
-                setAsking(true);
-              }}
-            >
-              <Trash2Icon />
-            </Button>
+            {/* kept together when a narrow card wraps them */}
+            <span className="flex">
+              <Button size="icon" variant="ghost" className="size-8" asChild>
+                <a href={actions.customise} aria-label={`Copy ${theme.name}`} title="Copy">
+                  <CopyIcon />
+                </a>
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="size-8"
+                aria-label={`Export ${theme.name}`}
+                title="Export"
+                onClick={actions.onExport}
+              >
+                <DownloadIcon />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="size-8 text-destructive"
+                aria-label={`Delete ${theme.name}`}
+                title="Delete"
+                disabled={busy}
+                onClick={() => {
+                  setAsking(true);
+                }}
+              >
+                <Trash2Icon />
+              </Button>
+            </span>
           </>
         ) : (
           <Button size="sm" variant="outline" asChild>

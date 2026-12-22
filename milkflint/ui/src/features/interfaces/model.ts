@@ -15,6 +15,7 @@ import { isMac } from '@/lib/schemas';
 import { portLabel } from '../dashboard/ports';
 import { zoneTitles } from '../firewall/model';
 import type { FeatureId } from '../ids';
+import { isWanPort } from '../multi-wan/sections';
 import { extraLabels, extraPage, isExtraNetwork } from '../networks';
 import { OVPN, SERVER } from '../remote-access/sections';
 import { isTunnelName } from '../vpn-client/sections';
@@ -31,6 +32,7 @@ export interface Keeper {
 /** The page that keeps an interface; undefined for one made in LuCI. */
 export function keeperOf(name: string): Keeper | undefined {
   if (name === 'wan' || name === 'wan6') return { page: 'internet', title: 'Internet' };
+  if (isWanPort(name)) return { page: 'multi-wan', title: 'Multi-WAN' };
   if (name === 'lan') return { page: 'lan', title: 'LAN & DHCP' };
   if (isExtraNetwork(name)) return extraPage(name);
   if (isTunnelName(name)) return { page: 'vpn-client', title: 'Send through a VPN' };
@@ -77,6 +79,7 @@ export interface InterfaceRow {
 
 function labelOf(name: string, network: readonly Section[], milkflint: readonly Section[]): string | undefined {
   if (name === 'wan6') return 'Internet (IPv6)';
+  if (isWanPort(name)) return 'Internet · LAN ' + name.slice('mfwan_lan'.length);
   if (name === 'loopback') return 'The router itself';
   if (isExtraNetwork(name)) return extraLabels(milkflint)[name];
   if (isTunnelName(name)) return tunnelLabel(name, milkflint, network);
@@ -176,10 +179,9 @@ export function deviceRows(
   const sections = network.filter((s) => s['.type'] === 'device' && str(s, 'name') !== undefined);
   const sectionOf = (name: string): Section | undefined => sections.find((s) => str(s, 'name') === name);
   const kinds = new Set(['bridge', 'vlan', ...(ports.length === 0 ? ['ethernet'] : [])]);
-  const wanDevice = str(
-    network.find((s) => s['.type'] === 'interface' && s['.name'] === 'wan'),
-    'device',
-  );
+  const wanDevices = network
+    .filter((s) => s['.type'] === 'interface' && (s['.name'] === 'wan' || isWanPort(s['.name'])))
+    .map((s) => str(s, 'device'));
   const names = [
     ...ports.map((p) => p.device),
     ...sections.map((s) => str(s, 'name') ?? ''),
@@ -197,7 +199,7 @@ export function deviceRows(
       macaddr: str(s, 'macaddr'),
       mtu: str(s, 'mtu'),
       ports: s === undefined ? (d?.['bridge-members'] ?? []) : list(s, 'ports'),
-      internet: port?.role === 'wan' || name === wanDevice,
+      internet: port?.role === 'wan' || wanDevices.includes(name),
     };
   });
 }

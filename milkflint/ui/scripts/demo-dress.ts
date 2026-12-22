@@ -9,13 +9,15 @@
 //   node scripts/demo-dress.ts
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { recordingSchema } from '../src/demo/recording.ts';
+import { type Entry, recordingSchema } from '../src/demo/recording.ts';
 
 const raw = fileURLToPath(new URL('../demo/recording.raw.json', import.meta.url));
 const out = fileURLToPath(new URL('../demo/recording.json', import.meta.url));
 const config = readFileSync(fileURLToPath(new URL('../../source/config.seed', import.meta.url)), 'utf8');
 const version = /^CONFIG_VERSION_NUMBER="([^"]+)"/m.exec(config)?.[1] ?? 'demo';
 
+const revision = 'r33513-2781973f34';
+const kernel = '6.12.121';
 const recording = recordingSchema.parse(JSON.parse(readFileSync(raw, 'utf8')));
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -35,20 +37,36 @@ function* objects(v: unknown): Generator<Record<string, unknown>> {
   }
 }
 
+// Keep a short loop of counters. Never include the duplicate, unedited UCI
+// replies, or the VM's probe history (the demo generates its own).
+const { calls, uci } = recording;
+const reply = (data: unknown, params: unknown = {}): Entry => ({ params, samples: [{ t: 0, r: [0, data] }] });
+delete calls['uci.get'];
+for (const entries of Object.values(calls)) {
+  for (const entry of entries) entry.samples = entry.samples.slice(0, 10);
+}
+calls['milkflint.netquality.status'] = (calls['milkflint.netquality.status'] ?? []).filter(
+  (e) => isObject(e.params) && e.params['since'] === 0,
+);
+for (const a of answers('milkflint.netquality.status')) if (isObject(a)) a['samples'] = [];
+
 // --- the board and the firmware
 for (const b of answers('system.board')) {
   if (!isObject(b)) continue;
   b['model'] = 'GL.iNet GL-MT6000';
   b['board_name'] = 'glinet,gl-mt6000';
   b['system'] = 'ARMv8 Processor rev 4';
-  b['kernel'] = '6.12.120';
+  b['kernel'] = kernel;
   b['rootfs_type'] = 'squashfs';
   if (isObject(b['release'])) {
     const r = b['release'];
     r['distribution'] = 'MilkFlint';
     r['version'] = version;
+    r['revision'] = revision;
+    r['firmware_url'] = 'https://github.com/OddBlueDog/openwrt/releases';
+    delete r['builddate'];
     r['target'] = 'mediatek/filogic';
-    r['description'] = `MilkFlint ${version} ${typeof r['revision'] === 'string' ? r['revision'] : ''}`.trim();
+    r['description'] = `MilkFlint ${version} ${revision}`;
   }
 }
 
@@ -122,13 +140,21 @@ recording.uci['wireless'] = without(
 for (const e of recording.calls['luci-rpc.getWirelessDevices'] ?? [])
   for (const s of e.samples) if (Array.isArray(s.r) && isObject(s.r[1])) s.r[1] = without(s.r[1], (radio) => sixGhz.has(radio));
 
-// --- Wi-Fi devices: connected for hours, not since the VM booted
-const CONNECTED = [5 * 3600 + 1200, 26 * 3600 + 300];
-for (const a of answers('iwinfo.assoclist')) {
-  if (!isObject(a) || !Array.isArray(a['results'])) continue;
-  a['results'].forEach((st, i) => {
-    if (isObject(st) && typeof st['connected_time'] === 'number') st['connected_time'] += CONNECTED[i % CONNECTED.length] ?? 0;
-  });
+// hwsim's link speeds can be lower than the measured throughput. Show
+// two-stream Wi-Fi 6 links at the configured width of each access point.
+for (const entry of calls['iwinfo.assoclist'] ?? []) {
+  const low = isObject(entry.params) && entry.params['device'] === 'phy0-ap0';
+  const link = { ht: false, vht: false, he: true, nss: 2, mcs: 9, mhz: low ? 20 : 80, rate: low ? 229400 : 960800 };
+  for (const sample of entry.samples) {
+    if (!Array.isArray(sample.r) || !isObject(sample.r[1])) continue;
+    const stations = sample.r[1]['results'];
+    if (!Array.isArray(stations)) continue;
+    for (const station of stations.filter(isObject)) {
+      if (typeof station['connected_time'] === 'number') station['connected_time'] += (low ? 5 : 26) * 3600;
+      if (isObject(station['rx'])) Object.assign(station['rx'], link);
+      if (isObject(station['tx'])) Object.assign(station['tx'], link);
+    }
+  }
 }
 // the radios' place on the board, as the router's own Wi-Fi reports it
 const RADIO_PATHS: Record<string, string> = {
@@ -158,38 +184,180 @@ for (const a of answers('milkflint.storage.status')) {
   }
 }
 
-// --- the VM's own helpers (the boot flag that starts its pretend devices,
-// their scripts, processes and log lines, the bridge table that keeps their
-// DHCP in): not on a router, so not in the demo
-const VM_HELPER = /\buivm\b|ui-vm/;
-for (const a of answers('file.read')) {
-  if (isObject(a) && typeof a['data'] === 'string' && a['data'].startsWith('# Put your custom commands here'))
-    a['data'] =
-      '# Put your custom commands here that should be executed once\n# the system init finished. By default this file does nothing.\n\nexit 0\n';
+// --- No command lines, keys, certificates, scripts or raw logs. Even the
+// VM's logs can include addresses from outside the simulated network.
+delete calls['file.read'];
+delete calls['milkflint.traffic.periods'];
+calls['file.list'] = [reply({ entries: [] }, { path: '/etc/apk/keys' })];
+for (const a of answers('milkflint.https.status')) if (isObject(a)) a['cert'] = null;
+for (const a of answers('milkflint.processes')) {
+  if (!isObject(a) || !Array.isArray(a['processes'])) continue;
+  a['processes'] = a['processes']
+    .filter(isObject)
+    .filter((p) => !/ui-vm|demo-load|iperf|curl/.test(String(p['name'])))
+    .map((p) => ({ ...p, cmd: '' }));
 }
-for (const name of Object.keys(recording.calls).filter((n) => n.startsWith('milkflint.logs.'))) {
-  for (const a of answers(name)) {
-    if (!isObject(a) || !Array.isArray(a['lines'])) continue;
-    a['lines'] = a['lines']
-      .filter((l: unknown) => typeof l !== 'string' || !/ui-vm|parameters "uivm"|\]\s+uivm$/.test(l))
-      .map((l: unknown) => (typeof l === 'string' ? l.replace(/ uivm\b/, '') : l));
+const logs: Record<string, string[]> = {
+  system: [
+    'netifd: Interface lan is now up',
+    'netifd: Interface wan is now up',
+    'dnsmasq-dhcp: DHCPACK(br-lan) 192.168.1.159 02:00:00:00:03:00 thinkpad',
+  ],
+  kernel: [`[    0.000000] Linux version ${kernel}`, '[   12.140000] br-lan: port 1(lan1) entered forwarding state'],
+  wifi: ['phy0-ap0: AP-ENABLED', 'phy1-ap0: AP-ENABLED', 'phy1-ap0: AP-STA-CONNECTED 02:00:00:00:02:00'],
+  banip: ['banIP: Blocklists loaded', 'banIP: Outbound connection to 203.0.113.66 blocked'],
+};
+calls['milkflint.banip.log'] = [reply({ ok: true, lines: logs['banip'] })];
+calls['milkflint.banip.mail_get'] = [reply({ installed: false, profile: '', password: false, elsewhere: false })];
+for (const e of calls['milkflint.logs.read'] ?? []) {
+  const kind = isObject(e.params) ? String(e.params['kind']) : '';
+  e.samples = [{ t: 0, r: [0, { lines: logs[kind] ?? [], truncated: false }] }];
+}
+for (const section of Object.values(uci['wireless'] ?? {})) {
+  if ('key' in section) section['key'] = 'demo-wifi-only';
+}
+for (const a of answers('luci-rpc.getWirelessDevices')) for (const o of objects(a)) delete o['key'];
+for (const a of answers('luci-rpc.getHostHints')) {
+  if (!isObject(a)) continue;
+  for (const mac of Object.keys(a)) if (!/^(02:00:00|52:5[456]:)/i.test(mac)) Reflect.deleteProperty(a, mac);
+  a['52:55:C0:A8:01:02'] = { name: 'desktop.lan', ipaddrs: ['192.168.1.2'], ip6addrs: [] };
+}
+for (const a of answers('milkflint.connections.list')) {
+  if (!isObject(a) || !Array.isArray(a['rows'])) continue;
+  a['rows'].filter(isObject).forEach((row, i) => {
+    const host = String(1 + (i % 250));
+    row['remote'] = row['l3'] === 'ipv6' ? `2001:db8::${host}` : `198.51.100.${host}`;
+    if (row['rport'] === 8199) row['rport'] = 443;
+  });
+}
+
+// Keep the VM's aggregate filter counters and public list catalog. The
+// lookups and rules below use reserved names only.
+const filtered = ['banners.example', 'metrics.example', 'tracker.example'];
+const allowed = ['news.example', 'video.example', 'music.example'];
+const top = (keys: string[]) => keys.map((key, i) => ({ key, name: null, count: 120 - i * 25, over: 0, blocked: 0 }));
+calls['milkflint.dnsfilter.top'] = [
+  reply({ rows: top(filtered) }, { list: 'blocked' }),
+  reply({ rows: top(allowed) }, { list: 'allowed' }),
+  reply(
+    {
+      rows: [
+        { key: '192.168.1.159', name: 'thinkpad', count: 712, over: 0, blocked: 128 },
+        { key: '192.168.1.110', name: 'pixel-8', count: 487, over: 0, blocked: 86 },
+      ],
+    },
+    { list: 'devices' },
+  ),
+];
+const recent = [...filtered, ...allowed].map((name, i) => ({
+  name,
+  at: 2585 - i * 12,
+  device: i % 2 === 0 ? '192.168.1.159' : '192.168.1.110',
+  type: 1,
+  outcome: filtered.includes(name) ? 'blocked' : 'forwarded',
+  lists: filtered.includes(name) ? ['hagezi-pro'] : [],
+  took_us: filtered.includes(name) ? 120 : 9200,
+}));
+calls['milkflint.dnsfilter.recent'] = [reply({ now: 2587, rows: recent, kept: recent.length, more: false }, { newest: 50 })];
+calls['milkflint.dnsfilter.rules'] = [reply({ text: '||ads.example^', check: { lines: 1, rules: 1, problems: [] } })];
+
+// Firewall and Port forwards read only per-rule counters. Keep no shell
+// output or firewall dump from the recording.
+const nftables = [
+  { chain: 'input_wan', comment: '!fw4: Allow-DHCP-Renew', packets: 12 },
+  { chain: 'dstnat_wan', comment: '!fw4: Game server', packets: 28 },
+].map(({ chain, comment, packets }) => ({
+  rule: { table: 'fw4', chain, comment, expr: [{ counter: { packets, bytes: packets * 80 } }] },
+}));
+calls['file.exec'] = [
+  reply(
+    { code: 0, stdout: JSON.stringify({ nftables }) },
+    { command: '/usr/sbin/nft', params: ['--terse', '--json', 'list', 'ruleset'] },
+  ),
+];
+
+// Keep both Data usage views on the same counters. Each simulated device
+// contributes its traffic to one application in this small example.
+const apps = ['HTTPS', 'QUIC', 'HTTPS', 'HTTP', 'DNS'];
+for (const a of answers('milkflint.traffic.usage')) {
+  if (!isObject(a) || !Array.isArray(a['columns']) || !Array.isArray(a['data'])) continue;
+  a['columns'].push('layer7');
+  const rows = a['data'].filter((row: unknown) => Array.isArray(row) && row[1] !== '192.168.1.1');
+  rows.forEach((row: unknown, i) => {
+    if (Array.isArray(row)) row.push(apps[i] ?? 'other');
+  });
+  a['data'] = rows;
+}
+
+// --- The VM has no channel survey or Ethernet driver.
+for (const name of ['iwinfo.info', 'iwinfo.assoclist', 'luci-rpc.getWirelessDevices'])
+  for (const a of answers(name)) for (const o of objects(a)) if ('noise' in o) o['noise'] = -94;
+for (const e of calls['iwinfo.survey'] ?? []) {
+  const low = isObject(e.params) && e.params['device'] === 'phy0-ap0';
+  for (const s of e.samples) {
+    const active = 600000 + s.t;
+    s.r = [
+      0,
+      { results: [{ mhz: low ? 2437 : 5180, active_time: active, busy_time: Math.round(active * (low ? 0.31 : 0.18)) }] },
+    ];
   }
 }
-for (const a of answers('milkflint.processes')) {
-  if (isObject(a) && Array.isArray(a['processes']))
-    a['processes'] = a['processes'].filter(
-      (p: unknown) => !isObject(p) || ![p['name'], p['cmd']].some((s) => typeof s === 'string' && VM_HELPER.test(s)),
-    );
+const cpus = [0, 1, 2, 3];
+for (const a of answers('milkflint.tuning.status')) {
+  if (!isObject(a)) continue;
+  if (Array.isArray(a['radios'])) a['radios'] = a['radios'].slice(0, 2);
+  a['steering'] = { cpus: 4, ethernet: cpus, wifi: cpus, rps: [], realtime: true };
+  a['tx_tokens'] = { mode: 'indexed', reason: null };
+  if (isObject(a['knobs']))
+    Object.assign(a['knobs'], {
+      rx_delay: 80,
+      rx_dim_per_ring: false,
+      qdma_tx_dim: false,
+      lan_rps: [1, 2, 3],
+      pdma_stag: false,
+      dsa_gro: false,
+      wifi_retries: 15,
+      wifi_vo_aggr: true,
+      wifi_indexed_tokens: true,
+      defer_udp: true,
+      wifi_fdb: true,
+      cached_xmit: true,
+      upload_hash: true,
+      tx_segments: true,
+    });
 }
-for (const a of answers('file.exec')) {
-  if (!isObject(a) || typeof a['stdout'] !== 'string' || !a['stdout'].startsWith('{"nftables"')) continue;
-  const nft = JSON.parse(a['stdout']) as { nftables: Record<string, Record<string, unknown>>[] };
-  nft.nftables = nft.nftables.filter((item) => {
-    const o = Object.values(item)[0];
-    return !(isObject(o) && o['family'] === 'bridge' && (o['table'] === 'uivm' || o['name'] === 'uivm'));
-  });
-  a['stdout'] = JSON.stringify(nft);
+for (const e of calls['milkflint.pipeline'] ?? []) {
+  for (const s of e.samples) {
+    if (!Array.isArray(s.r) || !isObject(s.r[1])) continue;
+    const data = s.r[1];
+    data['rss'] = { dev: 'eth1', rings: 4, table: [0, 43, 43, 42] };
+    data['rings'] = cpus.map((ring) => {
+      const runs = Math.floor(s.t / (ring + 2));
+      return {
+        ring,
+        irq: { irq: 120 + ring, cpus: [ring], count: runs },
+        thread: { name: `napi/eth1-${String(ring)}`, cpus: [ring], time: Math.floor(runs / 400), runs, wait: runs * 1200 },
+      };
+    });
+  }
 }
+for (const a of answers('milkflint.adminpassword.status')) if (isObject(a)) a['set'] = true;
+const milkflint = uci['milkflint'];
+if (milkflint) {
+  milkflint['steering'] = {
+    '.type': 'steering',
+    '.name': 'steering',
+    defer_udp: '1',
+    wifi_fdb: '1',
+    cached_xmit: '1',
+    upload_hash: '1',
+  };
+  if (milkflint['wifi']) milkflint['wifi']['tx_segments'] = '1';
+  milkflint['gro'] = { '.type': 'gro', '.name': 'gro', udp_fraglist: '1' };
+  milkflint['cake'] = { '.type': 'cake', '.name': 'cake', rtt_track: '1', rwnd_clamp: 'auto' };
+  if (milkflint['datastats']) milkflint['datastats']['history'] = '1';
+}
+calls['milkflint.cake_rtt'] = [reply({ track: true, wan: ['eth1'], rwnd_clamp: 2, conns: 14, held: 2 })];
 
 // --- the internet side: QEMU's user network (10.0.2.x) becomes a provider's
 // addresses, from the range set aside for examples (RFC 5737)
@@ -202,8 +370,7 @@ const ADDRESSES: [RegExp, string][] = [
 let text = JSON.stringify(recording);
 for (const [from, to] of ADDRESSES) text = text.replace(from, to);
 for (const [from, to] of Object.entries(RADIO_PATHS)) text = text.replaceAll(from, to);
-// the kernel's line for the pretend USB drive, as the stick above
-text = text.replaceAll('QEMU     QEMU HARDDISK    2.5+', 'USB      Flash Drive      1.00');
+text = text.replaceAll('1.9.2-r1005', '1.9.2-r1006').replaceAll('1.0.1-r1001', '1.0.2-r1001');
 
 // still a recording the demo can read
 recordingSchema.parse(JSON.parse(text));

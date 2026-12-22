@@ -20,6 +20,18 @@ test('the image is told by its name', () => {
   assert.equal(imageKind('immortalwrt-24.10.0-mediatek-filogic-glinet_gl-mt6000-squashfs-sysupgrade.bin'), 'unknown');
 });
 
+test('what the image says inside counts before its name', () => {
+  assert.equal(imageKind('firmware.bin', 'MilkFlint'), 'milkflint');
+  // renamed by hand, or by someone who means harm: settings aren't kept by default
+  assert.equal(imageKind(MILKFLINT, 'OpenWrt'), 'openwrt');
+  assert.equal(imageKind(MILKFLINT, 'ImmortalWrt'), 'unknown');
+  // GL.iNet's say OpenWrt inside
+  assert.equal(imageKind(GLINET, 'OpenWrt'), 'glinet');
+  // one that couldn't be looked into goes by its name
+  assert.equal(imageKind(MILKFLINT, null), 'milkflint');
+  assert.equal(keepChoice({ running: 'MilkFlint', image: MILKFLINT, distribution: 'OpenWrt', allowBackup: true }).keep, false);
+});
+
 test('MilkFlint to a MilkFlint image keeps the settings', () => {
   const c = keepChoice({ running: 'MilkFlint', image: MILKFLINT, allowBackup: true });
   assert.equal(c.keep, true);

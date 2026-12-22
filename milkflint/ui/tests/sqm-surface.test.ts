@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type SqmData, sqmData } from '../src/features/sqm/model.ts';
 import {
-  backgroundRisk,
   classDelays,
   suggestedLimit,
   linkUnasked,
@@ -64,9 +63,11 @@ test('More settings names what isn’t at its usual value', () => {
   assert.deepEqual(moreSummary(data.form, data), []);
   assert.deepEqual(
     moreSummary({ ...data.form, prioritise: true, latency: 'low', perDevice: true, restoreDscp: true, device: 'eth0' }, data),
-    ['Low latency target', 'Shapes eth0'],
+    ['Low latency target', 'Sorted by traffic type', 'Shapes eth0'],
   );
   assert.deepEqual(moreSummary({ ...data.form, latency: 'custom' }, data), ['Custom latency target']);
+  const managed = { ...data, priorities: { ...data.priorities, on: true } };
+  assert.deepEqual(moreSummary({ ...data.form, prioritise: true }, managed), ['Sorted by Traffic priorities']);
 });
 
 test('a direction’s rate and its share of the shaped speed', () => {
@@ -94,30 +95,6 @@ test('calculate limits from decimal speed tests at kbit resolution', () => {
   assert.equal(suggestedLimit('0.001'), '0.001');
   assert.equal(suggestedLimit('51.123'), '46.011');
   for (const v of ['', '-1', '0.0001', '0', '15000', '12.3.4', '1e3', 'infinity']) assert.equal(suggestedLimit(v), undefined);
-});
-
-test('Background warning follows the effective draft queue, detector choices and active custom rules', () => {
-  const f = { ...load([]).form, enabled: true, automatic: true, downloadMbit: '500', multiQueue: 'auto' as const };
-  assert.equal(backgroundRisk(f, false), false);
-  assert.equal(backgroundRisk(f, true), true);
-  assert.equal(backgroundRisk({ ...f, downloadMbit: '1000' }, false), true);
-  assert.equal(backgroundRisk({ ...f, multiQueue: 'off' }, true), false);
-  assert.equal(backgroundRisk({ ...f, multiQueue: 'off' }, true, true), true);
-  assert.equal(backgroundRisk({ ...f, automatic: false, multiQueue: 'off' }, true, true), false);
-  assert.equal(backgroundRisk({ ...f, p2p: 'observe', downloads: 'off' }, true), false);
-  assert.equal(backgroundRisk({ ...f, enabled: false }, true), false);
-  const rule = {
-    enabled: true,
-    device: '192.168.1.10',
-    protocol: 'any' as const,
-    ports: '',
-    subnet: '',
-    priority: 'background' as const,
-  };
-  const custom = { ...f, automatic: false, custom: true, rules: [rule] };
-  assert.equal(backgroundRisk(custom, true), true);
-  assert.equal(backgroundRisk({ ...custom, rules: [{ ...rule, enabled: false }] }, true), false);
-  assert.equal(backgroundRisk({ ...custom, custom: false }, true), false);
 });
 
 test('show a quiet priority’s highest peak, even on a different queue from its worst average', () => {

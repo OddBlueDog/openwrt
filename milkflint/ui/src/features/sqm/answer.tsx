@@ -16,7 +16,7 @@ import { pageLink, type Route } from '@/lib/router';
 import { SHAPING_BUSY } from '../dashboard/model';
 import { delayMs } from './cake';
 import type { LiveDirection, SqmLive } from './live';
-import type { PriorityReadings } from './priority-readings';
+import type { QueueRead } from './priority-readings';
 import { utilisation } from './priority-figures';
 
 /** A link to another page inside a sentence. */
@@ -133,7 +133,7 @@ export function ShapingNow({
   savedOn,
   enabled,
 }: {
-  live: { data: SqmLive | undefined; error: unknown; readings: PriorityReadings };
+  live: { data: SqmLive | undefined; error: unknown; queues: QueueRead };
   /** what's not running as saved, once it has lasted past a restart */
   problems: readonly string[];
   advanced: (() => void) | undefined;
@@ -142,7 +142,7 @@ export function ShapingNow({
   enabled: boolean;
 }): ReactElement {
   const directions = live.data?.directions ?? [];
-  const state = live.readings.queues.state;
+  const state = live.queues.state;
   // late answers: the last readings stay up, and say so
   const stale = state === 'Updates paused' && directions.length > 0;
   const unavailable = !stale && (state === 'Unavailable' || state === 'Updates paused');

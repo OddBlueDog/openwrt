@@ -47,6 +47,8 @@ export interface SettingsForm<T extends object> {
   dirty: boolean;
   /** An error is showing: Save is disabled. */
   invalid: boolean;
+  /** A save is on its way, from the press on. */
+  saving: boolean;
   /** Check everything; save when it passes, else show what's wrong and focus the first bad field. */
   save: () => void;
   /** Back to the saved settings. */
@@ -59,7 +61,7 @@ function keysOf<T extends object>(value: T): (keyof T)[] {
 }
 
 /** `current` with each top-level value that's still as it was in `before` taken from `next`. */
-function keepEdits<T extends object>(current: T, before: T, next: T): T {
+export function keepEdits<T extends object>(current: T, before: T, next: T): T {
   const merged = { ...current };
   for (const key of keysOf(next)) {
     if (evaluate(current[key], before[key])) merged[key] = next[key];
@@ -137,13 +139,15 @@ export function useSettingsForm<T extends object>({
 
   const dirty = useSelector(form.store, (state) => !evaluate(state.values, saved));
   const invalid = useSelector(form.store, (state) => !state.isValid);
+  const saving = useSelector(form.store, (state) => state.isSubmitting);
   const save = useCallback(() => {
-    void form.handleSubmit();
+    // the form itself would take a second press as a second save
+    if (!form.state.isSubmitting) void form.handleSubmit();
   }, [form]);
   const discard = useCallback(() => {
     form.reset();
   }, [form]);
-  return { form, dirty, invalid, save, discard };
+  return { form, dirty, invalid, saving, save, discard };
 }
 
 /** The whole form's values, kept current: for what a page works out from them (a range, a warning). */

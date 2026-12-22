@@ -5,12 +5,12 @@ import {
   omittedFields,
   outsideSources,
   routeSkip,
-  severalIssue,
   sourceNetwork,
   unsupportedOwner,
-} from '../src/features/sqm/priority-context.ts';
-import { internetQueue, sqmData, sqmFormSchema, toChanges, type SqmSources } from '../src/features/sqm/model.ts';
-import { newRule } from '../src/features/sqm/priority-presets.ts';
+} from '../src/features/priorities/priority-context.ts';
+import { priorityData, priorityFormSchema, severalIssue, toChanges } from '../src/features/priorities/model.ts';
+import { internetQueue, sqmData, type SqmSources, toChanges as smartQueueChanges } from '../src/features/sqm/model.ts';
+import { newRule } from '../src/features/priorities/priority-presets.ts';
 import { applied, section } from './uci-fixture.ts';
 
 const wan = section('queue', 'internet', {
@@ -57,7 +57,7 @@ const sources: SqmSources = {
 };
 
 test('connection scope follows router addresses, inside zones and server tunnels without treating every private address as local', () => {
-  const ctx = sqmData(sources).priorityContext;
+  const ctx = priorityData(sources).context;
   assert.equal(ctx.hasMarkRules, true);
   assert.equal(ctx.hasDscpRules, true);
   for (const dest of [
@@ -81,13 +81,13 @@ test('connection scope follows router addresses, inside zones and server tunnels
   for (const owner of ['10.8.0.33', 'fd00:12::42', '203.0.113.60', '192.168.1.1', 'router'])
     assert.ok(unsupportedOwner(owner, ctx));
   assert.equal(unsupportedOwner('192.168.1.4', ctx), false);
-  const disabled = sqmData({
+  const disabled = priorityData({
     ...sources,
     firewall: [
       section('rule', 'vpn', { target: 'MARK', enabled: '0' }),
       section('rule', 'other', { target: 'DSCP', enabled: '0' }),
     ],
-  }).priorityContext;
+  }).context;
   assert.equal(disabled.hasMarkRules, false);
   assert.equal(disabled.hasDscpRules, false);
 });
@@ -117,11 +117,11 @@ test('covered networks and policy routes are read as the worker reads them', () 
     { interface: 'relay', proto: 'dhcp', l3_device: 'eth3', 'ipv4-address': [{ address: '172.16.0.2', mask: 24 }] },
     { interface: 'wan', proto: 'dhcp', l3_device: 'eth1', 'ipv4-address': [{ address: '203.0.113.60', mask: 24 }] },
   ];
-  const ctx = sqmData({
+  const ctx = priorityData({
     ...sources,
     firewall: [...fw, section('zone', 'more', { name: 'lan', network: 'lan2' })],
     network: { config: [], interfaces },
-  }).priorityContext;
+  }).context;
   assert.deepEqual(
     ctx.sourceNetworks.map((n) => [n.prefix, n.main]),
     [
@@ -147,52 +147,94 @@ test('covered networks and policy routes are read as the worker reads them', () 
   assert.equal(routeSkip('192.168.2.9', '02:00:00:00:00:60', ctx), 'skipped');
   assert.equal(routeSkip('192.168.2.9', undefined, ctx), 'skipped');
   // The lan zone's rule doesn't reach the guest zone, and a disabled rule reaches nobody.
-  const guestOnly = sqmData({
+  const guestOnly = priorityData({
     ...sources,
     firewall: [...fw.slice(0, 4), ...fw.slice(5)],
     network: { config: [], interfaces },
-  }).priorityContext;
+  }).context;
   assert.equal(routeSkip('192.168.2.9', '02:00:00:00:00:50', guestOnly), undefined);
   // fw4's "all but": everyone in the zone except the named device.
-  const allBut = sqmData({
+  const allBut = priorityData({
     ...sources,
     firewall: [...fw.slice(0, 1), section('rule', 'vpn', { target: 'MARK', src: '*', src_mac: ['!02:00:00:00:00:44'] })],
     network: { config: [], interfaces },
-  }).priorityContext;
+  }).context;
   assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:45', allBut), 'skipped');
   assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:44', allBut), undefined);
   assert.equal(routeSkip('192.168.1.50', undefined, allBut), 'unknown');
-  assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:45', sqmData(sources).priorityContext), 'skipped');
+  assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:45', priorityData(sources).context), 'skipped');
+});
+
+test('without a queue that sorts by mark, a device on a VPN isn’t skipped', () => {
+  const vpn = { ...sources, firewall: [firewall[0] ?? {}, section('rule', 'vpn', { target: 'MARK', src: '*' })] } as SqmSources;
+  const skip = (over: Partial<SqmSources>): unknown =>
+    routeSkip('192.168.1.50', '02:00:00:00:00:45', priorityData({ ...vpn, ...over }).context);
+  assert.equal(skip({}), 'skipped');
+  assert.equal(skip({ sqm: [] }), undefined);
+  assert.equal(skip({ sqm: [Object.assign({}, wan, { enabled: '0' })] }), undefined);
+  // on, but without the settings that sort by mark: the worker restores marks itself then
+  const unsorted = section('priorities', 'priorities', {
+    enabled: '1',
+    automatic: '1',
+    queue: 'internet',
+    interface: 'pppoe-wan',
+  });
+  assert.equal(skip({ milkflint: [unsorted] }), undefined);
 });
 
 test('queue binding prefers the named section on PPPoE moves, excludes other shapers and detects ambiguous or stale bindings', () => {
   const bound = (queue: string, device: string) =>
     sqmData({ ...sources, milkflint: [section('priorities', 'priorities', { enabled: '1', queue, interface: device })] })
-      .priorityContext;
+      .priorities;
   assert.equal(internetQueue(sources.sqm), wan);
   assert.equal(internetQueue(other), undefined);
-  assert.equal(bound('internet', 'eth1').queueIssue, undefined);
-  assert.equal(bound('renamed', 'pppoe-wan').queueIssue, undefined);
-  assert.match(bound('wg_out', 'pppoe-wan').queueIssue ?? '', /different/);
-  assert.match(bound('renamed', 'eth1').queueIssue ?? '', /missing/);
-  // A second queue that could be the internet's: Your line still edits the
+  assert.equal(bound('internet', 'eth1').issue, undefined);
+  assert.equal(bound('renamed', 'pppoe-wan').issue, undefined);
+  assert.match(bound('wg_out', 'pppoe-wan').issue ?? '', /different/);
+  assert.match(bound('renamed', 'eth1').issue ?? '', /missing/);
+  // A second queue that could be the internet's: Smart Queue still edits the
   // first, and only a draft with a priority switch on is held back.
   const two = sqmData({ ...sources, sqm: [wan, section('queue', 'wan2', { interface: 'eth3' })] });
-  assert.equal(two.priorityContext.severalQueues, true);
-  assert.equal(two.priorityContext.queueIssue, undefined);
+  assert.equal(two.priorities.several, true);
+  assert.equal(two.priorities.issue, undefined);
   assert.equal(two.queue, wan);
-  assert.equal(severalIssue(two.priorityContext, { automatic: false, custom: false }), undefined);
-  assert.match(severalIssue(two.priorityContext, { automatic: true, custom: false }) ?? '', /Several/);
-  assert.match(severalIssue(two.priorityContext, { automatic: false, custom: true }) ?? '', /Several/);
+  assert.equal(severalIssue(two, { automatic: false, custom: false }), undefined);
+  assert.match(severalIssue(two, { automatic: true, custom: false }) ?? '', /Several/);
+  assert.match(severalIssue(two, { automatic: false, custom: true }) ?? '', /Several/);
+  // With none of them on, there's no queue to be wrong about.
+  const resting = Object.assign({}, wan, { enabled: '0' });
+  const idle = sqmData({ ...sources, sqm: [resting, section('queue', 'wan2', { interface: 'eth3' })] });
+  assert.equal(severalIssue(idle, { automatic: true, custom: true }), undefined);
+  const second = sqmData({ ...sources, sqm: [resting, section('queue', 'wan2', { interface: 'eth3', enabled: '1' })] });
+  assert.match(severalIssue(second, { automatic: true, custom: true }) ?? '', /Several/);
+  // Neither page's save picks one of them for the priorities.
+  const on = [section('priorities', 'priorities', { enabled: '1' })];
+  for (const [sqm, binds] of [
+    [[resting], true],
+    [[resting, section('queue', 'wan2', { interface: 'eth3' })], false],
+  ] as const) {
+    const d = priorityData({ ...sources, sqm: [...sqm], milkflint: on });
+    const saves = [
+      smartQueueChanges({ ...d.sqm.form, uploadMbit: '25' }, d.sqm),
+      toChanges({ ...d.form, watchPriority: !d.form.watchPriority }, d),
+    ];
+    for (const changes of saves) {
+      assert.ok(changes.length > 0);
+      assert.equal(
+        changes.some((c) => c.op === 'set' && 'section' in c && c.section === 'priorities' && 'queue' in c.values),
+        binds,
+      );
+    }
+  }
   // The other shapers' queues never count.
-  assert.equal(sqmData(sources).priorityContext.severalQueues, false);
-  assert.equal(severalIssue(sqmData(sources).priorityContext, { automatic: true, custom: true }), undefined);
-  assert.match(sqmData({ ...sources, milkflint: undefined }).priorityContext.loadIssue ?? '', /read/);
-  assert.equal(sqmData(sources).priorityContext.loadIssue, undefined);
+  assert.equal(sqmData(sources).priorities.several, false);
+  assert.equal(severalIssue(sqmData(sources), { automatic: true, custom: true }), undefined);
+  assert.match(sqmData({ ...sources, milkflint: undefined }).loadIssue ?? '', /read/);
+  assert.equal(sqmData(sources).loadIssue, undefined);
 });
 
 test('a discovered rule pair only changes the intended sections and preserves VPN, firewall, custom options and later rollback', () => {
-  const data = sqmData(sources);
+  const data = priorityData(sources);
   const v4 = {
     ...newRule('02:00:00:00:00:50'),
     name: 'Console',
@@ -204,7 +246,7 @@ test('a discovered rule pair only changes the intended sections and preserves VP
   };
   const rules = [v4, { ...v4, ports: '19133', subnet: '2001:db8::8/128' }];
   const before = { sqm: [...other, wan], firewall, milkflint: [] };
-  const form = sqmFormSchema(data).parse({ ...data.form, custom: true, rules });
+  const form = priorityFormSchema(data).parse({ ...data.form, custom: true, rules });
   const changes = toChanges(form, data);
   assert.deepEqual(
     changes.map((c) => c.config),
@@ -213,21 +255,28 @@ test('a discovered rule pair only changes the intended sections and preserves VP
   const on = applied(before, changes);
   assert.deepEqual(on['firewall'], firewall);
   assert.deepEqual(on['sqm']?.slice(0, other.length), other);
-  const active = sqmData({ ...sources, sqm: on['sqm'], milkflint: on['milkflint'] });
+  const active = priorityData({ ...sources, sqm: on['sqm'], milkflint: on['milkflint'] });
   assert.deepEqual(active.form.rules, rules);
   assert.equal(active.form.automatic, false);
-  assert.match(active.eqdiscOpts ?? '', /memlimit 6000000 fwmark 0xff/);
+  assert.match(active.sqm.eqdiscOpts ?? '', /memlimit 6000000 fwmark 0xff/);
   assert.deepEqual(toChanges(active.form, active), []);
   const off = applied(on, toChanges({ ...active.form, custom: false }, active));
   assert.deepEqual(off['sqm'], before.sqm);
-  assert.deepEqual(sqmData({ ...sources, sqm: off['sqm'], milkflint: off['milkflint'] }).form.rules, rules);
+  assert.deepEqual(priorityData({ ...sources, sqm: off['sqm'], milkflint: off['milkflint'] }).form.rules, rules);
 });
 
 test('the pause guard flags only unsaved fields the current writer would omit', () => {
-  const saved = sqmData(sources).form;
-  const draft = { ...saved, rules: [newRule('192.168.1.30')], trustDevices: false, p2p: 'observe' as const, p2pPeers: '9' };
-  assert.deepEqual(omittedFields(draft, saved), ['p2p', 'p2pPeers', 'rules', 'trustDevices']);
-  assert.deepEqual(omittedFields({ ...draft, custom: true }, saved), ['p2p', 'p2pPeers']);
+  const saved = priorityData(sources).form;
+  const draft = {
+    ...saved,
+    rules: [newRule('192.168.1.30')],
+    trustDevices: false,
+    p2p: 'observe' as const,
+    p2pPeers: '9',
+    lineMbit: '300',
+  };
+  assert.deepEqual([...omittedFields(draft, saved)].sort(), ['lineMbit', 'p2p', 'p2pPeers', 'rules', 'trustDevices']);
+  assert.deepEqual([...omittedFields({ ...draft, custom: true }, saved)].sort(), ['p2p', 'p2pPeers']);
   assert.deepEqual(omittedFields({ ...draft, automatic: true }, saved), []);
-  assert.deepEqual(omittedFields({ ...structuredClone(draft), uploadMbit: '20' }, draft), []);
+  assert.deepEqual(omittedFields({ ...structuredClone(draft), repair: true }, draft), []);
 });

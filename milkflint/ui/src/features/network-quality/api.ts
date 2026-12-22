@@ -12,9 +12,11 @@ const sampleSchema = z.object({
   internet: z.number().nullable(),
   /** The main DNS server's time (the first of dns_servers). */
   dns: z.number().nullable(),
-  /** Each DNS server's time by its key (host name or address); absent from older probes. */
+  /** False when the main DNS server's address wasn't known, so it wasn't asked: `dns` is null, but nothing was lost. */
+  dns_asked: z.boolean().optional(),
+  /** Each DNS server's time by its key (host name or address), without those whose address wasn't known; absent from older probes. */
   dns_servers: z.record(z.string(), z.number().nullable()).optional(),
-  /** Every 30 s: ms to each route's server by key (uk, eu, us), null when lost. */
+  /** Every 30 s: ms to each route's server by key (uk, eu, us), null when lost; without those whose address wasn't known. */
   routes: z.record(z.string(), z.number().nullable()).optional(),
 });
 export type Sample = z.output<typeof sampleSchema>;

@@ -21,6 +21,7 @@ import {
   forgetWhat,
   fullIpv6,
   leftDevices,
+  linkRate,
   matches,
   nameError,
   ofKind,
@@ -41,6 +42,7 @@ const device = (over: Partial<Device>): Device => ({
   ipv6: [],
   duids: [],
   wifi: undefined,
+  wired: undefined,
   online: false,
   leaseExpires: undefined,
   hosts: [],
@@ -77,10 +79,21 @@ test('the answer counts online devices, on Wi-Fi by band (lowest first) and wire
   assert.deepEqual(deviceCounts([]), { known: 0, online: 0, wifi: 0, wired: 0, bands: [] });
 });
 
+const lan2 = { port: 'lan2', speed: 2500, shared: false };
+
+test('a link’s speed: the Wi-Fi rate, or the port’s', () => {
+  assert.equal(linkRate(device({ online: true, wifi: wifi('5 GHz') })), 1e8);
+  assert.equal(linkRate(device({ online: true, wired: lan2 })), 2.5e9);
+  assert.equal(linkRate(device({ online: true })), undefined);
+});
+
 test('how a device is connected, in words', () => {
   assert.equal(connectionText(device({ online: true, wifi: wifi('5 GHz', 'home') })), '5 GHz · home');
   assert.equal(connectionText(device({ online: true, wifi: wifi(undefined, '') })), 'Wi-Fi');
   assert.equal(connectionText(device({ online: true })), 'Wired');
+  assert.equal(connectionText(device({ online: true, wired: lan2 })), 'Wired · LAN 2');
+  // as an access point
+  assert.equal(connectionText(device({ online: true, wired: { ...lan2, port: 'eth1' } })), 'Wired · WAN');
   assert.equal(connectionText(device({})), 'Offline');
 });
 
@@ -172,6 +185,9 @@ test('a name is checked before saving', () => {
   assert.equal(nameError(''), undefined);
   assert.equal(nameError('living-room-tv'), undefined);
   assert.ok(nameError('living room') !== undefined);
+  // dnsmasq won't start with the first two, and reads the rest as settings
+  for (const name of ['-', '-tv', 'ignore', 'infinite', '42', '2h', '30M']) assert.ok(nameError(name) !== undefined, name);
+  for (const name of ['tv-', '4k-tv', '2hours', 'ignored', '3d-printer']) assert.equal(nameError(name), undefined, name);
 });
 
 test('search finds a device by a fixed address on another network than the one its row shows', () => {

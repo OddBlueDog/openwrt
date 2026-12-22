@@ -27,6 +27,7 @@ import {
   type SqmForm,
 } from './model';
 import { LimitCalculator } from './limit-calculator';
+import { QueueMode } from './queue-mode';
 import { RttSettings } from './rtt-settings';
 import { customLinkLabel, linkNearText, linkUnasked, moreSummary } from './surface';
 
@@ -128,12 +129,12 @@ function ConnectionType({ form, values, data }: { form: Form; values: SqmForm; d
   );
 }
 
-function More({ form, values, data, errors }: SettingsProps): ReactElement {
+function More({ form, values, data, errors, showMode = false }: SettingsProps): ReactElement {
   const unusual = moreSummary(values, data);
   return (
     <MoreSettings
-      summary={unusual.length > 0 ? unusual.join(' · ') : 'Latency target, interface and round trips'}
-      forceOpen={errors.rwndClamp !== undefined}
+      summary={unusual.length > 0 ? unusual.join(' · ') : 'Latency target, interface, priorities and round trips'}
+      forceOpen={errors.rwndClamp !== undefined || showMode}
     >
       <form.Field name="latency">
         {(field) => (
@@ -173,6 +174,7 @@ function More({ form, values, data, errors }: SettingsProps): ReactElement {
           />
         )}
       </form.Field>
+      <QueueMode form={form} values={values} data={data} />
       <RttSettings form={form} values={values} data={data} />
     </MoreSettings>
   );
@@ -183,9 +185,11 @@ interface SettingsProps {
   values: SqmForm;
   data: SqmData;
   errors: SqmErrors;
+  /** a link asked for the queue's mode, under More settings */
+  showMode?: boolean;
 }
 
-export function SettingsCard({ form, values, data, errors }: SettingsProps): ReactElement {
+export function SettingsCard({ form, values, data, errors, showMode }: SettingsProps): ReactElement {
   const ackChanged = values.ackFilter !== data.form.ackFilter;
   const suggestAck = values.enabled && values.ackFilter === 'off' && suggestsAckFilter(values.downloadMbit, values.uploadMbit);
   return (
@@ -270,7 +274,7 @@ export function SettingsCard({ form, values, data, errors }: SettingsProps): Rea
             </Note>
           )}
         </div>
-        <More form={form} values={values} data={data} errors={errors} />
+        <More form={form} values={values} data={data} errors={errors} showMode={showMode ?? false} />
       </CardContent>
     </Card>
   );

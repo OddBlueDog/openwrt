@@ -12,6 +12,7 @@ import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { BLOCK_DOT, INTERCEPT_SECTIONS } from '../dns/intercept';
 import type { FeatureId } from '../ids';
 import { OVPN, SERVER, SERVER_FIREWALL } from '../remote-access/sections';
+import { isTailscaleSection, TAILSCALE } from '../tailscale/sections';
 import { isTunnelName, SHARED_FIREWALL, TUNNEL_META_TYPE, tunnelOfSection } from '../vpn-client/sections';
 import { defaultExtraLabel, EXTRA_IDS, extraFirewallSections, extraLabels, extraPage, isExtraNetwork } from '../networks';
 
@@ -390,6 +391,7 @@ export const zoneTitles: Readonly<Record<string, string>> = {
   lan: 'Home network',
   [SERVER]: 'Remote access (WireGuard)',
   [OVPN]: 'Remote access (OpenVPN)',
+  [TAILSCALE]: 'Tailscale',
 };
 
 /** "Internet", "Home network", a guest or VLAN network's label ("Guests", "Cameras"), or the zone's own name. */
@@ -408,6 +410,7 @@ export function zonePhrase(name: string | undefined, end: 'src' | 'dest', cfg: F
   if (name === 'lan') return 'your home network';
   if (isExtraNetwork(name)) return zoneTitle(name, cfg);
   if (name === SERVER || name === OVPN) return 'devices on remote access';
+  if (name === TAILSCALE) return 'your tailnet';
   if (isTunnelName(name)) return cfg.labels[name] === undefined ? 'the VPN' : `the VPN “${cfg.labels[name]}”`;
   return `zone “${name}”`;
 }
@@ -456,6 +459,7 @@ export function managerOf(section: string): { page: FeatureId; title: string } |
     managedBy[section] ??
     // each VPN tunnel's zone, forwardings, marks and kill switch, known by its name
     (tunnelOfSection(section) === undefined ? undefined : CLIENT_PAGE) ??
+    (isTailscaleSection(section) ? { page: 'tailscale', title: 'Tailscale' } : undefined) ??
     (devctlPart(section) === undefined ? undefined : { page: 'device-control', title: 'Device control' })
   );
 }

@@ -43,7 +43,8 @@ import {
   type Gro,
   groLabels,
   groNow,
-  groReason,
+  automaticGroHint,
+  forwardingSettings,
   groSizes,
   holdMs,
   sizeLabel,
@@ -281,9 +282,7 @@ export function GroCard({
   const dev = port?.dev ?? 'the internet port';
   const q = data.sqm;
   const groHint: Record<Gro, string> = {
-    auto: `Fraglist GRO: up to 16 KB a group when Smart Queue keeps grouped packets whole, up to 64 KB otherwise.${
-      port === undefined ? '' : ` Now ${port.auto === 'plain' ? 'plain' : 'fraglist'}: ${groReason(port)}.`
-    }`,
+    auto: automaticGroHint(port, form.groMax),
     fraglist:
       'A group keeps its packets, so the Wi-Fi port only has to unchain them again instead of copying and checksumming each group apart. Groups up to 16 KB when Smart Queue keeps grouped packets whole (or the largest GRO packet below), and up to 64 KB otherwise.',
     plain:
@@ -526,6 +525,7 @@ export function AqlCard({
   const retriesNow = status?.knobs.wifi_retries ?? null;
   const voAggrNow = status?.knobs.wifi_vo_aggr ?? null;
   const tokensLoaded = status?.knobs.wifi_indexed_tokens ?? null;
+  const tokens = status?.tx_tokens ?? null;
   return (
     <Card>
       <CardHeading
@@ -738,11 +738,57 @@ export function AqlCard({
             }}
           />
         </Field>
-        {status?.wed?.active === true ? (
+        {tokens !== null ? (
+          <NowRow label="Indexed tokens in use now">
+            {tokens.mode === 'indexed'
+              ? 'On'
+              : tokens.reason === 'WED active'
+                ? 'Off while WED is active'
+                : `Off (IDR${tokens.reason !== null ? `, ${tokens.reason}` : ''})`}
+          </NowRow>
+        ) : status?.wed?.active === true ? (
           <NowRow label="Indexed tokens in use now">Off while WED is active</NowRow>
         ) : tokensLoaded !== null ? (
           <NowRow label="Token setting at driver load">{tokensLoaded ? 'On' : 'Off'}</NowRow>
         ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function ForwardingCard({
+  form,
+  status,
+  set,
+}: {
+  form: TuningForm;
+  status: TuningStatus | undefined;
+  set: SetForm;
+}): ReactElement {
+  return (
+    <Card>
+      <CardHeading
+        title="Packet forwarding"
+        description="These settings apply as soon as you save. Each switch shows your choice above the kernel’s current setting."
+      />
+      <CardContent className="divide-y">
+        {forwardingSettings.map(({ id, section, option, label, hint }) => {
+          const live = status?.knobs[option];
+          return (
+            <div key={id} role="group" aria-label={label}>
+              <Field id={id} label={label} {...explain(hint, [mf(section, option)])}>
+                <Switch
+                  id={id}
+                  checked={form[id]}
+                  onCheckedChange={(on) => {
+                    set(id, on);
+                  }}
+                />
+              </Field>
+              <NowRow label="In use now">{live === undefined ? '…' : live === null ? 'Unavailable' : switchNow(live)}</NowRow>
+            </div>
+          );
+        })}
       </CardContent>
     </Card>
   );

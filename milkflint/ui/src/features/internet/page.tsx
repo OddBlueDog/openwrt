@@ -138,6 +138,7 @@ function InternetAnswer({ proto }: { proto: string | undefined }): ReactElement 
       </AnswerCell>
       <AnswerCell
         title="Connected for"
+        action={<GoLink to={pageLink('multi-wan')}>Set up Multi-WAN</GoLink>}
         value={<Figure>{up && wan.uptime !== undefined ? formatDuration(wan.uptime) : '—'}</Figure>}
       >
         {up ? 'Since the connection last came up.' : 'Not connected now.'}

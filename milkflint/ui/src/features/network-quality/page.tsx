@@ -124,8 +124,8 @@ const routeLines = (routes: readonly Route[], source: Source): ChartLine[] =>
       label: r.label,
       detail: r.host,
       color: routeColors[i % routeColors.length] ?? 'var(--chart-1)',
-      // a sample between the route rounds has none: not asked
-      sample: (s) => (s.routes === undefined ? undefined : (s.routes[r.key] ?? null)),
+      // none in a sample between the route rounds, or while the server's address isn't known: not asked
+      sample: (s) => s.routes?.[r.key],
       bucket: (b) => b.routes?.[r.key],
     })),
     source,

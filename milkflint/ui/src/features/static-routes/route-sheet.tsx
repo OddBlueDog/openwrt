@@ -43,7 +43,7 @@ export function RouteSheet({
 }): ReactElement {
   const id = useId();
   const names = useMemo(() => interfaces.map((i) => i.name), [interfaces]);
-  const schema = useMemo(() => routeFormSchema(names), [names]);
+  const schema = useMemo(() => routeFormSchema(names, network), [names, network]);
   const saved = useMemo(() => routeForm(route, 'ipv4', names.includes('lan') ? 'lan' : (names[0] ?? '')), [route, names]);
   const {
     settings,

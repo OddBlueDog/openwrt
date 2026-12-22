@@ -54,6 +54,11 @@ const statusSchema = z.object({
       waits: z.boolean(),
     })
     .default({ hz: null, waits: false }),
+  /** The selected device-wide allocator, independent of the request at driver load. */
+  tx_tokens: z
+    .object({ mode: z.enum(['indexed', 'idr']), reason: z.string().nullable() })
+    .nullable()
+    .default(null),
   /** the drivers' latency settings as they are now; null where the image (or a stopped Smart Queue) lacks one */
   knobs: z
     .object({
@@ -91,6 +96,11 @@ const statusSchema = z.object({
       wifi_vo_aggr: z.boolean().nullable().default(null),
       /** Request at driver load. The actual allocator also depends on WED and the chip. */
       wifi_indexed_tokens: z.boolean().nullable().default(null),
+      defer_udp: z.boolean().nullable().default(null),
+      wifi_fdb: z.boolean().nullable().default(null),
+      cached_xmit: z.boolean().nullable().default(null),
+      upload_hash: z.boolean().nullable().default(null),
+      tx_segments: z.boolean().nullable().default(null),
     })
     .default({
       rx_delay: null,
@@ -110,6 +120,11 @@ const statusSchema = z.object({
       wifi_retries: null,
       wifi_vo_aggr: null,
       wifi_indexed_tokens: null,
+      defer_udp: null,
+      wifi_fdb: null,
+      cached_xmit: null,
+      upload_hash: null,
+      tx_segments: null,
     }),
   /** hardware offloading with WED (./wed.ts); an older router doesn't say */
   wed: z

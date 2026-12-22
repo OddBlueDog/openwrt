@@ -1,10 +1,10 @@
-import { z } from 'zod';
-import { call, exec, getSessionId } from '@/lib/ubus';
+import { call, getSessionId } from '@/lib/ubus';
+import { type Problem, RefusedError, type Releases, type Status } from './model';
 
-export const IMAGE_PATH = '/tmp/firmware.bin';
+const IMAGE_PATH = '/tmp/firmware.bin';
 
 /** Upload the image to the router's RAM through cgi-io (as LuCI does), reporting progress 0..1. */
-export function uploadImage(file: File, onProgress: (fraction: number) => void): Promise<void> {
+export function uploadImage(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const form = new FormData();
     form.append('sessionid', getSessionId());
@@ -18,46 +18,78 @@ export function uploadImage(file: File, onProgress: (fraction: number) => void):
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(`Upload failed (${String(xhr.status)}).`));
+      else reject(new Error(`The upload failed (${String(xhr.status)}). Try again.`));
     };
     xhr.onerror = () => {
-      reject(new Error('Upload failed: the router stopped responding.'));
+      reject(new Error('The upload failed: the router stopped responding. Try again.'));
     };
+    xhr.onabort = () => {
+      reject(new DOMException('Stopped', 'AbortError'));
+    };
+    signal?.addEventListener('abort', () => {
+      xhr.abort();
+    });
     xhr.send(form);
   });
 }
 
-const validationSchema = z
-  .object({
-    valid: z.boolean(),
-    forceable: z.boolean().optional(),
-    allow_backup: z.boolean().optional(),
-    tests: z.record(z.string(), z.boolean()).optional(),
-  })
-  .loose();
-export type Validation = z.output<typeof validationSchema>;
-
-export function validateImage(): Promise<Validation> {
-  return call('system', 'validate_firmware_image', { path: IMAGE_PATH }, validationSchema);
+/** Where the upgrade stands: the router keeps it, so a reload changes nothing. */
+export function getStatus(): Promise<Status> {
+  return call('milkflint.upgrade', 'status', {});
 }
 
-const checkSchema = z.object({
-  present: z.boolean(),
-  size: z.number().optional(),
-  sha256: z.string().optional(),
-  test_ok: z.boolean().optional(),
-  test_output: z.string().optional(),
-});
-export type Check = z.output<typeof checkSchema>;
-
-export function checkImage(): Promise<Check> {
-  return call('milkflint.upgrade', 'check', {}, checkSchema);
+/** What the image's own packages change, by name. */
+export async function getChanges(): Promise<{ name: string; now: string | null; next: string | null }[]> {
+  return (await call('milkflint.upgrade', 'changes', {})).packages;
 }
 
-export function startUpgrade(keep: boolean, force: boolean): Promise<void> {
-  return exec('milkflint.upgrade', 'start', { keep, force });
+async function started(reply: Promise<{ started: boolean; error: Problem['code'] | null }>): Promise<void> {
+  const { started: yes, error } = await reply;
+  if (!yes) throw new RefusedError(error ?? 'busy');
 }
 
-export function discardImage(): Promise<void> {
-  return exec('milkflint.upgrade', 'discard');
+/** Have the router look at the image it has. `name`: the uploaded file's; without one, it looks at it again. */
+export function checkImage(name?: string): Promise<void> {
+  return started(call('milkflint.upgrade', 'check', name === undefined ? {} : { name }));
+}
+
+/** Ask GitHub (from the router) for MilkFlint's newest release. Only ever because the user pressed the button. */
+export function getReleases(): Promise<Releases> {
+  return call('milkflint.upgrade', 'releases', {});
+}
+
+export function fetchRelease(version: string): Promise<void> {
+  return started(call('milkflint.upgrade', 'fetch', { version }));
+}
+
+export function downloadPackages(names: string[]): Promise<void> {
+  return started(call('milkflint.upgrade', 'download', { names }));
+}
+
+/** Stop what's under way: a release or an image being looked at goes, a download of packages only stops. */
+export async function cancelDownload(): Promise<void> {
+  await call('milkflint.upgrade', 'cancel', {});
+}
+
+export interface Install {
+  /** false: erase the settings */
+  keep: boolean;
+  /** install although the checks failed */
+  force: boolean;
+  /** bring the downloaded packages along */
+  packages: boolean;
+}
+
+export function startUpgrade(install: Install): Promise<void> {
+  return started(call('milkflint.upgrade', 'start', install));
+}
+
+export async function discardImage(): Promise<void> {
+  await call('milkflint.upgrade', 'discard', {});
+}
+
+/** How the last upgrade went has been seen. */
+export async function dismissLast(): Promise<void> {
+  const { done } = await call('milkflint.upgrade', 'dismiss', {});
+  if (!done) throw new Error('The router couldn’t note that. Check its free space, then try again.');
 }

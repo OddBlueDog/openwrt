@@ -50,7 +50,7 @@ export interface Uplink {
   gateway?: string | null | undefined;
 }
 
-export const prefixes = ['24', '23', '22', '21', '20', '16'] as const;
+export const prefixes = Array.from({ length: 23 }, (_, i) => String(30 - i));
 
 export { netmaskOf };
 
@@ -88,6 +88,8 @@ export const apFormSchema = apFields.superRefine((f, ctx) => {
     if (gwError !== undefined) e.gateway = gwError;
     else if (gw !== undefined && ip !== undefined && network(gw) !== network(ip))
       e.gateway = 'Your main router has to be on the same network as this address.';
+    else if (gw !== undefined && (gw % size === 0 || gw % size === size - 1))
+      e.gateway = 'Choose a usable address for your main router.';
     else if (gw !== undefined && gw === ip) e.gateway = 'That’s the address you picked for MilkFlint.';
     const dns = dnsList(f.dns);
     const dnsError = addressListError(dns, isIpv4, 'IPv4 addresses, separated by spaces.');

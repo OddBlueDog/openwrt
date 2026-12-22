@@ -42,6 +42,20 @@ test('notes under the DNS rows: encrypted servers asked over plain DNS, a progra
   ]);
 });
 
+test('a note says what it means that a server’s address wasn’t found, and that the main one’s leaves DNS out of the score', () => {
+  const found =
+    'Address not found: the router couldn’t look up the server’s address, so it wasn’t asked. It tries again every minute.';
+  assert.deepEqual(dnsNotes(['dns.example'], []), []);
+  assert.deepEqual(dnsNotes(['dns.example', 'dns.google'], ['dns.google']).slice(1), [found]);
+  assert.deepEqual(dnsNotes(['dns.example', 'dns.google'], ['dns.example']).slice(1), [
+    `${found} DNS is left out of the score until it’s found.`,
+  ]);
+  const both = ['dns.example', 'dns.google'];
+  assert.deepEqual(dnsNotes(both, both).slice(1), [
+    `${found} With no server’s address known, DNS counts as failing in the score.`,
+  ]);
+});
+
 interface P {
   dns?: number | null;
   dns_servers?: Record<string, number | null>;

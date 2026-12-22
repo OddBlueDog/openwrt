@@ -9,7 +9,7 @@ import {
   namesFrom,
   namesFromRouter,
 } from '../src/lib/api/names.ts';
-import { priorityDevices } from '../src/features/sqm/priority-devices.ts';
+import { priorityDevices } from '../src/features/priorities/priority-devices.ts';
 import { leasesFrom, type Lease, type Lease6, type Neighbor } from '../src/lib/api/network.ts';
 import type { Section } from '../src/lib/api/uci.ts';
 

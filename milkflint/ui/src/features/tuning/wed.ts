@@ -93,7 +93,7 @@ export function wedEffects(cfg: WedConfig): WedEffects {
  * The changes that turn WED on, or with it on already bring the rest in line
  * with it. None when everything is as it should be.
  */
-export function wedOnChanges(cfg: WedConfig): Change[] {
+export function wedOnChanges(cfg: WedConfig, { wifi }: { wifi?: Record<string, string | undefined> } = {}): Change[] {
   const changes: Change[] = [];
   const off = queuesTurnedOff(cfg.sqm);
   const fw = fwDefaults(cfg.firewall);
@@ -112,7 +112,7 @@ export function wedOnChanges(cfg: WedConfig): Change[] {
     if (str(fw, 'flow_offloading') !== '1') fwValues['flow_offloading'] = '1';
     if (str(fw, 'flow_offloading_hw') !== '1') fwValues['flow_offloading_hw'] = '1';
   }
-  changes.push(...sectionChanges('milkflint', [...cfg.milkflint], 'wifi', { wed: '1' }));
+  changes.push(...sectionChanges('milkflint', [...cfg.milkflint], 'wifi', { ...wifi, wed: '1' }));
   if (Object.keys(remember).length > 0) {
     // only what's new: what the section already remembers stays
     const values = Object.fromEntries(Object.entries(remember).filter(([option, value]) => str(had, option) !== value)) as Record<
@@ -173,11 +173,14 @@ export function wedRestores(cfg: WedConfig): WedRestores {
  * it's off with nothing remembered. keepFirewall: leave the firewall's
  * offloading as it is (the page saving has set it itself).
  */
-export function wedOffChanges(cfg: WedConfig, { keepFirewall = false } = {}): Change[] {
+export function wedOffChanges(
+  cfg: WedConfig,
+  { keepFirewall = false, wifi }: { keepFirewall?: boolean; wifi?: Record<string, string | undefined> } = {},
+): Change[] {
   const changes: Change[] = [];
   const fw = fwDefaults(cfg.firewall);
   const had = section(cfg.milkflint, 'wed');
-  changes.push(...sectionChanges('milkflint', [...cfg.milkflint], 'wifi', { wed: undefined }));
+  changes.push(...sectionChanges('milkflint', [...cfg.milkflint], 'wifi', { ...wifi, wed: undefined }));
   if (had === undefined) return changes;
   for (const q of wedRestores(cfg).queues)
     changes.push({ op: 'set', config: 'sqm', section: q.section, values: { enabled: '1' } });

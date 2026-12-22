@@ -4,11 +4,24 @@
 // so a save shows on every page until the page is reloaded. Nothing leaves
 // the browser: other router addresses answer that the demo doesn't have them.
 import { z } from 'zod';
+import { sampleHistory, sampleTemperatures } from '@/dev/sample-sensors';
+import type { Section as UciSection } from '@/lib/api/uci';
 import { connectionsSchema } from '@/features/lan/connections-api';
 import type { Recording, Section } from './recording';
 import { answerAt } from './replay';
-import { demoConnections, demoCores, netqualityStatus, WifiScans } from './synthetic';
+import { DemoTailnet } from './tailscale';
+import { DemoUpgrade } from './upgrade';
+import {
+  demoConnections,
+  demoCores,
+  demoLinks,
+  netqualityStatus,
+  netqualityHistory,
+  trafficHistory,
+  WifiScans,
+} from './synthetic';
 
+const temperatures = () => sampleTemperatures(['phy0', 'phy1'], 'eth1');
 type Config = Section[];
 type Reply = [number, unknown?];
 
@@ -57,6 +70,15 @@ class Uci {
       const sections = Object.values(values).sort((a, b) => (a['.index'] ?? 0) - (b['.index'] ?? 0));
       this.saved.set(name, sections);
     }
+  }
+
+  multiWan(): Config {
+    return this.saved.get('mwan3') ?? [];
+  }
+
+  /** One section of a saved config, as the app's own readers take it: options are text or lists of it. */
+  section(config: string, name: string): UciSection | undefined {
+    return this.saved.get(config)?.find((s) => s['.name'] === name) as UciSection | undefined;
   }
 
   /** The router's name, as saved (Name & time). */
@@ -197,10 +219,20 @@ export class FakeRouter {
   private readonly recording: Recording;
   /** Nearby networks' scans, made up (synthetic.ts) */
   private readonly scans = new WifiScans(Date.now() / 1000);
+  /** Tailscale and its devices, made up (tailscale.ts) */
+  private readonly tailnet = new DemoTailnet((config, section) => this.uci.section(config, section));
+
+  /** The Upgrade and Packages pages, made up (upgrade.ts) */
+  private readonly upgrade: DemoUpgrade;
 
   constructor(recording: Recording) {
     this.recording = recording;
-    this.uci = new Uci(recording.uci);
+    this.upgrade = new DemoUpgrade(recording.calls['system.board']?.[0]?.samples[0]?.r);
+    this.uci = new Uci({
+      mwan3: { globals: { '.name': 'globals', '.type': 'globals', enabled: '0', mmx_mask: '0x3F00' } },
+      tailscale: { settings: { '.name': 'settings', '.type': 'settings', port: '41641' } },
+      ...recording.uci,
+    });
     this.shift = Date.now() / 1000 - recording.recordedAt;
   }
 
@@ -212,6 +244,32 @@ export class FakeRouter {
   answer(object: string, method: string, args: Record<string, unknown>): Reply {
     const name = `${object}.${method}`;
     switch (name) {
+      case 'mwan3.status': {
+        const interfaces = Object.fromEntries(
+          this.uci
+            .multiWan()
+            .filter((s) => s['.type'] === 'interface')
+            .map((s) => [
+              s['.name'],
+              {
+                up: true,
+                running: true,
+                tracking: 'active',
+                status: 'online',
+                track_ip: [s['track_ip']].flat().map((ip) => ({ ip, status: 'up', latency: 12, packetloss: 0 })),
+              },
+            ]),
+        );
+        const installed = Object.fromEntries(
+          ['ipv4', 'ipv6'].map((family) => [
+            family,
+            this.uci.multiWan().filter((s) => s['.type'] === 'rule' && s['family'] === family).length,
+          ]),
+        );
+        return [OK, { interfaces, installed, policies: { ipv4: {}, ipv6: {} } }];
+      }
+      case 'milkflint.sensors.history':
+        return [OK, sampleHistory(temperatures())];
       case 'session.login':
         return [
           OK,
@@ -233,12 +291,26 @@ export class FakeRouter {
         return [OK];
     }
     if (object === 'uci') return this.uci.call(method, args);
+    if (object === 'milkflint.tailscale') {
+      const said = this.tailnet.answer(method, Date.now());
+      return said === undefined ? [METHOD_NOT_FOUND] : [OK, said];
+    }
+
+    if (object === 'milkflint.upgrade') {
+      const said = this.upgrade.answer(method, args, Date.now());
+      return said === undefined ? [METHOD_NOT_FOUND] : [OK, said];
+    }
 
     // a pair the app writes and reads back (Home's layout, the themes): the last save, on its read
     const pair = /^(.*)\.(set|save)$/.exec(name);
     if (pair !== null) this.kept.set(`${pair[1] ?? ''}.get`, clone(args));
     const kept = this.kept.get(name);
     if (kept !== undefined) return [OK, clone(kept)];
+
+    if (name === 'milkflint.devices.links') {
+      const hints = this.recording.calls['luci-rpc.getHostHints']?.[0]?.samples[0]?.r;
+      return [OK, demoLinks(Array.isArray(hints) && isRecord(hints[1]) ? Object.keys(hints[1]) : [])];
+    }
 
     if (name === 'milkflint.wifiscan.start') return [OK, this.scans.start(args['phys'], Date.now() / 1000)];
     if (name === 'milkflint.wifiscan.results') return [OK, this.scans.results(Date.now() / 1000)];
@@ -256,10 +328,38 @@ export class FakeRouter {
         }
       }
     }
-    if (name === 'milkflint.netquality.status') {
-      const template = entries?.find((e) => stable(e.params) === '{"since":0}')?.samples.at(-1)?.r;
-      if (Array.isArray(template) && template[0] === OK && isRecord(template[1]))
+    if (name === 'milkflint.traffic.periods') {
+      const month = new Date().toISOString().slice(0, 7);
+      return [OK, { installed: true, enabled: true, periods: [month + '-01'] }];
+    }
+    if (name === 'milkflint.traffic.history') {
+      const devices = this.recording.calls['milkflint.traffic.usage']?.[0]?.samples[0]?.r;
+      if (Array.isArray(devices) && isRecord(devices[1])) {
+        const { columns, data } = devices[1];
+        if (Array.isArray(columns) && Array.isArray(data)) {
+          const usage = data.flatMap((row: unknown) => {
+            if (!Array.isArray(row)) return [];
+            const mac: unknown = row[columns.indexOf('mac')];
+            const down: unknown = row[columns.indexOf('rx_bytes')];
+            const up: unknown = row[columns.indexOf('tx_bytes')];
+            return typeof mac === 'string' && typeof down === 'number' && typeof up === 'number' ? [{ mac, down, up }] : [];
+          });
+          return [OK, trafficHistory(usage, text(args['mac']), Date.now() / 1000)];
+        }
+      }
+    }
+    if (name === 'milkflint.netquality.status' || name === 'milkflint.netquality.history') {
+      const template = this.recording.calls['milkflint.netquality.status']
+        ?.find((e) => stable(e.params) === '{"since":0}')
+        ?.samples.at(-1)?.r;
+      if (Array.isArray(template) && template[0] === OK && isRecord(template[1])) {
+        if (name === 'milkflint.netquality.history') {
+          const { span, step } = args;
+          if (typeof span !== 'number' || span <= 0 || typeof step !== 'number' || step < 60) return [INVALID_ARGUMENT];
+          return [OK, netqualityHistory(template[1], span, step, Date.now() / 1000)];
+        }
         return [OK, netqualityStatus(template[1], typeof args['since'] === 'number' ? args['since'] : 0, Date.now() / 1000)];
+      }
     }
     if (entries !== undefined && entries.length > 0) {
       const key = stable(args);
@@ -272,6 +372,11 @@ export class FakeRouter {
         if (!Array.isArray(r)) return [6];
         // what the router reports from its settings follows a save of them
         const [code, data] = r;
+        if (name === 'rc.list' && isRecord(data)) {
+          const enabled = this.uci.multiWan().some((s) => s['.type'] === 'globals' && s['enabled'] === '1');
+          data['mwan3'] = { start: 19, enabled, running: enabled };
+        }
+        if (name === 'milkflint.stats' && isRecord(data)) data['temperatures'] = temperatures();
         if (name === 'system.board' && isRecord(data)) data['hostname'] = this.uci.hostname() ?? data['hostname'];
         if (name === 'milkflint.home.history' && isRecord(data) && Array.isArray(data['samples'])) {
           for (const s of data['samples']) {
@@ -300,7 +405,7 @@ export class FakeRouter {
     if (WRITES.test(method)) return [OK, { ok: true, saved: true, started: true, stopping: true, deleted: true, removed: true }];
     // for whoever looks after the demo: a call the recording lacks (re-record, or answer it here)
     // eslint-disable-next-line no-console
-    console.debug(`[demo] nothing recorded for ${name}`, args);
+    console.debug(`[demo] nothing recorded for ${name}`);
     return [METHOD_NOT_FOUND];
   }
 }

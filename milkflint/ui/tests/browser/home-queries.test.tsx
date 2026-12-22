@@ -103,11 +103,16 @@ test('a re-render never adds a sample twice; a new reading adds one on top of se
   const screen = await renderWithProviders(<History />);
   // 60 samples seeded from milkflint.home history + 1 live reading = 61
   await expect.element(screen.getByText(/^61 samples at/)).toBeVisible();
+  // Samples beyond 60 seeded and one per reading. A slow machine can see the next
+  // reading (2 s on) while it clicks, which rightly adds one, so count readings.
+  const extra = () => {
+    const text = screen.getByText(/samples at/).element().textContent;
+    return Number(/^(\d+) samples/.exec(text)?.[1]) - 60 - worked.count;
+  };
   for (let i = 0; i < 5; i++) await screen.getByRole('button', { name: /render again/ }).click();
   await expect.element(screen.getByText('render again (5)')).toBeVisible();
-  await expect.element(screen.getByText(/^61 samples at/)).toBeVisible();
-  expect(worked.count).toBe(1);
+  await expect.poll(extra).toBe(0);
   // the next reading, 2 s on
-  await expect.element(screen.getByText(/^62 samples at/), { timeout: 5000 }).toBeVisible();
-  expect(worked.count).toBe(2);
+  await expect.poll(() => worked.count, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(extra).toBe(0);
 });

@@ -3,6 +3,7 @@
 // the board's own list (as LuCI's port status reads it), else the switch's
 // ports and the WAN port; their state is netifd's. Plain data, so the tests
 // check it.
+import { isWanPort, wanName } from '../multi-wan/sections';
 import type { BuiltinPort, NetworkDevice, NetworkInterface } from '@/lib/api/network';
 
 export interface Port {
@@ -89,7 +90,7 @@ export function portNetworks(
   const names = interfaces
     .filter((i) => i.interface !== 'loopback')
     .filter((i) => carries(i.device, new Set()))
-    .map((i) => NETWORK_NAMES[i.interface] ?? i.interface);
+    .map((i) => (isWanPort(i.interface) ? 'Internet' : (NETWORK_NAMES[i.interface] ?? i.interface)));
   return [...new Set(names)];
 }
 
@@ -130,7 +131,7 @@ export function portsOf(
     const d = devices[p.device];
     const link = d?.carrier === true;
     const speed = link ? linkSpeed(d.speed) : undefined;
-    const wan = p.role === 'wan';
+    const wan = p.role === 'wan' || interfaces.some((i) => i.interface === wanName(p.device) && i.device === p.device);
     const st = d?.statistics;
     return {
       device: p.device,

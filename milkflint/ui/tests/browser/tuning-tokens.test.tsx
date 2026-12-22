@@ -14,6 +14,8 @@ import { renderWithProviders } from './render';
 interface TestRouter {
   config: Record<string, Uci.Section[]>;
   loaded: boolean | null;
+  tokens: { mode: string; reason: string } | undefined;
+  live: Record<string, boolean | null>;
   changes: Uci.Change[];
   wed: { wanted: boolean; loaded: boolean; active: boolean };
 }
@@ -21,6 +23,8 @@ interface TestRouter {
 const router = vi.hoisted((): TestRouter => ({
   config: {},
   loaded: false,
+  tokens: undefined,
+  live: {},
   changes: [],
   wed: { wanted: false, loaded: false, active: false },
 }));
@@ -42,7 +46,15 @@ vi.mock('@/lib/ubus', async (importOriginal) => ({
       schema.parse({
         radios: [],
         steering: { cpus: 4, ethernet: [], wifi: [], rps: [] },
-        knobs: { rx_delay: 80, cake_ecn: null, cake_loaded: false, wifi_retries: 15, wifi_indexed_tokens: router.loaded },
+        tx_tokens: router.tokens,
+        knobs: {
+          ...router.live,
+          rx_delay: 80,
+          cake_ecn: null,
+          cake_loaded: false,
+          wifi_retries: 15,
+          wifi_indexed_tokens: router.loaded,
+        },
         wed: router.wed,
       }),
     ),
@@ -50,10 +62,12 @@ vi.mock('@/lib/ubus', async (importOriginal) => ({
 
 beforeEach(() => {
   router.loaded = false;
+  router.tokens = undefined;
+  router.live = {};
   router.changes = [];
   router.wed = { wanted: false, loaded: false, active: false };
   router.config = {
-    milkflint: [section('wifi', 'wifi', { indexed_tokens: '0', tx_segments: '1' })],
+    milkflint: [FIRST, section('wifi', 'wifi', { indexed_tokens: '0', tx_segments: '1' })],
     firewall: [section('defaults', 'cfg01', { flow_offloading: '1' })],
   };
 });
@@ -61,6 +75,9 @@ beforeEach(() => {
 afterEach(async () => {
   await cleanup();
 });
+
+/** The forwarding settings a router's first start writes. */
+const FIRST = section('steering', 'steering', { defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' });
 
 function renderTuning(): ReturnType<typeof renderWithProviders> {
   return renderWithProviders(
@@ -89,7 +106,7 @@ test('Restore defaults clears a lone token opt-out and explains when the running
 });
 
 test('the expert switch opts out, and reverting a draft does not request a restart', async () => {
-  router.config['milkflint'] = [section('wifi', 'wifi', { tx_segments: '1' })];
+  router.config['milkflint'] = [FIRST, section('wifi', 'wifi', { tx_segments: '1' })];
   router.loaded = true;
   const screen = await renderTuning();
   await screen.getByRole('button', { name: 'Show expert options' }).click();
@@ -139,4 +156,74 @@ test('missing module status cannot imply a pending token restart', async () => {
   await expect.element(screen.getByRole('switch', { name: 'Indexed Wi-Fi TX tokens' })).not.toBeChecked();
   await expect.element(screen.getByText('Token setting at driver load')).not.toBeInTheDocument();
   await expect.element(screen.getByRole('button', { name: 'Restart the router' })).not.toBeInTheDocument();
+});
+
+test('the selected allocator and fallback reason take precedence without prompting a reboot', async () => {
+  router.config['milkflint'] = [];
+  router.loaded = true;
+  router.tokens = { mode: 'idr', reason: 'allocation failed' };
+  const screen = await renderTuning();
+  await screen.getByRole('button', { name: 'Show expert options' }).click();
+  await expect.element(screen.getByText('Off (IDR, allocation failed)')).toBeVisible();
+  await expect.element(screen.getByText('Token setting at driver load')).not.toBeInTheDocument();
+  await expect.element(screen.getByRole('button', { name: 'Restart the router' })).not.toBeInTheDocument();
+  router.tokens = { mode: 'indexed', reason: 'in use' };
+  await screen.client.invalidateQueries({ queryKey: tuningQueries.status().queryKey });
+  await expect.element(screen.getByText('Indexed tokens in use now')).toBeVisible();
+  await expect.element(screen.getByText(/allocation failed/)).not.toBeInTheDocument();
+  router.tokens = undefined;
+  await screen.client.invalidateQueries({ queryKey: tuningQueries.status().queryKey });
+  await expect.element(screen.getByText('Token setting at driver load')).toBeVisible();
+});
+
+test('forwarding switches show live values independently of saved choices and restore without a reboot', async () => {
+  router.config['milkflint'] = [
+    section('steering', 'steering', { defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' }),
+    section('wifi', 'wifi', { tx_segments: '1' }),
+  ];
+  router.loaded = true;
+  router.live = { defer_udp: false, wifi_fdb: true, cached_xmit: null, upload_hash: false, tx_segments: true };
+  const screen = await renderTuning();
+  await screen.getByRole('button', { name: 'Show expert options' }).click();
+  const switches = [
+    ['Keep UDP packets grouped', 'Off'],
+    ['Cache Wi-Fi destinations', 'On'],
+    ['Reuse Ethernet headers', 'Unavailable'],
+    ['Reuse TCP upload hashes', 'Off'],
+    ['Queue Wi-Fi packets together', 'On'],
+  ] as const;
+  for (const [name, live] of switches) {
+    const group = screen.getByRole('group', { name });
+    await expect.element(group.getByText(live, { exact: true })).toBeVisible();
+    const toggle = group.getByRole('switch', { name });
+    await expect.element(toggle).toBeChecked();
+    await toggle.click();
+  }
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  const restore = screen.getByRole('button', { name: 'Restore defaults' });
+  await expect.element(restore).toBeEnabled();
+  expect(router.changes).toEqual([
+    { op: 'set', config: 'milkflint', section: 'wifi', values: { tx_segments: '0' } },
+    {
+      op: 'set',
+      config: 'milkflint',
+      section: 'steering',
+      values: { defer_udp: '0', wifi_fdb: '0', cached_xmit: '0', upload_hash: '0' },
+    },
+  ]);
+  await expect.element(screen.getByRole('button', { name: 'Restart the router' })).not.toBeInTheDocument();
+  await restore.click();
+  const dialog = page.getByRole('dialog');
+  for (const [name] of switches) await expect.element(dialog.getByText(name, { exact: false })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Restore defaults' }).click();
+  await expect.element(restore).toBeDisabled();
+  expect(router.changes).toEqual([
+    { op: 'set', config: 'milkflint', section: 'wifi', values: { tx_segments: '1' } },
+    {
+      op: 'set',
+      config: 'milkflint',
+      section: 'steering',
+      values: { defer_udp: '1', wifi_fdb: '1', cached_xmit: '1', upload_hash: '1' },
+    },
+  ]);
 });

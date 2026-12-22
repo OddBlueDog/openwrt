@@ -34,6 +34,7 @@ function ProbeBar({
   summary,
   scaleMs,
   silent = false,
+  unknown = false,
 }: {
   label: string;
   target: string | undefined;
@@ -41,11 +42,16 @@ function ProbeBar({
   scaleMs: number;
   /** a gateway that never answers pings: not a failure */
   silent?: boolean;
+  /** a server whose address the router couldn't look up */
+  unknown?: boolean;
 }): ReactElement {
   const value = summary.typical;
-  const failing = summary.answered === 0 && !silent;
-  const pct = silent ? 0 : value === undefined ? 100 : Math.min(100, (value / scaleMs) * 100);
-  const tone = silent ? 'bg-muted-foreground/30' : failing ? 'bg-destructive' : pct > 66 ? 'bg-warning' : 'bg-success';
+  // nothing to go by: a gateway that never answers, a server not asked yet
+  const idle = silent || summary.asked === 0;
+  const failing = summary.answered === 0 && !idle;
+  const pct = idle ? 0 : value === undefined ? 100 : Math.min(100, (value / scaleMs) * 100);
+  const tone = idle ? 'bg-muted-foreground/30' : failing ? 'bg-destructive' : pct > 66 ? 'bg-warning' : 'bg-success';
+  const none = silent ? 'no ping reply' : failing ? 'no answer' : unknown ? 'address not found' : '—';
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 py-2.5 sm:grid-cols-[9rem_minmax(0,1fr)_6rem]">
       <div className="min-w-0">
@@ -59,10 +65,10 @@ function ProbeBar({
         />
       </div>
       <div
-        className={cn('text-right text-sm font-medium tabular', failing && 'text-destructive', silent && 'text-muted-foreground')}
+        className={cn('text-right text-sm font-medium tabular', failing && 'text-destructive', idle && 'text-muted-foreground')}
       >
-        {silent ? 'no ping reply' : failing ? 'no answer' : value === undefined ? '—' : ms(value)}
-        {!failing && !silent && summary.loss > 0 && (
+        {idle || value === undefined ? none : ms(value)}
+        {!failing && !idle && summary.loss > 0 && (
           <div className="text-xs font-normal text-warning">{formatPercent(summary.loss)} lost</div>
         )}
       </div>
@@ -128,6 +134,10 @@ export function QualityNow({
   const dnsTargets = targets?.dns_servers ?? [];
   const stale = status.now - (samples[samples.length - 1]?.t ?? 0) > interval * 3 + 5;
   const internet = summary.probes.internet;
+  const dnsRows = dnsTargets.map((d) => {
+    const s = summarizeDnsServer(recent, d.key);
+    return { d, summary: s, unknown: s.asked === 0 && (d.addr ?? null) === null };
+  });
   return (
     <Frame
       badge={r === undefined ? <Badge variant="secondary">No score yet</Badge> : <Badge variant={r.tone}>{r.label}</Badge>}
@@ -150,7 +160,8 @@ export function QualityNow({
             </dl>
           </div>
           <p className="text-xs text-muted-foreground">
-            The score is out of 100, from internet latency, loss and jitter, DNS speed
+            The score is out of 100, from internet latency, loss and jitter
+            {summary.dnsLeftOut ? '' : ', DNS speed'}
             {summary.gatewaySilent ? '' : ' and the gateway'}.
           </p>
         </div>
@@ -163,12 +174,13 @@ export function QualityNow({
             {probes.map((p) =>
               p.key === 'dns' && dnsTargets.length > 0 && recent.some((s) => s.dns_servers !== undefined) ? (
                 // a row per DNS server devices’ lookups go to
-                dnsTargets.map((d) => (
+                dnsRows.map(({ d, summary: s, unknown }) => (
                   <ProbeBar
                     key={`dns:${d.key}`}
                     label={dnsRowLabel(d)}
                     scaleMs={p.scaleMs}
-                    summary={summarizeDnsServer(recent, d.key)}
+                    summary={s}
+                    unknown={unknown}
                     target={`${targets?.dns_domain ?? ''} @ ${d.addr ?? d.host}`}
                   />
                 ))
@@ -192,7 +204,10 @@ export function QualityNow({
               ),
             )}
           </div>
-          {dnsNotes(dnsTargets.map((d) => d.key)).map((n) => (
+          {dnsNotes(
+            dnsRows.map((r) => r.d.key),
+            dnsRows.filter((r) => r.unknown).map((r) => r.d.key),
+          ).map((n) => (
             <p key={n} className="pt-2 text-xs text-muted-foreground">
               {n}
             </p>

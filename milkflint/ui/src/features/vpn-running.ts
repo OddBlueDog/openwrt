@@ -1,11 +1,12 @@
 // Which VPNs the router runs, from its config: the two remote access servers
-// (WireGuard's wg_in, OpenVPN's ovpn_in) and every client tunnel. Both VPN
-// pages ask here, so that turning one on while another runs says so: each
-// VPN running at once takes its own share of the processor and memory, and
-// OpenVPN, which encrypts in a program rather than in the kernel unless its
-// offload applies, the most.
+// (WireGuard's wg_in, OpenVPN's ovpn_in), every client tunnel and Tailscale.
+// The VPN pages ask here, so that turning one on while another runs says so:
+// each VPN running at once takes its own share of the processor and memory,
+// and OpenVPN, which encrypts in a program rather than in the kernel unless
+// its offload applies, the most.
 import { bool, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
+import { TAILSCALE } from './tailscale/sections';
 import { isTunnelName, kindOfName, TUNNEL_META_TYPE, type TunnelKind } from './vpn-client/sections';
 
 export interface RunningVpn {
@@ -68,6 +69,14 @@ export function vpnsOn(
     if (kind === 'openvpn' ? !ovpnOn(openvpn, name) : str(s, 'proto') !== 'wireguard') continue;
     out.push({ id: name, name: tunnelLabel(name, milkflint, network), kind });
   }
+  // encrypted in a program too, but WireGuard's way
+  if (
+    bool(
+      milkflint.find((s) => s['.name'] === TAILSCALE && s['.type'] === TAILSCALE),
+      'enabled',
+    )
+  )
+    out.push({ id: TAILSCALE, name: 'Tailscale', kind: 'wireguard' });
   return out;
 }
 

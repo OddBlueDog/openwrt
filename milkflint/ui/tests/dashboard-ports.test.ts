@@ -166,3 +166,13 @@ test('why a link is slower than the port: the other end, or the cable', () => {
   assert.equal(speedNote({ ...port, mbit: 1000 }), undefined);
   assert.equal(speedNote({ ...port, link: false }), undefined);
 });
+
+test('A socket reassigned to Multi-WAN keeps its label but receives downloads', () => {
+  const [port] = portsOf([{ device: 'lan3', role: 'lan' }], devices, [iface('mfwan_lan3', 'lan3')], (_, dir) =>
+    dir === 'rx' ? 42 : 7,
+  );
+  assert.equal(port?.label, 'LAN 3');
+  assert.equal(port.down, 42);
+  assert.equal(port.up, 7);
+  assert.deepEqual(port.networks, ['Internet']);
+});

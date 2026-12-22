@@ -164,6 +164,7 @@ export function MainSheet({
               <Input
                 id="main-ip"
                 className="font-mono"
+                disabled={lan.customRelay === true}
                 value={lan.ipaddr}
                 aria-invalid={errors['ipaddr'] !== undefined}
                 onChange={(e) => {
@@ -179,6 +180,7 @@ export function MainSheet({
               ])}
             >
               <Select
+                disabled={lan.customRelay === true}
                 value={lan.prefix}
                 onValueChange={(prefix) => {
                   set({ prefix });
@@ -199,6 +201,11 @@ export function MainSheet({
             <Field
               id="main-dhcp"
               label="Hand out addresses"
+              status={
+                lan.relay === true || lan.customRelay === true ? (
+                  <GoLink to={pageLink('lan')}>DHCP relay settings</GoLink>
+                ) : undefined
+              }
               {...explain(
                 'The router gives your devices their addresses (DHCP). Off, each needs a fixed one, or another DHCP server.',
                 ['dhcp.lan.ignore'],
@@ -207,6 +214,7 @@ export function MainSheet({
               <Switch
                 id="main-dhcp"
                 checked={lan.dhcp}
+                disabled={lan.relay === true || lan.customRelay === true}
                 onCheckedChange={(dhcp) => {
                   set({ dhcp });
                 }}
@@ -227,7 +235,7 @@ export function MainSheet({
               </span>
             </Field>
           </div>
-          {lan.dhcp && (
+          {lan.dhcp && lan.customRelay !== true && (
             <MoreSettings
               title="Addresses it hands out"
               summary={moreSummary(lan)}

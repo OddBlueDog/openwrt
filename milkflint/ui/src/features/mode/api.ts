@@ -80,7 +80,8 @@ const switchResult = z.union([
  * Starts the switch; the router does it in the background, and the page
  * loses its connection. `at` is when it started, by the router's clock.
  */
-export async function switchMode(request: ApRequest | { mode: 'router' }): Promise<{ at: number; seconds: number }> {
+export type ModeRequest = ApRequest | (Omit<ApRequest, 'mode'> & { mode: 'address' }) | { mode: 'router' };
+export async function switchMode(request: ModeRequest): Promise<{ at: number; seconds: number }> {
   const res = await call('milkflint.mode', 'switch', { ...request }, switchResult);
   if ('error' in res) throw new Error(`The router refused: ${res.error}`);
   return { at: res.at, seconds: res.seconds };

@@ -128,7 +128,7 @@ test('the drop has an edge from the theme’s ink in every theme, light and dark
 test('the menu: a Blocking group after Security with Filtered Milk, AdGuard Home and banIP, none in access point mode', async () => {
   const screen = await renderWithProviders(
     <TooltipProvider>
-      <Sidebar active="dashboard" board={undefined} />
+      <Sidebar active="dashboard" board={undefined} snow={false} />
     </TooltipProvider>,
   );
   const nav = screen.getByRole('navigation', { name: 'Main' });

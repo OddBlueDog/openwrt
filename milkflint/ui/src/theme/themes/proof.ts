@@ -201,8 +201,9 @@ export const proof = {
   presentation: standardPresentation,
   chart: solidCharts,
   dashboard: {
-    // the router's own state first, then the milk themes' cards in another order
+    // the traffic map, the router's own state, then the milk themes' cards in another order
     widgets: [
+      { id: 'traffic-map', size: { w: 4, h: 2 } },
       { id: 'cpu', size: { w: 2, h: 1 } },
       { id: 'memory', size: { w: 1, h: 1 } },
       { id: 'system', size: { w: 1, h: 1 } },

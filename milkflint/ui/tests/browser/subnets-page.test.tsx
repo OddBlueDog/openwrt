@@ -129,8 +129,8 @@ beforeEach(() => {
     [
       'wireless',
       sections([
-        ['wifi-device', 'radio0', { band: '2g' }],
-        ['wifi-device', 'radio1', { band: '5g' }],
+        ['wifi-device', 'radio0', { band: '2g', country: 'DE' }],
+        ['wifi-device', 'radio1', { band: '5g', country: 'DE' }],
         ['wifi-iface', 'default_radio0', { device: 'radio0', mode: 'ap', network: ['lan'], ssid: 'Home' }],
         ['wifi-iface', 'default_radio1', { device: 'radio1', mode: 'ap', network: ['lan'], ssid: 'Home' }],
       ]),

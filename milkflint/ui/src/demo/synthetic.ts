@@ -3,8 +3,11 @@
 // says more about that Mac's line than about a router: Network Quality's
 // history is drawn here instead, as a steady line with the odd blip, and
 // grows as the demo stays open.
+import type { History as TrafficHistory } from '@/features/data-statistics/history';
+import type { History as QualityHistory, Stat } from '@/features/network-quality/api';
 import { connSearchText } from '@/features/lan/connections';
 import type { Conn, Connections } from '@/features/lan/connections-api';
+import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 
 /** The old demo recording has only the average. Vary the four cores in
  * balanced pairs so their mean stays exactly the recorded value. */
@@ -13,6 +16,13 @@ export function demoCores(cpu: number, t: number): number[] {
   const a = range * (0.6 + 0.3 * Math.sin(t / 6));
   const b = range * 0.65 * Math.cos(t / 4);
   return [cpu + a, cpu + b, cpu - a, cpu - b];
+}
+
+/** A VM's ports have no speed: the desktop is on a fast port of its own, the others share one through an access point. */
+export function demoLinks(macs: readonly string[]): MilkflintReply<'milkflint.devices', 'links'> {
+  const link = (mac: string) =>
+    mac.startsWith('52:55:') ? { port: 'lan1', speed: 2500, shared: false } : { port: 'lan3', speed: 1000, shared: true };
+  return { devices: Object.fromEntries(macs.map((m) => m.toLowerCase()).map((mac) => [mac, link(mac)])) };
 }
 
 /** Filter the demo VM's detailed sample as the Connections reader does.
@@ -98,7 +108,7 @@ function noise(n: number): number {
 const round = (v: number, places: number): number => Math.round(v * 10 ** places) / 10 ** places;
 
 /** One probe round at `t` (epoch s): gateway, internet, DNS and the three distant routes, in ms. */
-function probe(t: number, dnsServers: readonly string[], routes: readonly string[]): Record<string, unknown> {
+function probe(t: number, dnsServers: readonly string[], routes: readonly string[]) {
   const n = (k: number): number => noise(t * 16 + k);
   // now and then a busier moment: a few ms more on the internet side
   const blip = n(0) < 0.04 ? 2 + n(1) * 6 : 0;
@@ -115,6 +125,13 @@ function probe(t: number, dnsServers: readonly string[], routes: readonly string
   };
 }
 
+function probeTargets(template: Record<string, unknown>) {
+  const targets = (template['targets'] ?? {}) as { dns_servers?: { key: string }[]; routes?: { key: string }[] };
+  const dnsServers = (targets.dns_servers ?? []).map((s) => s.key);
+  const routes = (targets.routes ?? []).map((r) => r.key);
+  return { dnsServers, routes };
+}
+
 /**
  * milkflint.netquality.status as a router that has probed every `interval`
  * seconds for the last hour: `template` is a recorded reply (its targets and
@@ -122,14 +139,62 @@ function probe(t: number, dnsServers: readonly string[], routes: readonly string
  */
 export function netqualityStatus(template: Record<string, unknown>, since: number, now: number): Record<string, unknown> {
   const interval = typeof template['interval'] === 'number' && template['interval'] > 0 ? template['interval'] : 5;
-  const targets = (template['targets'] ?? {}) as { dns_servers?: { key: string }[]; routes?: { key: string }[] };
-  const dnsServers = (targets.dns_servers ?? []).map((s) => s.key);
-  const routes = (targets.routes ?? []).map((r) => r.key);
+  const { dnsServers, routes } = probeTargets(template);
   const end = Math.floor(now / interval) * interval;
   const start = Math.max(end - 3600, Math.floor(since / interval) * interval + interval);
   const samples = [];
   for (let t = start; t <= end; t += interval) samples.push(probe(t, dnsServers, routes));
   return { ...template, now: Math.round(now), samples };
+}
+
+// Longer ranges and the CSV use buckets instead of individual readings.
+// Reuse the live targets, and cap the number of points to the largest export.
+export function netqualityHistory(template: Record<string, unknown>, span: number, step: number, now: number): QualityHistory {
+  const { dnsServers, routes } = probeTargets(template);
+  const length = Math.min(1440, Math.ceil(span / step));
+  const start = Math.floor(now / step) * step - (length - 1) * step;
+  const buckets = Array.from({ length }, (_, i) => {
+    const t = start + i * step;
+    const p = probe(t, dnsServers, routes);
+    const stat = (value: number, interval = 5): Stat => [value, round(value * (1.1 + noise(t) * 0.5), 3), 0, step / interval];
+    return {
+      i,
+      gateway: stat(p.gateway),
+      internet: stat(p.internet),
+      dns: stat(p.dns),
+      dns_servers: Object.fromEntries(Object.entries(p.dns_servers).map(([key, value]) => [key, stat(value)])),
+      routes: Object.fromEntries(Object.entries(p.routes).map(([key, value]) => [key, stat(value, 30)])),
+    };
+  });
+  return { now: Math.floor(now), start, step, days: 7, buckets };
+}
+
+// Spread part of each device's period totals across the last day. Derive
+// every window and both the individual and household charts from those bins.
+export function trafficHistory(
+  devices: readonly { mac: string; down: number; up: number }[],
+  mac: string,
+  now: number,
+): TrafficHistory {
+  const step = 300;
+  const since = Math.floor(now / step) * step - 86400;
+  const series: TrafficHistory['series'] = Array.from({ length: 288 }, (_, i) => [since + i * step, 0, 0]);
+  const windows: TrafficHistory['windows'] = {};
+  devices.forEach((device, index) => {
+    if (mac !== '' && device.mac !== mac.toLowerCase()) return;
+    const bins = series.map((row, i) => {
+      const share = noise(index * 288 + i) ** 3 / 120;
+      const down = Math.floor(device.down * share);
+      const up = Math.floor(device.up * share);
+      row[1] += down;
+      row[2] += up;
+      return [down, up] as const;
+    });
+    const total = (hours: number): [number, number] =>
+      bins.slice(-hours * 12).reduce<[number, number]>(([d, u], [down, up]) => [d + down, u + up], [0, 0]);
+    windows[device.mac] = { h1: total(1), h4: total(4), h8: total(8), h24: total(24) };
+  });
+  return { on: true, since, series, windows };
 }
 
 // --- Nearby networks: the VM never scanned (and its pretend radios hear only
@@ -154,7 +219,7 @@ interface Neighbour {
 /** A household's worth of neighbours, on the channels such networks pick. */
 const NEIGHBOURS: readonly Neighbour[] = [
   {
-    ssid: 'Hartley Home',
+    ssid: 'Maple Wi-Fi',
     bssid: 'a2:7c:19:4e:01:10',
     channel: 1,
     width: 20,
@@ -165,7 +230,16 @@ const NEIGHBOURS: readonly Neighbour[] = [
     stations: 6,
     utilization: 92,
   },
-  { ssid: 'Flat 3B', bssid: 'a2:7c:19:4e:02:20', channel: 6, width: 20, signal: -71, standard: 'n', akm: ['psk'], mfp: null },
+  {
+    ssid: 'Studio Wi-Fi',
+    bssid: 'a2:7c:19:4e:02:20',
+    channel: 6,
+    width: 20,
+    signal: -71,
+    standard: 'n',
+    akm: ['psk'],
+    mfp: null,
+  },
   {
     ssid: 'Garden Office',
     bssid: 'a2:7c:19:4e:03:30',
@@ -210,7 +284,7 @@ const NEIGHBOURS: readonly Neighbour[] = [
     mfp: 'required',
   },
   {
-    ssid: 'Hartley Home',
+    ssid: 'Maple Wi-Fi',
     bssid: 'a2:7c:19:4e:01:11',
     channel: 44,
     width: 80,
@@ -234,7 +308,7 @@ const NEIGHBOURS: readonly Neighbour[] = [
     utilization: 24,
   },
   {
-    ssid: 'Flat 3B 5G',
+    ssid: 'Studio Wi-Fi 5G',
     bssid: 'a2:7c:19:4e:02:21',
     channel: 100,
     width: 80,

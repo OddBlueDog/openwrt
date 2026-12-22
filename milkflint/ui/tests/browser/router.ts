@@ -729,6 +729,9 @@ function homeHistory(s: Scenario): unknown {
   };
 }
 
+/** The line speed typed on Home's traffic map, as the pretend router keeps it (kbit/s; a way left out isn't kept). */
+export const lineSpeed: { kept: { down?: number; up?: number } } = { kept: {} };
+
 /** The theme the pretend router keeps (System → Themes); the tests set it through the page's own setThemeId. */
 let themeSettings: { theme: string; custom: unknown[] } = { theme: '', custom: [] };
 
@@ -797,6 +800,13 @@ export function answer(s: Scenario, object: string, method: string, params: Reco
       return vpn(s);
     case 'milkflint.sensors history':
       return sensorHistory(s);
+    case 'milkflint.line get':
+      return lineSpeed.kept;
+    case 'milkflint.line set': {
+      const { down, up } = params;
+      lineSpeed.kept = { ...(typeof down === 'number' ? { down } : {}), ...(typeof up === 'number' ? { up } : {}) };
+      return { saved: true };
+    }
     case 'milkflint.home history':
       return homeHistory(s);
     case 'milkflint.devicecontrol status':

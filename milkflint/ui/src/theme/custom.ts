@@ -31,9 +31,9 @@ export interface ThemeSettings {
 export const CUSTOM_PREFIX = 'custom-';
 export const MAX_CUSTOM = 24;
 export const NAME_MAX = 40;
-const HEX = /^#[0-9a-f]{6}$/i;
+export const HEX = /^#[0-9a-f]{6}$/i;
 const CUSTOM_ID = /^custom-[a-z0-9-]{1,40}$/;
-const THEME_ID = /^[a-z][a-z0-9-]{0,47}$/;
+export const THEME_ID = /^[a-z][a-z0-9-]{0,47}$/;
 
 /** Every colour a custom theme may change: all but the dimming behind dialogs, which isn't a surface. */
 export const EDITABLE: readonly ColorToken[] = COLOR_TOKENS.filter((t) => t !== 'scrim');

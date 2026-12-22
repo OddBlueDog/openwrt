@@ -17,6 +17,9 @@ export const DAY = 86_400;
 /** How often the page asks: the router only has something new every STEP. */
 export const HISTORY_POLL_MS = 300_000;
 
+/** An empty history that only just started. */
+export const FIRST_FIGURES = 'Nothing yet. The first figures come about 5 minutes after the history is turned on.';
+
 const pair = z.tuple([z.number(), z.number()]);
 
 const historySchema = z.object({
@@ -55,6 +58,12 @@ export function windowRows(h: History, names: ReadonlyMap<string, string>, hide:
     .map(([key, w]) => ({ mac: key.toLowerCase(), name: names.get(key.toLowerCase()), h1: w.h1, h4: w.h4, h8: w.h8, h24: w.h24 }))
     .filter((r) => !hidden.has(r.mac))
     .sort((a, b) => b.h24[0] + b.h24[1] - (a.h24[0] + a.h24[1]));
+}
+
+/** One device's totals; undefined when nothing of its moved. */
+export function deviceWindows(h: History, mac: string): Windows | undefined {
+  const key = Object.keys(h.windows).find((k) => k.toLowerCase() === mac.toLowerCase());
+  return key === undefined ? undefined : h.windows[key];
 }
 
 /** "↓ 1.5 KB · ↑ 1.0 KB" */

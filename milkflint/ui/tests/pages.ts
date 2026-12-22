@@ -20,6 +20,9 @@ import {
   type ServerForm,
   toChanges as remoteChanges,
 } from '../src/features/remote-access/model.ts';
+import { loadTailscale } from '../src/features/tailscale/api.ts';
+import { type TailscaleData, toChanges as tailscaleChanges } from '../src/features/tailscale/build.ts';
+import { formSchema as tailscaleSchema, type TailscaleForm } from '../src/features/tailscale/model.ts';
 import { loadVlans } from '../src/features/vlans/api.ts';
 import { netKey } from '../src/features/vlans/bridge.ts';
 import {
@@ -98,6 +101,7 @@ export interface Pages {
   tunnelOn: (name: string, on: boolean) => Promise<void>;
   removeTunnel: (name: string) => Promise<void>;
   remoteAccess: (edit: (f: ServerForm, d: ServerData) => ServerForm) => Promise<void>;
+  tailscale: (edit: (f: TailscaleForm, d: TailscaleData) => TailscaleForm) => Promise<void>;
   dnsIntercept: (on: boolean) => Promise<void>;
   person: (id: string, form: PersonForm | undefined) => Promise<void>;
   portForward: (name: string, port: string, ip: string) => Promise<void>;
@@ -217,6 +221,14 @@ export function pages(apply: Apply): Pages {
     await apply(remoteChanges(f, d));
   }
 
+  /** The Tailscale page saved as `edit` leaves its form. */
+  async function tailscale(edit: (f: TailscaleForm, d: TailscaleData) => TailscaleForm): Promise<void> {
+    const d = await loadTailscale();
+    const f = edit(d.form, d);
+    assert.deepEqual(formErrors(tailscaleSchema(d), f), {});
+    await apply(tailscaleChanges(f, d));
+  }
+
   /** The DNS page's "catch devices with their own DNS". */
   async function dnsIntercept(on: boolean): Promise<void> {
     const d = await loadDns();
@@ -249,6 +261,7 @@ export function pages(apply: Apply): Pages {
     tunnelOn,
     removeTunnel,
     remoteAccess,
+    tailscale,
     dnsIntercept,
     person,
     portForward,

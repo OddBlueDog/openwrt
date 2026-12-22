@@ -18,7 +18,7 @@ import type { AddressName } from '@/lib/api/names';
 import { overlaps, parseNet } from '@/lib/ip-prefix';
 import { type PriorityEntry, useOpenPriorities } from '../priority-entry';
 import { LeaveForPriorities } from '../priority-shortcut';
-import { connectionProblem } from '../sqm/priority-eligibility';
+import { connectionProblem } from '../priorities/priority-eligibility';
 import type { getConnections } from './connections-api';
 import { ConnectionsGraph } from './connections-graph';
 import { recordSample } from './connections-history';

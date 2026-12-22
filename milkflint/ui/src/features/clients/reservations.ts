@@ -15,9 +15,14 @@
 // whether the name is in DNS, its DHCPv6 host ID and DUID, broadcast and
 // lease time) and not what's about one network (tags, the dnsmasq instance).
 import { inSubnet, intToIp, ipToInt } from '@/lib/api/network';
-import { type Change, list, type Section, str } from '@/lib/api/uci';
+import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { leadingZerosError } from '@/lib/schemas';
 import type { Network } from './api';
+
+// A relay listens for requests (ignore=0) but never assigns local leases.
+export function localPool(pool: Section | undefined): boolean {
+  return pool?.['.type'] === 'dhcp' && !bool(pool, 'ignore') && str(pool, 'dhcpv4') !== 'disabled';
+}
 
 /** The address a host section reserves: an IPv4 address (LuCI's "ignore", which gives the device none, isn't one). */
 export function reservedIp(host: Section | undefined): string | undefined {
@@ -562,6 +567,7 @@ export function lineStates(
     const zeros = leadingZerosError(l.ip);
     if (zeros !== undefined) return { error: zeros };
     if ([...ctx.networks, ...ctx.unserved].some((n) => n.ip === l.ip)) return { error: 'That’s the router’s own address.' };
+    if (ctx.networks.some((n) => n.gateway === l.ip)) return { error: 'That’s the main router’s address.' };
     if (net !== undefined) {
       const own = ownAddressError(l.ip, net);
       if (own !== undefined) return { error: own };
@@ -647,6 +653,7 @@ export function suggestAddress(
   };
   const free = (ip: string | undefined): ip is string =>
     ip !== undefined &&
+    ip !== network.gateway &&
     networkOf(ip, [network]) !== undefined &&
     !ctx.hosts.some((h) => reservedIp(h) === ip && !list(h, 'mac').some((x) => lower(x) === m)) &&
     !ctx.devices.some((d) => d.mac !== m && (d.leases.includes(ip) || (d.online && d.now === ip)));

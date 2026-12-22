@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FakeRouter } from '@/demo/fake-router';
 import { connectionsSchema, type Connections } from '@/features/lan/connections-api';
-import { priorityStatus } from '@/features/sqm/api';
+import { priorityStatus } from '@/features/priorities/api';
 
 test('the demo finder filters detailed rows without changing the summary or retaining new traffic', () => {
   const owner = '192.168.1.159';

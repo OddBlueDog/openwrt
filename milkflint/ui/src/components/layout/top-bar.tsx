@@ -193,14 +193,23 @@ function LogOut(): ReactElement {
  * 'compact': one row, the menu between the product and the tools as icon
  * buttons (search, More with LuCI and light or dark, log out).
  */
-export function TopBar({ active, board }: { active: Route; board: Board | undefined }): ReactElement {
+export function TopBar({
+  active,
+  board,
+  snow,
+}: {
+  active: Route;
+  board: Board | undefined;
+  /** The logo has its snowman (app-shell.tsx says when). */
+  snow: boolean;
+}): ReactElement {
   const { tools } = useTheme().theme.layout;
   if (tools === 'compact') {
     return (
       <header data-slot="sidebar" className="sticky top-0 z-30 border-b border-sidebar-border bg-sidebar text-sidebar-foreground">
         {/* the window's width, not the page's: the whole menu on one row on a laptop, wrapping below that */}
         <div className="flex min-h-14 flex-wrap items-center gap-x-4 gap-y-1 px-(--mf-gutter) py-2">
-          <Brand board={board} />
+          <Brand board={board} snow={snow} />
           <nav aria-label="Main" className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
             <MenuEntries active={active} />
           </nav>
@@ -225,7 +234,7 @@ export function TopBar({ active, board }: { active: Route; board: Board | undefi
   return (
     <header data-slot="sidebar" className="sticky top-0 z-30 border-b border-sidebar-border bg-sidebar text-sidebar-foreground">
       <div className="mx-auto flex h-14 max-w-(--mf-content-max) items-center gap-3 px-(--mf-gutter)">
-        <Brand board={board} />
+        <Brand board={board} snow={snow} />
         <span className="flex-1" />
         <PageSearch className="w-64 shrink-0" />
         <LuciLink className="px-2.5" />

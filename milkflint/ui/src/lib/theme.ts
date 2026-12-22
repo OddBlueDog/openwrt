@@ -12,6 +12,7 @@ import { getThemeSettings, setThemeSettings } from '@/lib/api/themes';
 import type { Theme } from '@/theme/contract';
 import { themeCss } from '@/theme/css';
 import { type CustomTheme, parseSettings, resolveCustom, type ThemeSettings } from '@/theme/custom';
+import { placeTheme, type ThemeDraft } from '@/theme/file';
 import { DEFAULT_THEME_ID, themes as builtIn } from '@/theme/themes';
 
 /** Light or dark; "system" follows the device. */
@@ -165,6 +166,23 @@ export async function saveCustomTheme(theme: CustomTheme, { use = false }: { use
     const list = at === -1 ? [...others, theme] : [...others.slice(0, at), theme, ...others.slice(at)];
     return { theme: use ? theme.id : s.theme, custom: list };
   });
+}
+
+/**
+ * Adds a theme read from a file, beside the router's own as they are now, so
+ * it never replaces one made meanwhile on another device; throws if there's no
+ * room. The theme in use stays.
+ */
+export async function addCustomTheme(draft: ThemeDraft): Promise<CustomTheme> {
+  let added: CustomTheme | undefined;
+  await change((s) => {
+    const placed = placeTheme(draft, s.custom);
+    if (!placed.ok) throw new Error(placed.error);
+    added = placed.value;
+    return { ...s, custom: [...s.custom, placed.value] };
+  });
+  if (added === undefined) throw new Error('The router didn’t save the theme.');
+  return added;
 }
 
 /** Removes a custom theme; if it was in use, the default takes over. */

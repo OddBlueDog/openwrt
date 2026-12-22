@@ -2,21 +2,27 @@
 // earlier MilkFlint keeps them (the release notes say so); coming from or
 // going to another firmware starts afresh. The router's check of the image
 // (rpcd's validate_firmware_image, sysupgrade --test) says whether it fits
-// and whether it can keep settings, not which firmware it is, so that is
-// told from the file's name: MilkFlint's images are named
-// milkflint-<version>-…-sysupgrade.bin. Anything the name doesn't settle
-// keeps nothing unless the user turns keeping on.
+// and whether it can keep settings, not which firmware it is. That is told
+// from what the image says about itself when the router could look into it,
+// else from the file's name: MilkFlint's images are named
+// milkflint-<version>-…-sysupgrade.bin. Anything neither settles keeps
+// nothing unless the user turns keeping on.
 // No imports from the app, so the tests (ui/tests) load it as it is.
 
 export type ImageKind = 'milkflint' | 'openwrt' | 'glinet' | 'unknown';
 
-/** Which firmware an image is, from its file name. */
-export function imageKind(name: string): ImageKind {
+/** Which firmware an image is: what it says inside (`distribution`), else from its file name. */
+export function imageKind(name: string, distribution?: string | null): ImageKind {
   const n = name.trim().toLowerCase();
-  if (n.includes('milkflint')) return 'milkflint';
-  // GL.iNet's own: openwrt-mt6000-4.7.4-0925-….bin; stock OpenWrt's name the
-  // model after the target instead (openwrt-25.12.0-mediatek-filogic-glinet_gl-mt6000-…)
+  const inside = distribution?.trim().toLowerCase();
+  if (inside === 'milkflint') return 'milkflint';
+  // GL.iNet's own: openwrt-mt6000-4.7.4-0925-….bin, which say OpenWrt inside;
+  // stock OpenWrt's name the model after the target instead
+  // (openwrt-25.12.0-mediatek-filogic-glinet_gl-mt6000-…)
   if (/^(?:openwrt-)?(?:gl-)?mt6000-\d+\.\d+/.test(n)) return 'glinet';
+  if (inside === 'openwrt') return 'openwrt';
+  if (inside !== undefined && inside !== '') return 'unknown';
+  if (n.includes('milkflint')) return 'milkflint';
   if (n.startsWith('openwrt-')) return 'openwrt';
   return 'unknown';
 }
@@ -32,7 +38,8 @@ export interface KeepChoice {
 }
 
 /**
- * Keeping settings, to start with, for an image of this name. `running` is
+ * Keeping settings, to start with, for an image of this name (and what it
+ * says it is inside, `distribution`). `running` is
  * the firmware the router runs now (board's release.distribution, "MilkFlint"),
  * undefined while it isn't known; `allowBackup` is the image check's
  * allow_backup.
@@ -40,13 +47,15 @@ export interface KeepChoice {
 export function keepChoice({
   running,
   image,
+  distribution,
   allowBackup,
 }: {
   running: string | undefined;
   image: string;
+  distribution?: string | null | undefined;
   allowBackup: boolean | undefined;
 }): KeepChoice {
-  const kind = imageKind(image);
+  const kind = imageKind(image, distribution);
   if (allowBackup === false) return { keep: false, allowed: false, kind, reason: 'This image can’t keep the current settings.' };
   const fromMilkFlint = running?.trim().toLowerCase() === 'milkflint';
   if (!fromMilkFlint) {
@@ -82,7 +91,7 @@ export function keepChoice({
         keep: false,
         allowed: true,
         kind,
-        reason: 'Its name doesn’t say which firmware it is: turn this on if it’s a MilkFlint image.',
+        reason: 'It doesn’t say which firmware it is: turn this on if it’s a MilkFlint image.',
       };
   }
 }

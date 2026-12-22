@@ -9,6 +9,7 @@ import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ClientsPage } from '@/features/clients/page';
 import { LanPage } from '@/features/lan/page';
+import { PrioritiesPage } from '@/features/priorities/page';
 import { SqmPage } from '@/features/sqm/page';
 import { WifiDriverPage } from '@/features/wifi-driver/page';
 import { useRoute } from '@/lib/router';
@@ -31,9 +32,11 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       args: Record<string, unknown>,
       schema?: { parse: (raw: unknown) => unknown },
     ) => {
-      const { answer } = await import('./router');
+      // Count the request when it starts. Returning to the LAN tab can
+      // show cached rows before the refresh's fixture finishes loading.
       const name = object + '.' + method;
       router.calls.push(name);
+      const { answer } = await import('./router');
       const extra: Record<string, unknown> = {
         'milkflint.mode.status': { mode: router.ap ? 'ap' : 'router' },
         'network.device.status': { eth1: {} },
@@ -60,7 +63,8 @@ function Pages(): ReactElement {
   if (route === 'lan') return <LanPage />;
   if (route === 'clients') return <ClientsPage />;
   if (route === 'wifi-driver') return <WifiDriverPage />;
-  return <SqmPage />;
+  if (route === 'sqm') return <SqmPage />;
+  return <PrioritiesPage />;
 }
 const draw = (path: string) =>
   renderWithProviders(
@@ -97,7 +101,7 @@ for (const width of [375, 1400])
     const dialog = screen.getByRole('dialog', { name: 'Create rule' });
     await expect.element(dialog).toBeVisible();
     await expect.element(dialog.getByRole('heading', { name: 'studio-mac · TCP to 142.250.180.14 on port 443' })).toBeVisible();
-    expect(window.location.hash).toBe('#/sqm/priorities');
+    expect(window.location.hash).toBe('#/priorities');
     expect(JSON.stringify(history.state)).not.toMatch(/142\.250|studio-mac|192\.168|:01:20/);
     expect(reads()).toBe(before);
     await dialog.getByRole('radio', { name: /Video/ }).click();
@@ -168,15 +172,15 @@ test('Wi-Fi driver opens the comparison at the selected AP and links back to the
   expect(reads()).toBe(0);
 });
 
-test('an unsaved SQM draft guards the Wi-Fi driver link and keeps the target after confirmation', async () => {
-  const screen = await draw('/sqm/priorities');
+test('an unsaved priorities draft guards the Wi-Fi driver link and keeps the target after confirmation', async () => {
+  const screen = await draw('/priorities');
   await screen.getByRole('switch', { name: 'Automatic traffic priorities' }).click();
   await screen.getByRole('button', { name: 'View networks' }).click();
   const go = screen.getByRole('button', { name: 'Wi-Fi driver' }).last();
   await go.click();
   await screen.getByRole('button', { name: 'Cancel' }).click();
   await expect.element(go).toBeVisible();
-  expect(window.location.hash).toBe('#/sqm/priorities');
+  expect(window.location.hash).toBe('#/priorities');
   await go.click();
   await screen.getByRole('button', { name: 'Discard and continue' }).click();
   await vi.waitFor(() => {
@@ -185,11 +189,31 @@ test('an unsaved SQM draft guards the Wi-Fi driver link and keeps the target aft
   expect(reads()).toBe(0);
 });
 
-test('Wi-Fi priority settings stay available without the SQM shortcut in access point mode', async () => {
+test('Wi-Fi priority settings stay available without the priorities shortcut in access point mode', async () => {
   router.ap = true;
   await refreshRouterMode();
   const screen = await draw('/wifi-driver');
   await expect.element(screen.getByRole('heading', { name: 'Group traffic and priorities' })).toBeVisible();
   expect(screen.getByRole('button', { name: 'Compare traffic priorities' }).elements()).toHaveLength(0);
   expect(reads()).toBe(0);
+});
+
+test('old links to the tab in Smart Queue open the page, with nothing to go back through', async () => {
+  const before = history.length;
+  const screen = await draw('/sqm/priorities');
+  await expect.element(screen.getByRole('heading', { name: 'Traffic priorities (DSCP)' })).toBeVisible();
+  expect(window.location.hash).toBe('#/priorities');
+  // the address set by the test is one entry; the redirect adds none
+  expect(history.length).toBeLessThanOrEqual(before + 1);
+});
+
+test('the two pages lead to each other, and to the part that’s meant', async () => {
+  const screen = await draw('/priorities');
+  await screen.getByRole('button', { name: 'Queue settings' }).click();
+  await vi.waitFor(() => {
+    expect(document.activeElement?.id).toBe('mode');
+  });
+  await screen.getByRole('link', { name: 'Traffic priorities', exact: true }).last().click();
+  await expect.element(screen.getByRole('heading', { name: 'Traffic priorities (DSCP)' })).toBeVisible();
+  expect(window.location.hash).toBe('#/priorities');
 });

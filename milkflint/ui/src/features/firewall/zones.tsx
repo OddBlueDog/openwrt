@@ -524,7 +524,7 @@ function DefaultsSheet({
               'offloadHw',
               'Hardware flow offloading',
               'flow_offloading_hw',
-              'The Ethernet chip forwards established connections by itself: no CPU at all, but Smart Queue can’t shape them. Needs software offloading.',
+              'The Ethernet chip forwards established connections by itself: no CPU at all, but Smart Queue can’t shape them and Traffic priorities can’t mark them. Needs software offloading.',
               !f.offload && !f.offloadHw,
             )}
             {wed.on && (
@@ -542,7 +542,11 @@ function DefaultsSheet({
                     <Link {...pageLink('sqm')} className="underline">
                       Smart Queue
                     </Link>
-                    ).
+                    ).{' '}
+                    <Link {...pageLink('priorities')} className="underline">
+                      Traffic priorities
+                    </Link>{' '}
+                    stops marking too.
                   </p>
                 </AlertDescription>
               </Alert>

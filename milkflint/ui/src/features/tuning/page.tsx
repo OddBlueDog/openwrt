@@ -30,7 +30,7 @@ import { type LogSettings, logSettingsChanges } from '../logs/api';
 import { DiagnosticsCard } from './diagnostics';
 import { RestoreDialog, WedDialog } from './dialogs';
 import { OffloadCard, SteeringCard } from './essentials';
-import { AqlCard, CpuCard, EcnCard, GroCard } from './expert';
+import { AqlCard, CpuCard, EcnCard, ForwardingCard, GroCard } from './expert';
 import { WaitsCard, WorkCard } from './live';
 import {
   changedSettings,
@@ -258,8 +258,8 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
             title="Expert options"
             description={
               <>
-                Threads and interrupts, receive grouping, ECN and the Wi-Fi driver’s queue. Each one’s Why? names the option it
-                writes.{' '}
+                Threads and interrupts, receive grouping, ECN, Wi-Fi queues and packet forwarding. Each one’s Why? names the
+                option it writes.{' '}
                 <span className="text-foreground">
                   {expertChanged.length === 0
                     ? 'All at their defaults.'
@@ -296,6 +296,7 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
                   wedOn={data.form.wed}
                 />
                 <AqlCard form={values} errors={errors} status={status.data} set={set} wedOn={data.form.wed} />
+                <ForwardingCard form={values} status={status.data} set={set} />
               </div>
             </div>
           </Section>

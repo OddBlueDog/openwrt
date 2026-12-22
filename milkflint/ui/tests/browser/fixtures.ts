@@ -248,6 +248,7 @@ export function dashboard(s: Scenario): Dashboard {
     ],
     clients: list,
     wired: busy ? 2 : ap ? 1 : 0,
+    answering: undefined,
     ports: ports(s),
     cake: busy
       ? [

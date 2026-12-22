@@ -140,3 +140,11 @@ export function shiftLightness(css: string, by: number): string {
   const [L, a, b] = toOklab(toLinearRgb(css));
   return hexOf(fromOklab([clamp01(L + by), a, b]));
 }
+
+/** Red, green and blue, 0 to 255, for a canvas: it draws with numbers, to mix and fade a theme's colours. */
+export const canvasRgb = ([r, g, b]: readonly [number, number, number], alpha = 1): string =>
+  `rgb(${r.toFixed(0)} ${g.toFixed(0)} ${b.toFixed(0)} / ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+
+/** The same by lightness (percent), chroma and hue. */
+export const canvasOklch = (l: number, chroma: number, hue: number, alpha = 1): string =>
+  `oklch(${l.toFixed(2)}% ${chroma.toFixed(4)} ${hue.toFixed(1)} / ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;

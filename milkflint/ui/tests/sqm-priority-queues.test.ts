@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { queuesConfirmed, type CakeQdisc, type CakeTin } from '../src/lib/api/stats.ts';
 import { savedDirections, type Direction } from '../src/features/sqm/cake.ts';
-import { priorityMap } from '../src/features/sqm/priority-match.ts';
+import { priorityMap } from '../src/features/priorities/priority-match.ts';
 import { recordQueues, type QueueHistory } from '../src/features/sqm/priority-queues.ts';
 import { busySummary } from '../src/features/sqm/priority-load.ts';
 

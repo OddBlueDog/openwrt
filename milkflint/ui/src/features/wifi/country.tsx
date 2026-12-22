@@ -1,10 +1,11 @@
 // The Wi-Fi country, searchable, with what that country's law lets Wi-Fi
 // do (Linux's regulatory database, read on the router for any country).
-import { TriangleAlertIcon } from 'lucide-react';
-import type { ReactElement } from 'react';
+import { MapPinCheckIcon, TriangleAlertIcon } from 'lucide-react';
+import { type ReactElement, useMemo } from 'react';
 import { type Column, DataTable } from '@/components/data-table';
 import { Field } from '@/components/field';
 import { type SearchOption, SearchSelect } from '@/components/search-select';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardTitle } from '@/components/ui/card';
 import { useLive } from '@/lib/query/use-live';
 import type { Country, RegRule } from '@/lib/api/wireless';
@@ -12,7 +13,7 @@ import { wifiQueries } from './queries';
 import { explain } from '@/components/explain';
 import { Note } from '@/components/note';
 import { cn } from '@/lib/utils';
-import { bandLabel, type RadioCountry } from './model';
+import { bandLabel, countryHere, type RadioCountry } from './model';
 
 /** Names people search by that aren't in the list's own names. */
 const aliases: Record<string, string> = {
@@ -164,6 +165,8 @@ export function CountryCard({
   countries,
   value,
   saved,
+  filled,
+  needed,
   mixed,
   radios,
   bandsHere,
@@ -173,6 +176,10 @@ export function CountryCard({
   value: string;
   /** What's set on the router ('' for nothing, or radios with different ones). */
   saved: string;
+  /** The other radios' country, filled in for one without; '' for none. */
+  filled: string;
+  /** A band is being turned on, and that waits for a country. */
+  needed: boolean;
   /** Each radio's own country when they differ. */
   mixed: readonly RadioCountry[];
   /** Every radio section: the country is set on each. */
@@ -188,6 +195,8 @@ export function CountryCard({
   // set before (LuCI, or an older version of this page) to a country with no rules
   const unregulated = value !== '' && !countries.some((c) => c.code === value);
   if (unregulated) options.unshift({ value, label: `${value} (no Wi-Fi rules)` });
+  const unset = saved === '' && value === '' && mixed.length === 0;
+  const here = useMemo(() => (unset ? countryHere(countries) : undefined), [unset, countries]);
   return (
     // condensed: the heading, the picker and its hint on the left, what the country allows on the right
     <Card aria-labelledby="wifi-country-title">
@@ -221,11 +230,33 @@ export function CountryCard({
                 sets it on every band.
               </Note>
             )}
-            {saved === '' && mixed.length === 0 && (
+            {saved === '' && filled !== '' && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
                 The country isn’t set on every band yet, and 5 GHz may not start until it is.
                 {value === '' ? '' : ` ${value} is filled in: save to use it.`}
               </Note>
+            )}
+            {unset && (
+              <Note tone={needed ? 'destructive' : 'warning'} icon={<TriangleAlertIcon />}>
+                {needed
+                  ? 'Choose the country the router is in to turn Wi-Fi on.'
+                  : 'No country is set yet. It’s needed to turn Wi-Fi on, and 5 GHz may not start without it.'}
+              </Note>
+            )}
+            {here !== undefined && (
+              <div className="flex flex-col items-start gap-1.5 pt-1">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    onChange(here.code);
+                  }}
+                >
+                  <MapPinCheckIcon />
+                  It’s in {here.name}
+                </Button>
+                <p className="text-xs text-muted-foreground">Suggested by this device’s time zone.</p>
+              </div>
             )}
           </div>
           <Rules country={value} bandsHere={bandsHere} />

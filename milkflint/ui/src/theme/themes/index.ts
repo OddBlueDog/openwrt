@@ -8,10 +8,11 @@
 import type { Theme } from '../contract.ts';
 import { honeyMilk } from './honey-milk.ts';
 import { minimamilk } from './minimamilk.ts';
+import { okabeIto } from './okabe-ito.ts';
 import { plainMilk } from './plain-milk.ts';
 import { proof } from './proof.ts';
 
-export const themes: readonly Theme[] = [honeyMilk, plainMilk, proof, minimamilk];
+export const themes: readonly Theme[] = [honeyMilk, plainMilk, proof, minimamilk, okabeIto];
 
 /** The theme a new router starts with. */
 export const DEFAULT_THEME_ID = honeyMilk.id;

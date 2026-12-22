@@ -22,13 +22,17 @@ import { feature as ipv6 } from './ipv6/feature';
 import { feature as lan } from './lan/feature';
 import { feature as logs } from './logs/feature';
 import { feature as mesh } from './mesh/feature';
+import { feature as multiWan } from './multi-wan/feature';
 import { feature as mode } from './mode/feature';
 import { feature as networkQuality } from './network-quality/feature';
+import { feature as packages } from './packages/feature';
 import { feature as radarScan } from './radar-scan/feature';
 import { feature as portForwards } from './port-forwards/feature';
 import { feature as processes } from './processes/feature';
 import { feature as remoteAccess } from './remote-access/feature';
+import { feature as tailscale } from './tailscale/feature';
 import { feature as schedules } from './schedules/feature';
+import { feature as priorities } from './priorities/feature';
 import { feature as sqm } from './sqm/feature';
 import { feature as staticRoutes } from './static-routes/feature';
 import { feature as startup } from './startup/feature';
@@ -56,6 +60,7 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   dns,
   ddns,
   mode,
+  'multi-wan': multiWan,
   interfaces,
   'static-routes': staticRoutes,
   storage,
@@ -73,10 +78,12 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   ipv6,
   'remote-access': remoteAccess,
   'vpn-client': vpnClient,
+  tailscale,
   'network-quality': networkQuality,
   'test-bench': testBench,
   'data-statistics': dataStatistics,
   sqm,
+  priorities,
   tuning,
   'wifi-driver': wifiDriver,
   firewall,
@@ -89,6 +96,7 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   'admin-password': adminPassword,
   https,
   upgrade,
+  packages,
   time,
   schedules,
   startup,

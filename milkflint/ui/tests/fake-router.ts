@@ -53,7 +53,10 @@ function interfaces(network: readonly Section[]): unknown[] {
     });
 }
 
-export function fakeRouter(configs: Record<string, Section[]>): FakeRouter {
+export function fakeRouter(
+  configs: Record<string, Section[]>,
+  reply?: (method: string, params: Record<string, unknown>) => [number, unknown?] | undefined,
+): FakeRouter {
   const real = globalThis.fetch;
   const router: FakeRouter = {
     configs,
@@ -65,7 +68,10 @@ export function fakeRouter(configs: Record<string, Section[]>): FakeRouter {
     },
   };
   const answer = (object: string, method: string, params: Record<string, unknown>): [number, unknown?] => {
-    switch (`${object}.${method}`) {
+    const name = `${object}.${method}`;
+    const result = reply?.(name, params);
+    if (result !== undefined) return result;
+    switch (name) {
       case 'uci.get': {
         const sections = router.configs[String(params['config'])];
         if (sections === undefined) return [NOT_FOUND];

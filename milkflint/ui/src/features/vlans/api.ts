@@ -14,6 +14,7 @@ import {
 } from '@/lib/api/network';
 import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { isPrivateIpv4 } from '@/lib/schemas';
+import { localPool } from '../clients/reservations';
 import { interceptOn } from '../dns/intercept';
 import { EXTRA_IDS, type ExtraId, extraBridge, extraLabels, extraZones, isExtraIface, isExtraNetwork } from '../networks';
 import { GUEST_IDS, isGuestNetwork } from '../wifi-guest/guest';
@@ -47,7 +48,7 @@ function addressOf(s: Section | undefined): { ip: string; prefix: number } | und
 
 /** "100–249": a pool's host numbers, as the cards show them. */
 function poolText(iface: Section | undefined, pool: Section | undefined): string | undefined {
-  if (pool === undefined || bool(pool, 'ignore')) return undefined;
+  if (!localPool(pool)) return undefined;
   const a = addressOf(iface);
   if (a === undefined) return undefined;
   const r = poolRange(a.ip, String(a.prefix), str(pool, 'start') ?? '100', str(pool, 'limit') ?? '150');
@@ -113,7 +114,18 @@ export function vlanDataOf(src: VlanSources): VlanData {
   const labels = extraLabels(milkflint);
   const extraDevices: Partial<Record<ExtraId, string>> = {};
   for (const id of EXTRA_IDS) extraDevices[id] = extraBridge(id);
-  const l2 = readL2(network, milkflint, builtin, extraDevices);
+  // Board labels do not change when a spare socket becomes a WAN.
+  const uplinks = new Set(
+    network
+      .filter((s) => s['.type'] === 'interface' && zoneOf(s['.name']) === ctx.wanZone)
+      .flatMap((s) => list(s, 'device').map((d) => d.split('.')[0])),
+  );
+  const l2 = readL2(
+    network,
+    milkflint,
+    builtin.filter((p) => !uplinks.has(p.device)),
+    extraDevices,
+  );
   const configs = { network, dhcp, firewall, wireless, milkflint, sqm };
   // every subnet, the guest networks first
   const nets = EXTRA_IDS.flatMap((id) => {
@@ -157,6 +169,7 @@ export function vlanDataOf(src: VlanSources): VlanData {
   if (lanIp !== undefined && lanAddr !== undefined) used.push({ ip: lanIp, prefix: lanAddr.prefix, name: MAIN_RANGE });
   used.push(...liveRanges(interfaces, (name) => name === 'lan' || name === 'loopback' || isExtraNetwork(name)));
 
+  const countries = wireless.filter((s) => s['.type'] === 'wifi-device').map((s) => str(s, 'country') ?? '');
   const luci = luciSubnets(network, dhcp, firewall, l2, ctx.wanZone, ssidsOf);
   // a LuCI subnet that's down isn't in netifd's list: its range is still taken
   for (const l of luci) {
@@ -195,6 +208,7 @@ export function vlanDataOf(src: VlanSources): VlanData {
     luci,
     elsewhere: portsElsewhere(network, l2, luci, labels),
     ctx,
+    noCountry: countries.length > 0 && countries.every((c) => c === '' || c === '00'),
     used,
     freeIds,
     freeGuestIds,

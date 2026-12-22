@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import { type Change, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
+import { portLabel } from '../dashboard/ports';
 import { SPEED_ERROR, speedOk } from '../speed-limit';
 import type { Device } from './api';
 import { type AddressLine, forgetHostChanges, givenName, lineStates, type ReserveContext } from './reservations';
@@ -61,11 +62,25 @@ export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi'>[]
   };
 }
 
-/** How it's connected now, in a few words: "5 GHz · Home", "Wired", "Offline". */
-export function connectionText(d: Pick<Device, 'online' | 'wifi'>): string {
+/** How it's connected now, in a few words: "5 GHz · Home", "Wired · LAN 2", "Offline". */
+export function connectionText(d: Pick<Device, 'online' | 'wifi' | 'wired'>): string {
   if (d.wifi !== undefined) return [d.wifi.band ?? 'Wi-Fi', d.wifi.ssid].filter((x) => x !== undefined && x !== '').join(' · ');
-  return d.online ? 'Wired' : 'Offline';
+  if (!d.online) return 'Offline';
+  if (d.wired === undefined) return 'Wired';
+  // as an access point the internet port is one of the network's
+  const role = d.wired.port === 'eth1' ? 'wan' : 'lan';
+  return `Wired · ${portLabel({ role, device: d.wired.port })}`;
 }
+
+/** Its link's speed in bit/s: the Wi-Fi rate, or its port's; undefined when it isn't known. */
+export function linkRate(d: Pick<Device, 'wifi' | 'wired'>): number | undefined {
+  if (d.wifi !== undefined) return d.wifi.rate;
+  return d.wired === undefined ? undefined : d.wired.speed * 1e6;
+}
+
+/** Why a wired device's own link may be slower than its port's. */
+export const SHARED_PORT =
+  'Other devices are on this port too, through a switch or an access point. This one’s own cable may be slower.';
 
 /** Which devices the list shows: all, those on Wi-Fi now, or those online on a cable (as the answer counts them). */
 export type DeviceKind = 'all' | 'wifi' | 'wired';
@@ -135,11 +150,20 @@ export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' 
   return searchMatch(d, query) !== undefined;
 }
 
-/** A name a device can have: it becomes its local name on the network. */
+/** What dnsmasq takes for a setting in a device's line: no address for it, or how long it keeps one. */
+const NOT_A_NAME = /^(?:ignore|infinite|\d+[smhdw]?)$/i;
+
+/**
+ * A name a device can have: it becomes its local name on the network. A
+ * hyphen first is more than untidy: dnsmasq refuses to start with one, and
+ * the network is without addresses and names.
+ */
 export function nameError(name: string): string | undefined {
-  return name !== '' && !/^[A-Za-z0-9-]{1,63}$/.test(name)
-    ? 'Letters, digits and hyphens only (it becomes the device’s local name).'
-    : undefined;
+  if (name === '') return undefined;
+  if (!/^[A-Za-z0-9-]{1,63}$/.test(name)) return 'Letters, digits and hyphens only (it becomes the device’s local name).';
+  if (name.startsWith('-')) return 'Start with a letter or a digit.';
+  if (NOT_A_NAME.test(name)) return 'The router’s DHCP server reads this as a setting. Add a word to it.';
+  return undefined;
 }
 
 /**

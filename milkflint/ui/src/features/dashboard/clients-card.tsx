@@ -123,7 +123,7 @@ function WiredDetails({ d }: { d: BusyDevice }): ReactElement {
     <TooltipContent side="bottom" align="start" className="max-w-sm text-pretty">
       <p className="font-medium">{deviceLabel(d.name)}</p>
       <p className="mt-0.5 opacity-80">
-        On a cable. Its figures are what passes through the router, from its connections: traffic to another device on your
+        On Ethernet. Its figures are what passes through the router, from its connections: traffic to another device on your
         network doesn’t count.
       </p>
       {d.key !== d.ip && (
@@ -171,7 +171,7 @@ function Name({ d }: { d: BusyDevice }): ReactElement {
         </Tooltip>
         <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground tabular">
           <span className="truncate">
-            {c === undefined ? 'Cable' : (c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
+            {c === undefined ? 'Ethernet' : (c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
           </span>
           <CopyButton value={d.ip ?? d.key} label={d.ip !== undefined ? `${label} IP address` : `${label} MAC address`} />
         </div>
@@ -291,7 +291,7 @@ function Totals({ d, filter }: { d: Dashboard; filter: BusyFilter }): ReactEleme
       : filter === 'lan'
         ? wired === undefined
           ? 'Wired devices'
-          : `${devices(wired)} on a cable now`
+          : `${devices(wired)} on Ethernet now`
         : wired === undefined
           ? `${devices(wifi)} on Wi-Fi now`
           : `${devices(wifi + wired)} online now`;
@@ -304,7 +304,7 @@ function Totals({ d, filter }: { d: Dashboard; filter: BusyFilter }): ReactEleme
             {band} · {formatNumber(n)}
           </span>
         ))}
-      {filter === 'all' && wired !== undefined && <span>Cable · {formatNumber(wired)}</span>}
+      {filter === 'all' && wired !== undefined && <span>Ethernet · {formatNumber(wired)}</span>}
     </p>
   );
 }

@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 16, total: 158 } as const;
+export const milkflintSchemaCoverage = { typed: 40, total: 179 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {
@@ -26,6 +26,23 @@ export const milkflintSchemas = {
         since: z.unknown(),
         /** `{ <mac>: [ first, last ] }`. */
         devices: z.unknown(),
+      }),
+    },
+    links: {
+      args: z.object({}),
+      reply: z.object({
+        /** The wired devices the router has heard lately, by MAC (lower case). */
+        devices: z.record(
+          z.string(),
+          z.object({
+            /** The router's port (`lan2`). */
+            port: z.string(),
+            /** How fast the port's link runs, Mbit/s. */
+            speed: z.number(),
+            /** Other devices are on the port too (a switch, an access point): the speed is of the link to that, not of this device's own. */
+            shared: z.boolean(),
+          }),
+        ),
       }),
     },
     forget: {
@@ -136,6 +153,33 @@ export const milkflintSchemas = {
           }),
         ),
       }),
+    },
+  },
+  'milkflint.line': {
+    get: {
+      args: z.object({}),
+      reply: z.object({
+        /** Download, kbit/s; omitted when none was typed (Smart Queue's limit stands). */
+        down: z.number().nullable().optional(),
+        /** Upload, kbit/s; omitted when none was typed. */
+        up: z.number().nullable().optional(),
+      }),
+    },
+    set: {
+      args: z.object({
+        /** Download, kbit/s; none to forget it. */
+        down: z.number().nullable().optional(),
+        /** Upload, kbit/s; none to forget it. */
+        up: z.number().nullable().optional(),
+      }),
+      reply: z.union([
+        z.object({
+          saved: z.boolean(),
+        }),
+        z.object({
+          error: z.string(),
+        }),
+      ]),
     },
   },
   'milkflint.logs': {
@@ -297,6 +341,240 @@ export const milkflintSchemas = {
       }),
     },
   },
+  'milkflint.tailscale': {
+    status: {
+      args: z.object({}),
+      reply: z.object({
+        /** Tailscale is in this firmware. */
+        installed: z.boolean(),
+        /** Where the router stands. */
+        state: z.enum(['off', 'starting', 'needs_login', 'needs_approval', 'stopped', 'running']),
+        /** Tailscale runs although the page never turned it on: it was set up by hand. */
+        by_hand: z.boolean(),
+        /** Tailscale's version (`1.106.4`). */
+        version: z.string().nullable(),
+        /** A page to sign the router in on is waiting: `link` has its address, which only someone who may change settings is given. */
+        sign_in: z.boolean(),
+        /** This router, once signed in. */
+        me: z
+          .object({
+            /** Its name (`home-router`). */
+            name: z.string(),
+            /** Its whole name (`home-router.tail1234.ts.net`), when names are on. */
+            dns_name: z.string().nullable(),
+            /** Its tailnet addresses, IPv4 first. */
+            addresses: z.array(z.string()),
+            /** Whose it is. */
+            owner: z.string().nullable(),
+            /** Its tags. */
+            tags: z.array(z.string()),
+            /** When it has to be signed in again (RFC 3339); none: never. */
+            key_expiry: z.string().nullable(),
+            /** That time has passed. */
+            expired: z.boolean(),
+            /** The relay it's nearest to (`lhr`). */
+            relay: z.string().nullable(),
+            /** The ranges it's set to share. */
+            routes: z.array(
+              z.object({
+                /** `192.168.1.0/24`. */
+                range: z.string(),
+                /** The tailnet lets devices use it. */
+                approved: z.boolean(),
+              }),
+            ),
+            /** The tailnet lets devices use it as an exit node. */
+            exit_approved: z.boolean(),
+          })
+          .nullable(),
+        /** Its tailnet, once signed in. */
+        tailnet: z
+          .object({
+            /** What it's called (`someone@example.com`). */
+            name: z.string(),
+            /** What its devices' names end in (`tail1234.ts.net`). */
+            suffix: z.string().nullable(),
+            /** Its devices are found by name (`MagicDNS`). */
+            names: z.boolean(),
+          })
+          .nullable(),
+        /** The exit node in use. */
+        exit_node: z
+          .object({
+            /** Its name; none when the tailnet doesn't have it. */
+            name: z.string().nullable(),
+            /** Its tailnet address. */
+            address: z.string().nullable(),
+            /** It's connected. */
+            online: z.boolean(),
+            /** It has left the tailnet, or is no exit node any more: nothing gets out through it until another is chosen. */
+            gone: z.boolean(),
+          })
+          .nullable(),
+        /** The other devices, those online first. */
+        peers: z.array(
+          z.object({
+            /** Its stable id. */
+            id: z.string(),
+            /** Its name (`nas`). */
+            name: z.string(),
+            /** Its whole name (`nas.tail1234.ts.net`). */
+            dns_name: z.string().nullable(),
+            /** Its tailnet addresses, IPv4 first. */
+            addresses: z.array(z.string()),
+            /** `linux`, `iOS` … */
+            os: z.string(),
+            /** Whose it is. */
+            owner: z.string().nullable(),
+            /** Its tags. */
+            tags: z.array(z.string()),
+            /** It's connected to the tailnet. */
+            online: z.boolean(),
+            /** Packets went to it in the last couple of minutes. */
+            active: z.boolean(),
+            /** How they went; none while it isn't active. */
+            via: z.enum(['direct', 'peer_relay', 'relay']).nullable(),
+            /** Its address and port when direct, the relay's name when relayed. */
+            through: z.string().nullable(),
+            /** Bytes from it since Tailscale started. */
+            rx: z.number(),
+            /** Bytes to it since Tailscale started. */
+            tx: z.number(),
+            /** When it was last connected (RFC 3339), while it's away. */
+            last_seen: z.string().nullable(),
+            /** Its key has expired: it has to sign in again. */
+            expired: z.boolean(),
+            /** It's another tailnet's, shared with this one. */
+            shared_in: z.boolean(),
+            /** It can be used as an exit node. */
+            exit_option: z.boolean(),
+            /** The networks reached through it. */
+            routes: z.array(z.string()),
+          }),
+        ),
+        /** How many there are (the list is capped). */
+        peers_total: z.number(),
+        /** What Tailscale says is wrong. */
+        problems: z.array(
+          z.object({
+            /** `routes_off`: devices share networks this router doesn't use. None for any other: the page shows its text. */
+            code: z.string().nullable(),
+            /** In Tailscale's words. */
+            text: z.string(),
+          }),
+        ),
+        /** Whether the settings are in place; none before the first time. */
+        applied: z
+          .object({
+            /** It has them all. */
+            ok: z.boolean(),
+            /** What it refused, in its words. */
+            error: z.string().nullable(),
+          })
+          .nullable(),
+      }),
+    },
+    exit_nodes: {
+      args: z.object({}),
+      reply: z.object({
+        /** The tailnet's own, then a VPN provider's by country and city. */
+        nodes: z.array(
+          z.object({
+            /** Its tailnet address. */
+            address: z.string(),
+            /** Its name. */
+            name: z.string(),
+            /** It's connected. */
+            online: z.boolean(),
+            /** Where it is, for a VPN provider's. */
+            country: z.string().nullable(),
+            /** The city there. */
+            city: z.string().nullable(),
+          }),
+        ),
+      }),
+    },
+    link: {
+      args: z.object({}),
+      reply: z.object({
+        /** The page to open to sign the router in, while one is waiting. */
+        auth_url: z.string().nullable(),
+      }),
+    },
+    login: {
+      args: z.object({
+        /** A key made in the admin console, instead of a link to open. */
+        auth_key: z.string().nullable().optional(),
+        /** Sign in again although the router is signed in, or a new link in place of the one there is. */
+        renew: z.boolean().nullable().optional(),
+      }),
+      reply: z.object({
+        /** It's under way: signed in, or waiting for `auth_url` to be opened. */
+        ok: z.boolean(),
+        /** The page to open. */
+        auth_url: z.string().nullable(),
+        /** `off`, `server` (the control server's address can't be used), `not_running`, `timeout`, `other_server` (signed in to another one than the page has), or `refused` (`detail` says why). */
+        error: z.string().nullable(),
+        /** In Tailscale's words. */
+        detail: z.string().nullable(),
+      }),
+    },
+    logout: {
+      args: z.object({}),
+      reply: z.object({
+        /** The router has left the tailnet. */
+        ok: z.boolean(),
+        /** In Tailscale's words. */
+        detail: z.string().nullable(),
+      }),
+    },
+    ping: {
+      args: z.object({
+        /** A device's tailnet address. */
+        address: z.string().nullable().optional(),
+      }),
+      reply: z.object({
+        /** It answered. */
+        ok: z.boolean(),
+        /** How long the last answer took, in milliseconds. */
+        ms: z.number().nullable(),
+        /** How it came. */
+        via: z.enum(['direct', 'peer_relay', 'relay']).nullable(),
+        /** Its address and port when direct, the relay's name when relayed. */
+        through: z.string().nullable(),
+        /** `address`, `not_running`, `no_answer`, or `refused` (`detail`). */
+        error: z.string().nullable(),
+        /** In Tailscale's words. */
+        detail: z.string().nullable(),
+      }),
+    },
+    check: {
+      args: z.object({}),
+      reply: z.object({
+        /** It could be checked. */
+        ok: z.boolean(),
+        /** UDP gets out: without it, everything is relayed. */
+        udp: z.boolean(),
+        /** The IPv4 address the internet sees, with its port. */
+        ipv4: z.string().nullable(),
+        /** The IPv6 one. */
+        ipv6: z.string().nullable(),
+        /** The provider gives each destination a port of its own, so some devices can only be reached through a relay; none: not known. */
+        hard_nat: z.boolean().nullable(),
+        /** The nearest relays, nearest first. */
+        relays: z.array(
+          z.object({
+            /** `lhr`. */
+            code: z.string(),
+            /** `London`. */
+            name: z.string(),
+            /** There and back, in milliseconds. */
+            ms: z.number(),
+          }),
+        ),
+      }),
+    },
+  },
   'milkflint.traffic': {
     periods: {
       args: z.object({}),
@@ -323,6 +601,689 @@ export const milkflintSchemas = {
         windows: z.unknown(),
         /** `[[t, down, up], ...]`, oldest first. */
         series: z.array(z.unknown()),
+      }),
+    },
+  },
+  'milkflint.upgrade': {
+    status: {
+      args: z.object({}),
+      reply: z.object({
+        /** How far it has got. */
+        stage: z.enum(['empty', 'fetching', 'checking', 'ready', 'downloading', 'downloaded', 'starting']),
+        /** What runs now. */
+        now: z.object({
+          /** `MilkFlint`, `OpenWrt`. */
+          distribution: z.string().nullable(),
+          /** `1.0.0b9`. */
+          version: z.string().nullable(),
+          /** `r33513-2781973f34`. */
+          revision: z.string().nullable(),
+          /** Its kernel (`6.12.121`). */
+          kernel: z.string().nullable(),
+        }),
+        /** The image on the router. */
+        image: z
+          .object({
+            /** The file's name. */
+            name: z.string(),
+            /** Bytes. */
+            size: z.number(),
+            /** Its SHA-256, in hex. */
+            sha256: z.string(),
+            /** It came from MilkFlint's releases: the SHA-256 there is signed, and its own. */
+            published: z.boolean(),
+            /** The router's checks passed. */
+            valid: z.boolean(),
+            /** It may be installed although they didn't. */
+            forceable: z.boolean(),
+            /** It can keep settings. */
+            allow_backup: z.boolean(),
+            /** The checks that failed, by name. */
+            failed: z.array(z.string()),
+            /** What sysupgrade said about it. */
+            output: z.string(),
+            /** What it holds; none when it couldn't be looked into. */
+            firmware: z
+              .object({
+                /** `MilkFlint`, `OpenWrt`. */
+                distribution: z.string().nullable(),
+                /** `1.0.0b9`. */
+                version: z.string().nullable(),
+                /** `r33513-2781973f34`. */
+                revision: z.string().nullable(),
+                /** Its kernel (`6.12.121`). */
+                kernel: z.string().nullable(),
+              })
+              .nullable(),
+            /** Against what runs now. */
+            direction: z.union([z.enum(['newer', 'same', 'older']), z.literal('unknown')]),
+            /** Its first start can install packages brought along. */
+            carries: z.boolean(),
+          })
+          .nullable(),
+        /** The packages the user added, once an image has been looked into. */
+        plan: z
+          .object({
+            /** Each of them, by name. */
+            packages: z.array(
+              z.object({
+                /** Its name. */
+                name: z.string(),
+                /** The version installed now; none: an earlier upgrade couldn't bring it. */
+                now: z.string().nullable(),
+                /** The version the new firmware has or gets. */
+                next: z.string().nullable(),
+                /** Where it stands. */
+                state: z.enum(['included', 'ready', 'unavailable', 'unknown']),
+                /** Why it isn't available. */
+                reason: z
+                  .enum([
+                    'not_in_feeds',
+                    'kernel',
+                    'needs',
+                    'conflict',
+                    'feed',
+                    'download',
+                    'damaged',
+                    'space',
+                    'interrupted',
+                    'setup',
+                    'apk',
+                  ])
+                  .nullable(),
+                /** What apk said about it. */
+                detail: z.string().nullable(),
+                /** Why it's asked about first. */
+                ask: z.enum(['feed', 'version', 'file', 'interrupted']).nullable(),
+                /** It has a service, turned off now. */
+                service_off: z.boolean(),
+                /** The files it takes, as places in [`Plan::files`] (itself among them). */
+                needs: z.array(z.number()),
+                /** The user doesn't want it back: the new firmware won't offer it. */
+                dropped: z.boolean(),
+              }),
+            ),
+            /** The files they take between them. */
+            files: z.array(
+              z.object({
+                /** The package in it. */
+                name: z.string(),
+                /** Its version. */
+                version: z.string(),
+                /** Bytes to download. */
+                size: z.number(),
+                /** Bytes once installed. */
+                installed: z.number(),
+              }),
+            ),
+            /** Feeds that couldn't be read, by address. */
+            unread: z.array(z.string()),
+            /** The room there is. */
+            room: z.object({
+              /** Bytes of package files the router's memory can take over the restart. */
+              memory: z.number(),
+              /** Bytes the new firmware's storage has for them, files and installed. */
+              storage: z.number(),
+            }),
+          })
+          .nullable(),
+        /** The download under way, or how the last one ended. */
+        transfer: z
+          .object({
+            /** The release's version, while one is downloaded. */
+            version: z.string().nullable(),
+            /** Bytes here. */
+            received: z.number(),
+            /** Bytes in all. */
+            total: z.number(),
+            /** The packages chosen. */
+            packages: z.array(
+              z.object({
+                /** Its name. */
+                name: z.string(),
+                /** How far it has got. */
+                state: z.enum(['waiting', 'loading', 'done', 'failed']),
+                /** Why it failed. */
+                reason: z
+                  .enum([
+                    'not_in_feeds',
+                    'kernel',
+                    'needs',
+                    'conflict',
+                    'feed',
+                    'download',
+                    'damaged',
+                    'space',
+                    'interrupted',
+                    'setup',
+                    'apk',
+                  ])
+                  .nullable(),
+                /** What apk said. */
+                detail: z.string().nullable(),
+              }),
+            ),
+          })
+          .nullable(),
+        /** What stopped the last step. */
+        problem: z
+          .object({
+            /** What went wrong. */
+            code: z.enum([
+              'busy',
+              'no_image',
+              'image',
+              'missing',
+              'database',
+              'lock',
+              'feed',
+              'offline',
+              'answer',
+              'limit',
+              'no_release',
+              'cut',
+              'checksum',
+              'signature',
+              'memory',
+              'storage',
+              'packages',
+              'flash',
+            ]),
+            /** What the program that failed said, when it said something. */
+            detail: z.string().nullable(),
+          })
+          .nullable(),
+        /** How the last upgrade's packages got on. */
+        last: z
+          .object({
+            /** The version upgraded from. */
+            from: z.string().nullable(),
+            /** It's over: nothing more happens by itself. */
+            finished: z.boolean(),
+            /** The user has seen how it went. */
+            seen: z.boolean(),
+            /** The starts that worked on it. */
+            runs: z.number(),
+            /** The packages brought along. */
+            packages: z.array(
+              z.object({
+                /** Its name. */
+                name: z.string(),
+                /** How it got on. */
+                state: z.enum(['waiting', 'installing', 'installed', 'failed']),
+                /** Why it isn't installed, or what went wrong setting it up. */
+                reason: z
+                  .enum([
+                    'not_in_feeds',
+                    'kernel',
+                    'needs',
+                    'conflict',
+                    'feed',
+                    'download',
+                    'damaged',
+                    'space',
+                    'interrupted',
+                    'setup',
+                    'apk',
+                  ])
+                  .nullable(),
+                /** How often its install was started. */
+                tries: z.number(),
+              }),
+            ),
+            /** Those that couldn't be. */
+            later: z.array(
+              z.object({
+                /** Its name. */
+                name: z.string(),
+                /** Why not. */
+                reason: z
+                  .enum([
+                    'not_in_feeds',
+                    'kernel',
+                    'needs',
+                    'conflict',
+                    'feed',
+                    'download',
+                    'damaged',
+                    'space',
+                    'interrupted',
+                    'setup',
+                    'apk',
+                  ])
+                  .nullable(),
+              }),
+            ),
+            /** The services of theirs that stay turned off. */
+            off: z.array(z.string()),
+          })
+          .nullable(),
+        /** They're being installed right now. */
+        installing: z.boolean(),
+        /** The user's own try at those that aren't, from the feeds. */
+        retry: z.object({
+          /** It's running. */
+          busy: z.boolean(),
+          /** The package being installed. */
+          current: z.string().nullable(),
+          /** What stopped it. */
+          error: z
+            .enum([
+              'busy',
+              'no_image',
+              'image',
+              'missing',
+              'database',
+              'lock',
+              'feed',
+              'offline',
+              'answer',
+              'limit',
+              'no_release',
+              'cut',
+              'checksum',
+              'signature',
+              'memory',
+              'storage',
+              'packages',
+              'flash',
+            ])
+            .nullable(),
+          /** The packages that didn't install. */
+          failed: z.array(z.string()),
+        }),
+      }),
+    },
+    changes: {
+      args: z.object({}),
+      reply: z.object({
+        /** By name. */
+        packages: z.array(
+          z.object({
+            /** Its name. */
+            name: z.string(),
+            /** The version in the firmware running now; none when it's new. */
+            now: z.string().nullable(),
+            /** The version in the image; none when it's gone. */
+            next: z.string().nullable(),
+          }),
+        ),
+      }),
+    },
+    check: {
+      args: z.object({
+        /** The uploaded file's name, shown back on the page; left out, the image already there is looked at again. */
+        name: z.string().nullable().optional(),
+      }),
+      reply: z.object({
+        /** It's under way. */
+        started: z.boolean(),
+        /** Why it isn't. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    releases: {
+      args: z.object({}),
+      reply: z.object({
+        /** The newest one with a file for this router. */
+        newest: z
+          .object({
+            /** `1.0.0b9`. */
+            version: z.string(),
+            /** When it was published (RFC 3339). */
+            published: z.string(),
+            /** GitHub marks it a pre-release. */
+            prerelease: z.boolean(),
+            /** Its file's bytes. */
+            size: z.number(),
+            /** Its release notes' page. */
+            notes: z.string(),
+            /** Against what runs now. */
+            direction: z.union([z.enum(['newer', 'same', 'older']), z.literal('unknown')]),
+          })
+          .nullable(),
+        /** Why there's none. */
+        problem: z
+          .object({
+            /** What went wrong. */
+            code: z.enum([
+              'busy',
+              'no_image',
+              'image',
+              'missing',
+              'database',
+              'lock',
+              'feed',
+              'offline',
+              'answer',
+              'limit',
+              'no_release',
+              'cut',
+              'checksum',
+              'signature',
+              'memory',
+              'storage',
+              'packages',
+              'flash',
+            ]),
+            /** What the program that failed said, when it said something. */
+            detail: z.string().nullable(),
+          })
+          .nullable(),
+      }),
+    },
+    fetch: {
+      args: z.object({
+        /** One of the versions the last `releases` gave. */
+        version: z.string(),
+      }),
+      reply: z.object({
+        /** It's under way. */
+        started: z.boolean(),
+        /** Why it isn't. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    download: {
+      args: z.object({
+        /** The packages chosen, always by name (never "all"). */
+        names: z.array(z.string()),
+      }),
+      reply: z.object({
+        /** It's under way. */
+        started: z.boolean(),
+        /** Why it isn't. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    cancel: {
+      args: z.object({}),
+      reply: z.object({
+        /** It is. */
+        done: z.boolean(),
+      }),
+    },
+    start: {
+      args: z.object({
+        /** `false`: don't keep the settings (`-n`). */
+        keep: z.boolean().nullable().optional(),
+        /** `true`: install although the checks failed (`-F`). */
+        force: z.boolean().nullable().optional(),
+        /** `true`: take the downloaded packages along. */
+        packages: z.boolean().nullable().optional(),
+      }),
+      reply: z.object({
+        /** It's under way. */
+        started: z.boolean(),
+        /** Why it isn't. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    discard: {
+      args: z.object({}),
+      reply: z.object({
+        /** It is. */
+        done: z.boolean(),
+      }),
+    },
+    package_status: {
+      args: z.object({}),
+      reply: z.object({
+        /** What the user added could be told from what came with the firmware. */
+        known: z.boolean(),
+        /** The packages the user added. */
+        added: z.array(
+          z.object({
+            /** Its name. */
+            name: z.string(),
+            /** The version installed; none: it's missing. */
+            version: z.string().nullable(),
+            /** Why an upgrade couldn't bring it. */
+            reason: z
+              .enum([
+                'not_in_feeds',
+                'kernel',
+                'needs',
+                'conflict',
+                'feed',
+                'download',
+                'damaged',
+                'space',
+                'interrupted',
+                'setup',
+                'apk',
+              ])
+              .nullable(),
+          }),
+        ),
+        /** Those an upgrade left behind. */
+        missing: z.array(
+          z.object({
+            /** Its name. */
+            name: z.string(),
+            /** The version installed; none: it's missing. */
+            version: z.string().nullable(),
+            /** Why an upgrade couldn't bring it. */
+            reason: z
+              .enum([
+                'not_in_feeds',
+                'kernel',
+                'needs',
+                'conflict',
+                'feed',
+                'download',
+                'damaged',
+                'space',
+                'interrupted',
+                'setup',
+                'apk',
+              ])
+              .nullable(),
+          }),
+        ),
+        /** They're from the list LuCI (`sysupgrade -k`) saved, dependencies and all. */
+        luci: z.boolean(),
+        /** The last upgrade's packages are being installed right now. */
+        installing: z.boolean(),
+        /** The reinstall under way. */
+        progress: z.object({
+          /** It's running. */
+          busy: z.boolean(),
+          /** The package being installed. */
+          current: z.string().nullable(),
+          /** What stopped it. */
+          error: z
+            .enum([
+              'busy',
+              'no_image',
+              'image',
+              'missing',
+              'database',
+              'lock',
+              'feed',
+              'offline',
+              'answer',
+              'limit',
+              'no_release',
+              'cut',
+              'checksum',
+              'signature',
+              'memory',
+              'storage',
+              'packages',
+              'flash',
+            ])
+            .nullable(),
+          /** The packages that didn't install. */
+          failed: z.array(z.string()),
+        }),
+        /** apk's database couldn't be read. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    restore_packages: {
+      args: z.object({
+        /** The packages chosen, always by name (never "all"). */
+        names: z.array(z.string()),
+      }),
+      reply: z.object({
+        /** It's under way. */
+        started: z.boolean(),
+        /** Why it isn't. */
+        error: z
+          .enum([
+            'busy',
+            'no_image',
+            'image',
+            'missing',
+            'database',
+            'lock',
+            'feed',
+            'offline',
+            'answer',
+            'limit',
+            'no_release',
+            'cut',
+            'checksum',
+            'signature',
+            'memory',
+            'storage',
+            'packages',
+            'flash',
+          ])
+          .nullable(),
+      }),
+    },
+    forget: {
+      args: z.object({
+        /** The packages chosen, always by name (never "all"). */
+        names: z.array(z.string()),
+      }),
+      reply: z.object({
+        /** It is. */
+        done: z.boolean(),
+      }),
+    },
+    remember: {
+      args: z.object({
+        /** The packages chosen, always by name (never "all"). */
+        names: z.array(z.string()),
+      }),
+      reply: z.object({
+        /** It is. */
+        done: z.boolean(),
+      }),
+    },
+    dismiss: {
+      args: z.object({}),
+      reply: z.object({
+        /** It is. */
+        done: z.boolean(),
       }),
     },
   },

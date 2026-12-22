@@ -42,6 +42,13 @@ export function formatBitrateOf(bitsPerSecond: number, limit: number): string {
   return `${bitFigure(bitsPerSecond, unit)} of ${bitFigure(limit, unit)} ${BIT_UNITS[unit] ?? 'bit/s'}`;
 }
 
+/** Down and up in one unit, the larger one's, to say once: "271", "8.2", "Mbit/s"; one too small for it is "<0.1", never "0". */
+export function formatBitratePair(down: number, up: number): { down: string; up: string; unit: string } {
+  const unit = bitUnit(Math.max(down, up));
+  const figure = (rate: number): string => (unit > 0 && rate > 0 && rate / 1000 ** unit < 0.05 ? '<0.1' : bitFigure(rate, unit));
+  return { down: figure(down), up: figure(up), unit: BIT_UNITS[unit] ?? 'bit/s' };
+}
+
 /** 93784 -> "1d 2h 3m". */
 export function formatDuration(seconds: number): string {
   const d = Math.floor(seconds / 86400);

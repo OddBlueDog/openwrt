@@ -12,6 +12,7 @@ const fake = (id: (typeof featureIds)[number], title: string, group?: GroupId): 
   ({ id, title, description: '', order: 0, ...(group !== undefined ? { group } : {}) }) as unknown as Feature;
 const titles: Partial<Record<(typeof featureIds)[number], [string, GroupId]>> = {
   sqm: ['Smart Queue', 'speed'],
+  priorities: ['Traffic priorities (DSCP)', 'speed'],
   wifi: ['Networks & radios', 'wifi'],
   'wifi-guest': ['Guest Wi-Fi', 'wifi'],
   'wifi-scan': ['Nearby networks', 'wifi'],
@@ -39,6 +40,8 @@ const first = (q: string): string | undefined => search(q)[0];
 test('page search: by title, by group, and by another word for what a page does', () => {
   assert.equal(first('smart'), '#/sqm');
   assert.equal(first('qos'), '#/sqm');
+  for (const q of ['priorities', 'dscp', 'traffic priorities', 'gaming', 'find traffic'])
+    assert.equal(first(q), '#/priorities', q);
   assert.equal(first('ssid'), '#/wifi');
   assert.equal(first('port forward'), '#/port-forwards');
   assert.equal(first('nat'), '#/firewall');

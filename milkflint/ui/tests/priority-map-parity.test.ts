@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { priorityMapsOf } from '../src/features/sqm/api.ts';
-import { diffserv4, parseMark, priorityMap, userPriority, wifiQueues } from '../src/features/sqm/priority-match.ts';
+import { priorityMapsOf } from '../src/features/priorities/api.ts';
+import { diffserv4, parseMark, priorityMap, userPriority, wifiQueues } from '../src/features/priorities/priority-match.ts';
 import { OPENWRT_QOS_MAP } from '../src/features/wifi/qos-map.ts';
 import { section } from './uci-fixture.ts';
 

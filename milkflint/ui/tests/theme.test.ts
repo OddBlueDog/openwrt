@@ -207,3 +207,30 @@ test('themes: Minimamilk is black and white with one red', () => {
   }
   assert.equal(mm.contrast, 'AAA');
 });
+
+test('themes: Okabe-Ito keeps its states apart in every colour vision, and the published colours where they pass', () => {
+  const theme = themes.find((t) => t.id === 'okabe-ito');
+  assert.ok(theme !== undefined, 'Okabe-Ito is a built-in theme');
+  const s = schemesOf(theme);
+  const states = ['success', 'warning', 'destructive', 'info'] as const;
+  const failures: string[] = [];
+  for (const name of ['light', 'dark'] as const) {
+    const color = { ...s[name].color, ...s[name].more };
+    for (const [i, a] of states.entries())
+      for (const b of states.slice(i + 1))
+        for (const v of ['typical', 'protanopia', 'deuteranopia', 'tritanopia'] as const) {
+          // the distance chart series are held to
+          const d = distance(color[a], color[b], v);
+          if (d < 0.06) failures.push(`${name}: ${a}/${b} under ${v}: ${d.toFixed(3)}`);
+        }
+  }
+  assert.deepEqual(failures, []);
+
+  const published = ['#000000', '#e69f00', '#56b4e9', '#009e73', '#f0e442', '#0072b2', '#d55e00', '#cc79a7'];
+  const changed = (scheme: 'light' | 'dark'): string[] =>
+    (['primary', ...states, 'chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-5', 'chart-6'] as const).filter(
+      (t) => !published.includes(s[scheme].color[t]),
+    );
+  assert.deepEqual(changed('light'), [...states, 'chart-5']);
+  assert.deepEqual(changed('dark'), []);
+});

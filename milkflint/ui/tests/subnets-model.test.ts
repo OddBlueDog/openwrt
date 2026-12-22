@@ -5,6 +5,7 @@
 // devices counted per subnet; and the warning when the main VLAN's ID moves.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { formErrors } from '../src/lib/form/errors.ts';
 import type { LanForm } from '../src/features/lan/model.ts';
 import { type VlanSources, vlanDataOf } from '../src/features/vlans/api.ts';
 import { mainVlan, netKey, vlanOf } from '../src/features/vlans/bridge.ts';
@@ -16,6 +17,7 @@ import {
   toForm,
   type VlanForm,
   vlanFor,
+  vlanFormSchema,
   withoutPorts,
   withPlugged,
   withTagged,
@@ -487,4 +489,27 @@ test('opened on a subnet: cutting it from the router’s pages, readdressing or 
   assert.match(saveRisks({ ...saved, nets: [] }, saved, d, { here }).lockouts.join(), /removing it takes this page away/);
   // opened elsewhere (or under a name): none of that
   assert.deepEqual(saveRisks({ ...saved, nets: [] }, saved, d, { here: '192.168.1.1' }).lockouts, []);
+});
+
+test('a network’s Wi-Fi goes on only once a radio has a country; one that’s on already stays, and off is fine', () => {
+  const wireless = (countries: readonly (string | undefined)[]) => [
+    ...countries.map((country, i) =>
+      section('wifi-device', `radio${String(i)}`, { band: i === 0 ? '2g' : '5g', ...(country === undefined ? {} : { country }) }),
+    ),
+    ...flint(true).wireless.filter((s) => s['.type'] === 'wifi-iface'),
+  ];
+  const errors = (countries: readonly (string | undefined)[], on: boolean): unknown[] => {
+    const d = vlanDataOf(flint(true, { wireless: wireless(countries) }));
+    const form = withCameras(toForm(d));
+    const nets = form.nets.map((n) => (n.id === 'guest' ? n : { ...n, wifi: { ...n.wifi, enabled: on } }));
+    // the guests' Wi-Fi was on before: nothing is asked of it
+    assert.equal(nets.find((n) => n.id === 'guest')?.wifi.enabled, true);
+    return Object.keys(formErrors(vlanFormSchema(d), { ...form, nets })).filter((k) => k.endsWith('wifi.enabled'));
+  };
+  assert.equal(errors([undefined, undefined], true).length, 1);
+  assert.equal(errors(['00', undefined], true).length, 1);
+  assert.deepEqual(errors([undefined, undefined], false), []);
+  assert.deepEqual(errors([undefined, 'DE'], true), []);
+  // no Wi-Fi at all: nothing to ask
+  assert.deepEqual(errors([], true), []);
 });

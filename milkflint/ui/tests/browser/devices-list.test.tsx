@@ -27,6 +27,7 @@ const device = (n: number, over: Partial<Device>): Device => ({
   ipv6: [],
   duids: [],
   wifi: undefined,
+  wired: undefined,
   online: true,
   leaseExpires: undefined,
   hosts: [],
@@ -101,6 +102,33 @@ test('the headings sort, a missing figure last, and a third click is online firs
   await screen.getByRole('columnheader', { name: 'Connection' }).getByRole('button').click();
   expect(names().at(-1)).toBe('old-laptop');
   expect(screen.getByRole('columnheader', { name: 'Edit' }).getByRole('button').elements()).toHaveLength(0);
+});
+
+test('a wired device has its port and that port’s speed; one the router can’t place has neither', async () => {
+  const onPorts = [
+    device(1, { name: 'phone', wifi: wifi(-50, 866e6, 60) }),
+    device(2, { name: 'nas', wired: { port: 'lan1', speed: 2500, shared: false } }),
+    device(3, { name: 'printer', wired: { port: 'lan3', speed: 100, shared: true } }),
+    device(4, { name: 'tv' }),
+  ];
+  const at = (width: number) => (
+    <div style={{ width }}>
+      <DevicesList devices={onPorts} busy={false} onEdit={() => undefined} />
+    </div>
+  );
+  const screen = await renderWithProviders(at(1000));
+  const row = (name: string) => screen.getByRole('row').filter({ hasText: name });
+  await expect.element(row('nas').getByRole('cell', { name: 'Wired · LAN 1' })).toBeVisible();
+  await expect.element(row('nas').getByRole('cell', { name: '2.5 Gbit/s' })).toBeVisible();
+  await expect.element(row('printer').getByRole('cell', { name: '100 Mbit/s shared port' })).toBeVisible();
+  await expect.element(row('tv').getByRole('cell', { name: 'Wired' })).toBeVisible();
+  await screen.getByRole('columnheader', { name: 'Link speed' }).getByRole('button').click();
+  expect(names()).toEqual(['nas', 'phone', 'printer', 'tv']);
+
+  await screen.rerender(at(360));
+  await expect.element(screen.getByText('Link 2.5 Gbit/s')).toBeVisible();
+  await expect.element(screen.getByText('Link 100 Mbit/s shared port')).toBeVisible();
+  expect(screen.getByText(/^Link \d/).elements()).toHaveLength(3);
 });
 
 test('on a phone: a card each, with its edit button, and the Sort menu', async () => {

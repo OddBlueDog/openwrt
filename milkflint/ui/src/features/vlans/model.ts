@@ -74,6 +74,8 @@ export interface VlanData {
   /** LAN ports another bridge has (a LuCI subnet's, say), by port: what has it. */
   elsewhere: Record<string, string>;
   ctx: VnetContext;
+  /** There's Wi-Fi, and no radio has a country (a fresh install): none is turned on until one is chosen. */
+  noCountry: boolean;
   /** Networks' address ranges besides the VLAN networks': the LAN, guests, the internet port's, a VPN's. */
   used: (Range & { name: string })[];
   /** Ids a new VLAN network may take: no section of the page's or LuCI's has them. */
@@ -146,10 +148,13 @@ export function vlanName(v: VlanEntry, d: Pick<VlanData, 'labels'>, nets: readon
   }
 }
 
+/** Why a network's Wi-Fi can't go on yet. */
+export const NO_COUNTRY = 'Choose the country the router is in first: it sets the channels and power Wi-Fi may use.';
+
 /**
  * The form's checks against the router as loaded: VLAN IDs (1 to 4094, one
  * VLAN each), the main network keeping a way in, and each VLAN network's
- * settings against the others as they'll be.
+ * settings against the others as they'll be, its Wi-Fi waiting for a country.
  */
 export function vlanFormSchema(d: VlanData): z.ZodType<VlanForm, VlanForm> {
   return z.object({ vlans: z.array(vlanEntryFields), nets: z.array(vnetFields) }).superRefine(({ vlans, nets }, ctx) => {
@@ -178,6 +183,8 @@ export function vlanFormSchema(d: VlanData): z.ZodType<VlanForm, VlanForm> {
       const e = vnetErrors(f, netOf(d, f), rangesBesides(d, nets, f.id), d.nets.find((n) => n.id === f.id)?.form, d.ctx.radios);
       for (const [at, message] of Object.entries(e))
         ctx.addIssue({ code: 'custom', path: ['nets', i, ...at.split('.')], message });
+      if (d.noCountry && f.wifi.enabled && d.nets.find((n) => n.id === f.id)?.form.wifi.enabled !== true)
+        ctx.addIssue({ code: 'custom', path: ['nets', i, 'wifi', 'enabled'], message: NO_COUNTRY });
     });
   });
 }

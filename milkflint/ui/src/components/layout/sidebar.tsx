@@ -9,23 +9,33 @@ import { useRouterMode } from '@/lib/router-mode';
 import { logout } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { PageSearch } from './page-search';
+import { Snowfall, Snowman } from './snowman';
 import { ThemeToggle } from './theme-toggle';
 import { useDecorativeIcons } from '@/lib/presentation';
+import { MILK, STONE, STONE_RIM } from '@/lib/logo';
 
-const STONE =
-  'M39.1 6.6 51.9 17.4Q55 20 55.5 24L57.5 40Q58 44 55.2 46.8L44.8 57.2Q42 60 38 60H23Q19 60 16.5 56.9L8.5 47.1Q6 44 6.8 40.1L10.2 22.9Q11 19 14.4 16.9L32.6 6.1Q36 4 39.1 6.6Z';
-const MILK = 'M0 37C11 30.5 21 30.5 32 35.5S52 41 64 34V64H0Z';
-
-/** MilkFlint's mark: a flint, chipped to a point, half full of milk (docs/logo.svg). */
-export function Logo({ className, ...props }: ComponentProps<'svg'>): ReactElement {
+/**
+ * MilkFlint's mark: a flint, chipped to a point, half full of milk
+ * (docs/logo.svg). With `snow` (the menu's, in December) the milk settles
+ * lower, as the snow a small snowman stands on.
+ */
+export function Logo({ snow = false, className, ...props }: ComponentProps<'svg'> & { snow?: boolean }): ReactElement {
   const clip = useId();
   return (
     <svg viewBox="0 0 64 64" aria-hidden="true" className={cn('size-8', className)} {...props}>
       <clipPath id={clip}>
         <path d={STONE} />
       </clipPath>
-      <path d={STONE} strokeWidth="3.2" strokeLinejoin="round" className="fill-brand-stone stroke-brand-stone" />
-      <path d={MILK} className="fill-brand-milk" clipPath={`url(#${clip})`} />
+      <path d={STONE} strokeWidth={STONE_RIM} strokeLinejoin="round" className="fill-brand-stone stroke-brand-stone" />
+      <g clipPath={`url(#${clip})`}>
+        {snow && <Snowfall />}
+        {/* 11 of the logo's 64 units, whatever size it's drawn */}
+        <path
+          d={MILK}
+          className={cn('fill-brand-milk', snow && 'translate-y-[11px] transition-[translate] duration-slow ease-standard')}
+        />
+        {snow && <Snowman />}
+      </g>
     </svg>
   );
 }
@@ -59,12 +69,12 @@ export function Wordmark({ className }: { className?: string }): ReactElement {
  * its hostname, or its model while the hostname is the firmware's own name
  * (the one it comes with), which would say the name twice.
  */
-export function Brand({ board }: { board: Board | undefined }): ReactElement {
+export function Brand({ board, snow }: { board: Board | undefined; snow: boolean }): ReactElement {
   const product = board?.release?.distribution ?? 'MilkFlint';
   const named = board !== undefined && board.hostname.toLowerCase() !== product.toLowerCase() ? board.hostname : undefined;
   return (
     <Link {...pageLink('dashboard')} className="flex min-w-0 items-center gap-3 rounded-lg">
-      <Logo className="size-8 shrink-0" />
+      <Logo snow={snow} className="size-8 shrink-0" />
       <span className="flex min-w-0 flex-col gap-0.5">
         <Wordmark className="text-sm" />
         <span className="block truncate text-xs text-sidebar-muted-foreground">{named ?? board?.model ?? 'Router'}</span>
@@ -206,10 +216,13 @@ function GroupSection({
 export function Sidebar({
   active,
   board,
+  snow,
   onNavigate,
 }: {
   active: Route;
   board: Board | undefined;
+  /** The logo has its snowman (app-shell.tsx says when). */
+  snow: boolean;
   onNavigate?: () => void;
 }): ReactElement {
   const bands = menuBands(menuFor(useRouterMode()));
@@ -223,7 +236,7 @@ export function Sidebar({
     <div data-slot="sidebar" className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
       <div className="flex flex-col gap-4 px-3 pt-4 pb-3">
         <div className="px-1.5">
-          <Brand board={board} />
+          <Brand board={board} snow={snow} />
         </div>
         <PageSearch {...(onNavigate !== undefined ? { onNavigate } : {})} />
       </div>

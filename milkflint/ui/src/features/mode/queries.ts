@@ -1,8 +1,7 @@
 // What the Operating mode page reads and writes (see ARCHITECTURE.md).
 import { useMutation, type UseMutationResult } from '@tanstack/react-query';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
-import { getModeStatus, type ModeStatus, switchMode } from './api';
-import type { ApRequest } from './model';
+import { getModeStatus, type ModeStatus, type ModeRequest, switchMode } from './api';
 
 /** How often a switch under way is followed. */
 export const FOLLOW_MS = 2000;
@@ -17,6 +16,6 @@ export const modeQueries = {
 };
 
 /** Start a switch; the router answers with when it started and how long it takes at most. */
-export function useSwitchMode(): UseMutationResult<{ at: number; seconds: number }, Error, ApRequest | { mode: 'router' }> {
+export function useSwitchMode(): UseMutationResult<{ at: number; seconds: number }, Error, ModeRequest> {
   return useMutation({ mutationFn: switchMode });
 }

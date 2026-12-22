@@ -16,7 +16,7 @@ import {
 import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import type { Network as HomeNetwork } from '../clients/api';
-import { fixedAddresses, fixedOnNetworkOf, givenName, networkOf, reservedBy } from '../clients/reservations';
+import { fixedAddresses, fixedOnNetworkOf, givenName, localPool, networkOf, reservedBy } from '../clients/reservations';
 import { type FirewallConfig, fw4Warnings, isInternetZone, type Names, parseFirewall } from './model';
 
 export interface Device {
@@ -38,6 +38,7 @@ export interface Device {
 }
 
 export interface Network {
+  localDhcp?: boolean;
   name: string;
   up: boolean;
   device: string | undefined;
@@ -83,6 +84,7 @@ export async function loadFirewall(): Promise<FirewallData> {
       const a = i?.['ipv4-address']?.[0];
       return {
         name: s['.name'],
+        localDhcp: dhcp.some((pool) => localPool(pool) && (str(pool, 'interface') ?? pool['.name']) === s['.name']),
         up: i?.up === true,
         device: i?.l3_device ?? i?.device,
         ipv4: a === undefined ? undefined : { address: a.address, prefix: a.mask },
@@ -217,7 +219,9 @@ export function zoneForIp(data: FirewallData, ip: string): string | undefined {
  * the address reserved: a device that has it reserved, or any other host
  * section, means it isn't free (the device using it now may be another).
  */
-export function unreservedDevice(data: Pick<FirewallData, 'devices' | 'hosts'>, ip: string): Device | undefined {
+export function unreservedDevice(data: Pick<FirewallData, 'devices' | 'hosts' | 'networks'>, ip: string): Device | undefined {
+  if (data.networks.some((n) => n.localDhcp === false && n.ipv4 !== undefined && inSubnet(ip, n.ipv4.address, n.ipv4.prefix)))
+    return undefined;
   if (data.devices.some((x) => x.reserved.includes(ip))) return undefined;
   const d = data.devices.find((x) => x.ip === ip || x.now === ip);
   if (d === undefined) return undefined;
