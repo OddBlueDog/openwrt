@@ -1,6 +1,6 @@
 //! A router to test with: small stand-ins for apk, mount, sysupgrade and
 //! uclient-fetch over a folder, which do what the real ones do to the files
-//! this feature reads. The real ones are tested in the VM (`qemu/flash-test`).
+//! this feature reads. The real ones are tested in a VM.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

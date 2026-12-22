@@ -91,20 +91,34 @@ pub struct Told {
     pub error: Option<String>,
 }
 
-/// What a program said went wrong: its last line that says something,
-/// without `secret` should it be in there.
+/// Why a Go program crashed: what its runtime says before the stack traces,
+/// whose last line is only an address.
+fn crash(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| {
+        l.strip_prefix("fatal error: ")
+            .or_else(|| l.strip_prefix("panic: "))
+    })
+}
+
+/// What a program said went wrong: its last line that says something, or
+/// what it crashed of, without `secret` should it be in there.
 fn complaint(out: &Output, secret: Option<&SecretString>) -> String {
     let text = out.stderr_text();
-    let line = text
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("it gave no reason")
-        .to_owned();
+    let crashed = crash(&text).map(|why| format!("it crashed ({})", why.trim()));
+    let line = crashed.unwrap_or_else(|| last_line(&text));
     match secret.map(SecretString::expose).filter(|s| !s.is_empty()) {
         Some(s) => line.replace(s, "\u{2026}"),
         None => line,
     }
+}
+
+/// The last line that says something.
+fn last_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("it gave no reason")
+        .to_owned()
 }
 
 impl LoginReply {
@@ -529,6 +543,9 @@ fn finished(out: Option<&Output>, key: Option<&SecretString>) -> LoginReply {
         return LoginReply::open(None);
     }
     let why = complaint(out, key);
+    if crash(&out.stderr_text()).is_some() {
+        return LoginReply::failed("crashed", Some(why));
+    }
     if out.timed_out || why.contains("timeout waiting") {
         LoginReply::failed("timeout", None)
     } else if why.contains("change --login-server") {

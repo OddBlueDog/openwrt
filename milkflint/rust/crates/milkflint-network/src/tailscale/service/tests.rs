@@ -421,6 +421,30 @@ fn a_complaint_never_repeats_the_key() {
     assert_eq!(complaint(&Output::failed(1, ""), None), "it gave no reason");
 }
 
+/// A Go program's crash as it was seen on a router, under a limit it can't
+/// start with: the reason comes first, and addresses last.
+const CRASH: &str = "fatal error: failed to reserve page summary memory\n\nruntime stack:\n\
+    runtime.throw({0xffa809?, 0x20000000?})\n\truntime/panic.go:1229 +0x38\n\
+    runtime.rt0_go()\n\truntime/asm_arm64.s:181 +0xa8 fp=0x7ff37b8ec0 sp=0x7ff37b8e90 pc=0x48e908\n";
+
+#[test]
+fn a_crash_is_called_one_and_says_what_of() {
+    let out = Output::failed(2, CRASH);
+    let said = "it crashed (failed to reserve page summary memory)";
+    assert_eq!(complaint(&out, None), said);
+    let reply = finished(Some(&out), None);
+    assert_eq!(
+        (reply.error, reply.detail.as_deref()),
+        (Some("crashed"), Some(said))
+    );
+    let key = SecretString::new("tskey-secret".into());
+    let panic = Output::failed(2, "panic: bad key tskey-secret\n\ngoroutine 1 [running]:\n");
+    assert_eq!(
+        complaint(&panic, Some(&key)),
+        "it crashed (bad key \u{2026})"
+    );
+}
+
 #[tokio::test]
 async fn signing_in_that_doesnt_work_says_why() {
     let (_dir, root) = router("config tailscale 'tailscale'\n");

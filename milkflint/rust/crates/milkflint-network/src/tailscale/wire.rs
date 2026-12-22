@@ -267,7 +267,7 @@ pub struct LoginReply {
     pub auth_url: Option<String>,
     /// `off`, `server` (the control server's address can't be used),
     /// `not_running`, `timeout`, `other_server` (signed in to another one
-    /// than the page has), or `refused` (`detail` says why).
+    /// than the page has), or `crashed` or `refused` (`detail` says why).
     pub error: Option<&'static str>,
     /// In Tailscale's words.
     pub detail: Option<String>,
