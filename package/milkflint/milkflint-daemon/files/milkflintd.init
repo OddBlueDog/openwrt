@@ -19,8 +19,11 @@ start_service() {
 		procd_set_param respawn 3600 2 0
 		procd_set_param stdout 1
 		procd_set_param stderr 1
-		# address space: a runaway feature stops at 256 MiB, alone
-		procd_set_param limits as="268435456 268435456"
+		# a runaway feature stops at 256 MiB, alone. Its data (memory it
+		# can write to), not its address space: the programs it runs have
+		# the same limit, and a Go one (tailscale, AdGuardHome) reserves
+		# most of 1 GiB of addresses as it starts, and uses little of it
+		procd_set_param limits data="268435456 268435456"
 		procd_close_instance
 	done
 }
