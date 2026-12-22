@@ -1,0 +1,83 @@
+#!/bin/sh /etc/rc.common
+# MilkFlint Tailscale (ui feature "tailscale"): OpenWrt's own tailscale
+# service turned on and off as the page has it (milkflint.tailscale.enabled),
+# and beside it milkflintd's tailscale-keeper, which tells Tailscale the
+# page's settings once the router is signed in and has dnsmasq answer the
+# tailnet's names.
+#
+# Off, or as an access point (another router routes): neither runs, and the
+# names' forward is taken out of dnsmasq again. A Tailscale set up by hand,
+# on a router whose page never turned it on or off, is left as it is.
+# The zone, forwardings and routing rules are plain firewall and network
+# config, written by the page.
+#
+# After tailscale (START=80).
+
+START=81
+STOP=11
+USE_PROCD=1
+
+LIB=/usr/libexec/milkflint
+DAEMON=/etc/init.d/tailscale
+
+wanted() {
+	[ "$(uci -q get milkflint.tailscale.enabled)" = 1 ] || return 1
+	[ "$(uci -q get milkflint.mode.mode)" != ap ]
+}
+
+# the port the running tailscaled was given: tailscaled --port <port> ...
+running_port() {
+	ubus call service list '{ "name": "tailscale" }' 2> /dev/null |
+		jsonfilter -q -e '@.tailscale.instances[*].command[2]'
+}
+
+# fd 1000 is procd's lock for this service (reload holds it): closed here,
+# so the dnsmasq restart this can ask for doesn't hold it
+tidy() {
+	$LIB/tailscale-keeper tidy 1000>&-
+}
+
+start_service() {
+	[ -x "$DAEMON" ] && [ -x $LIB/tailscale-keeper ] || return 0
+	[ -n "$(uci -q get milkflint.tailscale.enabled)" ] || return 0
+
+	if ! wanted; then
+		# enabled will do: one that keeps failing isn't running just now,
+		# and procd would start it once more
+		if "$DAEMON" enabled || "$DAEMON" running; then
+			"$DAEMON" disable
+			"$DAEMON" stop
+		fi
+		tidy
+		return 0
+	fi
+
+	"$DAEMON" enabled || "$DAEMON" enable
+	# never `start` one that runs: OpenWrt's script first has tailscaled
+	# take its routes away
+	if ! "$DAEMON" running; then
+		"$DAEMON" start
+	elif [ "$(running_port)" != "$(uci -q get tailscale.settings.port || echo 41641)" ]; then
+		"$DAEMON" restart
+	fi
+
+	procd_open_instance keeper
+	procd_set_param command $LIB/tailscale-keeper
+	# started again when one changes: that's how it hears of a save
+	procd_set_param file /etc/config/milkflint /etc/config/network
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger milkflint network tailscale
+}
+
+# Never call `stop` here: `stop` deletes the service and its reload triggers
+# from procd, so turning it back on wouldn't be heard. `start` without an
+# instance ends the keeper all the same.
+reload_service() {
+	start
+}

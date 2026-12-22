@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for the script of a service that's turned off while its package
+# is installed again after an upgrade, so that turning it on and starting it
+# (every package's setup does) reaches this, not the service.
+[ "$1" != enabled ]

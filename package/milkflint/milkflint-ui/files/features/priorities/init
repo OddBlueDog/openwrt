@@ -1,7 +1,9 @@
 #!/bin/sh /etc/rc.common
-# Smart Queue's traffic priorities (milkflint.priorities, off unless enabled
-# is 1): one worker, /usr/libexec/milkflint/priorities run, which puts the
-# nftables table inet mf_priorities in place and watches for transfers.
+# Traffic priorities (milkflint.priorities, off unless enabled is 1), with or
+# without Smart Queue: one worker, /usr/libexec/milkflint/priorities run,
+# which puts the nftables table inet mf_priorities in place and watches for
+# transfers. With no CAKE queue to give downloads their connection's mark
+# back, the table netdev mf_priorities does it on their way to the LAN.
 #
 # The worker reads its settings and the network once, as it starts. A reload
 # (a save of one of the configs below, an interface coming or going) asks the
@@ -10,9 +12,9 @@
 # about transfers outlive everything else. Only a validated nft transaction
 # replaces the old rules, even when the edited UCI file is invalid.
 #
-# The table can go with nothing here changed: stopping the firewall
+# The tables can go with nothing here changed: stopping the firewall
 # (fw4 flush) deletes every nftables table. The worker looks for its own
-# every ten seconds and puts it back, and a reload that finds it gone starts
+# every ten seconds and puts them back, and a reload that finds it gone starts
 # the worker again whatever the plan says.
 START=98
 STOP=10
@@ -39,8 +41,8 @@ start_service() {
 	procd_close_instance
 }
 
-# Off: the table goes once procd has been told to stop the worker, so a
-# worker on its way out can't put it back. No status file is left, and a
+# Off: the tables go once procd has been told to stop the worker, so a
+# worker on its way out can't put them back. No status file is left, and a
 # reload while off then runs nothing. Keep the uncertain status after a
 # failed clear so the next reload retries it.
 service_started() {

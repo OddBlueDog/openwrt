@@ -21,6 +21,9 @@ db=/lib/apk/db/installed
 # MilkFlint builds itself (including adguardhome: pinned by version rather
 # than @milkflint so offline apk commands like `apk del` work without a
 # cached feed index), and banIP, which its page drives in detail.
+#
+# The Upgrade page of the firmware before this one reads both lists in the
+# new image, to know what goes with it: they stay called origins and names.
 # BEGIN generated
 origins='
 feeds/base/base-files
@@ -43,6 +46,7 @@ iperf3-ssl
 libiperf3
 miniupnpd-iptables
 miniupnpd-nftables
+mwan3
 nlbwmon
 sqm-scripts
 '

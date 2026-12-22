@@ -2,10 +2,10 @@
 	"milkflint-dashboard": {
 		"description": "MilkFlint web interface: Home",
 		"read": {
-			"ubus": { "milkflint.sensors": [ "history" ], "milkflint.home": [ "get", "history" ] }
+			"ubus": { "milkflint.sensors": [ "history" ], "milkflint.home": [ "get", "history" ], "milkflint.line": [ "get" ] }
 		},
 		"write": {
-			"ubus": { "milkflint.home": [ "set" ] }
+			"ubus": { "milkflint.home": [ "set" ], "milkflint.line": [ "set" ] }
 		}
 	}
 }

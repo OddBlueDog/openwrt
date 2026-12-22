@@ -1,0 +1,10 @@
+{
+	"milkflint-multi-wan": {
+		"description": "MilkFlint Multi-WAN link health and routing policies",
+		"read": {
+			"ubus": { "mwan3": [ "status" ] },
+			"uci": [ "mwan3" ]
+		},
+		"write": { "uci": [ "mwan3" ] }
+	}
+}

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Tailscale (ui feature "tailscale"): in the image, off until it's turned on
+# on its page. OpenWrt's package starts its service at boot from the start,
+# signed in or not. Safe to run again (it is, after every upgrade).
+[ -x /etc/init.d/tailscale ] || exit 0
+
+# always there for its reload triggers: turning it on on the page is one
+/etc/init.d/milkflint-tailscale enable
+
+case "$(uci -q get milkflint.tailscale.enabled)" in
+	1) ;;
+	# the page has never turned it on or off. One that has run was set up by
+	# hand: left as it is, and the page says so. The setting stays unset, so
+	# that goes for one set up by hand later too.
+	'')
+		state="$(uci -q get tailscale.settings.state_file)"
+		[ -s "${state:-/etc/tailscale/tailscaled.state}" ] || /etc/init.d/tailscale disable
+		;;
+	*) /etc/init.d/tailscale disable ;;
+esac
+exit 0

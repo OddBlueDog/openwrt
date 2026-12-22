@@ -18,7 +18,10 @@ switching() {
 while kill -0 "$PID" 2> /dev/null; do
 	sleep 2
 done
+# A second edit may already be running when the sleep ends. It owns its
+# own snapshot. Never restore it on behalf of a completed switch.
 switching || exit 0
+[ "$(jsonfilter -i "$STATE" -e @.pid 2> /dev/null)" = "$PID" ] || exit 0
 [ -f "$COPY/.complete" ] || exit 0
 
 for c in $CONFIGS; do

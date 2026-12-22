@@ -1,0 +1,9 @@
+#!/bin/sh
+# No probes or policy routing on a fresh install. Leave existing LuCI
+# installations (no globals.enabled) alone.
+[ -x /etc/init.d/mwan3 ] || exit 0
+case "$(uci -q get mwan3.globals.enabled)" in
+	0) /etc/init.d/mwan3 disable ;;
+	1) /etc/init.d/mwan3 enable ;;
+esac
+exit 0

@@ -12,6 +12,7 @@ device-control
 usage-history
 mode-switch
 pkg-update
+upgrade-packages
 banip-monitor
 banip-sync
 banip-install
@@ -28,6 +29,7 @@ vpn-dns
 vpn-direct
 ovpn-sync
 ovpn-event
+tailscale-keeper
 priorities
 speed-limits
 storage-mount

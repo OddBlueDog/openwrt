@@ -1,0 +1,13 @@
+{
+	"milkflint-tailscale": {
+		"description": "MilkFlint web interface: Tailscale",
+		"read": {
+			"ubus": { "milkflint.tailscale": [ "status", "exit_nodes" ] },
+			"uci": [ "dhcp", "firewall", "milkflint", "network", "openvpn", "tailscale" ]
+		},
+		"write": {
+			"ubus": { "milkflint.tailscale": [ "link", "login", "logout", "ping", "check" ] },
+			"uci": [ "dhcp", "firewall", "milkflint", "network", "tailscale" ]
+		}
+	}
+}

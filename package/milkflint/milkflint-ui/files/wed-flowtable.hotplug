@@ -5,7 +5,8 @@
 # isn't in it: what arrives there takes the long way through the router, and
 # with Wireless Ethernet Dispatch never reaches the hardware. So as one
 # appears, the firewall loads again if its table would then differ
-# (/usr/libexec/milkflint/wed flowtable; nothing with hardware offloading off).
+# (/usr/libexec/milkflint/wed flowtable; nothing with hardware offloading and the
+# bridge's own offloading off).
 # Installed as /etc/hotplug.d/net/30-milkflint-flowtable; hotplug-call sources
 # it, so it returns rather than exits.
 

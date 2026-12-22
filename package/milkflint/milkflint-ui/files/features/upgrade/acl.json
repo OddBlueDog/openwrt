@@ -2,12 +2,12 @@
 	"milkflint-upgrade": {
 		"description": "MilkFlint web interface: firmware upgrade",
 		"read": {
-			"ubus": { "milkflint.upgrade": [ "check" ], "system": [ "validate_firmware_image" ] }
+			"ubus": { "milkflint.upgrade": [ "status", "changes", "package_status" ] }
 		},
 		"write": {
 			"cgi-io": [ "upload" ],
 			"file": { "/tmp/firmware.bin": [ "write" ] },
-			"ubus": { "milkflint.upgrade": [ "start", "discard" ] }
+			"ubus": { "milkflint.upgrade": [ "check", "releases", "fetch", "download", "cancel", "start", "discard", "restore_packages", "forget", "remember", "dismiss" ] }
 		}
 	}
 }

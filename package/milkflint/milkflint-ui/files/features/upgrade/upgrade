@@ -1,0 +1,17 @@
+# The packages chosen on the Upgrade page go along in the settings' archive:
+# milkflint.upgrade shows them at this path (a mount, only while it starts
+# sysupgrade) and says so in MILKFLINT_CARRY. Anything else here is an
+# earlier upgrade's: no backup (-b, -l) and no other upgrade takes it, not
+# even one that keeps every changed file (-o). Last in the list, so the
+# settings are unpacked first.
+milkflint_carry_packages() {
+	local dir=/usr/lib/milkflint/carried
+	sed -i -e "\,^$dir/,d" -e '\,^/usr/lib/milkflint/upgrade.json$,d' "$1" || exit 1
+	[ "$MILKFLINT_CARRY" = 1 ] || return 0
+	[ -z "$CONF_BACKUP" ] && [ "$CONF_BACKUP_LIST" != 1 ] || return 0
+	# the old firmware's list of packages (someone keeps it by hand) would
+	# ask for its versions of them: nothing could be installed
+	sed -i -e '\,^/etc/apk/world$,d' "$1" || exit 1
+	[ -s "$dir/manifest.json" ] && find "$dir" -type f >> "$1" || exit 1
+}
+append sysupgrade_init_conffiles milkflint_carry_packages

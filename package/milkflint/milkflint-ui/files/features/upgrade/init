@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# The packages the last upgrade brought along (/usr/lib/milkflint/carried),
+# installed once, at the first start of the new firmware: the last thing to
+# start, in the background and at a low priority, so the router is up and
+# working whatever they do.
+
+START=99
+USE_PROCD=1
+
+# The parcels this firmware installs. The Upgrade page of the firmware
+# before it reads this line in the new image: without it, or with a number
+# it doesn't know, it brings none.
+PARCEL=1
+
+start_service() {
+	# or a service's own script to put back, after a power cut while the
+	# Packages page installed it again (service-off)
+	[ -e /usr/lib/milkflint/carried/manifest.json ] ||
+		ls -l /etc/init.d | grep -q ' -> /usr/libexec/milkflint/service-off$' || return 0
+	procd_open_instance
+	procd_set_param command /usr/libexec/milkflint/upgrade-packages
+	procd_set_param nice 10
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

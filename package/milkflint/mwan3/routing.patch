@@ -1,0 +1,356 @@
+--- a/etc/init.d/mwan3
++++ b/etc/init.d/mwan3
+@@ -25,6 +25,7 @@
+ }
+ 
+ start_service() {
++	[ "$(uci -q get mwan3.globals.enabled)" != 0 ] || return 0
+ 	local enabled hotplug_pids
+ 
+ 	mwan3_init
+@@ -55,7 +56,7 @@
+ }
+ 
+ stop_service() {
+-	local ipset rule IP IPTR IPT family table tid
++	local ipset state IP IPTR IPT family table tid
+ 
+ 	mwan3_init
+ 	config_foreach mwan3_interface_shutdown interface
+@@ -72,28 +73,30 @@
+ 			IP="$IP6"
+ 		fi
+ 
+-		for tid in $($IP route list table all | sed -ne 's/.*table \([0-9]\+\).*/\1/p' | sort -u); do
+-			[ $tid -gt $MWAN3_INTERFACE_MAX ] && continue
+-			$IP route flush table $tid &> /dev/null
++		# The config may already have lost an interface or changed order.
++		# Only remove tables and rules installed for the previous generation.
++		for state in "$MWAN3_STATUS_DIR"/link-"$family"-*; do
++			[ -f "$state" ] || continue
++			tid=${state##*-}
++			mwan3_remove_rules "$family" "$tid" "$IP"
++			$IP route flush table $((30000+tid)) 2>/dev/null
+ 		done
+-
+-		for rule in $($IP rule list | grep -E '^[1-3][0-9]{3}:' | cut -d ':' -f 1); do
+-			$IP rule del pref $rule &> /dev/null
+-		done
++		$IP rule del pref $((MM_BLACKHOLE+6000)) fwmark $MMX_BLACKHOLE/$MMX_MASK blackhole 2>/dev/null
++		$IP rule del pref $((MM_UNREACHABLE+6000)) fwmark $MMX_UNREACHABLE/$MMX_MASK unreachable 2>/dev/null
+ 		table="$($IPT -S)"
+ 		{
+ 			echo "*mangle";
+ 			[ -z "${table##*PREROUTING -j mwan3_hook*}" ] && echo "-D PREROUTING -j mwan3_hook"
+ 			[ -z "${table##*OUTPUT -j mwan3_hook*}" ] && echo "-D OUTPUT -j mwan3_hook"
+-			echo "$table" | awk '{print "-F "$2}' | grep mwan3 | sort -u
+-			echo "$table" | awk '{print "-X "$2}' | grep mwan3 | sort -u
++			echo "$table" | awk '$1 == "-N" && $2 ~ /^mwan3_/ {print "-F "$2}'
++			echo "$table" | awk '$1 == "-N" && $2 ~ /^mwan3_/ {print "-X "$2}'
+ 			echo "COMMIT"
+ 		} | $IPTR
+ 	done
+ 
+ 	# Needed for the firewall backend to release the ipsets reference
+ 	sleep 2
+-	for ipset in $($IPS -n list | grep mwan3_); do
++	for ipset in $($IPS -n list | grep '^mwan3_'); do
+ 		$IPS -q destroy $ipset
+ 	done
+ 
+@@ -107,5 +110,6 @@
+ }
+ 
+ service_triggers() {
++	uci -q get mwan3.globals.enabled >/dev/null && return 0
+ 	procd_add_reload_trigger 'mwan3'
+ }
+--- a/etc/hotplug.d/iface/15-mwan3
++++ b/etc/hotplug.d/iface/15-mwan3
+@@ -20,6 +20,9 @@
+ 
+ [ "$MWAN3_STARTUP" = "init" ] || procd_lock
+ 
++# mwan3_init creates the directory used by service_running. Check first.
++[ -d "$MWAN3_STATUS_DIR" ] || exit 0
++[ "$(uci -q get mwan3.globals.enabled)" != 0 ] || exit 0
+ mwan3_init
+ 
+ /etc/init.d/mwan3 running || {
+@@ -53,6 +56,34 @@
+ 
+ LOG notice "Execute $ACTION event on interface $INTERFACE (${DEVICE:-unknown})"
+ 
++# When the modem stays up but its upstream fails, conntrack can keep
++# WireGuard and other long-lived flows pinned to the dead link. OpenWrt
++# accepts an address here. Never use mwan3's global conntrack flush.
++mf_failover()
++{
++	local family peer_family peer state address true_iface
++	[ "$(config_get "$1" mf_managed)" = 1 ] || return 0
++	config_get family "$1" family ipv4
++	for state in "$MWAN3_STATUS_DIR"/iface_state/*; do
++		peer=${state##*/}
++		[ "$peer" != "$1" ] || continue
++		config_get peer_family "$peer" family ipv4
++		[ "$peer_family" = "$family" ] || continue
++		[ "$(mwan3_get_iface_hotplug_state "$peer")" = online ] || continue
++		mwan3_get_true_iface true_iface "$1"
++		case "$family" in
++			ipv4) network_get_ipaddr address "$true_iface" || return 0 ;;
++			ipv6) network_get_ipaddr6 address "$true_iface" || return 0 ;;
++		esac
++		# A value without a dot or colon flushes every entry.
++		case "$address" in
++			0.0.0.0|::) ;;
++			*.*.*.*|*:*) printf '%s\n' "$address" > "$CONNTRACK_FILE" ;;
++		esac
++		return 0
++	done
++}
++
+ case "$ACTION" in
+ 	connected)
+ 		mwan3_set_iface_hotplug_state $INTERFACE "online"
+@@ -72,6 +103,7 @@
+ 	disconnected)
+ 		mwan3_set_iface_hotplug_state $INTERFACE "offline"
+ 		mwan3_set_policies_iptables
++		mf_failover "$INTERFACE"
+ 		;;
+ 	ifdown)
+ 		mwan3_set_iface_hotplug_state $INTERFACE "offline"
+--- a/lib/mwan3/mwan3.sh
++++ b/lib/mwan3/mwan3.sh
+@@ -241,12 +241,12 @@
+ 
+ 	for IP in "$IP4" "$IP6"; do
+ 		[ "$IP" = "$IP6" ] && [ $NO_IPV6 -ne 0 ] && continue
+-		RULE_NO=$((MM_BLACKHOLE+2000))
++		RULE_NO=$((MM_BLACKHOLE+6000))
+ 		if [ -z "$($IP rule list | awk -v var="$RULE_NO:" '$1 == var')" ]; then
+ 			$IP rule add pref $RULE_NO fwmark $MMX_BLACKHOLE/$MMX_MASK blackhole
+ 		fi
+ 
+-		RULE_NO=$((MM_UNREACHABLE+2000))
++		RULE_NO=$((MM_UNREACHABLE+6000))
+ 		if [ -z "$($IP rule list | awk -v var="$RULE_NO:" '$1 == var')" ]; then
+ 			$IP rule add pref $RULE_NO fwmark $MMX_UNREACHABLE/$MMX_MASK unreachable
+ 		fi
+@@ -473,7 +473,7 @@
+ 		IP="$IP6"
+ 	fi
+ 
+-	tbl=$($IP route list table $id 2>/dev/null)$'\n'
++	tbl=$($IP route list table $((30000+id)) 2>/dev/null)$'\n'
+ 	mwan3_update_dev_to_table
+ 	mwan3_get_routes | while read -r route_line; do
+ 		mwan3_route_line_dev "tid" "$route_line" "$family"
+@@ -482,8 +482,8 @@
+ 			# possible that routes are already in the table
+ 			# if 'connected' was called after 'ifup'
+ 			[ -n "$tbl" ] && [ -z "${tbl##*$route_line$'\n'*}" ] && continue
+-			$IP route add table $id $route_line ||
+-				LOG debug "Route '$route_line' already added to table $id"
++			$IP route add table $((30000+id)) $route_line ||
++				LOG debug "Route '$route_line' already added to table $((30000+id))"
+ 		fi
+ 
+ 	done
+@@ -502,9 +502,9 @@
+ 	fi
+ 
+ 	if [ "$family" = "ipv4" ]; then
+-		$IP4 route flush table "$id"
++		$IP4 route flush table $((30000+id))
+ 	elif [ "$family" = "ipv6" ] && [ $NO_IPV6 -eq 0 ]; then
+-		$IP6 route flush table "$id"
++		$IP6 route flush table $((30000+id))
+ 	fi
+ }
+ 
+@@ -526,15 +526,16 @@
+ 	fi
+ 
+ 	mwan3_delete_iface_rules "$1"
+-
+-	$IP rule add pref $((id+1000)) iif "$2" lookup "$id"
+-	$IP rule add pref $((id+2000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" lookup "$id"
+-	$IP rule add pref $((id+3000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" unreachable
++	echo "$2" > "$MWAN3_STATUS_DIR/link-$family-$id"
++
++	$IP rule add pref $((id+5000)) iif "$2" lookup $((30000+id))
++	$IP rule add pref $((id+6000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" lookup $((30000+id))
++	$IP rule add pref $((id+7000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" unreachable
+ }
+ 
+ mwan3_delete_iface_rules()
+ {
+-	local id family IP rule_id
++	local id family IP
+ 
+ 	config_get family "$1" family ipv4
+ 	mwan3_get_iface_id id "$1"
+@@ -549,9 +550,20 @@
+ 		return
+ 	fi
+ 
+-	for rule_id in $(ip rule list | awk -F : '$1 % 1000 == '$id' && $1 > 1000 && $1 < 4000 {print $1}'); do
+-		$IP rule del pref $rule_id
+-	done
++	mwan3_remove_rules "$family" "$id" "$IP"
++}
++
++mwan3_remove_rules()
++{
++	local id="$2" IP="$3" device mark
++	local state="$MWAN3_STATUS_DIR/link-$1-$2"
++	[ -f "$state" ] || return 0
++	read -r device < "$state"
++	mark="$(mwan3_id2mask id MMX_MASK)/$MMX_MASK"
++	$IP rule del pref $((id+5000)) iif "$device" lookup $((30000+id)) 2>/dev/null
++	$IP rule del pref $((id+6000)) fwmark "$mark" lookup $((30000+id)) 2>/dev/null
++	$IP rule del pref $((id+7000)) fwmark "$mark" unreachable 2>/dev/null
++	rm -f "$state"
+ }
+ 
+ mwan3_delete_iface_ipset_entries()
+@@ -1115,15 +1127,15 @@
+ 		result="$(mwan3_get_iface_hotplug_state $1) $online, uptime $uptime"
+ 	else
+ 		result=0
+-		[ -n "$($IP rule | awk '$1 == "'$((id+1000)):'"')" ] ||
++		[ -n "$($IP rule | awk '$1 == "'$((id+5000)):'"')" ] ||
+ 			result=$((result+1))
+-		[ -n "$($IP rule | awk '$1 == "'$((id+2000)):'"')" ] ||
++		[ -n "$($IP rule | awk '$1 == "'$((id+6000)):'"')" ] ||
+ 			result=$((result+2))
+-		[ -n "$($IP rule | awk '$1 == "'$((id+3000)):'"')" ] ||
++		[ -n "$($IP rule | awk '$1 == "'$((id+7000)):'"')" ] ||
+ 			result=$((result+4))
+ 		[ -n "$($IPT -S mwan3_iface_in_$1 2> /dev/null)" ] ||
+ 			result=$((result+8))
+-		[ -n "$($IP route list table $id default dev $device 2> /dev/null)" ] ||
++		[ -n "$($IP route list table $((30000+id)) default dev $device 2> /dev/null)" ] ||
+ 			result=$((result+16))
+ 		[ "$result" = "0" ] && result=""
+ 	fi
+--- a/usr/sbin/mwan3rtmon
++++ b/usr/sbin/mwan3rtmon
+@@ -39,8 +39,8 @@
+ 	{
+ 		let tid++
+ 		[ -n "${active_tbls##* $tid *}" ] && return
+-		error=$($IP route add table $tid $route_line 2>&1) ||
+-			LOG warn "failed to add $route_line to table $tid - error: $error"
++		error=$($IP route add table $((30000+tid)) $route_line 2>&1) ||
++			LOG warn "failed to add $route_line to table $((30000+tid)) - error: $error"
+ 	}
+ 
+ 	mwan3_update_dev_to_table
+@@ -59,7 +59,7 @@
+ 	mwan3_get_routes | while read -r route_line; do
+ 		mwan3_route_line_dev "tid" "$route_line" "$ipv"
+ 		if [ -n "$tid" ] && [ -z "${active_tbls##* $tid *}" ]; then
+-			$IP route add table $tid $route_line
++			$IP route add table $((30000+tid)) $route_line
+ 		elif [ -n "${route_line##default*}" ] && [ -n "${route_line##fe80::/64*}" ]; then
+ 			config_foreach add_route interface
+ 		fi
+@@ -105,7 +105,7 @@
+ 	handle_route() {
+ 		local error
+ 		local iface=$1
+-		tbl=$($IP route list table $tid 2>/dev/null)$'\n'
++		tbl=$($IP route list table $((30000+tid)) 2>/dev/null)$'\n'
+ 
+ 		local status
+ 		mwan3_get_mwan3track_status status $iface
+@@ -118,14 +118,14 @@
+ 		# check that action needs to be performed. May not need to take action if we
+ 		# got a delete event, but table was already flushed
+ 		if [ $action = "del" ] && [ -n "${tbl##*$route_line$'\n'*}" ]; then
+-			LOG debug "skipping already deleted route table $tid - skipping '$route_line'"
++			LOG debug "skipping already deleted route table $((30000+tid)) - skipping '$route_line'"
+ 			return
+ 		fi
+ 
+ 		network_get_device device "$iface"
+-		LOG debug "adjusting route $device: '$IP route $action table $tid $route_line'"
+-		error=$($IP route "$action" table $tid $route_line 2>&1)||
+-			LOG warn "failed: '$IP route $action table $tid $route_line' - error: $error"
++		LOG debug "adjusting route $device: '$IP route $action table $((30000+tid)) $route_line'"
++		error=$($IP route "$action" table $((30000+tid)) $route_line 2>&1)||
++			LOG warn "failed: '$IP route $action table $((30000+tid)) $route_line' - error: $error"
+ 	}
+ 	handle_route_cb(){
+ 		local iface=$1
+--- a/usr/sbin/mwan3
++++ b/usr/sbin/mwan3
+@@ -172,10 +172,10 @@
+ 	fi
+ 
+ 	echo ""
+-	echo "Output of \"$ip route list table 1-250\""
++	echo "Output of \"$ip route list table 30001-30250\""
+ 	echo "$dash"
+ 	local dump=0
+-	for i in $(seq 1 250); do
++	for i in $(seq 30001 30250); do
+ 		output=$($ip route list table $i 2>/dev/null)
+ 		if [ "$output" != "" ];then
+ 			dump=1
+--- a/usr/share/rpcd/ucode/mwan3
++++ b/usr/share/rpcd/ucode/mwan3
+@@ -89,10 +89,14 @@
+ };
+ const policies_re = regexp('^-A mwan3_policy_([^ ]+) .*?--comment "([^"]+)"');
+ 
+-function get_policies(version) {
++function get_policies(version, installed) {
++	const totals = {};
++	let hook = false, rules = 0;
+ 	const ipt = popen(policies_cmd[version], 'r');
+ 	const policies = {};
+ 	for (let line = ipt.read('line'); length(line); line = ipt.read('line')) {
++		if (line == '-A PREROUTING -j mwan3_hook\n') hook = true;
++		if (index(line, '-A mwan3_rules ') == 0) rules++;
+ 		const m = match(line, policies_re);
+ 		if (m == null) {
+ 			continue;
+@@ -105,13 +109,17 @@
+ 		const weight = int(intfw[1]);
+ 		const total = int(intfw[2]);
+ 		if (weight >= 0 && total > 0) {
++			// Members are inserted at the head. Only the first total
++			// includes every active member. Use floating point division.
++			totals[policy] ??= total;
+ 			push(policies[policy], {
+ 				'interface': intfw[0],
+-				'percent': weight / total * 100,
++				'percent': weight * 100.0 / totals[policy],
+ 			})
+ 		}
+ 	}
+-	ipt.close();
++	if (ipt.close() == 0 && hook && installed)
++		installed['ipv' + version] = rules;
+ 	return policies;
+ }
+ 
+@@ -172,10 +180,12 @@
+ 						},
+ 					};
+ 				case 'policies':
+-					return {
++					const installed = {};
++					return {
++						'installed': installed,
+ 						'policies': {
+-							'ipv4': get_policies('4'),
+-							'ipv6': get_policies('6'),
++							'ipv4': get_policies('4', installed),
++							'ipv6': get_policies('6', installed),
+ 						},
+ 					};
+ 				case 'interfaces':

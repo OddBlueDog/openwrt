@@ -41,7 +41,9 @@
 #                  firewall's flow table lists every interface by itself, and
 #                  one made after the firewall loaded isn't in it, so what
 #                  arrives there takes the long way. Loads the firewall again
-#                  if its table would then differ
+#                  if its table would then differ. The same for the bridge's
+#                  own offloading between wired and Wi-Fi devices
+#                  (flow_offloading_bridge_lan), whose rules name the ports
 #   wed status     wanted=, loaded=, active= for the page
 #
 # WED_ROOT (tests): a directory to find /etc/modules.conf, /sys and /var/run
@@ -205,15 +207,26 @@ devices() {
 	sed -n 's/.*devices = {\(.*\)}.*/\1/p' | head -n 1 | tr -d '" ;\t' | tr ',' '\n' | sort
 }
 
+# the ports the bridge's offloading rules name, one a line, sorted
+bridged() {
+	grep 'ibrname.*flow add' | grep -o '"[^"]*"' | sort -u
+}
+
 flowtable() {
-	local fw
+	local fw hw lan
 	fw=$(fw_defaults)
-	[ -n "$fw" ] && [ "$(uci -q get "firewall.$fw.flow_offloading_hw")" = 1 ] || return 0
+	[ -n "$fw" ] || return 0
+	hw=$(uci -q get "firewall.$fw.flow_offloading_hw")
+	lan=$(uci -q get "firewall.$fw.flow_offloading_bridge_lan")
+	[ "$hw" = 1 ] || [ "$lan" = 1 ] || return 0
 	# one at a time: a radio's networks appear within moments of each other
 	mkdir "$LOCK" 2> /dev/null || return 0
 	trap 'rmdir "$LOCK" 2> /dev/null' EXIT
 	sleep "${WED_SETTLE:-5}"
-	[ "$(fw4 print 2> /dev/null | devices)" = "$(nft list flowtable inet fw4 ft 2> /dev/null | devices)" ] && return 0
+	if { [ "$hw" != 1 ] || [ "$(fw4 print 2> /dev/null | devices)" = "$(nft list flowtable inet fw4 ft 2> /dev/null | devices)" ]; } &&
+		{ [ "$lan" != 1 ] || [ "$(fw4 print 2> /dev/null | bridged)" = "$(nft list table bridge fw4 2> /dev/null | bridged)" ]; }; then
+		return 0
+	fi
 	log "The firewall's flow table doesn't list every interface there is now: loading the firewall again."
 	fw4 -q reload
 }

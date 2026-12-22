@@ -36,6 +36,16 @@ if [ "$(uci -q get network.wg_out)" = interface ] && [ -z "$(uci -q get network.
 	esac
 fi
 
+# A WireGuard tunnel from before Multi-WAN: without this netifd adds a route
+# to its server, which holds the tunnel to one line when that line has failed.
+# The VPN page writes it for every tunnel now.
+pinned=
+for t in $(uci -q show network | sed -n 's/^network\.\(wg_out[0-9]*\)=interface$/\1/p'); do
+	[ -z "$(uci -q get "network.$t.nohostroute")" ] || continue
+	uci -q set "network.$t.nohostroute=1" && pinned=1
+done
+[ -z "$pinned" ] || uci -q commit network
+
 # A saved profile from before there were several tunnels held its own sites
 # that go direct. There's one list for every tunnel now (dhcp.wg_out_direct)
 # and nothing reads a profile's, so it would only sit there looking current.

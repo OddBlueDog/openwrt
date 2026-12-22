@@ -22,7 +22,7 @@ define Package/milkflint-daemon
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=MilkFlint's router side (milkflintd)
-  DEPENDS:=@aarch64 +ubusd +rpcd
+  DEPENDS:=@aarch64 +ubusd +rpcd +usign
   # it takes over their paths (/usr/libexec/milkflint/rtprio, bcrypt)
   PROVIDES:=milkflint-rtprio milkflint-bcrypt
   CONFLICTS:=milkflint-rtprio milkflint-bcrypt
@@ -48,9 +48,13 @@ define Build/Compile
 		--target aarch64-unknown-linux-musl -p milkflintd)
 endef
 
+# release-keys: the public halves of the keys MilkFlint's releases are signed
+# with. The Upgrade page downloads no release without a signature by one.
 define Package/milkflint-daemon/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/usr/libexec/milkflint \
-		$(1)/usr/libexec/milkflint/pkg-update.d $(1)/www/cgi-bin
+		$(1)/usr/libexec/milkflint/pkg-update.d $(1)/www/cgi-bin \
+		$(1)/usr/share/milkflint/release-keys
+	$(INSTALL_DATA) ./files/release-keys/* $(1)/usr/share/milkflint/release-keys/
 	$(INSTALL_BIN) $(MILKFLINTD) $(1)/usr/sbin/milkflintd
 	$(INSTALL_BIN) ./files/milkflintd.init $(1)/etc/init.d/milkflintd
 	for t in $$$$(cat ./files/tools); do \

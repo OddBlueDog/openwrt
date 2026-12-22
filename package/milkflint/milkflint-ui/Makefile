@@ -30,6 +30,7 @@ define Package/milkflint-ui/conffiles
 /etc/milkflint/banip-feeds.json
 /etc/milkflint/devices-seen.json
 /etc/milkflint/home.json
+/etc/milkflint/line.json
 /etc/milkflint/themes.json
 endef
 
@@ -44,10 +45,12 @@ endef
 # the license texts of what the feature installs, served at /licenses/<id>/
 # for its page to link to and in /usr/share/licenses/<id>). A preinit
 # hook runs after preinit restores the config a sysupgrade kept
-# (80_mount_root), before anything in /etc/init.d.
+# (80_mount_root), before anything in /etc/init.d. /usr/lib/milkflint/carried
+# is empty: where an upgrade puts the packages it brings along.
 define Package/milkflint-ui/install
 	$(INSTALL_DIR) $(1)/www/milkflint $(1)/usr/share/rpcd/acl.d \
 		$(1)/etc/uci-defaults $(1)/etc/init.d $(1)/usr/libexec/milkflint $(1)/usr/libexec/platform \
+		$(1)/usr/lib/milkflint/carried \
 		$(1)/etc/hotplug.d/ieee80211 $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/lib/preinit $(1)/lib/upgrade $(1)/etc/sysctl.d
 	$(CP) ./htdocs/* $(1)/www/milkflint/
 	$(INSTALL_BIN) ./files/packet-steering.sh $(1)/usr/libexec/platform/packet-steering.sh
