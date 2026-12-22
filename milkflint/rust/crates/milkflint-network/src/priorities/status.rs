@@ -37,6 +37,41 @@ pub(super) enum Detection {
     Waiting,
 }
 
+/// Where a download gets its connection's mark back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Restored {
+    /// In Smart Queue, before it's queued.
+    Queue,
+    /// On its way out to the local network, after any queue.
+    Router,
+    /// Nowhere: this kernel can't.
+    Nowhere,
+    /// Nowhere yet: it should have worked, and is tried again.
+    Retrying,
+}
+
+impl Restored {
+    /// After a table that couldn't be installed. `hooks`: whether the kernel
+    /// has the hooks it needs, when that could be asked.
+    pub(super) const fn failed(hooks: Option<bool>) -> Self {
+        match hooks {
+            Some(false) => Self::Nowhere,
+            Some(true) | None => Self::Retrying,
+        }
+    }
+}
+
+/// What an installation's marks are used for, as the page explains it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Marks<'a> {
+    pub(super) queue: &'a str,
+    pub(super) restored: Restored,
+    /// What large downloads are measured against, 0 when no speed is known.
+    pub(super) line_kbit: u64,
+    pub(super) warning: Option<&'a str>,
+}
+
 pub(super) fn stopped(root: &Root, classifier: Classifier<'_>, message: Option<&str>) {
     publish(classifier, Detection::Off, root, message, None, &[], None);
 }
@@ -46,7 +81,7 @@ pub(super) fn publish(
     detector: Detection,
     root: &Root,
     message: Option<&str>,
-    warning: Option<&str>,
+    marks: Option<Marks<'_>>,
     hits: &[Hit],
     watch: Option<&watch::Report>,
 ) {
@@ -73,7 +108,10 @@ pub(super) fn publish(
         .collect();
     let data = json!({
         "classifier_state": classifier.name(), "generation": classifier.generation(),
-        "detector_state": detector, "message": message, "warning": warning,
+        "detector_state": detector, "message": message,
+        "warning": marks.and_then(|m| m.warning),
+        "queue": marks.map(|m| m.queue), "restored": marks.map(|m| m.restored),
+        "line_kbit": marks.map(|m| m.line_kbit).filter(|k| *k > 0),
         "devices": rows, "total": hits.len(), "more": devices.len().saturating_sub(rows.len()),
         "watch": watch,
     });
@@ -119,21 +157,44 @@ pub(crate) fn counters(text: &str) -> Option<(Counts, Counts)> {
     }
 }
 
-/// Whether a listing of the table still has every network's ingress hook,
-/// `devices` in the order of the `lan_<n>` chains.
+/// One chain a network, `<name>_<n>` in the order of the networks' devices.
+#[derive(Clone, Copy)]
+pub(super) struct Hook {
+    chain: &'static str,
+    way: &'static str,
+}
+
+pub(super) const CLASSIFY: Hook = Hook {
+    chain: "lan",
+    way: "ingress",
+};
+pub(super) const LEARN: Hook = Hook {
+    chain: "in",
+    way: "ingress",
+};
+pub(super) const RESTORE: Hook = Hook {
+    chain: "out",
+    way: "egress",
+};
+
+/// Whether a listing of a table still has every network's hook.
 ///
 /// The kernel takes the hook away when its device is unregistered (a bridge
 /// or VLAN set up again) and leaves the chain, now on no device, with the
 /// table, its sets and the other networks' chains in place.
-pub(super) fn hooked<'a>(listing: &str, devices: impl IntoIterator<Item = &'a String>) -> bool {
+pub(super) fn hooked<'a>(
+    listing: &str,
+    hook: Hook,
+    devices: impl IntoIterator<Item = &'a String>,
+) -> bool {
     devices.into_iter().enumerate().all(|(i, dev)| {
-        let chain = format!("chain lan_{i} {{");
-        let hook = format!("type filter hook ingress device \"{dev}\" ");
+        let chain = format!("chain {}_{i} {{", hook.chain);
+        let line = format!("type filter hook {} device \"{dev}\" ", hook.way);
         listing
             .lines()
             .map(str::trim)
             .skip_while(|l| *l != chain)
             .take_while(|l| *l != "}")
-            .any(|l| l.starts_with(&hook))
+            .any(|l| l.starts_with(&line))
     })
 }

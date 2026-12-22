@@ -509,23 +509,15 @@ async fn proc_rig() -> Rig {
 #[tokio::test]
 async fn counters_and_a_snapshot() {
     let r = proc_rig().await;
-    let cake = json!([{ "kind": "cake", "handle": "8001:", "root": true, "bytes": 1000, "packets": 10, "drops": 0, "backlog": 0, "qlen": 0 }]).to_string();
-    let cake2 = json!([{ "kind": "cake", "handle": "8001:", "root": true, "bytes": 126_000, "packets": 110, "drops": 1, "backlog": 0, "qlen": 0 }]).to_string();
+    let cake = json!([{ "dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 1000, "packets": 10, "drops": 0, "backlog": 0, "qlen": 0 }]).to_string();
+    let cake2 = json!([{ "dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 126_000, "packets": 110, "drops": 1, "backlog": 0, "qlen": 0 }]).to_string();
     let runner = FakeRunner::new()
-        .answer("/sbin/tc -s -j qdisc show dev eth1", Output::ok(cake))
-        .answer(
-            "/sbin/tc -s -j qdisc show dev ifb4eth1",
-            Output::failed(2, "no such device"),
-        )
+        .answer("/sbin/tc -s -j qdisc show", Output::ok(cake))
         .answer(
             "/usr/sbin/ethtool eth1",
             Output::ok("Settings for eth1:\n\tSpeed: 1000Mb/s\n\tDuplex: Full\n"),
         )
-        .answer("/sbin/tc -s -j qdisc show dev eth1", Output::ok(cake2))
-        .answer(
-            "/sbin/tc -s -j qdisc show dev ifb4eth1",
-            Output::failed(2, ""),
-        )
+        .answer("/sbin/tc -s -j qdisc show", Output::ok(cake2))
         .answer("/sbin/tc -s -j qdisc show dev eth1", Output::ok("[]"))
         .answer("/sbin/tc -s -j qdisc show dev ifb4eth1", Output::ok("[]"))
         .answer(
@@ -573,7 +565,7 @@ async fn counters_and_a_snapshot() {
     );
     assert!(
         has(
-            "daemon.info counters: cake: eth1 8001: 100 kbit/s 10 pkt/s, drops +1, backlog 0 B 0p, mem 0 B of 0 B, delay av 0 us pk 0 us; bql eth1 tx-0 1514 of 3028 B"
+            "daemon.info counters: cake: enabled on eth1; eth1 8001: 100 kbit/s 10 pkt/s, drops +1, backlog 0 B 0p, mem 0 B of 0 B, delay av 0 us pk 0 us; bql eth1 tx-0 1514 of 3028 B"
         ),
         "{debug:#?}"
     );
@@ -597,6 +589,96 @@ async fn counters_and_a_snapshot() {
     );
     assert!(has("snapshot: dmesg: [ 2.0] b"));
     assert!(has("snapshot: ---- end of snapshot ----"));
+}
+
+#[tokio::test]
+async fn switching_off_sqm_is_informational() {
+    let r = rig(0).await;
+    let tc = "/sbin/tc -s -j qdisc show";
+    let runner = FakeRunner::new()
+        .answer(
+            tc,
+            Output::ok(r#"[{"kind":"cake","dev":"eth1","root":true,"handle":"1:"}]"#),
+        )
+        .answer(
+            tc,
+            Output::ok(r#"[{"kind":"mq","dev":"eth1","root":true,"handle":"0:"}]"#),
+        );
+    let mut k = keeper(&r, runner, args("wifi=0 counters=1 interval=10")).await;
+    for _ in 0..2 {
+        r.clock.advance(Duration::from_secs(10));
+        k.tick().await;
+    }
+    let log = read(&r.root, "/tmp/milkflint-logs/debug.log");
+    assert!(
+        log.contains("daemon.info counters: cake: inactive on all interfaces"),
+        "{log}"
+    );
+    assert!(
+        log.contains("daemon.info counters: QDISC eth1: cake 1: -> mq 0:"),
+        "{log}"
+    );
+    assert!(!log.contains("SQM set it up again"), "{log}");
+}
+
+#[tokio::test]
+async fn cake_status_follows_live_interfaces() {
+    let r = rig(0).await;
+    let queues = json!([
+        {"dev":"eth1","kind":"mq","root":true,"handle":"0:"},
+        {"dev":"pppoe-wan","kind":"cake","root":true},
+        {"dev":"ifb4pppoe-wan","kind":"cake_mq","root":true},
+        {"dev":"ifb4pppoe-wan","kind":"cake","parent":"1:1"},
+        {"dev":"ifb4pppoe-wan","kind":"cake","parent":"1:2"},
+        {"dev":"br-guest","kind":"cake_mq","root":true}
+    ])
+    .to_string();
+    let tc = "/sbin/tc -s -j qdisc show";
+    let runner = FakeRunner::new()
+        .answer(tc, Output::ok(queues.clone()))
+        .answer(tc, Output::ok(queues))
+        // Even a valid empty list is inconclusive when tc didn't finish.
+        .answer(
+            tc,
+            Output {
+                code: Some(1),
+                ..Output::ok("[]")
+            },
+        )
+        .answer(
+            tc,
+            Output {
+                truncated: true,
+                ..Output::ok("[]")
+            },
+        )
+        .answer(tc, Output::ok(r#"[{"kind":"cake"}]"#))
+        .answer(
+            tc,
+            Output::ok(r#"[{"kind":"mq","dev":"eth1","root":true,"handle":"0:"}]"#),
+        );
+    let mut k = keeper(&r, runner, args("wifi=0 counters=1 interval=10")).await;
+    for _ in 0..6 {
+        r.clock.advance(Duration::from_secs(10));
+        k.tick().await;
+    }
+    let debug = bodies(&read(&r.root, "/tmp/milkflint-logs/debug.log"));
+    let lines: Vec<_> = debug
+        .iter()
+        .filter_map(|l| l.split_once("daemon.info counters: cake: ").map(|(_, t)| t))
+        .collect();
+    let unavailable = "status unavailable (couldn't read tc queues)";
+    assert_eq!(
+        lines,
+        [
+            "enabled on pppoe-wan, ifb4pppoe-wan, br-guest",
+            unavailable,
+            unavailable,
+            unavailable,
+            "inactive on all interfaces",
+        ]
+    );
+    assert!(!debug.iter().any(|l| l.contains("QDISC")), "{debug:#?}");
 }
 
 /// A runner whose programs take `delay` (the kernel's network lock held).

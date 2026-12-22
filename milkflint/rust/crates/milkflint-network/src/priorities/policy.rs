@@ -387,6 +387,11 @@ impl Policy {
             .ok_or(swarm)?;
         let swarm_kbit =
             whole(detector("p2p_min_kbit")?, SWARM_KBIT, 100..=1_000_000).ok_or(swarm)?;
+        let downloads = if automatic {
+            Mode::parse(get("downloads")?)?
+        } else {
+            Mode::Off
+        };
         Ok(Self {
             rules,
             automatic,
@@ -402,11 +407,8 @@ impl Policy {
             } else {
                 Mode::Off
             },
-            downloads: if automatic {
-                Mode::parse(get("downloads")?)?
-            } else {
-                Mode::Off
-            },
+            // Large is a share of the line, so without its speed there are none.
+            downloads: if kbit == 0 { Mode::Off } else { downloads },
             kbit,
         })
     }

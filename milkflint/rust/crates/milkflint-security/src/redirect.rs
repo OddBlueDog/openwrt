@@ -238,8 +238,14 @@ fn l3_devices(ifaces: &[Value]) -> IndexMap<String, Value> {
     l3
 }
 
-/// The redirect's interfaces: the inside zones' (no masquerading, the
-/// router's DNS open to them), and those the DNS page's intercept covers.
+/// The Tailscale page's zone. It masquerades, as the internet's does (home
+/// devices reach the tailnet at the router's address), yet its devices are
+/// the household's own: they ask the router for DNS when its page lets them.
+const TAILNET: &str = "tailscale";
+
+/// The redirect's interfaces: the inside zones' (no masquerading, or the
+/// tailnet's, and the router's DNS open to them), and those the DNS page's
+/// intercept covers.
 pub fn zone_devices(firewall: Option<&Package>, ifaces: &[Value]) -> (Vec<String>, Vec<String>) {
     let l3 = l3_devices(ifaces);
     let Some(fw) = firewall else {
@@ -258,8 +264,8 @@ pub fn zone_devices(firewall: Option<&Package>, ifaces: &[Value]) -> (Vec<String
         if let Some(name) = z.get_str("name") {
             drop(devices.insert(name.to_owned(), devs.clone()));
         }
-        if !fw_on(z.get("masq"))
-            && !fw_on(z.get("masq6"))
+        let masquerades = fw_on(z.get("masq")) || fw_on(z.get("masq6"));
+        if (!masquerades || z.name == TAILNET)
             && !fw_off(z.get("enabled"))
             && fw_accepts_dns(fw, z, input_default)
         {
@@ -361,6 +367,25 @@ mod tests {
         assert!(!fw_dns_proto(Some(&UciValue::Single("icmp".into()))));
         assert!(!fw_dns_proto(Some(&UciValue::Single("udp bogus".into()))));
         assert!(fw_accept(Some("acc")) && !fw_accept(Some("")) && !fw_accept(Some("accepts")));
+    }
+
+    #[test]
+    fn the_tailnets_devices_once_they_may_ask_the_router() {
+        let zone = "config zone 'tailscale'\n\toption name 'tailscale'\n\tlist device 'tailscale0'\n\toption masq '1'\n\toption masq6 '1'\n";
+        let home = |more: &str| {
+            let fw = pkg(
+                "firewall",
+                &format!("{zone}\toption input 'REJECT'\n{more}"),
+            );
+            zone_devices(Some(&fw), &[]).0
+        };
+        assert_eq!(home(""), Vec::<String>::new());
+        assert_eq!(
+            home(
+                "config rule 'tailscale_dns'\n\toption src 'tailscale'\n\tlist proto 'tcp'\n\tlist proto 'udp'\n\toption dest_port '53'\n\toption target 'ACCEPT'\n"
+            ),
+            ["tailscale0"]
+        );
     }
 
     #[test]

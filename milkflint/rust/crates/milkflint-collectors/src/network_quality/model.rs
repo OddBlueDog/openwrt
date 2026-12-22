@@ -361,38 +361,33 @@ pub fn summary(first: (&str, Value), ms: &[&Value]) -> Result<Map<String, Value>
 /// samples): `{ t, internet, dns, gateway?, routes?, dns_servers? }`.
 pub fn minute_line(t: i64, rounds: &[Value], routes: &[Route], with_gateway: bool) -> Value {
     let mut buf: Vec<&Value> = Vec::with_capacity(rounds.len());
-    let mut stat_field = |name: &str| {
+    let mut stat_field = |name: &str, counts: fn(&Value) -> bool| {
         buf.clear();
-        for r in rounds {
+        for r in rounds.iter().filter(|r| counts(r)) {
             buf.push(r.get(name).unwrap_or(&Value::Null));
         }
         minute_stat_refs(&buf)
     };
     let mut line = Map::new();
     drop(line.insert("t".to_owned(), json!(t)));
-    drop(line.insert("internet".to_owned(), stat_field("internet")));
-    drop(line.insert("dns".to_owned(), stat_field("dns")));
+    drop(line.insert("internet".to_owned(), stat_field("internet", |_| true)));
+    // the rounds that could ask the main DNS server
+    let dns = stat_field("dns", |r| r.get("dns_asked") != Some(&Value::Bool(false)));
+    drop(line.insert("dns".to_owned(), dns));
     if with_gateway {
-        drop(line.insert("gateway".to_owned(), stat_field("gateway")));
+        drop(line.insert("gateway".to_owned(), stat_field("gateway", |_| true)));
     }
-    let pinged: Vec<&Value> = rounds
-        .iter()
-        .filter(|r| r.get("routes").is_some_and(|x| !x.is_null()))
-        .collect();
-    if !pinged.is_empty() {
-        let mut by = Map::new();
-        for rt in routes {
-            buf.clear();
-            for r in &pinged {
-                buf.push(
-                    r.get("routes")
-                        .and_then(|x| x.get(rt.key))
-                        .unwrap_or(&Value::Null),
-                );
-            }
-            drop(by.insert(rt.key.to_owned(), minute_stat_refs(&buf)));
+    // each route over the rounds that pinged it
+    let mut pinged = Map::new();
+    for rt in routes {
+        buf.clear();
+        buf.extend(rounds.iter().filter_map(|r| r.get("routes")?.get(rt.key)));
+        if !buf.is_empty() {
+            drop(pinged.insert(rt.key.to_owned(), minute_stat_refs(&buf)));
         }
-        drop(line.insert("routes".to_owned(), Value::Object(by)));
+    }
+    if !pinged.is_empty() {
+        drop(line.insert("routes".to_owned(), Value::Object(pinged)));
     }
     // each DNS server over the rounds that asked it
     let mut asked: Vec<(Cow<'_, str>, Vec<&Value>)> = Vec::new();
@@ -698,6 +693,21 @@ mod tests {
         );
         let no_gw = minute_line(120, &rounds[1..], &routes, false);
         assert!(no_gw.get("gateway").is_none() && no_gw.get("routes").is_none());
+        // servers whose address wasn't known: only the rounds that asked them count
+        let unasked = json!({"t": 130, "gateway": 0.5, "internet": 9.0, "dns_servers": {"b": 7.0}, "dns": null, "dns_asked": false, "routes": {"uk": null}});
+        assert_eq!(
+            history_line(&minute_line(
+                120,
+                &[rounds[0].clone(), unasked.clone()],
+                &routes,
+                false
+            )),
+            "{\"t\":120,\"internet\":[9.0,9.0,0,2],\"dns\":[4.0,4.0,0,1],\"routes\":{\"uk\":[8.7,8.7,1,2],\"eu\":[null,null,1,1],\"us\":[8.0,8.0,0,1]},\"dns_servers\":{\"a\":[4.0,4.0,0,1],\"b\":[7.0,7.0,0,1]}}\n"
+        );
+        assert_eq!(
+            history_line(&minute_line(120, &[unasked], &routes, false)),
+            "{\"t\":120,\"internet\":[9.0,9.0,0,1],\"dns\":null,\"routes\":{\"uk\":[null,null,1,1]},\"dns_servers\":{\"b\":[7.0,7.0,0,1]}}\n"
+        );
         let second = json!({"t": 180, "internet": [8.0, 9.0, 1, 12], "dns": null, "dns_servers": {"b": [1.0, 1.0, 0, 12]}});
         let q = summary(("t", json!(0)), &[&line, &second]).unwrap();
         assert_eq!(

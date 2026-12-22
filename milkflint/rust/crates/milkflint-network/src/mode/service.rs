@@ -3,13 +3,19 @@
 
 use std::sync::Arc;
 
+use super::switch::lan_pools;
 use milkflint_core::ucjson;
-use milkflint_sys::uci::{Cursor, UciValue};
+use milkflint_sys::uci::{Cursor, Section, UciValue};
 use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
 use milkflint_ubus::{ArgType, Bus, Call, HandlerError, NO_ARGS, Object, Policy};
 use serde_json::{Map, Value, json};
 
 use super::model::{self, DIR, REQUEST, SAVED, STATE, SWITCHER, first, loosely_true, value_of};
+
+fn serving(pool: &Section) -> bool {
+    !matches!(pool.get_str("ignore"), Some("1" | "true" | "on" | "yes"))
+        && pool.get_str("dhcpv4") != Some("disabled")
+}
 
 const SWITCH_POLICY: &Policy = &[
     ("mode", ArgType::String),
@@ -106,13 +112,11 @@ impl<R: Runner> Env<R> {
         let proto = proto.as_ref().and_then(UciValue::as_str);
         let upstream = proto == Some("dhcp")
             || (proto == Some("static") && c.get("network", "lan", "gateway").is_some());
-        let no_dhcp = c.section_type("dhcp", "lan").is_none()
-            || c.get("dhcp", "lan", "ignore")
-                .as_ref()
-                .and_then(UciValue::as_str)
-                == Some("1")
-            || !self.enabled("dnsmasq");
-        upstream && no_dhcp
+        upstream
+            && (!self.enabled("dnsmasq")
+                || lan_pools(c)
+                    .iter()
+                    .all(|p| !serving(p) || p.get_str("mf_ap_server") == Some("1")))
     }
 
     pub fn mode(&self, c: &mut Cursor) -> &'static str {
@@ -199,11 +203,33 @@ impl<R: Runner> Env<R> {
         let error = |e: &str| json!({ "error": e });
         let mut c = Cursor::new(self.root.clone());
         let target = a.get("mode").and_then(Value::as_str);
+        // A separate action so a stale switch request can never become an edit.
+        let editing = target == Some("address");
+        let target = if editing { Some("ap") } else { target };
         let Some(target) = target.filter(|t| matches!(*t, "ap" | "router")) else {
             return error("invalid mode");
         };
-        if target == self.mode(&mut c) {
+        let current = self.mode(&mut c);
+        if editing && current != "ap" {
+            return error("not in access point mode");
+        }
+        if !editing && target == current {
             return error("already in that mode");
+        }
+        let pools = lan_pools(&mut c);
+        if pools.len() > 1 || (pools.is_empty() && c.section_type("dhcp", "lan").is_some()) {
+            return error(
+                "Review the custom LAN DHCP sections in LuCI before changing mode or address.",
+            );
+        }
+        let ips = model::as_list(c.get("network", "lan", "ipaddr").as_ref());
+        if c.of_type("dhcp", "relay").iter().any(|s| {
+            s.name != "mf_lan_relay"
+                && ips
+                    .iter()
+                    .any(|ip| s.get_str("local_addr") == ip.split('/').next())
+        }) {
+            return error("Remove the custom LAN relay in LuCI before changing mode or address.");
         }
         let mut request = Map::new();
         drop(request.insert("mode".into(), json!(target)));
@@ -212,10 +238,29 @@ impl<R: Runner> Env<R> {
             let Some(proto) = proto.filter(|p| matches!(*p, "dhcp" | "static")) else {
                 return error("invalid proto");
             };
-            if self.wan_port(&mut c).is_none() {
+            if editing {
+                if ips.len() > 1 {
+                    return error(
+                        "This access point has multiple LAN addresses. Edit them in LuCI to preserve them.",
+                    );
+                }
+                if pools.iter().any(serving) || c.section_type("dhcp", "mf_lan_relay").is_some() {
+                    return error(
+                        "Turn off the LAN DHCP server or relay before changing the access point address.",
+                    );
+                }
+                drop(request.insert("address_only".into(), json!(true)));
+            } else if self.enabled("mwan3")
+                || c.get("mwan3", "globals", "enabled")
+                    .as_ref()
+                    .and_then(UciValue::as_str)
+                    == Some("1")
+            {
+                return error("Turn off Multi-WAN before switching to access point mode.");
+            } else if self.wan_port(&mut c).is_none() {
                 return error("no WAN port");
             }
-            if !super::switch::blocking_networks(&mut c).is_empty() {
+            if !editing && !super::switch::blocking_networks(&mut c).is_empty() {
                 return error("VLAN networks are for router mode");
             }
             drop(request.insert("proto".into(), json!(proto)));

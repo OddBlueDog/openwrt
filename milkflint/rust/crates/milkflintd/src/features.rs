@@ -116,6 +116,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_system::storage::objects,
     },
     Feature {
+        name: "tailscale",
+        objects: milkflint_network::tailscale::objects,
+    },
+    Feature {
         name: "test-bench",
         objects: milkflint_bench::objects,
     },
@@ -129,7 +133,7 @@ pub(crate) const ALL: &[Feature] = &[
     },
     Feature {
         name: "upgrade",
-        objects: milkflint_system::maintenance::upgrade,
+        objects: milkflint_system::upgrade::objects,
     },
     Feature {
         name: "upnp",

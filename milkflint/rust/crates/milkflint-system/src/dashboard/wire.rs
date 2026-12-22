@@ -9,6 +9,8 @@ use serde_json::Value;
 pub const HISTORY: &Policy = &[("since", ArgType::Int32)];
 /// `milkflint.home set`: `{ widgets: [] }`.
 pub const SET: &Policy = &[("widgets", ArgType::Array)];
+/// `milkflint.line set`: `{ down: 0, up: 0 }`.
+pub const LINE_SET: &Policy = &[("down", ArgType::Int32), ("up", ArgType::Int32)];
 
 /// `history`'s arguments.
 #[derive(Debug, Deserialize)]
@@ -70,8 +72,32 @@ pub struct HomeReply {
 pub enum SaveReply {
     /// Layout saved (or cleared).
     Saved { saved: bool },
-    /// Saving failed (`"widgets"`, `"size"`, or `"write"`).
+    /// Saving failed (`"widgets"`, `"size"`, `"speed"`, or `"write"`).
     Error { error: &'static str },
+}
+
+/// The internet line's speed as the user typed it on Home: `milkflint.line
+/// get`'s reply and what's kept. Home measures how full the line is against
+/// it; nothing is limited by it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LineSpeed {
+    /// Download, kbit/s; omitted when none was typed (Smart Queue's limit stands).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down: Option<i64>,
+    /// Upload, kbit/s; omitted when none was typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up: Option<i64>,
+}
+
+/// `milkflint.line set`'s arguments.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LineSetArgs {
+    /// Download, kbit/s; none to forget it.
+    pub down: Option<i64>,
+    /// Upload, kbit/s; none to forget it.
+    pub up: Option<i64>,
 }
 
 /// One 2-second metrics sample from the router's in-RAM ring buffer.

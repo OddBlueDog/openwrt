@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Env, HOOKS, RUN, STALE, name_ok, version_ok};
 
-const LOCK: &str = "/var/run/milkflint/pkg-update.lock";
+pub(crate) const LOCK: &str = "/var/run/milkflint/pkg-update.lock";
 const LIST: &str = "/etc/apk/repositories.d/milkflint.list";
 const WORLD: &str = "/etc/apk/world";
 const APK: &str = "/usr/bin/apk";

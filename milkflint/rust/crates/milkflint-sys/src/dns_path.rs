@@ -10,6 +10,7 @@
 //! against the ucode module, covering every check.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -464,6 +465,27 @@ fn url_host(url: &str) -> Option<&str> {
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
         .count();
     rest.get(..n).filter(|h| !h.is_empty())
+}
+
+/// The plain DNS servers dnsproxy asks for its servers' own addresses.
+///
+/// `servers.bootstrap`: an address, a port and `udp://` optional. A server
+/// it asks over TLS or HTTPS isn't among them: the names would go out
+/// unencrypted, which whoever set it didn't want.
+pub fn bootstrap_servers(dnsproxy: &Package) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for v in as_list(dnsproxy.get("servers", "bootstrap")) {
+        let v = v.trim();
+        let v = v.strip_prefix("udp://").unwrap_or(v);
+        let server = v.parse::<SocketAddr>().ok().or_else(|| {
+            let v6 = v.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
+            Some(SocketAddr::new(v6.unwrap_or(v).parse::<IpAddr>().ok()?, 53))
+        });
+        if let Some(s) = server.filter(|s| !out.contains(s)) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// A server set in the probe's settings: an IPv4 address, `#port` optional.
@@ -1462,6 +1484,44 @@ mod tests {
             None,
         );
         assert_eq!(keys(&targets(&p, None)), ["local:my_dns_proxy:5300"]);
+    }
+
+    #[test]
+    fn dnsproxys_bootstrap_servers() {
+        let of = |lines: &str| {
+            let text = format!("config dnsproxy 'servers'\n{lines}");
+            bootstrap_servers(&Package::parse("dnsproxy", &text).unwrap())
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        // as the DNS page writes them, and as LuCI's page may
+        assert_eq!(
+            of(
+                "\tlist bootstrap '1.1.1.1:53'\n\tlist bootstrap '9.9.9.9'\n\tlist bootstrap '1.1.1.1'\n"
+            ),
+            ["1.1.1.1:53", "9.9.9.9:53"]
+        );
+        assert_eq!(
+            of(
+                "\tlist bootstrap 'udp://192.0.2.1:5300'\n\tlist bootstrap '[2620:fe::fe]:53'\n\tlist bootstrap '[2620:fe::9]'\n\tlist bootstrap '2620:fe::10'\n"
+            ),
+            [
+                "192.0.2.1:5300",
+                "[2620:fe::fe]:53",
+                "[2620:fe::9]:53",
+                "[2620:fe::10]:53"
+            ]
+        );
+        assert_eq!(of("\toption bootstrap '8.8.8.8'\n"), ["8.8.8.8:53"]);
+        // encrypted ones aren't asked unencrypted
+        assert_eq!(
+            of(
+                "\tlist bootstrap 'tls://8.8.8.8'\n\tlist bootstrap 'https://1.1.1.1/dns-query'\n\tlist bootstrap 'sdns://AQ'\n\tlist bootstrap 'dns.example'\n\tlist bootstrap ''\n"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(of(""), Vec::<String>::new());
     }
 
     #[test]

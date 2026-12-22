@@ -44,6 +44,16 @@ pub fn is_mac(text: &str) -> bool {
     text.len() == 17 && text.contains(':') && parse_mac(text).is_some()
 }
 
+/// Per-device speed limits use one ifb for each direction.
+pub const SPEED_LIMIT_IFB_PREFIX: &str = "sl";
+
+/// The twelve MAC digits in a speed limit's `sld<mac>` or `slu<mac>` ifb.
+pub fn speed_limit_mac(name: &str) -> Option<&str> {
+    let tail = name.strip_prefix(SPEED_LIMIT_IFB_PREFIX)?;
+    let mac = tail.strip_prefix(['d', 'u'])?;
+    (mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit())).then_some(mac)
+}
+
 /// Whether `name` is a safe single path segment (non-empty, no `/`, no NUL,
 /// not `.` or `..`).
 pub fn is_safe_segment(name: &str) -> bool {

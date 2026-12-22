@@ -1,5 +1,7 @@
-//! The feature's calls: `milkflint.devices seen`, no arguments, and
-//! `milkflint.devices forget {macs}`.
+//! The feature's calls: `milkflint.devices seen` and `links`, no arguments,
+//! and `milkflint.devices forget {macs}`.
+
+use std::collections::BTreeMap;
 
 use milkflint_ubus::{ArgType, Policy};
 use serde::{Deserialize, Serialize};
@@ -37,4 +39,25 @@ pub struct Forgot {
     pub online: Vec<String>,
     /// The MACs whose lease dnsmasq still has (it lapses when it expires).
     pub kept: Vec<String>,
+}
+
+/// `links`' reply.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Links {
+    /// The wired devices the router has heard lately, by MAC (lower case).
+    pub devices: BTreeMap<String, Link>,
+}
+
+/// The cable a wired device is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Link {
+    /// The router's port (`lan2`).
+    pub port: String,
+    /// How fast the port's link runs, Mbit/s.
+    pub speed: u32,
+    /// Other devices are on the port too (a switch, an access point): the
+    /// speed is of the link to that, not of this device's own.
+    pub shared: bool,
 }

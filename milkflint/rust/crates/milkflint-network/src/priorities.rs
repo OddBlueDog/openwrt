@@ -1,10 +1,19 @@
-//! Smart Queue's optional LAN ingress classifier. procd starts one worker
-//! when enabled, with a fresh configuration after network or firewall events.
+//! The Traffic priorities page's LAN ingress classifier. procd starts one
+//! worker when enabled, with a fresh configuration after network or firewall
+//! events.
+//!
+//! It works with or without Smart Queue. Uploads get their mark as they
+//! arrive from a local network. What uses it depends on what's on: Smart
+//! Queue's CAKE sorts both directions by the marks and puts a download's
+//! back itself (queue.rs says when). Otherwise a second table puts it back
+//! as the download goes out to its network (restore.rs).
 mod detect;
 mod lan;
 mod nft;
 mod policy;
+mod queue;
 mod reader;
+mod restore;
 mod status;
 mod watch;
 
@@ -22,8 +31,10 @@ use milkflint_sys::{
 use serde_json::Value;
 
 use detect::Detector;
-use lan::Layout;
+use lan::{Layout, Ways};
 use policy::{Mode, Policy};
+use queue::Queue;
+use status::{Marks, Restored};
 
 pub(crate) const STATUS: &str = "/var/run/milkflint/priorities.json";
 pub(crate) const NFT: &str = "/usr/sbin/nft";
@@ -187,55 +198,6 @@ fn refresh_bulk(flows: &[(detect::Flow, u64)]) -> Result<()> {
     Ok(())
 }
 
-fn active_rate(sqm: &Package, milk: &Package) -> Result<u64> {
-    // A PPPoE change moves the same section from the port to the session.
-    let dev = milk.get_str("priorities", "interface");
-    let q = milk
-        .get_str("priorities", "queue")
-        .and_then(|name| sqm.section(name))
-        .filter(|q| q.stype == "queue")
-        .or_else(|| {
-            sqm.of_type("queue")
-                .map(|(_, q)| q)
-                .find(|q| dev.is_some() && q.get_str("interface") == dev)
-        })
-        .ok_or("The internet queue has moved. Check Smart Queue.")?;
-    if q.get_str("enabled") != Some("1") {
-        return Ok(0);
-    }
-    let iq = q.get_str("iqdisc_opts").unwrap_or_default();
-    let eq = q.get_str("eqdisc_opts").unwrap_or_default();
-    let diffserv = |s: &str| {
-        s.split_ascii_whitespace().rev().find(|k| {
-            matches!(
-                *k,
-                "besteffort" | "precedence" | "diffserv3" | "diffserv4" | "diffserv8"
-            )
-        }) == Some("diffserv4")
-    };
-    if q.get_str("script") != Some("layer_cake.qos")
-        || q.get_str("qdisc") != Some("cake")
-        || !diffserv(iq)
-        || !diffserv(eq)
-        || q.get_str("squash_ingress") != Some("0")
-        || q.get_str("squash_dscp") == Some("0")
-        || iq
-            .split_ascii_whitespace()
-            .rev()
-            .find(|k| matches!(*k, "wash" | "nowash"))
-            == Some("nowash")
-        || milk.get_str("cake", "dscp_restore") != Some("1")
-    {
-        return Err(
-            "A LuCI override conflicts with Diffserv4, download wash or priority restoration.",
-        );
-    }
-    q.get_str("download")
-        .and_then(|k| k.parse().ok())
-        .filter(|n| (1..=10_000_000).contains(n))
-        .ok_or("Check the configured download speed.")
-}
-
 async fn accounting(root: &Root, software: bool) -> bool {
     root.read_line("/proc/sys/net/netfilter/nf_conntrack_acct")
         .as_deref()
@@ -251,12 +213,25 @@ async fn accounting(root: &Root, software: bool) -> bool {
             .is_ok_and(|s| s.lines().any(|l| l.trim() == "counter")))
 }
 
+/// A table still there, with a chain hooked on each network's device. None
+/// when it's gone.
+async fn chains_in_place(family: &str, hooks: &[status::Hook], layout: &Layout) -> Option<bool> {
+    let args = ["-t", "list", "table", family, nft::TABLE];
+    let table = run("check_table", NFT, &args, None).await.ok()?;
+    Some(
+        hooks
+            .iter()
+            .all(|h| status::hooked(&table, *h, layout.lans.keys())),
+    )
+}
+
 async fn monitor(
     root: &Root,
     layout: &Layout,
     p: &Policy,
     software: bool,
     watch_available: bool,
+    mut marks: Marks<'_>,
     generation: &str,
 ) -> Result<()> {
     let installed = Classifier::Installed(generation);
@@ -281,18 +256,23 @@ async fn monitor(
         // under the same name, so the plan a reload compares is unchanged.
         // Leaving with an error has the caller put the rules back.
         if seen.elapsed() >= Duration::from_secs(10) {
-            let table = run(
-                "check_table",
-                NFT,
-                &["-t", "list", "table", "inet", "mf_priorities"],
-                None,
-            )
-            .await
-            .map_err(|_| "The priority rules were removed. Putting them back.")?;
-            if !status::hooked(&table, layout.lans.keys()) {
-                return Err("A network's priority rules went with its device. Putting them back.");
+            let mut there = chains_in_place("inet", &[status::CLASSIFY], layout).await;
+            if there == Some(true) && marks.restored == Restored::Router {
+                there = chains_in_place("netdev", &[status::LEARN, status::RESTORE], layout).await;
             }
-            seen = Instant::now();
+            match there {
+                None => return Err("The priority rules were removed. Putting them back."),
+                Some(false) => {
+                    return Err(
+                        "A network's priority rules went with its device. Putting them back.",
+                    );
+                }
+                Some(true) => seen = Instant::now(),
+            }
+            if marks.restored == Restored::Retrying {
+                marks.restored = restored(Some(&restore::render(layout))).await;
+                written = false;
+            }
         }
         let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let watching = p.watch && watch_available;
@@ -301,15 +281,7 @@ async fn monitor(
         }
         let report = p.watch.then_some(&watch.report);
         let publish = |state, message, hits: &[detect::Hit]| {
-            status::publish(
-                installed,
-                state,
-                root,
-                message,
-                layout.warning,
-                hits,
-                report,
-            );
+            status::publish(installed, state, root, message, Some(marks), hits, report);
         };
         if !transfers {
             // Nothing to report again when neither transfers nor alerts are sampled.
@@ -391,6 +363,55 @@ async fn clear(root: &Root, reason: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Why nothing is installed, when something else rules it out.
+fn off_reason(milk: &Package, fw: &Package) -> Option<&'static str> {
+    let safety = crate::speed_limits::model::settings(Some(milk), Some(fw));
+    if milk.get_str("priorities", "enabled") != Some("1") {
+        Some("Off")
+    } else if safety.ap {
+        Some("Unavailable in access point mode.")
+    } else if safety.hw_offload || safety.wed {
+        // The chip forwards an established connection by itself: past the
+        // rules, and past what puts a download's mark back. Only a
+        // connection's first packets would be marked.
+        Some("Hardware offloading sends connections past the priority rules.")
+    } else {
+        None
+    }
+}
+
+async fn state(op: &str, prog: &str, args: &[&str], problem: &'static str) -> Result<Value> {
+    serde_json::from_str(&run(op, prog, args, None).await?).map_err(|_| problem)
+}
+
+/// Installs what puts downloads' marks back, unless Smart Queue does it.
+///
+/// In a transaction of its own: a kernel without egress hooks refuses it,
+/// and the classifier must not go with it.
+async fn restored(table: Option<&str>) -> Restored {
+    let Some(table) = table else {
+        return Restored::Queue;
+    };
+    if apply("install_restore", table).await.is_ok() {
+        return Restored::Router;
+    }
+    Restored::failed(egress_hooks().await)
+}
+
+/// Whether this kernel has egress hooks at all. None when nft gave no answer.
+///
+/// nft words a missing device and a missing hook alike, so its message
+/// doesn't tell. A chain on lo, which is always there, does; only checked,
+/// it's never installed.
+async fn egress_hooks() -> Option<bool> {
+    let cmd = Cmd::new(NFT)
+        .args(["-c", "-f", "-"])
+        .stdin(restore::PROBE.as_bytes().to_vec())
+        .timeout(CMD_TIMEOUT);
+    let checked = SystemRunner.run(cmd).await.ok()?;
+    checked.code.map(|code| code == 0)
+}
+
 async fn start(
     root: &Root,
     dry: bool,
@@ -406,44 +427,33 @@ async fn start(
     };
     let milk = get("milkflint")?;
     let fw = get("firewall")?;
-    let safety = crate::speed_limits::model::settings(Some(&milk), Some(&fw));
-    let reason = if milk.get_str("priorities", "enabled") != Some("1") {
-        Some("Off")
-    } else if safety.ap {
-        Some("Unavailable in access point mode.")
-    } else if safety.hw_offload || safety.wed {
-        Some("Hardware offloading bypasses Smart Queue.")
-    } else {
-        None
-    };
+    let reason = off_reason(&milk, &fw);
     if reason.is_some() {
         if !dry {
             clear(root, reason).await?;
         }
         return Ok(());
     }
-    let kbit = active_rate(&get("sqm")?, &milk)?;
-    if kbit == 0 {
-        if !dry {
-            clear(root, Some("Smart Queue is off.")).await?;
-        }
-        return Ok(());
-    }
-    let mut p = Policy::read(&milk, kbit)?;
-    let dump: Value = serde_json::from_str(
-        &run(
-            "network_dump",
-            "/bin/ubus",
-            &["call", "network.interface", "dump"],
-            None,
-        )
-        .await?,
+    let sqm = uci.load("sqm").map_err(|_| "Router settings unavailable")?;
+    let dump = state(
+        "network_dump",
+        "/bin/ubus",
+        &["call", "network.interface", "dump"],
+        "Missing network status",
     )
-    .map_err(|_| "Missing network status")?;
-    let addresses: Value =
-        serde_json::from_str(&run("ip_addr", "/sbin/ip", &["-j", "addr", "show"], None).await?)
-            .map_err(|_| "Missing LAN addresses")?;
-    let layout = match Layout::read(&fw, &get("network")?, &dump, &addresses) {
+    .await?;
+    let queue = Queue::read(sqm.as_ref(), &milk, &lan::wans(&dump));
+    let kbit = queue.line(&milk)?;
+    let mut p = Policy::read(&milk, kbit)?;
+    let addresses = state(
+        "ip_addr",
+        "/sbin/ip",
+        &["-j", "addr", "show"],
+        "Missing LAN addresses",
+    )
+    .await?;
+    let ways = queue.ways();
+    let layout = match Layout::read(&fw, &get("network")?, &dump, &addresses, ways) {
         Ok(l) => l,
         Err(problem) => {
             if !dry {
@@ -452,6 +462,7 @@ async fn start(
             return Err(problem);
         }
     };
+    let put_back = (ways == Ways::Any).then(|| restore::render(&layout));
     let batch = nft::render(&layout, &p);
     let software = fw
         .of_type("defaults")
@@ -463,11 +474,13 @@ async fn start(
         // transfers outlive a save or a network event that changes none of it.
         write!(
             std::io::stdout(),
-            "# rate {kbit} p2p {:?} from {} peers at {} kbit/s downloads {:?} offload {software}\n{batch}",
+            "# queue {} rate {kbit} p2p {:?} from {} peers at {} kbit/s downloads {:?} offload {software}\n{batch}{}",
+            queue.name(),
             p.p2p,
             p.swarm_peers,
             p.swarm_kbit,
-            p.downloads
+            p.downloads,
+            put_back.unwrap_or_default()
         )
         .unwrap_or(());
         return Ok(());
@@ -487,8 +500,23 @@ async fn start(
         }
         Err(e) => return Err(e),
     };
+    let marks = Marks {
+        queue: queue.name(),
+        restored: restored(put_back.as_deref()).await,
+        line_kbit: kbit,
+        warning: layout.warning,
+    };
     let generation = next_generation(previous_generation, recovering);
-    monitor(root, &layout, &p, software, watch_available, &generation).await
+    monitor(
+        root,
+        &layout,
+        &p,
+        software,
+        watch_available,
+        marks,
+        &generation,
+    )
+    .await
 }
 
 /// The procd worker, its read-only preview, and the service's stop action.

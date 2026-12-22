@@ -52,6 +52,11 @@ pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
             milkflint_security::banip::service::monitor::run_until(stop).await
         })
     }),
+    // the packages an upgrade brought along, installed at the new firmware's
+    // first start; it ends when that's done
+    ("upgrade-packages", |name, _| {
+        block_on(name, milkflint_system::upgrade::install::start)
+    }),
     ("device-control", |name, _| {
         block_on(name, || async move {
             milkflint_security::device_control::daemon::run().await;
@@ -81,6 +86,13 @@ pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
         };
         block_on_bus_until(name, |bus, stop| async move {
             milkflint_network::vpn::watch::run(&bus, &tunnel, stop).await;
+            0
+        })
+    }),
+    // Tailscale kept as its page has it set (`tidy` is a tool: see main.rs)
+    ("tailscale-keeper", |name, _| {
+        block_on_bus_until(name, |bus, stop| async move {
+            milkflint_network::tailscale::keeper::run(&bus, stop).await;
             0
         })
     }),

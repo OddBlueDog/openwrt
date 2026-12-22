@@ -49,6 +49,13 @@ pub fn parse_server(text: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(addr.parse::<IpAddr>().ok()?, port))
 }
 
+/// Whether a name's address can be another host's. A filter may answer a
+/// blocked name with `0.0.0.0` or `127.0.0.1`: what's sent there reaches
+/// this router.
+pub const fn is_another_host(a: Ipv4Addr) -> bool {
+    !(a.octets()[0] == 0 || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+}
+
 /// The nameservers of a `resolv.conf` text (port 53), in order.
 pub fn nameservers(conf: &str) -> Vec<SocketAddr> {
     conf.lines()
@@ -492,6 +499,18 @@ mod tests {
                 "[::1]:53".parse().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn a_blocked_names_address_is_no_other_host() {
+        for blocked in ["0.0.0.0", "0.0.0.1", "127.0.0.1", "127.0.0.53", "224.0.0.1"] {
+            assert!(!is_another_host(blocked.parse().unwrap()), "{blocked}");
+        }
+        assert!(!is_another_host(Ipv4Addr::BROADCAST));
+        // a server of one's own at home is one
+        for host in ["9.9.9.9", "192.168.1.5", "10.0.0.1", "100.64.0.1"] {
+            assert!(is_another_host(host.parse().unwrap()), "{host}");
+        }
     }
 
     #[test]

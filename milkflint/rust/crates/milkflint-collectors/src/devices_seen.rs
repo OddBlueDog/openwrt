@@ -5,9 +5,11 @@
 //! `{ since, devices: { <mac>: [ first, last ] } }`, for the first-seen date
 //! on the Devices page; `milkflint.devices seen` answers it. Replaces
 //! `features/devices-seen/rpcd.uc` and `bin/devices-seen`. And
-//! `milkflint.devices forget` (forget.rs): All devices' "Remove".
+//! `milkflint.devices forget` (forget.rs): All devices' "Remove", and
+//! `links` (links.rs): the port and link speed of each wired device.
 
 pub mod forget;
+pub mod links;
 pub mod model;
 pub mod recorder;
 pub mod service;

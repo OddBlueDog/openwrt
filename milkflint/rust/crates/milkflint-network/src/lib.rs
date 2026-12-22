@@ -11,6 +11,7 @@ pub mod openvpn;
 pub mod priorities;
 pub mod processes;
 pub mod speed_limits;
+pub mod tailscale;
 pub mod tuning;
 pub mod upnp;
 pub mod vpn;

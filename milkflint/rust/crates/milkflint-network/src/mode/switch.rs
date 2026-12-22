@@ -243,7 +243,12 @@ pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
         sw.save();
         return 1;
     };
-    let from = if target == "ap" { "router" } else { "ap" };
+    let editing = target == "ap" && req.get("address_only") == Some(&Value::Bool(true));
+    let from = if target == "ap" && !editing {
+        "router"
+    } else {
+        "ap"
+    };
     let name = |m: &str| if m == "ap" { "access point" } else { "router" };
     sw.put("state", json!("switching"));
     sw.put("target", json!(target));
@@ -272,7 +277,14 @@ pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
     sw.log(&format!("switching to {} mode", name(&target)))
         .await;
 
-    let err = if target == "ap" {
+    let err = if editing {
+        let mut c = Cursor::new(env.root.clone());
+        edit_ap_address(&mut c, &req);
+        c.commit(&["network"], env.runner.as_ref())
+            .await
+            .err()
+            .map(|_| "could not save the access point address")
+    } else if target == "ap" {
         to_ap(env, &req).await
     } else {
         to_router(env).await;
@@ -548,6 +560,15 @@ fn text_of(v: Option<&Value>) -> Option<String> {
     }
 }
 
+// LuCI may use an anonymous section or a name other than "lan".
+// Resolve it again after commits, when anonymous section IDs can change.
+pub(super) fn lan_pools(c: &mut Cursor) -> Vec<Section> {
+    c.of_type("dhcp", "dhcp")
+        .into_iter()
+        .filter(|s| s.get_str("interface").unwrap_or(&s.name) == "lan")
+        .collect()
+}
+
 /// Access point mode: none when done, or why not.
 pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str> {
     let saved_file = format!("/etc/config/{SAVED}");
@@ -591,11 +612,11 @@ pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str>
         let _ = c.set("network", s, "proto", "none");
         let _ = c.set("network", s, "auto", "0");
     }
-    if c.section_type("dhcp", "lan").is_some() {
-        let _ = c.set("dhcp", "lan", "ignore", "1");
-        let _ = c.set("dhcp", "lan", "dhcpv6", "disabled");
-        let _ = c.set("dhcp", "lan", "ra", "disabled");
-        let _ = c.set("dhcp", "lan", "ndp", "disabled");
+    if let Some(pool) = lan_pools(&mut c).first() {
+        let _ = c.set("dhcp", &pool.name, "ignore", "1");
+        let _ = c.set("dhcp", &pool.name, "dhcpv6", "disabled");
+        let _ = c.set("dhcp", &pool.name, "ra", "disabled");
+        let _ = c.set("dhcp", &pool.name, "ndp", "disabled");
     }
     if let Some(fw) = &fw {
         let on = req.get("bridge_offload").is_some_and(truthy);
@@ -700,10 +721,21 @@ fn keep_router_mode(c: &mut Cursor, brsec: &str, vlan: Option<&str>, port: &str)
             let _ = c.delete(SAVED, "network_vlan", None);
         }
     }
-    let _ = copy(c, "dhcp", "lan", SAVED, "dhcp_lan");
+    let pool = lan_pools(c).into_iter().next();
+    if let Some(pool) = &pool {
+        let _ = copy(c, "dhcp", &pool.name, SAVED, "dhcp_lan");
+    } else {
+        let _ = c.delete(SAVED, "dhcp_lan", None);
+    }
+    if copy(c, "dhcp", "mf_lan_relay", SAVED, "dhcp_relay") {
+        let _ = c.delete("dhcp", "mf_lan_relay", None);
+    }
     let _ = c.delete(SAVED, "mode", None);
     let _ = c.set_type(SAVED, "mode", "mode");
     let ports = as_list(c.get("network", brsec, "ports").as_ref());
+    if pool.is_none() {
+        let _ = c.set(SAVED, "mode", "no_pool", "1");
+    }
     let _ = c.set(SAVED, "mode", "bridge", brsec);
     set_list(c, SAVED, "mode", "ports", &ports);
     let _ = c.set(SAVED, "mode", "port", port);
@@ -745,6 +777,14 @@ fn keep_router_mode(c: &mut Cursor, brsec: &str, vlan: Option<&str>, port: &str)
         upnp,
         wifi,
     }
+}
+
+// Leave the bridge, IPv6 settings and saved router-mode snapshot intact.
+fn edit_ap_address(c: &mut Cursor, req: &Value) {
+    for option in ["ipaddr", "netmask", "gateway", "dns", "broadcast"] {
+        let _ = c.delete("network", "lan", Some(option));
+    }
+    lan_for_ap(c, req);
 }
 
 /// The LAN's addressing in access point mode: the request's protocol, and
@@ -810,11 +850,21 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
             }
         }
     }
-    if !put_back_section(&mut c, "dhcp_lan", "dhcp", "lan") {
+    let _ = copy(&mut c, SAVED, "dhcp_relay", "dhcp", "mf_lan_relay");
+    let pool = lan_pools(&mut c)
+        .into_iter()
+        .next()
+        .map_or_else(|| "lan".to_owned(), |s| s.name);
+    if mget("no_pool").is_some() {
+        // The AP may have created a pool where the router had none.
+        if c.section_type("dhcp", &pool).as_deref() == Some("dhcp") {
+            let _ = c.delete("dhcp", &pool, None);
+        }
+    } else if !put_back_section(&mut c, "dhcp_lan", "dhcp", &pool) {
         // OpenWrt's, in place of the access point's (its ignore '1' would
         // keep the DHCP server off)
-        let _ = c.delete("dhcp", "lan", None);
-        let _ = c.set_type("dhcp", "lan", "dhcp");
+        let _ = c.delete("dhcp", &pool, None);
+        let _ = c.set_type("dhcp", &pool, "dhcp");
         for (k, v) in [
             ("interface", "lan"),
             ("start", "100"),
@@ -825,10 +875,10 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
             ("ra", "server"),
             ("ra_slaac", "1"),
         ] {
-            let _ = c.set("dhcp", "lan", k, v);
+            let _ = c.set("dhcp", &pool, k, v);
         }
         let flags = ["managed-config".to_owned(), "other-config".to_owned()];
-        let _ = c.set_list("dhcp", "lan", "ra_flags", &flags);
+        let _ = c.set_list("dhcp", &pool, "ra_flags", &flags);
     }
     put_back_bridge(&mut c, port.as_ref());
     // the bridge fast path is for access point mode only
@@ -857,6 +907,7 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
         "network_wan6",
         "network_vlan",
         "dhcp_lan",
+        "dhcp_relay",
         "mode",
     ] {
         let _ = c.delete(SAVED, s, None);
@@ -880,6 +931,47 @@ mod tests {
             runner: Arc::new(FakeRunner::default()),
             clock: Arc::new(FakeClock::new(1_796_067_142)),
         }
+    }
+
+    #[test]
+    fn address_edit_preserves_bridge_and_saved_router() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        std::fs::create_dir_all(env.root.path("/etc/config")).unwrap();
+        for cfg in ["network", SAVED] {
+            std::fs::write(env.root.path(format!("/etc/config/{cfg}")), "").unwrap();
+        }
+        let mut c = Cursor::new(env.root);
+        let _ = c.set_type("network", "lan", "interface");
+        let _ = c.set("network", "lan", "device", "br-lan");
+        let _ = c.set_type(SAVED, "network_lan", "interface");
+        let _ = c.set(SAVED, "network_lan", "ipaddr", "192.168.1.1");
+        edit_ap_address(
+            &mut c,
+            &json!({"proto":"static","ipaddr":"192.168.8.2","netmask":"255.255.255.0","gateway":"192.168.8.1","dns":["192.168.8.1"]}),
+        );
+        assert_eq!(
+            c.get("network", "lan", "ipaddr")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("192.168.8.2")
+        );
+        edit_ap_address(&mut c, &json!({"proto":"dhcp"}));
+        for k in ["ipaddr", "gateway", "netmask", "dns"] {
+            assert!(c.get("network", "lan", k).is_none());
+        }
+        assert_eq!(
+            c.get("network", "lan", "device")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("br-lan")
+        );
+        assert_eq!(
+            c.get(SAVED, "network_lan", "ipaddr")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("192.168.1.1")
+        );
     }
 
     #[test]
@@ -947,6 +1039,130 @@ mod tests {
         std::fs::write(dir.path().join(format!("etc/config/{SAVED}")), "").unwrap();
         let c = Cursor::new(Root::at(dir.path()));
         (dir, c)
+    }
+
+    fn request_env(lan: &str, dhcp: &str) -> (tempfile::TempDir, Env<FakeRunner>) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        std::fs::create_dir_all(env.root.path("/etc/config")).unwrap();
+        std::fs::create_dir_all(env.root.path("/etc/rc.d")).unwrap();
+        std::fs::write(env.root.path("/etc/rc.d/S19dnsmasq"), "").unwrap();
+        let network = format!(
+            "config interface lan\n option proto static\n list ipaddr 192.168.1.2/24\n{lan}\nconfig interface wan\n option device eth1\n"
+        );
+        std::fs::write(env.root.path("/etc/config/network"), network).unwrap();
+        std::fs::write(env.root.path("/etc/config/dhcp"), dhcp).unwrap();
+        (dir, env)
+    }
+
+    fn refused(env: &Env<FakeRunner>, mode: &str, reason: &str) {
+        let reply = env.switch(&json!({"mode":mode,"proto":"dhcp"}));
+        assert!(
+            reply["error"].as_str().is_some_and(|s| s.contains(reason)),
+            "{reply}"
+        );
+        assert_eq!(env.runner.seen(), Vec::<Cmd>::new());
+        assert!(!env.root.exists(REQUEST));
+        assert!(!env.root.exists(STATE));
+    }
+
+    #[test]
+    fn address_action_cannot_switch_a_router_or_overwrite_an_active_request() {
+        let (_dir, env) = request_env("", "");
+        refused(&env, "address", "not in access point mode");
+        std::fs::write(
+            env.root.path("/etc/config/milkflint"),
+            "config mode mode\n option mode ap\n",
+        )
+        .unwrap();
+        let edit = json!({"mode":"address","proto":"static","ipaddr":"192.168.1.3","netmask":"255.255.255.0","gateway":"192.168.1.1","dns":["192.168.1.1"]});
+        let result = env.switch(&edit);
+        assert_eq!(result["started"], true);
+        assert_eq!(result["seconds"], 120);
+        let req = env.read_json(REQUEST).unwrap();
+        assert_eq!(req["address_only"], true);
+        assert_eq!(req["mode"], "ap");
+        assert_eq!(req["ipaddr"], "192.168.1.3");
+        assert_eq!(
+            env.switch(&json!({"mode":"address","proto":"dhcp"}))["error"],
+            "busy"
+        );
+        assert_eq!(env.read_json(REQUEST).unwrap(), req);
+        assert_eq!(env.runner.seen().len(), 1);
+    }
+
+    #[test]
+    fn address_edits_leave_servers_relays_and_custom_lan_settings_untouched() {
+        for (lan, dhcp, reason) in [
+            (
+                "",
+                "config dhcp custom\n option interface lan\n option mf_ap_server 1\n",
+                "Turn off",
+            ),
+            (
+                "",
+                "config dhcp lan\n option dhcpv4 disabled\nconfig relay mf_lan_relay\n option local_addr 192.168.1.2\n",
+                "Turn off",
+            ),
+            (
+                "",
+                "config relay\n option local_addr 192.168.1.2\n",
+                "custom LAN relay",
+            ),
+            (
+                "",
+                "config dhcp lan\n option ignore 1\nconfig dhcp\n option interface lan\n option ignore 1\n",
+                "custom LAN DHCP",
+            ),
+            (" list ipaddr 10.0.0.1/24", "", "multiple LAN addresses"),
+        ] {
+            let (_dir, env) = request_env(&format!(" option gateway 192.168.1.1\n{lan}"), dhcp);
+            refused(&env, "address", reason);
+        }
+    }
+
+    #[test]
+    fn disabled_lan_pool_with_an_unrelated_relay_allows_an_address_edit() {
+        let (_dir, env) = request_env(
+            " option gateway 192.168.1.1",
+            "config dhcp\n option interface lan\n option dhcpv4 disabled\nconfig relay guest\n option local_addr 10.0.0.1\n",
+        );
+        let result = env.switch(&json!({"mode":"address","proto":"dhcp"}));
+        assert_eq!(result["started"], true);
+        let req = env.read_json(REQUEST).unwrap();
+        assert_eq!(req["proto"], "dhcp");
+        assert_eq!(req["address_only"], true);
+        assert!(req.get("ipaddr").is_none());
+    }
+
+    #[test]
+    fn multi_wan_blocks_bridging_the_uplink_by_config_or_boot_state() {
+        let (_dir, env) = request_env("", "");
+        let config = env.root.path("/etc/config/mwan3");
+        std::fs::write(&config, "config globals globals\n option enabled 1\n").unwrap();
+        refused(&env, "ap", "Multi-WAN");
+        std::fs::write(&config, "config globals globals\n option enabled 0\n").unwrap();
+        std::fs::write(env.root.path("/etc/rc.d/S19mwan3"), "").unwrap();
+        refused(&env, "ap", "Multi-WAN");
+    }
+
+    #[test]
+    fn preserve_luci_pool_and_router_relay_across_ap_mode() {
+        let (dir, mut c) = vlan_root(false, false);
+        std::fs::write(dir.path().join("etc/config/dhcp"), "config dhcp\n option interface lan\n option ignore 0\n option dhcpv4 disabled\n list dhcp_option '6,192.168.1.5'\nconfig relay 'mf_lan_relay'\n option local_addr 192.168.1.1\n option server_addr 10.0.0.1\n").unwrap();
+        let pool = lan_pools(&mut c).remove(0);
+        let _ = keep_router_mode(&mut c, "cfg030f15", Some("vlan1"), "eth1");
+        assert!(c.section("dhcp", "mf_lan_relay").is_none());
+        let _ = c.set("dhcp", &pool.name, "ignore", "1");
+        assert!(put_back_section(&mut c, "dhcp_lan", "dhcp", &pool.name));
+        assert_eq!(lan_pools(&mut c), vec![pool]);
+        assert!(copy(&mut c, SAVED, "dhcp_relay", "dhcp", "mf_lan_relay"));
+        assert_eq!(
+            c.get("dhcp", "mf_lan_relay", "server_addr")
+                .as_ref()
+                .and_then(UciValue::as_str),
+            Some("10.0.0.1")
+        );
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+pub use milkflint_core::names::SPEED_LIMIT_IFB_PREFIX as IFB_PREFIX;
+use milkflint_core::names::speed_limit_mac;
 use milkflint_sys::uci::{Package, as_list};
 
 /// The sections the All devices page writes (`milkflint.sl_<mac>`).
@@ -14,10 +16,6 @@ pub const MAX_KBIT: u32 = 10_000_000;
 /// The lowest, kbit/s: below the page's 0.5 Mbit/s, so a typed limit is never
 /// dropped here.
 pub const MIN_KBIT: u32 = 100;
-/// The prefix of the ifb devices that carry a device's queues, then `d`
-/// (what it downloads) or `u` (what it uploads) and its MAC's twelve digits:
-/// fifteen characters, the most a device name has.
-pub const IFB_PREFIX: &str = "sl";
 /// The chain-0 filters' priority on each port.
 const DEVICE_PREF: u32 = 10;
 
@@ -346,12 +344,7 @@ fn edges(name: &str, devs: &BTreeMap<String, NetDev>, out: &mut BTreeSet<String>
 
 /// Whether the device is one of these limits' own ifbs.
 pub fn is_ours(name: &str) -> bool {
-    name.len() == 15
-        && name.starts_with(IFB_PREFIX)
-        && name.get(2..3).is_some_and(|d| d == "d" || d == "u")
-        && name
-            .get(3..)
-            .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    speed_limit_mac(name).is_some()
 }
 
 /// Where the limits go: the ports devices are on, and the networks that

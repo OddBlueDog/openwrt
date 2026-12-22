@@ -740,7 +740,8 @@ impl<R: Runner> Monitor<R> {
         } else {
             uc::template(Some(&domain))
         };
-        let direct = vpn::direct_domains(dhcp.as_ref(), None);
+        let mut direct = vpn::direct_domains(dhcp.as_ref(), None);
+        direct.extend(vpn::tailnet_endings(dhcp.as_ref()));
         let plan = model::vpn_plan(vpn, &theirs, &domain, &direct);
         // the clients of tunnels no longer there
         for cl in &list {
@@ -1321,6 +1322,38 @@ mod tests {
         // the one that could let go in place kept its settings
         let kept = list.iter().find(|o| o["name"] == json!(two)).unwrap();
         assert_eq!(kept["safe_search"], json!({ "enabled": true }));
+    }
+
+    /// A tunnel's devices ask its DNS, which has never heard of the
+    /// tailnet: its names, like a direct site's, come from the router.
+    #[tokio::test]
+    async fn a_tunnels_devices_find_the_tailnets_names() {
+        let dir = tempfile::tempdir().unwrap();
+        router(dir.path(), true, true);
+        std::fs::write(
+            dir.path().join("etc/config/dhcp"),
+            "config dnsmasq\n\tlist server '/tail1234.ts.net/100.100.100.100'\n",
+        )
+        .unwrap();
+        let (web, clients) = clients_web(Vec::new()).await;
+        let m = Monitor::new(env(dir.path(), FakeRunner::new(), Some(web)));
+        let mut vpn = Map::new();
+        drop(vpn.insert(
+            "wg_out".to_owned(),
+            json!({ "state": "tunnel", "ids": ["192.168.1.20"], "port": 5456 }),
+        ));
+        assert!(m.vpn_clients(&mut vpn, None).await);
+        let list = clients.lock().unwrap().clone();
+        let name = model::vpn_client_name("wg_out");
+        let client = list.iter().find(|o| o["name"] == json!(name)).unwrap();
+        assert_eq!(
+            client["upstreams"],
+            json!([
+                "[/lan/]127.0.0.1:53",
+                "[/tail1234.ts.net/]127.0.0.1:53",
+                "127.0.0.1:5456"
+            ])
+        );
     }
 
     /// A pretend web interface that enforces AdGuard Home's `ensureContentType`

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::logs::stations::StationSource;
 use milkflint_core::ucjson;
-use milkflint_sys::{Clock, Cmd, Root, Runner, Tz};
+use milkflint_sys::{Clock, Cmd, Output, Root, Runner, Tz};
 use milkflint_ubus::{Bus, Notice};
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -219,7 +219,7 @@ pub(crate) struct Target {
 /// lock): one at a time; one that hasn't finished stops new ones.
 #[derive(Debug, Default)]
 pub(crate) struct Job {
-    pub(crate) pending: Option<tokio::task::JoinHandle<HashMap<String, Vec<u8>>>>,
+    pub(crate) pending: Option<tokio::task::JoinHandle<HashMap<String, Output>>>,
     /// Since when (epoch s) they haven't answered; 0 when they do.
     pub(crate) stuck: i64,
 }

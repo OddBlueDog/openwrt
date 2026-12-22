@@ -592,3 +592,15 @@ fn share_rules_with_negated_macs() {
     assert_eq!(m.macs, [vec!["aa:bb:cc:00:00:01".to_owned()]]);
     assert_eq!(m.zones, Vec::new());
 }
+
+#[test]
+fn the_tailnets_names_come_from_the_router() {
+    let dhcp = "config dnsmasq\n\tlist server '/tail1234.ts.net/100.100.100.100'\n\
+                \tlist rebind_domain '/tail1234.ts.net/'\n";
+    let on = "\toption use_vpn_dns '1'\n\toption dns '10.64.0.1'\n";
+    let c = conf(dhcp, "", "", None, Some(on));
+    let args = dnsmasq_args(&c, &wg(&c), Mode::Normal).unwrap();
+    let count = |a: &str| args.iter().filter(|x| *x == a).count();
+    assert_eq!(count("--server=/tail1234.ts.net/127.0.0.1#53"), 1);
+    assert_eq!(count("--rebind-domain-ok=/tail1234.ts.net/"), 1);
+}

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::logs::stations::Station;
 use milkflint_core::uc;
-use milkflint_sys::{Clock, Cmd, Runner};
+use milkflint_sys::{Clock, Cmd, Output, Runner};
 use serde_json::{Value, json};
 
 use super::super::model::fmt::{int, int_of, ms_of_us, number, s_arg};
@@ -311,7 +311,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                     3000,
                 )
                 .await;
-            let mu = out.and_then(|o| o.get("").and_then(|t| mu_counters(t)));
+            let mu = out.and_then(|o| o.get("").and_then(|t| mu_counters(&t.stdout)));
             let mt = mu_text(self.mu_prev.get(&r.dev), mu.as_ref());
             if let Some(mu) = mu {
                 drop(self.mu_prev.insert(r.dev.clone(), mu));
@@ -440,7 +440,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         &mut self,
         cmds: Vec<(String, Cmd)>,
         ms: u64,
-    ) -> Option<HashMap<String, Vec<u8>>> {
+    ) -> Option<HashMap<String, Output>> {
         if let Some(h) = &self.job.pending {
             if !h.is_finished() {
                 return None;
@@ -456,7 +456,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                 let got = runner
                     .run(cmd.timeout(Duration::from_secs(120)))
                     .await
-                    .map_or_else(|_| Vec::new(), |o| o.stdout);
+                    .unwrap_or_default();
                 drop(out.insert(name, got));
             }
             out

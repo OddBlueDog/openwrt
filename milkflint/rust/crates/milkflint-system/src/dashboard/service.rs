@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 
 use super::metrics::{self, RingBuffer};
 use super::model;
-use super::wire::{self, History, HistoryArgs, HomeHistoryReply, HomeReply, SaveReply, SetArgs};
+use super::wire::{
+    self, History, HistoryArgs, HomeHistoryReply, HomeReply, LineSetArgs, LineSpeed, SaveReply,
+    SetArgs,
+};
 
 /// The recorder's samples (features/dashboard's sensor-history).
 pub const SENSORS: &str = "/tmp/milkflint/sensors.json";
@@ -17,6 +20,8 @@ pub const SENSORS: &str = "/tmp/milkflint/sensors.json";
 pub const HOME_DIR: &str = "/etc/milkflint";
 /// Home's layout.
 pub const HOME_FILE: &str = "/etc/milkflint/home.json";
+/// The internet line's speed, as typed on Home (a conffile too).
+pub const LINE_FILE: &str = "/etc/milkflint/line.json";
 
 #[derive(Debug)]
 struct State<C> {
@@ -77,14 +82,27 @@ fn home_get<C>(state: &State<C>) -> HomeReply {
     HomeReply { widgets }
 }
 
+/// Removes a file `set` wrote; one that isn't there is as good.
+fn forget<C>(state: &State<C>, file: &str) -> SaveReply {
+    match std::fs::remove_file(state.root.path(file)) {
+        Ok(()) => SaveReply::Saved { saved: true },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SaveReply::Saved { saved: true },
+        Err(_) => SaveReply::Error { error: "write" },
+    }
+}
+
+/// Writes what `set` keeps, whole or not at all.
+fn keep<C>(state: &State<C>, file: &str, text: &str) -> SaveReply {
+    drop(std::fs::create_dir_all(state.root.path(HOME_DIR)));
+    match state.root.write_atomic(file, text.as_bytes(), 0o644) {
+        Ok(()) => SaveReply::Saved { saved: true },
+        Err(_) => SaveReply::Error { error: "write" },
+    }
+}
+
 fn home_set<C>(state: &State<C>, args: SetArgs) -> SaveReply {
     let Some(list) = args.widgets.filter(|w| !w.is_null()) else {
-        let path = state.root.path(HOME_FILE);
-        return match std::fs::remove_file(&path) {
-            Ok(()) => SaveReply::Saved { saved: true },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SaveReply::Saved { saved: true },
-            Err(_) => SaveReply::Error { error: "write" },
-        };
+        return forget(state, HOME_FILE);
     };
     let Some(widgets) = model::widgets(&list) else {
         return SaveReply::Error { error: "widgets" };
@@ -93,11 +111,36 @@ fn home_set<C>(state: &State<C>, args: SetArgs) -> SaveReply {
     if text.len() > model::MAX_BYTES {
         return SaveReply::Error { error: "size" };
     }
-    drop(std::fs::create_dir_all(state.root.path(HOME_DIR)));
-    match state.root.write_atomic(HOME_FILE, text.as_bytes(), 0o644) {
-        Ok(()) => SaveReply::Saved { saved: true },
-        Err(_) => SaveReply::Error { error: "write" },
+    keep(state, HOME_FILE, &text)
+}
+
+fn line_get<C>(state: &State<C>) -> LineSpeed {
+    // none typed, or a file that isn't what `set` writes: each way on its own
+    let stored = state.root.read_json(LINE_FILE);
+    let way = |name: &str| model::line_kbit(stored.as_ref().and_then(|s| s.get(name)));
+    LineSpeed {
+        down: way("down"),
+        up: way("up"),
     }
+}
+
+fn line_set<C>(state: &State<C>, args: &LineSetArgs) -> SaveReply {
+    let ways = [args.down, args.up];
+    if ways
+        .iter()
+        .flatten()
+        .any(|v| model::line_kbit(Some(&json!(v))).is_none())
+    {
+        return SaveReply::Error { error: "speed" };
+    }
+    let speed = LineSpeed {
+        down: args.down,
+        up: args.up,
+    };
+    if speed == LineSpeed::default() {
+        return forget(state, LINE_FILE);
+    }
+    keep(state, LINE_FILE, &ucjson::to_string(&json!(speed)))
 }
 
 /// The objects, reading under `root`, telling time by `clock`, with an
@@ -117,7 +160,9 @@ pub fn objects_with_ring<C: Clock + 'static>(
         ));
     }
     let state = Arc::new(State { root, clock, ring });
-    let (s1, s2, s3, s4) = (
+    let (s1, s2, s3, s4, s5, s6) = (
+        Arc::clone(&state),
+        Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
@@ -136,6 +181,13 @@ pub fn objects_with_ring<C: Clock + 'static>(
             })
             .method("history", wire::HISTORY, move |_: Call, args| {
                 std::future::ready(Ok::<_, HandlerError>(home_history(&s4, &args)))
+            }),
+        Object::new("milkflint.line")
+            .method("get", NO_ARGS, move |_: Call, (): ()| {
+                std::future::ready(Ok::<_, HandlerError>(line_get(&s5)))
+            })
+            .method("set", wire::LINE_SET, move |_: Call, args| {
+                std::future::ready(Ok::<_, HandlerError>(line_set(&s6, &args)))
             }),
     ]
 }
@@ -246,6 +298,71 @@ mod tests {
             .unwrap();
         assert_eq!(removed, json!({"saved": true}));
         assert_eq!(root.read(HOME_FILE).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn line_speed_saved_read_and_removed() {
+        let (_dir, root, _fake, _server, client) = setup().await;
+        let get = async || -> Value {
+            client
+                .call("milkflint.line", "get", &json!({}))
+                .await
+                .unwrap()
+        };
+        let set = async |args: Value| -> Value {
+            client.call("milkflint.line", "set", &args).await.unwrap()
+        };
+        assert_eq!(get().await, json!({}));
+        assert_eq!(
+            set(json!({"down": 500_000, "up": 67_500})).await,
+            json!({"saved": true})
+        );
+        assert_eq!(get().await, json!({"down": 500_000, "up": 67_500}));
+        // one way on its own: the other isn't kept
+        assert_eq!(set(json!({"up": 20_000})).await, json!({"saved": true}));
+        assert_eq!(get().await, json!({"up": 20_000}));
+        // a speed that can't be one changes nothing
+        for bad in [
+            json!({"down": 0}),
+            json!({"down": -5, "up": 20_000}),
+            json!({"down": 100_000_001}),
+        ] {
+            assert_eq!(set(bad).await, json!({"error": "speed"}));
+        }
+        assert_eq!(get().await, json!({"up": 20_000}));
+        // it isn't Home's layout: resetting that leaves it
+        let reset: Value = client
+            .call("milkflint.home", "set", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(reset, json!({"saved": true}));
+        assert_eq!(get().await, json!({"up": 20_000}));
+        // none either way: forgotten
+        assert_eq!(set(json!({})).await, json!({"saved": true}));
+        assert_eq!(root.read(LINE_FILE).unwrap(), None);
+        assert_eq!(get().await, json!({}));
+    }
+
+    #[tokio::test]
+    async fn line_speed_from_a_file_that_is_not_ours() {
+        let (_dir, root, _fake, _server, client) = setup().await;
+        std::fs::create_dir_all(root.path(HOME_DIR)).unwrap();
+        for (text, says) in [
+            ("{ not json", json!({})),
+            ("[1, 2]", json!({})),
+            (
+                r#"{"down": "fast", "up": 20000, "x": 1}"#,
+                json!({"up": 20_000}),
+            ),
+            (r#"{"down": 1e12, "up": 0}"#, json!({})),
+        ] {
+            std::fs::write(root.path(LINE_FILE), text).unwrap();
+            let got: Value = client
+                .call("milkflint.line", "get", &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(got, says, "{text}");
+        }
     }
 
     #[tokio::test]

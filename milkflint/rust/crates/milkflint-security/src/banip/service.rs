@@ -15,7 +15,7 @@ mod settings;
 pub mod sync;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -537,15 +537,42 @@ impl<R: Runner + 'static> Banip<R> {
 
     /// `resolve(names)`: each name's addresses (a CNAME's under it).
     pub async fn resolve(&self, names: &[String]) -> HashMap<String, Vec<String>> {
+        Self::resolve_at(&self.nameservers(), names).await
+    }
+
+    /// The same, at these servers.
+    pub async fn resolve_at(
+        servers: &[SocketAddr],
+        names: &[String],
+    ) -> HashMap<String, Vec<String>> {
         let mut out = HashMap::new();
         if names.is_empty() {
             return out;
         }
-        let answers = resolv::query(&self.nameservers(), names, Duration::from_millis(2500)).await;
+        let answers = resolv::query(servers, names, Duration::from_millis(2500)).await;
         for n in names {
-            let mut found = Vec::new();
-            follow(&answers, n, 0, &mut found);
-            let _: Option<Vec<String>> = out.insert(n.clone(), uc::uniq(found));
+            let _: Option<Vec<String>> = out.insert(n.clone(), uc::uniq(follow(&answers, n)));
+        }
+        out
+    }
+
+    /// Every address these servers have for the names, each server asked by
+    /// itself: one that filters may be the first to answer, and says that
+    /// there's no such name.
+    pub async fn resolve_at_each(
+        servers: &[SocketAddr],
+        names: &[String],
+    ) -> HashMap<String, Vec<String>> {
+        let mut asked = tokio::task::JoinSet::new();
+        for s in servers {
+            let (server, names) = ([*s], names.to_vec());
+            drop(asked.spawn(async move { Self::resolve_at(&server, &names).await }));
+        }
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        while let Some(Ok(found)) = asked.join_next().await {
+            for (n, more) in found {
+                out.entry(n).or_default().extend(more);
+            }
         }
         out
     }
@@ -769,19 +796,40 @@ impl<R: Runner + 'static> Banip<R> {
     }
 }
 
-/// A name's addresses in the answers: a CNAME's come under the name it
-/// points to (at most 8 deep).
-fn follow(answers: &resolv::Answers, name: &str, depth: u32, out: &mut Vec<String>) {
-    if depth > 8 {
-        return;
+/// The most names an alias is followed over.
+const MAX_ALIASES: usize = 16;
+
+/// A name's addresses in the answers: an alias's come under the name it
+/// points to. Each name is read once. Without the ones a filter gives for a
+/// blocked name (`0.0.0.0`), which are no server's.
+fn follow(answers: &resolv::Answers, first: &str) -> Vec<String> {
+    let mut names = vec![first];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(name) = names.get(at).copied() {
+        at = at.saturating_add(1);
+        let Some((_, r)) = answers.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        out.extend(
+            r.a.iter()
+                .chain(&r.aaaa)
+                .filter(|a| a.parse().is_ok_and(is_another_host))
+                .cloned(),
+        );
+        for c in &r.cname {
+            if names.len() < MAX_ALIASES && !names.contains(&c.as_str()) {
+                names.push(c);
+            }
+        }
     }
-    let Some((_, r)) = answers.iter().find(|(n, _)| n == name) else {
-        return;
-    };
-    out.extend(r.a.iter().cloned());
-    out.extend(r.aaaa.iter().cloned());
-    for c in &r.cname {
-        follow(answers, c, depth.saturating_add(1), out);
+    out
+}
+
+const fn is_another_host(a: IpAddr) -> bool {
+    match a.to_canonical() {
+        IpAddr::V4(a) => resolv::is_another_host(a),
+        IpAddr::V6(a) => !(a.is_unspecified() || a.is_loopback() || a.is_multicast()),
     }
 }
 
@@ -1128,6 +1176,161 @@ mod tests {
         )
         .await;
         assert_eq!(r, json!({ "error": "value" }));
+    }
+
+    /// A pretend DNS server: `a.b.c.d` for every name's A, or no such name.
+    /// It takes a moment when it has one, so one that refuses is first.
+    async fn dns_server(address: Option<[u8; 4]>) -> SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = sock.local_addr().unwrap();
+        drop(tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let mut r = buf[..n].to_vec();
+                (r[2], r[3]) = (0x81, 0x80);
+                match address {
+                    // type A
+                    Some(a) if buf[n - 3] == 1 => {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        r[7] = 1;
+                        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                        r.extend_from_slice(&a);
+                    }
+                    Some(_) => {}
+                    None => r[3] |= 3,
+                }
+                let _ = sock.send_to(&r, from).await;
+            }
+        }));
+        at
+    }
+
+    /// A router whose encrypted DNS is on or off, with these bootstrap servers.
+    fn encrypted_dns(
+        dir: &tempfile::TempDir,
+        on: bool,
+        bootstrap: &[SocketAddr],
+    ) -> Banip<FakeRunner> {
+        let list: Vec<String> = bootstrap
+            .iter()
+            .map(|b| format!("\tlist bootstrap '{b}'\n"))
+            .collect();
+        let list = list.concat();
+        put(
+            dir.path(),
+            "/etc/config/dnsproxy",
+            &format!(
+                "config dnsproxy 'global'\n\toption enabled '{}'\n\nconfig dnsproxy 'servers'\n\tlist upstream 'https://dns.example/dns-query'\n{list}",
+                u8::from(on)
+            ),
+        );
+        put(
+            dir.path(),
+            "/etc/config/system",
+            "config timeserver 'ntp'\n\tlist server 'ntp.example'\n",
+        );
+        Banip::new(
+            Root::at(dir.path()),
+            FakeRunner::new(),
+            Arc::new(FakeClock::new(NOW)),
+        )
+    }
+
+    /// What's protected of the names ending in `example`.
+    async fn named(banip: &Banip<FakeRunner>) -> Vec<Value> {
+        let fake = FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(fake.path(), Vec::new());
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        banip
+            .protected_addresses(&bus)
+            .await
+            .into_iter()
+            .filter(|p| p["name"].as_str().is_some_and(|n| n.contains("example")))
+            .collect()
+    }
+
+    /// The router's own DNS goes through the first encrypted server, and one
+    /// that filters may refuse the other servers' names: they're protected at
+    /// the addresses dnsproxy finds them at.
+    #[tokio::test]
+    async fn an_encrypted_dns_server_is_protected_behind_a_filter() {
+        let dns = json!({ "address": "192.0.2.53", "what": "dns", "name": "dns.example" });
+        // the filter is a bootstrap server too, and the first to answer: with
+        // no such name, or with an address that's no server's
+        for blocked in [None, Some([0, 0, 0, 0])] {
+            let dir = router();
+            let filter = dns_server(blocked).await;
+            let good = dns_server(Some([192, 0, 2, 53])).await;
+            let mut banip = encrypted_dns(&dir, true, &[filter, good]);
+            banip.dns = Some(vec![filter]);
+            // not the time server: an ordinary name, for the router's own DNS alone
+            assert_eq!(
+                named(&banip).await,
+                std::slice::from_ref(&dns),
+                "{blocked:?}"
+            );
+        }
+        // encrypted DNS is off: its servers' names go to nobody new
+        let dir = router();
+        let good = dns_server(Some([192, 0, 2, 53])).await;
+        let mut banip = encrypted_dns(&dir, false, &[good]);
+        banip.dns = Some(vec![dns_server(None).await]);
+        assert_eq!(named(&banip).await, Vec::<Value>::new());
+    }
+
+    /// The router's own DNS doesn't know the server's name, but it's the
+    /// protected one: an entry with it blocks as one with its address does.
+    #[tokio::test]
+    async fn an_entry_that_names_a_dns_server_is_a_lockout() {
+        let dir = router();
+        let good = dns_server(Some([192, 0, 2, 53])).await;
+        let mut banip = encrypted_dns(&dir, true, &[good]);
+        // which gives every blocked name 0.0.0.0
+        banip.dns = Some(vec![dns_server(Some([0, 0, 0, 0])).await]);
+        let prot = named(&banip).await;
+        let entries = ml::parse_list("192.0.2.53\nads.example\ndns.example\n");
+        let hits = banip.lockouts(&entries, &prot).await;
+        let of: Vec<_> = hits.iter().map(|h| h["entry"].clone()).collect();
+        assert_eq!(of, [json!("192.0.2.53"), json!("dns.example")]);
+    }
+
+    /// Names that are all each other's aliases, as a reply may have it.
+    #[test]
+    fn every_alias_is_read_once() {
+        let names: Vec<String> = (0..40).map(|i| format!("n{i}.example")).collect();
+        let answers: resolv::Answers = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let record = resolv::Record {
+                    a: vec![format!("192.0.2.{i}")],
+                    cname: names.clone(),
+                    ..Default::default()
+                };
+                (n.clone(), record)
+            })
+            .collect();
+        let found = follow(&answers, "n0.example");
+        assert_eq!(found.len(), MAX_ALIASES);
+        assert_eq!(uc::uniq(found.clone()), found);
+        assert_eq!(follow(&answers, "other.example"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn addresses_a_filter_gives_are_no_servers() {
+        let record = resolv::Record {
+            a: ["0.0.0.0", "127.0.0.1", "192.0.2.1"]
+                .map(str::to_owned)
+                .to_vec(),
+            aaaa: ["::", "::1", "::ffff:0.0.0.0", "2001:db8::1"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            follow(&vec![("dns.example".to_owned(), record)], "dns.example"),
+            ["192.0.2.1", "2001:db8::1"]
+        );
     }
 
     #[tokio::test]

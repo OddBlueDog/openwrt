@@ -219,8 +219,9 @@ impl<R: Runner> Tuning<R> {
         out
     }
 
-    /// Each radio's best-effort (BE) AQL limits and threshold, µs.
-    fn radios(&self) -> Vec<Value> {
+    /// Both PHYs on the MT7986 expose the same device-wide allocator.
+    /// Read the first valid report even when that PHY has no AQL file.
+    fn wifi(&self) -> (Vec<Value>, Option<Value>) {
         let mut phys: Vec<String> = self
             .root
             .list("/sys/kernel/debug/ieee80211")
@@ -236,7 +237,22 @@ impl<R: Runner> Tuning<R> {
                 .unwrap_or(0)
         };
         uc_sort::sort_by(&mut phys, |a, b| n(a).cmp(&n(b)));
-        phys.into_iter()
+        let tokens = phys.iter().find_map(|phy| {
+            let text = self.read(format!("/sys/kernel/debug/ieee80211/{phy}/mt76/tx_tokens"))?;
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .map(str::trim)
+            };
+            let mode = field("mode ")?;
+            if !matches!(mode, "indexed" | "idr") {
+                return None;
+            }
+            let reason = field("reason ").filter(|s| !s.is_empty());
+            Some(json!({ "mode": mode, "reason": reason }))
+        });
+        let radios = phys
+            .into_iter()
             .filter_map(|phy| {
                 let (low, high) = aql_be(
                     &self
@@ -247,7 +263,8 @@ impl<R: Runner> Tuning<R> {
                     self.param(&format!("/sys/kernel/debug/ieee80211/{phy}/aql_threshold"));
                 Some(json!({ "phy": phy, "low": low, "high": high, "threshold": threshold }))
             })
-            .collect()
+            .collect();
+        (radios, tokens)
     }
 
     fn lowers(&self, dev: &str) -> Vec<String> {
@@ -385,7 +402,13 @@ impl<R: Runner> Tuning<R> {
             "ifb_loaded": self.root.exists("/sys/module/ifb"),
             "wifi_retries": self.param(&mt76("data_tx_count")),
             "wifi_vo_aggr": self.flag(&mt76("vo_aggr")),
+            // Keep the boot request separate. A fallback must not prompt a reboot.
             "wifi_indexed_tokens": self.flag("/sys/module/mt7915e/parameters/indexed_tokens"),
+            "defer_udp": self.flag("/sys/module/bridge/parameters/defer_udp"),
+            "wifi_fdb": self.flag("/sys/module/bridge/parameters/wifi_fdb"),
+            "cached_xmit": self.flag("/sys/module/neighbour/parameters/cached_xmit"),
+            "upload_hash": self.flag("/sys/module/nf_flow_table/parameters/upload_hash"),
+            "tx_segments": self.flag("/sys/module/mac80211/parameters/tx_segments"),
         })
     }
 
@@ -421,13 +444,13 @@ impl<R: Runner> Tuning<R> {
     }
 
     async fn status(&self) -> Value {
-        let radios = self.radios();
+        let (radios, tx_tokens) = self.wifi();
         let steering = self.steering();
         let gro = self.gro().await;
         let kernel = self.kernel();
         let knobs = self.knobs();
         let wed = self.wed().await;
-        json!({ "radios": radios, "steering": steering, "gro": gro, "kernel": kernel, "knobs": knobs, "wed": wed })
+        json!({ "radios": radios, "tx_tokens": tx_tokens, "steering": steering, "gro": gro, "kernel": kernel, "knobs": knobs, "wed": wed })
     }
 }
 
@@ -483,6 +506,82 @@ mod tests {
         ] {
             std::fs::write(params.join("indexed_tokens"), loaded)?;
             assert_eq!(tuning.knobs().get(key), Some(&want));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn token_mode_is_independent_of_the_boot_request_and_aql() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = Tuning {
+            root: Root::at(dir.path()),
+            runner: milkflint_sys::FakeRunner::default(),
+            hz: Mutex::new(None),
+        };
+        let base = tuning.root.path("/sys/kernel/debug/ieee80211");
+        let params = tuning.root.path("/sys/module/mt7915e/parameters");
+        std::fs::create_dir_all(&params)?;
+        std::fs::write(params.join("indexed_tokens"), "Y\n")?;
+        assert_eq!(tuning.wifi().1, None);
+        for name in ["phy0", "phy1"] {
+            std::fs::create_dir_all(base.join(name).join("mt76"))?;
+        }
+        let first = base.join("phy0/mt76/tx_tokens");
+        std::fs::write(&first, "mode unknown\nreason disabled\n")?;
+        assert_eq!(tuning.wifi().1, None);
+        for reason in [
+            "allocation failed",
+            "unsupported token range",
+            "WED active",
+            "disabled",
+        ] {
+            std::fs::write(
+                base.join("phy1/mt76/tx_tokens"),
+                format!("mode idr\nreason {reason}\nin_use 5\n"),
+            )?;
+            assert_eq!(
+                tuning.wifi(),
+                (vec![], Some(json!({"mode":"idr", "reason":reason})))
+            );
+            assert_eq!(
+                tuning.knobs().get("wifi_indexed_tokens"),
+                Some(&json!(true))
+            );
+        }
+        std::fs::write(first, "mode indexed\nreason in use\n")?;
+        assert_eq!(
+            tuning.wifi().1,
+            Some(json!({"mode":"indexed", "reason":"in use"}))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forwarding_reports_each_module_parameter_independently() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = Tuning {
+            root: Root::at(dir.path()),
+            runner: milkflint_sys::FakeRunner::default(),
+            hz: Mutex::new(None),
+        };
+        for (module, key) in [
+            ("bridge", "defer_udp"),
+            ("bridge", "wifi_fdb"),
+            ("neighbour", "cached_xmit"),
+            ("nf_flow_table", "upload_hash"),
+            ("mac80211", "tx_segments"),
+        ] {
+            let params = tuning.root.path(format!("/sys/module/{module}/parameters"));
+            std::fs::create_dir_all(&params)?;
+            assert_eq!(tuning.knobs().get(key), Some(&Value::Null));
+            for (raw, want) in [
+                ("Y\n", json!(true)),
+                ("N\n", json!(false)),
+                ("?", Value::Null),
+            ] {
+                std::fs::write(params.join(key), raw)?;
+                assert_eq!(tuning.knobs().get(key), Some(&want));
+            }
         }
         Ok(())
     }

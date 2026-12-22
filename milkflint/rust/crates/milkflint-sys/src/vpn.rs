@@ -712,6 +712,28 @@ pub fn direct_domains(
     out
 }
 
+/// Where Tailscale answers the tailnet's names, on every device it runs on.
+pub const TAILNET_DNS: &str = "100.100.100.100";
+
+/// The ending of the tailnet's names (`tail1234.ts.net`) in the Tailscale
+/// page's forward, an entry of the router's dnsmasq's `server` list
+/// (`/tail1234.ts.net/100.100.100.100`); `None` for any other entry.
+pub fn tailnet_ending(server: &str) -> Option<&str> {
+    let (ending, address) = server.strip_prefix('/')?.split_once('/')?;
+    (address == TAILNET_DNS).then_some(ending)
+}
+
+/// The endings only the router itself can answer: the tailnet's, while its
+/// names are on. A VPN's DNS knows nothing of them.
+pub fn tailnet_endings(dhcp: Option<&Package>) -> Vec<String> {
+    as_list(dhcp.and_then(|p| p.get("@dnsmasq[0]", "server")))
+        .iter()
+        .filter_map(|s| tailnet_ending(s))
+        .filter(|e| host_name(e))
+        .map(str::to_owned)
+        .collect()
+}
+
 // ---- the tunnels' DNS forwarders ---------------------------------------------
 
 /// A forwarder's mode.
@@ -791,6 +813,19 @@ mod tests {
 
     fn pkg(name: &str, text: &str) -> Package {
         Package::parse(name, text).unwrap()
+    }
+
+    #[test]
+    fn the_tailnets_ending_in_dnsmasqs_forwards() {
+        let dhcp = pkg(
+            "dhcp",
+            "config dnsmasq\n\tlist server '9.9.9.9'\n\tlist server '/corp.example/10.0.0.1'\n\
+             \tlist server '/tail1234.ts.net/100.100.100.100'\n\tlist server '/bad name/100.100.100.100'\n",
+        );
+        assert_eq!(tailnet_endings(Some(&dhcp)), ["tail1234.ts.net"]);
+        let none = pkg("dhcp", "config dnsmasq\n\tlist server '100.100.100.100'\n");
+        assert_eq!(tailnet_endings(Some(&none)), Vec::<String>::new());
+        assert_eq!(tailnet_endings(None), Vec::<String>::new());
     }
 
     const NET: &str =

@@ -134,7 +134,8 @@ async fn recv_opt(sock: Option<&UdpSocket>, buf: &mut [u8]) -> Option<(usize, So
 }
 
 /// `host`'s first IPv4 address through these servers, asked again after
-/// a second, given up on after two (ucode's `resolv.query`, timeout 2000).
+/// a second, given up on after two (ucode's `resolv.query`, timeout 2000);
+/// none when a filter gave its own ([`resolv::is_another_host`]).
 pub async fn resolve(servers: &[SocketAddr], host: &str, id: u16) -> Option<Ipv4Addr> {
     if servers.is_empty() {
         return None;
@@ -172,7 +173,9 @@ pub async fn resolve(servers: &[SocketAddr], host: &str, id: u16) -> Option<Ipv4
                 continue;
             }
             match a_records(d, id, host) {
-                Some((0, list)) => return list.first().copied(),
+                Some((0, list)) => {
+                    return list.into_iter().find(|a| resolv::is_another_host(*a));
+                }
                 Some((3, _)) => return None,
                 _ => {}
             }
@@ -207,6 +210,25 @@ mod tests {
             d.extend_from_slice(data);
         }
         d
+    }
+
+    #[tokio::test]
+    async fn a_host_a_filter_blocks_has_no_address() {
+        for (address, found) in [
+            ([0, 0, 0, 0], None),
+            ([192, 0, 2, 7], Some(Ipv4Addr::new(192, 0, 2, 7))),
+        ] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let at = sock.local_addr().unwrap();
+            let answering = tokio::spawn(async move {
+                let mut buf = [0_u8; 512];
+                let (_, from) = sock.recv_from(&mut buf).await.unwrap();
+                let a = reply(7, &[(1, 60, &address)]);
+                let _ = sock.send_to(&a, from).await.unwrap();
+            });
+            assert_eq!(resolve(&[at], "www.example.com", 7).await, found);
+            answering.await.unwrap();
+        }
     }
 
     #[test]

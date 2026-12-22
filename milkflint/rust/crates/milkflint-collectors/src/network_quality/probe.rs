@@ -19,12 +19,18 @@
 //! after a second, given up after two; the time from asking to the answer),
 //! here natively over a UDP socket instead of in ucode.
 //!
+//! An encrypted DNS server is known by its host name, looked up where
+//! dnsproxy looks it up: at its bootstrap servers. The router's own DNS goes
+//! through those very servers, and one that filters may refuse the others'
+//! names. A server or a route whose address isn't known isn't asked, and a
+//! sample has no time for it (nor for the main server: `dns_asked` is false).
+//! `null` is one that didn't answer.
+//!
 //! For tests: `NETQUALITY_PING` (a program standing in for ping),
 //! `NETQUALITY_STATE`, `NETQUALITY_HISTORY`, `NETQUALITY_HISTORY_RAM`
 //! (where it writes).
 
-use std::collections::{HashMap, VecDeque};
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt as _;
@@ -39,7 +45,7 @@ use tokio::net::UdpSocket;
 use tracing::warn;
 
 use super::dns;
-use super::dns_path::{DNSPROXY_PORT, DnsPath, Lookups, Target};
+use super::dns_path::{DNSPROXY_PORT, DnsPath, Lookups, Target, bootstrap_servers};
 use super::icmp;
 use super::model::{
     self, PATH_EVERY, QUARTER, RESOLVE_EVERY, RESOLVE_RETRY, ROUTE_EVERY, Settings,
@@ -54,11 +60,11 @@ pub const STATE: &str = "/tmp/milkflint/netquality.json";
 pub const HISTORY: &str = "/root/milkflint-netquality";
 /// The same, in RAM (the default).
 pub const HISTORY_RAM: &str = "/tmp/milkflint-netquality";
-/// The last hour's samples as a sysupgrade that keeps settings carries them.
+/// The last hour's samples as a sysupgrade that keeps settings carries them,
+/// while the Logs page keeps Network Quality after a restart.
 ///
-/// In the storage's history folder whether the day files are kept or not
-/// (`/lib/upgrade/milkflint-netquality.sh` copies them there, as `/tmp`
-/// doesn't survive a flash).
+/// In the storage's history folder (`/lib/upgrade/milkflint-netquality.sh`
+/// copies them there, as `/tmp` doesn't survive a flash).
 pub const CARRIED: &str = "last-hour.json";
 /// How old the newest carried sample may be to be taken back: the hour, and
 /// the minutes a flash and the first boot take.
@@ -103,6 +109,13 @@ struct Addr {
     next: i64,
 }
 
+impl Addr {
+    /// Whether it's time to look it up again (or the clock went back).
+    const fn due(&self, now: i64) -> bool {
+        now >= self.next || self.next.saturating_sub(now) > RESOLVE_EVERY
+    }
+}
+
 /// Metadata fingerprint of a UCI config file (avoids re-parsing unchanged
 /// configs on every 5 s round).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +157,9 @@ fn secs(clock: &impl Clock) -> i64 {
 
 /// The last hour a sysupgrade carried over ([`CARRIED`]): read once, as the
 /// probe first starts on the new image, and taken only while its newest
-/// sample is recent, so a copy left behind can't bring back an old hour.
+/// sample is recent, so a copy left behind can't bring back an old hour, and
+/// while Network Quality is kept after a restart. An earlier image's flash
+/// carried it either way: with the switch off it's removed unread.
 fn carried(root: &Root, paths: &Paths, now: i64) -> Value {
     let path = format!("{}/{CARRIED}", paths.history);
     let Some(text) = root.read(&path).ok().flatten() else {
@@ -152,6 +167,9 @@ fn carried(root: &Root, paths: &Paths, now: i64) -> Value {
     };
     if let Err(e) = std::fs::remove_file(root.path(&path)) {
         warn!("{path}: {e}");
+    }
+    if !kept::chosen_since(root, "persist_netquality") {
+        return Value::Null;
     }
     let prev: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let newest = prev
@@ -189,6 +207,8 @@ pub struct Probe<R, C> {
     runner: R,
     clock: C,
     paths: Paths,
+    /// The nameservers (tests); `None`: `/etc/resolv.conf`'s.
+    nameservers: Option<Vec<SocketAddr>>,
     dns_path: DnsPath,
     path: Option<Lookups>,
     path_at: i64,
@@ -259,6 +279,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             runner,
             clock,
             paths,
+            nameservers: None,
             dns_path: DnsPath::default(),
             path: None,
             path_at: 0,
@@ -338,29 +359,60 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         ping(&self.runner, &self.paths.ping, host, timeout).await
     }
 
-    /// A host name's address, looked up again after an hour (a minute
-    /// after a failure).
-    async fn route_addr(&mut self, host: &Value) -> Option<String> {
-        let key = uc::template(Some(host));
+    /// The router's own nameservers.
+    fn nameservers(&self) -> Vec<SocketAddr> {
+        self.nameservers
+            .clone()
+            .unwrap_or_else(|| dns::nameservers(&self.root.read_or_empty("/etc/resolv.conf")))
+    }
+
+    /// The address kept for a host name.
+    fn addr(&self, host: &str) -> Option<String> {
+        self.addrs.get(host)?.addr.clone()
+    }
+
+    /// Looks up those of `hosts` that are due, all at once: an hour after
+    /// the last time, a minute after a failure. `bootstrap`: servers to ask
+    /// before the router's own. Whether any were due.
+    async fn look_up(&mut self, hosts: Vec<String>, bootstrap: Vec<SocketAddr>) -> bool {
         let now = secs(&self.clock);
-        let cached = self.addrs.get(&key).cloned();
-        if cached
-            .as_ref()
-            .is_none_or(|c| now >= c.next || c.next.saturating_sub(now) > RESOLVE_EVERY)
-        {
-            let a = match host.as_str() {
-                Some(h) => resolve(&self.root, h).await,
-                None => None,
-            };
-            let next = secs(&self.clock).saturating_add(if a.is_some() {
+        let due: HashSet<String> = hosts
+            .into_iter()
+            .filter(|h| self.addrs.get(h).is_none_or(|c| c.due(now)))
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        let through = [bootstrap, self.nameservers()];
+        let mut set = tokio::task::JoinSet::new();
+        for host in due {
+            let through = through.clone();
+            drop(set.spawn(async move {
+                let found = resolve(&through, &host).await;
+                (host, found)
+            }));
+        }
+        while let Some(Ok((host, found))) = set.join_next().await {
+            let next = secs(&self.clock).saturating_add(if found.is_some() {
                 RESOLVE_EVERY
             } else {
                 RESOLVE_RETRY
             });
-            let addr = a.or_else(|| cached.and_then(|c| c.addr));
-            drop(self.addrs.insert(key.clone(), Addr { addr, next }));
+            let addr = found.or_else(|| self.addr(&host));
+            drop(self.addrs.insert(host, Addr { addr, next }));
         }
-        self.addrs.get(&key).and_then(|c| c.addr.clone())
+        true
+    }
+
+    /// The routes' servers' addresses. Their names are ordinary ones, for the
+    /// router's own DNS to answer.
+    async fn route_addrs(&mut self, routes: &[model::Route]) -> Vec<Option<String>> {
+        let hosts = routes
+            .iter()
+            .filter_map(|r| r.host.as_str().map(str::to_owned))
+            .collect();
+        let _: bool = self.look_up(hosts, Vec::new()).await;
+        routes.iter().map(|r| self.addr(r.host.as_str()?)).collect()
     }
 
     /// The DNS servers devices' lookups go to, the main one first.
@@ -386,22 +438,16 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         } else {
             None
         };
-        // Only re-resolve and re-run `dns_targets` when a requested host is due.
-        let mut due: Vec<String> = Vec::new();
+        // The host names it asks for, and what it gives with the addresses kept.
+        let mut hosts: Vec<String> = Vec::new();
         let first = {
             let Some(path) = self.path.as_ref() else {
                 return Vec::new();
             };
             let addrs = &self.addrs;
             let mut record = |h: &str| {
-                let cached = addrs.get(h);
-                if cached
-                    .is_none_or(|c| now >= c.next || c.next.saturating_sub(now) > RESOLVE_EVERY)
-                    && !due.iter().any(|x| x == h)
-                {
-                    due.push(h.to_owned());
-                }
-                cached.and_then(|c| c.addr.clone())
+                hosts.push(h.to_owned());
+                addrs.get(h).and_then(|c| c.addr.clone())
             };
             self.dns_path.dns_targets(
                 &self.root,
@@ -411,11 +457,9 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
                 path,
             )
         };
-        if due.is_empty() {
+        let bootstrap = dnsproxy.map_or_else(Vec::new, bootstrap_servers);
+        if !self.look_up(hosts, bootstrap).await {
             return first;
-        }
-        for h in &due {
-            let _ = self.route_addr(&json!(h)).await;
         }
         let dnsproxy_pkg = if needs_dnsproxy {
             self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
@@ -436,31 +480,24 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         )
     }
 
-    /// One ping to each route's server, all at once: `{ uk: ms|null, ... }`.
+    /// One ping to each route's server, all at once: `{ uk: ms|null, ... }`,
+    /// without those whose address isn't known.
     async fn route_round(&mut self, routes: &[model::Route]) -> Value {
-        let mut hosts = Vec::with_capacity(routes.len());
-        for r in routes {
-            hosts.push(self.route_addr(&r.host).await);
-        }
+        let hosts = self.route_addrs(routes).await;
         let mut set = tokio::task::JoinSet::new();
         for (i, h) in hosts.into_iter().enumerate() {
+            let Some(h) = h else { continue };
             let runner = self.runner.clone();
             let program = self.paths.ping.clone();
-            drop(set.spawn(async move { (i, ping(&runner, &program, h.as_deref(), 2).await) }));
+            drop(set.spawn(async move { (i, ping(&runner, &program, Some(&h), 2).await) }));
         }
-        let mut got = vec![Value::Null; routes.len()];
+        let mut got = vec![None; routes.len()];
         while let Some(Ok((i, v))) = set.join_next().await {
             if let Some(slot) = got.get_mut(i) {
-                *slot = v;
+                *slot = Some(v);
             }
         }
-        Value::Object(
-            routes
-                .iter()
-                .zip(got)
-                .map(|(r, v)| (r.key.to_owned(), v))
-                .collect(),
-        )
+        route_times(routes, got)
     }
 
     /// Runs gateway, internet, DNS, and (when due) route probes concurrently
@@ -473,13 +510,11 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         dns_ts: &[Target],
         routes_due: bool,
     ) -> Option<(Value, Value, Map<String, Value>, Option<Value>)> {
-        let mut route_hosts = Vec::new();
-        if routes_due {
-            route_hosts.reserve(s.routes.len());
-            for r in &s.routes {
-                route_hosts.push(self.route_addr(&r.host).await);
-            }
-        }
+        let route_hosts = if routes_due {
+            self.route_addrs(&s.routes).await
+        } else {
+            Vec::new()
+        };
 
         // Collect all IPv4 targets into a single raw ICMP batch, keeping track
         // of any non-IPv4 targets (hostname or IPv6) for subprocess fallback.
@@ -545,13 +580,12 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         let gw_ms = pick(gw_idx, gw_fb_v);
         let internet = pick(inet_idx, inet_fb_v);
         let routes_val = routes_due.then(|| {
-            let obj = s
-                .routes
-                .iter()
-                .zip(route_slots.into_iter().zip(route_fb_vs))
-                .map(|(r, ((idx, _), fb))| (r.key.to_owned(), pick(idx, fb)))
-                .collect();
-            Value::Object(obj)
+            let found = route_slots
+                .into_iter()
+                .zip(route_fb_vs)
+                // neither: its address isn't known, so it wasn't pinged
+                .map(|((idx, host), fb)| (idx.is_some() || host.is_some()).then(|| pick(idx, fb)));
+            route_times(&s.routes, found)
         });
         Some((gw_ms, internet, servers, routes_val))
     }
@@ -688,14 +722,11 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         if !gw_ms.is_null() {
             self.gw_answers = true;
         }
-        let main = dns_ts
-            .first()
-            .and_then(|d| servers.get(&d.key))
-            .cloned()
-            .unwrap_or(Value::Null);
+        // `None`: its address isn't known, so it wasn't asked
+        let main = dns_ts.first().and_then(|d| servers.get(&d.key)).cloned();
         // no answer: where lookups go may have changed, so the next round
         // looks again rather than counting them lost until then
-        if main.is_null() {
+        if main == Some(Value::Null) {
             self.path = None;
         }
         let mut sample = Map::new();
@@ -703,7 +734,11 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         drop(sample.insert("gateway".to_owned(), gw_ms));
         drop(sample.insert("internet".to_owned(), internet));
         drop(sample.insert("dns_servers".to_owned(), Value::Object(servers)));
-        drop(sample.insert("dns".to_owned(), main));
+        if main.is_none() {
+            drop(sample.insert("dns_asked".to_owned(), json!(false)));
+        }
+        // there either way: a page from an earlier version needs it
+        drop(sample.insert("dns".to_owned(), main.unwrap_or(Value::Null)));
         if let Some(routes) = routes_val {
             drop(sample.insert("routes".to_owned(), routes));
         }
@@ -818,48 +853,46 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
 }
 
 /// Times DNS lookups across `dns_ts` (concurrently when more than one server),
-/// preserving `dns_ts` key order.
+/// preserving `dns_ts` key order. A server whose address isn't known isn't
+/// asked, and has no key.
 async fn probe_dns_servers(dns_ts: &[Target], domain: Option<&str>) -> Map<String, Value> {
-    let mut servers = Map::with_capacity(dns_ts.len());
-    match (dns_ts, domain) {
-        ([], _) => {}
-        ([only], Some(dom)) => {
-            let v = match &only.addr {
-                Some(addr) => dns_lookup(dom, addr).await,
-                None => Value::Null,
-            };
-            drop(servers.insert(only.key.clone(), v));
-        }
-        (_, None) => {
-            for d in dns_ts {
-                drop(servers.insert(d.key.clone(), Value::Null));
-            }
-        }
-        (_, Some(dom)) => {
+    let known: Vec<(&str, &str)> = dns_ts
+        .iter()
+        .filter_map(|d| Some((d.key.as_str(), d.addr.as_deref()?)))
+        .collect();
+    let mut times = vec![Value::Null; known.len()];
+    match (known.as_slice(), times.as_mut_slice(), domain) {
+        (_, _, None) => {}
+        ([(_, addr)], [time], Some(dom)) => *time = dns_lookup(dom, addr).await,
+        (_, _, Some(dom)) => {
             let mut set = tokio::task::JoinSet::new();
-            for (i, d) in dns_ts.iter().enumerate() {
-                let addr = d.addr.clone();
-                let dom_owned = dom.to_owned();
-                drop(set.spawn(async move {
-                    let v = match addr.as_deref() {
-                        Some(a) => dns_lookup(&dom_owned, a).await,
-                        None => Value::Null,
-                    };
-                    (i, v)
-                }));
+            for (i, (_, addr)) in known.iter().enumerate() {
+                let (dom, addr) = (dom.to_owned(), (*addr).to_owned());
+                drop(set.spawn(async move { (i, dns_lookup(&dom, &addr).await) }));
             }
-            let mut results = vec![Value::Null; dns_ts.len()];
             while let Some(Ok((i, v))) = set.join_next().await {
-                if let Some(slot) = results.get_mut(i) {
+                if let Some(slot) = times.get_mut(i) {
                     *slot = v;
                 }
             }
-            for (d, v) in dns_ts.iter().zip(results) {
-                drop(servers.insert(d.key.clone(), v));
-            }
         }
     }
-    servers
+    known
+        .iter()
+        .zip(times)
+        .map(|((key, _), v)| ((*key).to_owned(), v))
+        .collect()
+}
+
+/// Each route's time (`null` without an answer), in the routes' order: `{ uk:
+/// ms|null, ... }`. One that wasn't pinged (`None`: its address isn't known)
+/// is left out, which isn't the same as lost.
+fn route_times(routes: &[model::Route], times: impl IntoIterator<Item = Option<Value>>) -> Value {
+    let each = routes.iter().zip(times);
+    Value::Object(
+        each.filter_map(|(r, v)| Some((r.key.to_owned(), v?)))
+            .collect(),
+    )
 }
 
 /// `ping -c 1 -W <timeout> <host>`'s round-trip time in ms, `null` when
@@ -933,8 +966,13 @@ async fn recv_any(
 /// Asks `servers` for `name`'s `A` records as resolv does (all at once,
 /// again after `timeout / tries`, again at once after a server failure;
 /// an answer of another kind, such as a refusal, waited past) and gives
-/// the first answer or "no such name" with the time it took.
-async fn ask(servers: &[SocketAddr], name: &str) -> Option<(dns::Reply, Duration)> {
+/// the first answer or "no such name" that's `wanted`, with the time it
+/// took; nothing once every server has given one that isn't.
+async fn ask(
+    servers: &[SocketAddr],
+    name: &str,
+    wanted: fn(&dns::Reply) -> bool,
+) -> Option<(dns::Reply, Duration)> {
     let t0 = Instant::now();
     let id = question_id();
     let q = dns::query(id, name)?;
@@ -953,6 +991,7 @@ async fn ask(servers: &[SocketAddr], name: &str) -> Option<(dns::Reply, Duration
     let retry = DNS_TIMEOUT.checked_div(DNS_TRIES).unwrap_or(DNS_TIMEOUT);
     let deadline = t0.checked_add(DNS_TIMEOUT)?;
     let mut servfail_retries = servers.len().saturating_mul(2);
+    let mut unwanted = HashSet::new();
     let mut next_send = t0;
     let mut buf = [0_u8; 4096];
     loop {
@@ -991,7 +1030,13 @@ async fn ask(servers: &[SocketAddr], name: &str) -> Option<(dns::Reply, Duration
             continue;
         };
         match reply.rcode {
-            0 | 3 => return Some((reply, t0.elapsed())),
+            0 | 3 if wanted(&reply) => return Some((reply, t0.elapsed())),
+            0 | 3 => {
+                let _: bool = unwanted.insert(from);
+                if servers.iter().all(|s| unwanted.contains(s)) {
+                    return None;
+                }
+            }
             2 if servfail_retries > 0 => {
                 servfail_retries = servfail_retries.saturating_sub(1);
                 send(&from).await;
@@ -1010,7 +1055,7 @@ async fn dns_lookup(domain: &str, server: &str) -> Value {
     let Some(addr) = dns::server(server) else {
         return Value::Null;
     };
-    match ask(&[addr], domain).await {
+    match ask(&[addr], domain, |_| true).await {
         Some((reply, took)) if reply.addresses(domain).next().is_some() => {
             serde_json::Number::from_f64(took.as_secs_f64() * 1000.0)
                 .map_or(Value::Null, Value::Number)
@@ -1019,20 +1064,23 @@ async fn dns_lookup(domain: &str, server: &str) -> Value {
     }
 }
 
-/// A host name's IPv4 address through the router's own resolver.
-async fn resolve(root: &Root, host: &str) -> Option<String> {
+/// A host name's IPv4 address, from the first of `through` to know it (each
+/// a list of servers asked at once).
+async fn resolve(through: &[Vec<SocketAddr>], host: &str) -> Option<String> {
     if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Some(host.to_owned());
     }
     if !model::domain_ok(host) {
         return None;
     }
-    let servers = dns::nameservers(&root.read_or_empty("/etc/resolv.conf"));
-    let (reply, _) = ask(&servers, host).await?;
-    let mut out = String::new();
-    let first = reply.addresses(host).next()?;
-    write!(out, "{first}").ok()?;
-    Some(out)
+    for servers in through.iter().filter(|s| !s.is_empty()) {
+        // of several, one that filters may say "no such name" first
+        let known = ask(servers, host, |r| r.host().is_some()).await;
+        if let Some(a) = known.and_then(|(reply, _)| reply.host()) {
+            return Some(a.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1044,6 +1092,8 @@ async fn resolve(root: &Root, host: &str) -> Option<String> {
     reason = "tests"
 )]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use milkflint_sys::{FakeClock, FakeRunner, Output};
 
@@ -1082,6 +1132,20 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn a_route_that_wasnt_pinged_isnt_lost() {
+        let route = |key| model::Route {
+            key,
+            label: "",
+            host: Value::Null,
+        };
+        let routes = [route("uk"), route("eu"), route("us")];
+        assert_eq!(
+            route_times(&routes, [Some(json!(9.5)), None, Some(Value::Null)]),
+            json!({ "uk": 9.5, "us": null })
+        );
+    }
+
     #[tokio::test]
     async fn a_round_without_routes() {
         let (_dir, root) = fixture(
@@ -1116,7 +1180,10 @@ mod tests {
                 newest - 3000
             )
         };
-        let (_dir, root) = fixture("config netquality 'netquality'\n\toption enabled '1'\n");
+        let netquality = "config netquality 'netquality'\n\toption enabled '1'\n";
+        let (_dir, root) = fixture(&format!(
+            "{netquality}config logs 'logs'\n\toption persist_netquality '1'\n"
+        ));
         std::fs::create_dir_all(root.path(HISTORY)).unwrap();
         let clock = FakeClock::new(u64::try_from(now).unwrap());
 
@@ -1136,9 +1203,23 @@ mod tests {
         // a restart of the service carries on from /tmp, and leaves the carried file alone
         std::fs::write(root.path(STATE), hour(now)).unwrap();
         std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
-        let p = Probe::new(root.clone(), FakeRunner::new(), clock, paths(&root));
+        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
         assert_eq!(p.samples().len(), 2);
         assert!(root.exists(&carried_file));
+
+        // not kept after a restart (switched off, or no logs section): an earlier
+        // image's flash carried it anyway; it's removed and not taken
+        for config in [
+            format!("{netquality}config logs 'logs'\n\toption persist_netquality '0'\n"),
+            netquality.to_owned(),
+        ] {
+            let (_dir, root) = fixture(&config);
+            std::fs::create_dir_all(root.path(HISTORY)).unwrap();
+            std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
+            let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+            assert_eq!(p.samples().len(), 0);
+            assert!(!root.exists(&carried_file));
+        }
     }
 
     #[tokio::test]
@@ -1358,6 +1439,374 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 2);
+    }
+
+    /// What a pretend DNS server says to a name.
+    #[derive(Debug, Clone, Copy)]
+    enum Says {
+        /// This address.
+        A(&'static str),
+        /// An alias of another name, which has this address.
+        Alias(&'static str, &'static str),
+        /// No such name.
+        NoName,
+        /// It exists, without an address.
+        Empty,
+        /// It won't answer that.
+        Refused,
+    }
+
+    /// A pretend DNS server on a port of its own, and the names it was asked
+    /// for. A name it isn't told about gets no answer.
+    async fn dns_server(
+        told: &'static [(&'static str, Says)],
+    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = sock.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        drop(tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let q = &buf[..n];
+                let qend = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 5;
+                let (name, _) = milkflint_sys::resolv::read_name(q, 12).unwrap();
+                log.lock().unwrap().push(name.clone());
+                let Some((_, says)) = told.iter().find(|(n, _)| *n == name) else {
+                    continue;
+                };
+                let record = |owner: &[u8], ty: u8, data: &[u8]| {
+                    let mut r = owner.to_vec();
+                    r.extend_from_slice(&[0, ty, 0, 1, 0, 0, 0, 60, 0]);
+                    r.push(u8::try_from(data.len()).unwrap());
+                    r.extend_from_slice(data);
+                    r
+                };
+                let ip = |a: &str| a.parse::<Ipv4Addr>().unwrap().octets();
+                let (rcode, records) = match says {
+                    Says::A(a) => (0, vec![record(&[0xc0, 12], 1, &ip(a))]),
+                    Says::Alias(to, a) => {
+                        let to = milkflint_sys::resolv::encode_name(to).unwrap();
+                        (0, vec![record(&[0xc0, 12], 5, &to), record(&to, 1, &ip(a))])
+                    }
+                    Says::NoName => (3, Vec::new()),
+                    Says::Empty => (0, Vec::new()),
+                    Says::Refused => (5, Vec::new()),
+                };
+                let mut r = q[..2].to_vec();
+                r.extend_from_slice(&[0x81, 0x80 | rcode, 0, 1, 0]);
+                r.push(u8::try_from(records.len()).unwrap());
+                r.extend_from_slice(&[0, 0, 0, 0]);
+                r.extend_from_slice(&q[12..qend]);
+                r.extend(records.concat());
+                let _ = sock.send_to(&r, from).await;
+            }
+        }));
+        (at, asked)
+    }
+
+    /// A router whose dnsmasq forwards to dnsproxy, which uses `servers`
+    /// (the lines of its section), with a round's pings unanswered.
+    fn encrypted(netquality: &str, servers: &str) -> (tempfile::TempDir, Root, FakeRunner) {
+        let (dir, root) = fixture(&format!("config netquality 'netquality'\n{netquality}"));
+        let conf = "/var/etc/dnsmasq.conf.cfg01411c";
+        for d in ["/var/etc", "/proc/101"] {
+            std::fs::create_dir_all(root.path(d)).unwrap();
+        }
+        for (path, text) in [
+            (conf, "no-resolv\nserver=127.0.0.1#5453\n".to_owned()),
+            ("/proc/101/comm", "dnsmasq\n".to_owned()),
+            (
+                "/proc/101/cmdline",
+                format!("/usr/sbin/dnsmasq\0-C\0{conf}\0"),
+            ),
+            (
+                "/etc/config/dnsproxy",
+                format!(
+                    "config dnsproxy 'global'\n\toption enabled '1'\n\nconfig dnsproxy 'servers'\n{servers}"
+                ),
+            ),
+        ] {
+            std::fs::write(root.path(path), text).unwrap();
+        }
+        let mut runner = FakeRunner::new();
+        for _ in 0..60 {
+            runner = runner.answer("/bin/ping", Output::ok(""));
+        }
+        (dir, root, runner)
+    }
+
+    /// The addresses the probe's file has for its DNS servers.
+    fn dns_addresses(root: &Root) -> Vec<(String, Value)> {
+        let state: Value = root.read_json(STATE).unwrap();
+        state["targets"]["dns_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["key"].as_str().unwrap().to_owned(), t["addr"].clone()))
+            .collect()
+    }
+
+    /// The forum's report: the DNS server the lookups go to refuses the names
+    /// of other encrypted DNS servers, which dnsproxy finds at its bootstrap
+    /// servers.
+    #[tokio::test]
+    async fn a_filter_that_refuses_the_other_servers_names() {
+        let (filter, _) = dns_server(&[
+            ("dns.first.example", Says::A("192.0.2.1")),
+            ("dns.second.example", Says::Empty),
+            ("dns.third.example", Says::NoName),
+        ])
+        .await;
+        let (bootstrap, _) = dns_server(&[
+            ("dns.first.example", Says::A("192.0.2.1")),
+            ("dns.second.example", Says::A("192.0.2.2")),
+            ("dns.third.example", Says::A("192.0.2.3")),
+        ])
+        .await;
+        let (_dir, root, runner) = encrypted(
+            NO_ROUTES,
+            &format!(
+                "\tlist upstream 'https://dns.first.example/dns-query/abc'\n\tlist fallback 'https://dns.second.example/dns-query'\n\tlist fallback 'tls://dns.third.example'\n\tlist bootstrap '{bootstrap}'\n"
+            ),
+        );
+        let (mut p, _) = probe(&root, runner, filter);
+        let _ = p.round().await;
+        assert_eq!(
+            dns_addresses(&root),
+            [
+                ("dns.first.example".to_owned(), json!("192.0.2.1")),
+                ("dns.second.example".to_owned(), json!("192.0.2.2")),
+                ("dns.third.example".to_owned(), json!("192.0.2.3")),
+            ]
+        );
+    }
+
+    /// A probe whose own nameserver is `own`, and the clock it runs by.
+    fn probe(
+        root: &Root,
+        runner: FakeRunner,
+        own: SocketAddr,
+    ) -> (Probe<FakeRunner, FakeClock>, FakeClock) {
+        let clock = FakeClock::new(1_795_974_065);
+        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(root));
+        p.nameservers = Some(vec![own]);
+        (p, clock)
+    }
+
+    /// No routes, and a domain that's asked nowhere: `null` for each server
+    /// that would be.
+    const NO_ROUTES: &str = "\toption routes '0'\n\toption dns_domain 'bad domain'\n";
+
+    /// A server whose address nobody gives wasn't asked: no time for it, not
+    /// a lookup without an answer. It's looked up again after a minute.
+    #[tokio::test]
+    async fn a_server_whose_address_is_unknown_isnt_asked() {
+        let (own, asked) = dns_server(&[
+            ("dns.first.example", Says::A("0.0.0.0")),
+            ("dns.second.example", Says::A("192.0.2.2")),
+        ])
+        .await;
+        let (_dir, root, runner) = encrypted(
+            NO_ROUTES,
+            "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist upstream 'https://dns.second.example/dns-query'\n",
+        );
+        let (mut p, clock) = probe(&root, runner, own);
+        let times = |p: &Probe<FakeRunner, FakeClock>| {
+            let mut s = p.samples().pop().unwrap();
+            let s = s.as_object_mut().unwrap();
+            (
+                s.remove("dns_servers").unwrap(),
+                s.remove("dns").unwrap(),
+                s.remove("dns_asked"),
+            )
+        };
+        for _ in 0..12 {
+            let _ = p.round().await;
+            assert_eq!(
+                times(&p),
+                (
+                    json!({"dns.second.example": null}),
+                    Value::Null,
+                    Some(json!(false))
+                )
+            );
+            clock.advance(Duration::from_secs(5));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 2, "once each in a minute");
+        // where lookups go isn't read again each round, as it is while it's asked and silent
+        assert!(p.path.is_some());
+
+        // found: asked from then on
+        let (own, asked) = dns_server(&[("dns.first.example", Says::A("192.0.2.1"))]).await;
+        p.nameservers = Some(vec![own]);
+        let _ = p.round().await;
+        assert_eq!(*asked.lock().unwrap(), ["dns.first.example"]);
+        assert_eq!(
+            times(&p),
+            (
+                json!({"dns.first.example": null, "dns.second.example": null}),
+                Value::Null,
+                None
+            )
+        );
+        assert!(p.path.is_none());
+
+        // the minutes count only the rounds that asked it
+        clock.advance(Duration::from_secs(60));
+        let _ = p.round().await;
+        let day = root
+            .read(format!("{HISTORY_RAM}/2026-11-29.jsonl"))
+            .unwrap()
+            .unwrap();
+        let minutes: Vec<Value> = day
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(minutes.len(), 2, "{day}");
+        assert_eq!(minutes[0]["dns"], Value::Null);
+        assert_eq!(
+            minutes[0]["dns_servers"],
+            json!({"dns.second.example": [null, null, 11, 11]})
+        );
+        assert_eq!(minutes[1]["dns"], json!([null, null, 1, 1]));
+    }
+
+    /// Bootstrap servers that filter, give an alias, or don't answer.
+    #[tokio::test]
+    async fn bootstrap_servers_of_all_kinds() {
+        let (filter, _) = dns_server(&[
+            ("dns.first.example", Says::NoName),
+            ("dns.second.example", Says::A("0.0.0.0")),
+            ("dns.third.example", Says::Refused),
+        ])
+        .await;
+        let (other, _) = dns_server(&[
+            ("dns.first.example", Says::A("192.0.2.1")),
+            (
+                "dns.second.example",
+                Says::Alias("near.second.example", "192.0.2.2"),
+            ),
+            ("dns.third.example", Says::A("192.0.2.3")),
+        ])
+        .await;
+        let (own, own_asked) = dns_server(&[("dns.fourth.example", Says::A("192.0.2.4"))]).await;
+        let (_dir, root, runner) = encrypted(
+            NO_ROUTES,
+            &format!(
+                "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist upstream 'https://dns.second.example/dns-query'\n\tlist upstream 'tls://dns.third.example'\n\tlist upstream 'quic://dns.fourth.example'\n\tlist bootstrap '{filter}'\n\tlist bootstrap '{other}'\n"
+            ),
+        );
+        let (mut p, _) = probe(&root, runner, own);
+        let _ = p.round().await;
+        let found = |k: &str, a: &str| (k.to_owned(), json!(a));
+        assert_eq!(
+            dns_addresses(&root),
+            [
+                found("dns.first.example", "192.0.2.1"),
+                found("dns.second.example", "192.0.2.2"),
+                found("dns.third.example", "192.0.2.3"),
+                // the bootstrap servers didn't answer: the router's own DNS knew it
+                found("dns.fourth.example", "192.0.2.4"),
+            ]
+        );
+        assert_eq!(*own_asked.lock().unwrap(), ["dns.fourth.example"]);
+    }
+
+    /// An address is kept for an hour, and longer while nothing gives a new one.
+    #[tokio::test]
+    async fn an_address_is_looked_up_once_an_hour() {
+        let (bootstrap, asked) = dns_server(&[("dns.first.example", Says::A("192.0.2.1"))]).await;
+        let (own, own_asked) = dns_server(&[("dns.first.example", Says::NoName)]).await;
+        let servers = |bootstrap: SocketAddr| {
+            format!(
+                "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist bootstrap '{bootstrap}'\n"
+            )
+        };
+        let (_dir, root, runner) = encrypted(NO_ROUTES, &servers(bootstrap));
+        let (mut p, clock) = probe(&root, runner, own);
+        for _ in 0..12 {
+            let _ = p.round().await;
+            clock.advance(Duration::from_secs(299));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        clock.advance(Duration::from_secs(15));
+        let _ = p.round().await;
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert!(own_asked.lock().unwrap().is_empty());
+
+        // nothing knows it any more: the address stays
+        std::fs::write(
+            root.path("/etc/config/dnsproxy"),
+            format!(
+                "config dnsproxy 'global'\n\toption enabled '1'\n\nconfig dnsproxy 'servers'\n{}",
+                servers(own)
+            ),
+        )
+        .unwrap();
+        clock.advance(Duration::from_secs(3601));
+        let _ = p.round().await;
+        assert_eq!(own_asked.lock().unwrap().len(), 2);
+        assert_eq!(
+            dns_addresses(&root),
+            [("dns.first.example".to_owned(), json!("192.0.2.1"))]
+        );
+    }
+
+    /// Nothing answering holds a round up no longer for many names than for one.
+    #[tokio::test]
+    async fn names_are_looked_up_all_at_once() {
+        let (silent, asked) = dns_server(&[]).await;
+        let (_dir, root, runner) = encrypted(
+            "\toption dns_domain 'bad domain'\n",
+            &format!(
+                "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist upstream 'https://dns.second.example/dns-query'\n\tlist upstream 'https://dns.third.example/dns-query'\n\tlist upstream 'https://dns.fourth.example/dns-query'\n\tlist bootstrap '{silent}'\n"
+            ),
+        );
+        let (mut p, _) = probe(&root, runner.clone(), silent);
+        let t0 = Instant::now();
+        let _ = p.round().await;
+        // 6 s: the servers' at the bootstrap server and at the router's own, then
+        // the routes'; one name after another they'd be 22 s
+        assert!(t0.elapsed() < Duration::from_secs(12), "{:?}", t0.elapsed());
+        // each twice
+        assert_eq!(asked.lock().unwrap().len(), (4 * 2 + 3) * 2);
+        // none is said to have failed
+        let s = p.samples().pop().unwrap();
+        assert_eq!(s["dns_servers"], json!({}));
+        assert_eq!(s["routes"], json!({}));
+        // only the gateway and the internet target were pinged
+        assert_eq!(runner.seen().len(), 2);
+    }
+
+    /// A route's name is an ordinary one, for the router's own DNS alone; the
+    /// address a filter gives for it isn't pinged, being this router's.
+    #[tokio::test]
+    async fn a_route_that_is_filtered_isnt_pinged() {
+        let (bootstrap, asked) = dns_server(&[
+            ("dns.first.example", Says::A("192.0.2.1")),
+            ("uk.example", Says::A("192.0.2.9")),
+        ])
+        .await;
+        let (own, _) = dns_server(&[
+            ("uk.example", Says::A("0.0.0.0")),
+            ("eu.example", Says::A("192.0.2.7")),
+            ("us.example", Says::NoName),
+        ])
+        .await;
+        let (_dir, root, runner) = encrypted(
+            "\toption dns_domain 'bad domain'\n\toption route_uk 'uk.example'\n\toption route_eu 'eu.example'\n\toption route_us 'us.example'\n",
+            &format!(
+                "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist bootstrap '{bootstrap}'\n"
+            ),
+        );
+        let (mut p, _) = probe(&root, runner.clone(), own);
+        let _ = p.round().await;
+        assert_eq!(p.samples().pop().unwrap()["routes"], json!({"eu": null}));
+        assert_eq!(*asked.lock().unwrap(), ["dns.first.example"]);
+        let pinged: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
+        assert_eq!(pinged.len(), 3, "{pinged:?}");
+        assert!(pinged[2].ends_with(" 192.0.2.7"), "{pinged:?}");
     }
 
     #[tokio::test]

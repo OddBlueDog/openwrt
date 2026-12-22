@@ -99,6 +99,13 @@ impl FileLock {
         }
     }
 
+    /// Whether another holds the lock on `path` now. Two that ask at the
+    /// same moment don't take each other for a holder.
+    pub fn held(path: &Path) -> bool {
+        File::open(path)
+            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
     fn open(path: &Path) -> io::Result<File> {
         OpenOptions::new()
             .read(true)
@@ -160,7 +167,13 @@ mod tests {
         let path = dir.path().join("lock");
         let held = FileLock::acquire(&path)?;
         assert!(FileLock::try_acquire(&path)?.is_none());
+        assert!(FileLock::held(&path));
         drop(held);
+        let asking = File::open(&path)?;
+        asking.try_lock_shared()?;
+        assert!(!FileLock::held(&path), "only asked about");
+        drop(asking);
+        assert!(!FileLock::held(&dir.path().join("none")));
         assert!(FileLock::try_acquire(&path)?.is_some());
         Ok(())
     }

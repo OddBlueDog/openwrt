@@ -4,7 +4,7 @@
 //! -s -j`, the services and the WAN from procd and netifd, written as the
 //! ucode keeper wrote them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -12,6 +12,7 @@ use super::fmt::{
     add, bits, dbl, fixed, hex, int, int_of, kb, lines_of, ms_of_us, num, number, s_arg, trim,
 };
 use super::lines::{find, has};
+use milkflint_core::names::speed_limit_mac;
 use milkflint_core::uc::{self, truthy};
 use milkflint_core::uc_sort::sort_by;
 
@@ -460,10 +461,12 @@ pub struct CakeQ {
     marks: f64,
 }
 
-/// CAKE on the WAN port and its ifb: each CAKE qdisc by `<dev> <parent>`,
-/// and what each device's root is.
+/// Interfaces with CAKE, plus detailed counters and root qdiscs for the
+/// WAN port and its ifb.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cake {
+    interfaces: Vec<String>,
+    limited_devices: usize,
     q: Vec<(String, CakeQ)>,
     root: HashMap<String, String>,
     /// When it was read (monotonic s).
@@ -471,6 +474,17 @@ pub struct Cake {
 }
 
 impl Cake {
+    fn status(&self) -> String {
+        let n = self.limited_devices;
+        let limits = || format!("{n} device speed limit{}", if n == 1 { "" } else { "s" });
+        match (self.interfaces.is_empty(), n) {
+            (true, 0) => "inactive on all interfaces".to_owned(),
+            (true, _) => format!("enabled only for {}", limits()),
+            (false, 0) => format!("enabled on {}", self.interfaces.join(", ")),
+            (false, _) => format!("enabled on {}; {}", self.interfaces.join(", "), limits()),
+        }
+    }
+
     /// When it was read (monotonic s).
     pub const fn t(&self) -> f64 {
         self.t
@@ -503,61 +517,81 @@ pub fn qdiscs(section: Option<&[u8]>) -> Vec<Value> {
     }
 }
 
-/// CAKE's counters from the two devices' `tc` output.
-pub fn cake_now<S: std::hash::BuildHasher>(
-    sections: &HashMap<String, Vec<u8>, S>,
-    devs: [&str; 2],
-) -> Cake {
+/// Read the same router-wide queue list as Smart Queue. A failed or
+/// incomplete read cannot tell us that CAKE is off.
+pub fn cake_now(tc: &[u8], devs: [&str; 2]) -> Option<Cake> {
+    let rows = serde_json::from_slice::<Vec<Value>>(tc).ok()?;
     let mut out = Cake::default();
-    for dev in devs {
-        for q in qdiscs(sections.get(dev).map(Vec::as_slice)) {
-            if truthy(q.get("root")) {
-                drop(out.root.insert(
-                    dev.to_owned(),
-                    format!(
-                        "{} {}",
-                        uc::template(q.get("kind")),
-                        uc::template(q.get("handle"))
-                    ),
-                ));
-            }
-            if q.get("kind").and_then(Value::as_str) != Some("cake") {
+    let mut limited = HashSet::new();
+    for q in &rows {
+        let dev = q.get("dev")?.as_str()?.trim();
+        let kind = q.get("kind")?.as_str()?;
+        if dev.is_empty() || kind.is_empty() {
+            return None;
+        }
+        if matches!(kind, "cake" | "cake_mq") {
+            // Both directions embed the same client's MAC. Count the device
+            // once and keep that identifier out of the periodic log.
+            if let Some(mac) = speed_limit_mac(dev) {
+                let _ = limited.insert(mac);
                 continue;
             }
-            let (mut av, mut pk, mut marks) = (0.0, 0.0, 0.0);
-            if let Some(tins) = q.get("tins").and_then(Value::as_array) {
-                for t in tins {
-                    av = umax(av, number(t.get("avg_delay_us")));
-                    pk = umax(pk, number(t.get("peak_delay_us")));
-                    marks += number(t.get("ecn_mark"));
-                }
-            }
-            let at = if truthy(q.get("root")) {
-                "handle"
-            } else {
-                "parent"
-            };
-            let key = format!("{dev} {}", uc::template(q.get(at)));
-            let n = |k: &str| number(q.get(k));
-            let cq = CakeQ {
-                bytes: n("bytes"),
-                pkts: n("packets"),
-                drops: n("drops"),
-                backlog: n("backlog"),
-                qlen: n("qlen"),
-                mem: n("memory_used"),
-                limit: n("memory_limit"),
-                av,
-                pk,
-                marks,
-            };
-            match out.q.iter_mut().find(|(k, _)| *k == key) {
-                Some(slot) => slot.1 = cq,
-                None => out.q.push((key, cq)),
+            if !out.interfaces.iter().any(|d| d == dev) {
+                out.interfaces.push(dev.to_owned());
             }
         }
+        // Guest networks and per-device limits can add many queues.
+        // Only the WAN pair needs per-queue deltas in the debug log.
+        if !devs.contains(&dev) {
+            continue;
+        }
+        if truthy(q.get("root")) {
+            drop(out.root.insert(
+                dev.to_owned(),
+                format!(
+                    "{} {}",
+                    uc::template(q.get("kind")),
+                    uc::template(q.get("handle"))
+                ),
+            ));
+        }
+        if kind != "cake" {
+            continue;
+        }
+        let (mut av, mut pk, mut marks) = (0.0, 0.0, 0.0);
+        if let Some(tins) = q.get("tins").and_then(Value::as_array) {
+            for t in tins {
+                av = umax(av, number(t.get("avg_delay_us")));
+                pk = umax(pk, number(t.get("peak_delay_us")));
+                marks += number(t.get("ecn_mark"));
+            }
+        }
+        let at = if truthy(q.get("root")) {
+            "handle"
+        } else {
+            "parent"
+        };
+        let key = format!("{dev} {}", uc::template(q.get(at)));
+        let n = |k: &str| number(q.get(k));
+        let cq = CakeQ {
+            bytes: n("bytes"),
+            pkts: n("packets"),
+            drops: n("drops"),
+            backlog: n("backlog"),
+            qlen: n("qlen"),
+            mem: n("memory_used"),
+            limit: n("memory_limit"),
+            av,
+            pk,
+            marks,
+        };
+        match out.q.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = cq,
+            None => out.q.push((key, cq)),
+        }
     }
-    out
+    out.limited_devices = limited.len();
+    Some(out)
 }
 
 /// A number as ucode's template strings write it.
@@ -572,20 +606,25 @@ pub fn num_text(x: f64) -> String {
 }
 
 /// The CAKE qdiscs that moved: rate, drops, backlog, memory and delays.
-pub fn cake_text(a: Option<&Cake>, b: &Cake, secs: f64, wan: &str, ifb: &str) -> String {
+pub fn cake_text(a: Option<&Cake>, b: &Cake, secs: f64) -> String {
+    let status = b.status();
     let mut keys: Vec<&(String, CakeQ)> = b.q.iter().collect();
     sort_by(&mut keys, |x, y| x.0.cmp(&y.0));
     let mut parts = Vec::new();
     for (k, q) in keys {
-        let p = a.and_then(|a| a.q.iter().find(|(pk, _)| pk == k).map(|(_, v)| v));
+        let prev = a.and_then(|a| a.q.iter().find(|(pk, _)| pk == k).map(|(_, v)| v));
+        // A replacement can reuse a handle, including across a failed read.
+        let p = prev.filter(|p| q.bytes >= p.bytes && q.pkts >= p.pkts && q.drops >= p.drops);
+        let reset = prev.is_some() && p.is_none();
+        let before = p.copied().unwrap_or_default();
         #[allow(clippy::float_cmp, reason = "ucode's ==: exact, on counters")]
-        let still = p.is_some_and(|p| q.bytes == p.bytes && q.drops == p.drops && q.backlog == 0.0);
-        if still {
-            continue;
-        }
-        #[allow(clippy::float_cmp, reason = "ucode's ==: exact, on counters")]
-        let empty = p.is_none() && q.bytes == 0.0;
-        if empty {
+        let still = q.bytes == before.bytes
+            && q.pkts == before.pkts
+            && q.drops == before.drops
+            && q.marks == before.marks
+            && q.backlog == 0.0
+            && q.qlen == 0.0;
+        if still && !reset {
             continue;
         }
         let mut t = k.clone();
@@ -599,6 +638,7 @@ pub fn cake_text(a: Option<&Cake>, b: &Cake, secs: f64, wan: &str, ifb: &str) ->
                     int(q.drops - p.drops)
                 ),
             ),
+            None if reset => t.push_str(" (counters reset)"),
             None => t.push_str(" (first sample)"),
         }
         if let Some(p) = p.filter(|p| q.marks > p.marks) {
@@ -618,14 +658,13 @@ pub fn cake_text(a: Option<&Cake>, b: &Cake, secs: f64, wan: &str, ifb: &str) ->
         );
         parts.push(t);
     }
-    if parts.is_empty() {
-        return if b.q.is_empty() {
-            format!("no CAKE on {wan} or {ifb}")
-        } else {
-            "idle".to_owned()
-        };
+    if !parts.is_empty() {
+        format!("{status}; {}", parts.join("; "))
+    } else if !b.q.is_empty() {
+        format!("{status}; WAN queues idle")
+    } else {
+        status
     }
-    parts.join("; ")
 }
 
 /// The ceilings: conntrack and memory; `warn` near them.
@@ -1104,34 +1143,76 @@ mod tests {
     }
 
     #[test]
+    fn device_limits_count_once_without_logging_mac_addresses() {
+        let wan = ["eth1", "ifb4eth1"];
+        let mut rows = vec![
+            json!({"dev":"sld020000000001","kind":"cake","root":true}),
+            json!({"dev":"slu020000000001","kind":"cake","root":true}),
+        ];
+        let line = |rows: &[Value]| {
+            let c = cake_now(&serde_json::to_vec(rows).unwrap(), wan).unwrap();
+            cake_text(None, &c, 10.0)
+        };
+        assert_eq!(line(&rows), "enabled only for 1 device speed limit");
+        rows.push(json!({"dev":"sld020000000002","kind":"cake","root":true}));
+        rows.push(json!({"dev":"pppoe-wan","kind":"cake","root":true}));
+        assert_eq!(line(&rows), "enabled on pppoe-wan; 2 device speed limits");
+    }
+
+    #[test]
+    fn new_and_reset_queues_keep_backlogs_and_never_subtract_old_counters() {
+        let sample = |bytes: u64, drops: u64, backlog: u64| {
+            let rows = json!([
+                {"dev":"eth1","kind":"cake","root":true,"handle":"1:","bytes":0},
+                {"dev":"ifb4eth1","kind":"cake_mq","root":true,"handle":"2:"},
+                {"dev":"ifb4eth1","kind":"cake","parent":"2:1","handle":"0:",
+                 "bytes":bytes,"drops":drops,"backlog":backlog}
+            ]);
+            cake_now(&serde_json::to_vec(&rows).unwrap(), ["eth1", "ifb4eth1"]).unwrap()
+        };
+        let queued = sample(0, 0, 512);
+        assert!(
+            cake_text(None, &queued, 10.0).starts_with(
+                "enabled on eth1, ifb4eth1; ifb4eth1 2:1 (first sample), backlog 512 B"
+            )
+        );
+        let busy = sample(10000, 5, 0);
+        let reset = sample(0, 0, 0);
+        let line = cake_text(Some(&busy), &reset, 10.0);
+        assert!(line.contains("ifb4eth1 2:1 (counters reset)"), "{line}");
+        assert!(
+            !line.contains("pkt/s") && !line.contains("drops +"),
+            "{line}"
+        );
+        assert!(cake_text(Some(&reset), &busy, 10.0).contains("8 kbit/s 0 pkt/s, drops +5"));
+    }
+
+    #[test]
     fn cake_lines() {
-        let mut sec = HashMap::new();
         let tc1 = json!([
-            {"kind": "cake", "handle": "8001:", "root": true, "bytes": 1000, "packets": 10, "drops": 0, "backlog": 0, "qlen": 0, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 100, "peak_delay_us": 900, "ecn_mark": 1}, {"avg_delay_us": 300, "peak_delay_us": 200, "ecn_mark": 2}]}
+            {"dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 1000, "packets": 10, "drops": 0, "backlog": 0, "qlen": 0, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 100, "peak_delay_us": 900, "ecn_mark": 1}, {"avg_delay_us": 300, "peak_delay_us": 200, "ecn_mark": 2}]}
         ]);
-        drop(sec.insert("eth1".to_owned(), tc1.to_string().into_bytes()));
-        let a = cake_now(&sec, ["eth1", "ifb4eth1"]);
+        let a = cake_now(tc1.to_string().as_bytes(), ["eth1", "ifb4eth1"]).unwrap();
         assert_eq!(a.root("eth1"), Some("cake 8001:"));
         assert_eq!(
-            cake_text(None, &a, 10.0, "eth1", "ifb4eth1"),
-            "eth1 8001: (first sample), backlog 0 B 0p, mem 2 KB of 4.0 MB, delay av 300 us pk 900 us"
+            cake_text(None, &a, 10.0),
+            "enabled on eth1; eth1 8001: (first sample), backlog 0 B 0p, mem 2 KB of 4.0 MB, delay av 300 us pk 900 us"
         );
         let tc2 = json!([
-            {"kind": "cake", "handle": "8001:", "root": true, "bytes": 1_251_000, "packets": 1010, "drops": 3, "backlog": 1514, "qlen": 1, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 1500, "peak_delay_us": 900, "ecn_mark": 5}]}
+            {"dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 1_251_000, "packets": 1010, "drops": 3, "backlog": 1514, "qlen": 1, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 1500, "peak_delay_us": 900, "ecn_mark": 5}]}
         ]);
-        drop(sec.insert("eth1".to_owned(), tc2.to_string().into_bytes()));
-        let b = cake_now(&sec, ["eth1", "ifb4eth1"]);
+        let b = cake_now(tc2.to_string().as_bytes(), ["eth1", "ifb4eth1"]).unwrap();
         assert_eq!(
-            cake_text(Some(&a), &b, 10.0, "eth1", "ifb4eth1"),
-            "eth1 8001: 1.0 Mbit/s 100 pkt/s, drops +3, marks +2, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
+            cake_text(Some(&a), &b, 10.0),
+            "enabled on eth1; eth1 8001: 1.0 Mbit/s 100 pkt/s, drops +3, marks +2, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
         );
         assert_eq!(
-            cake_text(Some(&b), &b, 10.0, "eth1", "ifb4eth1"),
-            "eth1 8001: 0 kbit/s 0 pkt/s, drops +0, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
+            cake_text(Some(&b), &b, 10.0),
+            "enabled on eth1; eth1 8001: 0 kbit/s 0 pkt/s, drops +0, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
         );
         assert_eq!(
-            cake_text(None, &Cake::default(), 10.0, "eth1", "ifb4eth1"),
-            "no CAKE on eth1 or ifb4eth1"
+            cake_text(Some(&a), &a, 10.0),
+            "enabled on eth1; WAN queues idle"
         );
         assert_eq!(
             tc_line("eth1", &json!({"kind": "cake", "handle": "8001:", "root": true, "bytes": 5, "packets": 1, "capacity_estimate": 125_000, "memory_used": 10, "tins": [{"drops": 2}]})).unwrap(),
@@ -1256,9 +1337,9 @@ mod tests {
             let _ = xmit_queues(&bytes);
             let _ = aql_parts(&bytes);
             let _ = ethtool_nonzero(&bytes);
-            let mut sec = HashMap::new();
-            drop(sec.insert("eth1".to_owned(), bytes));
-            let _ = cake_text(None, &cake_now(&sec, ["eth1", "x"]), 0.0, "eth1", "x");
+            if let Some(cake) = cake_now(&bytes, ["eth1", "x"]) {
+                let _ = cake_text(None, &cake, 0.0);
+            }
         }
     }
 }

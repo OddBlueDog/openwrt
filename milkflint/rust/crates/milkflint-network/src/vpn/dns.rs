@@ -6,8 +6,8 @@
 //! (5455 for slot 1, one more a slot), run as `dnsmasq`, which asks the
 //! VPN's servers bound to the tunnel's device (`--server=<ip>@<tunnel>`:
 //! with the device gone a lookup fails, it never goes out another way);
-//! local names (the home domain, the DNS page's records, private reverse
-//! lookups) and the sites that go direct still come from the router's own
+//! local names (the home domain, the tailnet's, the DNS page's records,
+//! private reverse lookups) and the sites that go direct still come from the router's own
 //! dnsmasq. While a tunnel's watcher has it down with the kill switch on,
 //! its forwarder runs in refuse mode ([`Mode::Refuse`]): only the direct
 //! sites' names are answered. One table ([`ruleset`]) holds every running
@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use milkflint_core::uc::{self, truthy};
 use milkflint_sys::uci::UciValue;
 pub use milkflint_sys::vpn::split_macs;
-use milkflint_sys::vpn::{DNSMASQ_LOCAL, IFACE, Tunnel, as_list};
+use milkflint_sys::vpn::{DNSMASQ_LOCAL, IFACE, Tunnel, as_list, tailnet_endings};
 use serde_json::Value;
 
 pub use milkflint_sys::vpn::{
@@ -130,6 +130,10 @@ pub fn dnsmasq_args(cfg: &Configs, t: &Tunnel, mode: Mode) -> Option<Vec<String>
     // local domain names and private reverse lookups still come from the main dnsmasq
     if domain_ok {
         out.push(format!("--server=/{domain}/{DNSMASQ_LOCAL}"));
+    }
+    // ... and the tailnet's names, which its rebind_domain lets through below
+    for ending in tailnet_endings(cfg.dhcp.as_ref()) {
+        out.push(format!("--server=/{ending}/{DNSMASQ_LOCAL}"));
     }
     for rev in ["168.192.in-addr.arpa", "10.in-addr.arpa", "d.f.ip6.arpa"] {
         out.push(format!("--server=/{rev}/{DNSMASQ_LOCAL}"));

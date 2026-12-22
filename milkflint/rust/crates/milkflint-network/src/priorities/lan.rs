@@ -1,10 +1,11 @@
 //! At ingress there is no routing decision yet. Select routed LAN devices
-//! from netifd, and exclude anything that could take a policy route.
+//! from netifd. With Smart Queue, exclude anything that could take a policy
+//! route past its queue.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use milkflint_sys::{
-    uci::{Package, as_list},
+    uci::{Package, Section, as_list},
     vpn::split_macs,
     zones::inside_networks,
 };
@@ -21,6 +22,37 @@ pub(super) struct Lan {
 }
 
 impl Lan {
+    /// Leaves out what may not go by the internet connection: the devices the
+    /// firewall marks for a VPN, and a network with an exit node. True when
+    /// there's any.
+    fn leave_out(&mut self, name: &str, fw: &Package, net: &Package) -> Result<bool, &'static str> {
+        let before = self.skip.len();
+        let zone = fw
+            .of_type("zone")
+            .map(|(_, z)| z)
+            .find(|z| as_list(z.get("network")).iter().any(|n| n == name))
+            .and_then(|z| z.get_str("name"));
+        for (_, rule) in fw.of_type("rule") {
+            if rule.get_str("enabled") == Some("0")
+                || rule.get_str("target") != Some("MARK")
+                || rule
+                    .get_str("src")
+                    .is_some_and(|z| z != "*" && Some(z) != zone)
+            {
+                continue;
+            }
+            let (only, except) = split_macs(&as_list(rule.get("src_mac")));
+            if !only.iter().chain(&except).all(|m| mac(m)) {
+                return Err("Invalid policy routing device");
+            }
+            self.skip.push((only, except));
+        }
+        if rules(net).any(|r| exit_node(r) == Some(name)) {
+            self.skip.push((Vec::new(), Vec::new()));
+        }
+        Ok(self.skip.len() > before)
+    }
+
     pub(super) fn skipped(&self, ether: Option<&str>) -> bool {
         self.skip.iter().any(|(only, except)| {
             let matches = |m: &String| ether.is_some_and(|e| m.eq_ignore_ascii_case(e));
@@ -38,6 +70,84 @@ pub(super) struct Layout {
     pub(super) warning: Option<&'static str>,
 }
 
+/// Which way out the priorities are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ways {
+    /// Smart Queue's connection alone: its CAKE is what sorts uploads and
+    /// puts downloads' marks back, so what may leave another way is left out.
+    Queue,
+    /// Any of them. The marks go on and come back at the local networks, so
+    /// the way in between doesn't matter.
+    Any,
+}
+
+const SKIPPED: &str = "Devices that may use a VPN or policy route are skipped.";
+
+/// The devices with a default route in the main table.
+pub(super) fn wans(dump: &Value) -> BTreeSet<&str> {
+    interfaces(dump)
+        .filter(|(_, _, i)| {
+            i.get("route").and_then(Value::as_array).is_some_and(|rs| {
+                rs.iter().any(|r| {
+                    r.get("mask").and_then(Value::as_u64) == Some(0) && r.get("table").is_none()
+                })
+            })
+        })
+        .map(|(_, dev, _)| dev)
+        .collect()
+}
+
+/// Each network that's up: its name, its device and all netifd says of it.
+fn interfaces(dump: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
+    dump.get("interface")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| i.get("up").and_then(Value::as_bool) == Some(true))
+        .filter_map(|i| {
+            let name = i.get("interface").and_then(Value::as_str)?;
+            let dev = i
+                .get("l3_device")
+                .and_then(Value::as_str)
+                .filter(|n| device(n))?;
+            Some((name, dev, i))
+        })
+}
+
+/// netifd's routing rules in use, both families'.
+fn rules(net: &Package) -> impl Iterator<Item = &Section> {
+    net.of_type("rule")
+        .chain(net.of_type("rule6"))
+        .map(|(_, r)| r)
+        .filter(|r| r.get_str("disabled") != Some("1"))
+}
+
+/// The marks go on before the router chooses a route or the firewall looks
+/// at a packet, so a route that goes by them would change with them.
+fn routes_by_mark(fw: &Package, net: &Package) -> Result<(), &'static str> {
+    let marked = fw.of_type("rule").any(|(_, r)| {
+        r.get_str("enabled") != Some("0")
+            && r.get_str("target") == Some("MARK")
+            && r.get("dscp").is_some()
+    });
+    if marked || rules(net).any(|r| r.get("tos").is_some()) {
+        return Err("A route is chosen by DSCP, which the priorities would change");
+    }
+    Ok(())
+}
+
+/// Whether the Tailscale page wrote a rule. All but its exit node's leave the
+/// way to the internet alone.
+fn tailscale(rule: &Section) -> bool {
+    rule.name.starts_with("tailscale_")
+}
+
+/// The network a rule of that page sends through an exit node.
+fn exit_node(rule: &Section) -> Option<&str> {
+    rule.get_str("in")
+        .filter(|_| rule.name.starts_with("tailscale_exit_"))
+}
+
 fn device(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
@@ -52,35 +162,14 @@ impl Layout {
         net: &Package,
         dump: &Value,
         addresses: &Value,
+        ways: Ways,
     ) -> Result<Self, &'static str> {
         let mut layout = Self::default();
         let inside = inside_networks(Some(fw));
-        let mut wan = BTreeSet::new();
-        for i in dump
-            .get("interface")
-            .and_then(Value::as_array)
-            .ok_or("Missing network status")?
-        {
-            let Some(name) = i.get("interface").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(dev) = i
-                .get("l3_device")
-                .and_then(Value::as_str)
-                .filter(|n| device(n))
-            else {
-                continue;
-            };
-            if i.get("up").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            if i.get("route").and_then(Value::as_array).is_some_and(|rs| {
-                rs.iter().any(|r| {
-                    r.get("mask").and_then(Value::as_u64) == Some(0) && r.get("table").is_none()
-                })
-            }) {
-                let _new = wan.insert(dev);
-            }
+        if !dump.get("interface").is_some_and(Value::is_array) {
+            return Err("Missing network status");
+        }
+        for (name, dev, i) in interfaces(dump) {
             if !inside.iter().any(|n| n == name)
                 || i.get("proto").and_then(Value::as_str) != Some("static")
             {
@@ -88,40 +177,30 @@ impl Layout {
             }
             let lan = layout.lans.entry(dev.to_owned()).or_default();
             lan.main |= name == "lan";
-            let zone = fw
-                .of_type("zone")
-                .map(|(_, z)| z)
-                .find(|z| as_list(z.get("network")).iter().any(|n| n == name))
-                .and_then(|z| z.get_str("name"));
-            for (_, rule) in fw.of_type("rule") {
-                if rule.get_str("enabled") == Some("0")
-                    || rule.get_str("target") != Some("MARK")
-                    || rule
-                        .get_str("src")
-                        .is_some_and(|z| z != "*" && Some(z) != zone)
-                {
-                    continue;
-                }
-                let (only, except) = split_macs(&as_list(rule.get("src_mac")));
-                if !only.iter().chain(&except).all(|m| mac(m)) {
-                    return Err("Invalid policy routing device");
-                }
-                lan.skip.push((only, except));
-                layout.warning = Some("Devices that may use a VPN or policy route are skipped.");
+            if ways == Ways::Queue && lan.leave_out(name, fw, net)? {
+                layout.warning = Some(SKIPPED);
             }
         }
-        if wan.len() > 1 {
+        match ways {
+            Ways::Queue => layout.one_way(net, wans(dump).len())?,
+            Ways::Any => routes_by_mark(fw, net)?,
+        }
+        layout.addresses(addresses)?;
+        Ok(layout)
+    }
+
+    /// Whether everything that isn't left out goes by the one connection.
+    fn one_way(&self, net: &Package, wans: usize) -> Result<(), &'static str> {
+        if wans > 1 {
             return Err("Multiple internet connections are active");
         }
-        for (_, r) in net.of_type("rule").chain(net.of_type("rule6")) {
-            if r.get_str("disabled") == Some("1") {
-                continue;
-            }
+        for r in rules(net) {
             // VPN DNS forwarders bind to their own tunnel. The LAN
             // never matches those output-only rules. Forwarded traffic
             // uses the mark rules guarded by the MAC exclusions above.
             if r.get_str("out")
                 .is_some_and(milkflint_sys::vpn::is_tunnel_name)
+                || tailscale(r)
             {
                 continue;
             }
@@ -129,14 +208,13 @@ impl Layout {
                 && milkflint_sys::vpn::is_tunnel_name(tunnel)
                 && matches!(suffix, "main" | "via" | "kill" | "main6" | "via6" | "kill6")
                 && r.get_str("mark").is_some()
-                && layout.warning.is_some()
+                && self.warning.is_some()
             {
                 continue;
             }
             return Err("A custom policy route makes the internet path ambiguous");
         }
-        layout.addresses(addresses)?;
-        Ok(layout)
+        Ok(())
     }
 
     fn addresses(&mut self, addresses: &Value) -> Result<(), &'static str> {

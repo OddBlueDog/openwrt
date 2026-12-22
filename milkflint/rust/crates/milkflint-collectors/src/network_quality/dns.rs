@@ -73,6 +73,15 @@ impl Reply {
             .filter(move |(n, _)| n.trim_end_matches('.').eq_ignore_ascii_case(want))
             .map(|(_, a)| *a)
     }
+
+    /// The name's address, an alias's under the name it points to; `None`
+    /// when it has none, or a filter gave its own ([`resolv::is_another_host`]).
+    pub fn host(&self) -> Option<Ipv4Addr> {
+        self.a
+            .iter()
+            .map(|(_, a)| *a)
+            .find(|a| resolv::is_another_host(*a))
+    }
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -279,6 +288,13 @@ mod tests {
             r.addresses("github.com").collect::<Vec<_>>(),
             vec![Ipv4Addr::new(20, 254, 76, 112)]
         );
+        // a host is found through its alias, not at a filter's address
+        assert_eq!(r.host(), Some(Ipv4Addr::new(20, 254, 76, 112)));
+        let blocked = Reply {
+            a: vec![("dns.example".to_owned(), Ipv4Addr::UNSPECIFIED)],
+            ..r
+        };
+        assert_eq!(blocked.host(), None);
         assert_eq!(parse(&answer(7, 3)).unwrap().rcode, 3);
         // a query isn't an answer; a cut one isn't either
         assert!(parse(&query(1, "openwrt.org").unwrap()).is_none());

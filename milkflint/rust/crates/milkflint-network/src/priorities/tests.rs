@@ -8,7 +8,7 @@
 use super::*;
 use detect::{Flow, Hit, Sample};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 fn policy(rules: &str) -> Policy {
     let config = Package::parse("milkflint", &format!("config priorities 'priorities'\n option rules '{rules}'\n option p2p 'background'\n option downloads 'background'\n")).unwrap();
@@ -20,7 +20,7 @@ fn layout() -> Layout {
     let net = Package::parse("network", "").unwrap();
     let dump = json!({"interface":[{"interface":"lan","up":true,"proto":"static","l3_device":"br-lan.21"},{"interface":"guest","up":true,"proto":"static","l3_device":"br-guest"}]});
     let ips = json!([{"ifname":"br-lan.21","addr_info":[{"local":"192.168.1.1","prefixlen":24},{"local":"2001:db8:1::1","prefixlen":64}]},{"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]},{"ifname":"wan","addr_info":[{"local":"10.64.1.2","prefixlen":24}]}]);
-    Layout::read(&fw, &net, &dump, &ips).unwrap()
+    Layout::read(&fw, &net, &dump, &ips, Ways::Queue).unwrap()
 }
 
 fn flow(i: u16) -> Flow {
@@ -59,7 +59,6 @@ fn replay(p: &Policy, flows: &[Flow], per_tick: u64) -> Vec<Hit> {
 #[test]
 fn off_is_not_an_implicit_policy() {
     let empty = Package::parse("milkflint", "").unwrap();
-    assert!(active_rate(&empty, &empty).is_err());
     let p = Policy::read(&empty, 20000).unwrap();
     assert_eq!((p.p2p, p.downloads), (Mode::Background, Mode::Background));
     let choices = Package::parse(
@@ -69,7 +68,10 @@ fn off_is_not_an_implicit_policy() {
     .unwrap();
     let p = Policy::read(&choices, 20000).unwrap();
     assert_eq!((p.p2p, p.downloads), (Mode::Off, Mode::Observe));
-    assert_eq!(nft::CLEAR, "destroy table inet mf_priorities\n");
+    assert_eq!(
+        nft::CLEAR,
+        "destroy table inet mf_priorities\ndestroy table netdev mf_priorities\n"
+    );
 }
 
 #[test]
@@ -677,15 +679,158 @@ fn labelled_negatives_and_v6_parallel_download() {
     assert!(batch.bytes.windows(key.len()).any(|w| w == key));
 }
 
+const SQM: &str = "config queue 'eth1'\n option interface pppoe-wan\n option enabled 1\n option script layer_cake.qos\n option qdisc cake\n option download 20000\n option squash_ingress 0\n option iqdisc_opts 'nat diffserv4 wash'\n option eqdisc_opts 'dual-srchost diffserv4'\n";
+const MILK: &str = "config priorities 'priorities'\n option queue eth1\n option interface eth1\nconfig cake 'cake'\n option dscp_restore 1\n";
+
+fn queue(sqm: &str, milk: &str) -> Queue {
+    let wans = BTreeSet::from(["pppoe-wan"]);
+    let sqm = Package::parse("sqm", sqm).unwrap();
+    Queue::read(
+        Some(&sqm),
+        &Package::parse("milkflint", milk).unwrap(),
+        &wans,
+    )
+}
+
 #[test]
-fn queue_follows_a_pppoe_move_and_rejects_an_incompatible_edit() {
-    let config = Package::parse("milkflint", "config priorities 'priorities'\n option queue eth1\n option interface eth1\nconfig cake 'cake'\n option dscp_restore 1\n").unwrap();
-    let settings = "config queue 'eth1'\n option interface pppoe-wan\n option enabled 1\n option script layer_cake.qos\n option qdisc cake\n option download 20000\n option squash_ingress 0\n option iqdisc_opts 'nat diffserv4 wash'\n option eqdisc_opts 'dual-srchost diffserv4'\n";
-    let rate = |s: &str| active_rate(&Package::parse("sqm", s).unwrap(), &config);
-    assert_eq!(rate(settings), Ok(20_000));
-    assert!(rate(&settings.replace("wash", "nowash")).is_err());
-    assert!(rate(&settings.replace("diffserv4", "diffserv8")).is_err());
-    assert_eq!(rate(&settings.replace("enabled 1", "enabled 0")), Ok(0));
+fn queue_follows_a_pppoe_move_and_notices_an_incompatible_edit() {
+    assert_eq!(queue(SQM, MILK), Queue::Sorted(20_000));
+    for (from, to) in [
+        ("wash", "nowash"),
+        ("diffserv4", "diffserv8"),
+        ("diffserv4 wash", "diffserv4 besteffort wash"),
+        ("layer_cake.qos", "piece_of_cake.qos"),
+        ("qdisc cake", "qdisc fq_codel"),
+        ("squash_ingress 0", "squash_ingress 1"),
+        ("enabled 1", "enabled 1\n option squash_dscp 0"),
+    ] {
+        assert_eq!(
+            queue(&SQM.replace(from, to), MILK),
+            Queue::Unsorted(Some(20_000)),
+            "{to}"
+        );
+    }
+    assert_eq!(
+        queue(SQM, &MILK.replace("dscp_restore 1", "dscp_restore 0")),
+        Queue::Unsorted(Some(20_000))
+    );
+    // Without a download speed sqm shapes uploads alone, so nothing puts a
+    // download's mark back in the queue.
+    for speed in ["download 0", "download fast", "download 20000001"] {
+        assert_eq!(
+            queue(&SQM.replace("download 20000", speed), MILK),
+            Queue::Unsorted(None),
+            "{speed}"
+        );
+    }
+    assert_eq!(
+        queue(&SQM.replace("enabled 1", "enabled 0"), MILK),
+        Queue::Off
+    );
+}
+
+#[test]
+fn hardware_offloading_and_an_access_point_rule_it_out_with_or_without_a_queue() {
+    let reason = |milk: &str, fw: &str| {
+        off_reason(
+            &Package::parse("milkflint", milk).unwrap(),
+            &Package::parse("firewall", fw).unwrap(),
+        )
+    };
+    let on = "config priorities 'priorities'\n option enabled 1\n";
+    assert_eq!(reason(on, ""), None);
+    assert_eq!(reason("", ""), Some("Off"));
+    // The software path still passes both of the tables' hooks.
+    let soft = "config defaults\n option flow_offloading 1\n";
+    assert_eq!(reason(on, soft), None);
+    let hard = format!("{soft} option flow_offloading_hw 1\n");
+    let wed = format!("{on}config wifi 'wifi'\n option wed 1\n");
+    for text in [reason(on, &hard), reason(&wed, soft)] {
+        let text = text.unwrap();
+        assert!(text.starts_with("Hardware offloading") && !text.contains("Smart Queue"));
+    }
+    let ap = format!("{on}config mode 'mode'\n option mode ap\n");
+    assert!(reason(&ap, soft).unwrap().contains("access point"));
+}
+
+#[test]
+fn a_queue_is_found_by_name_then_device_then_the_internet_connection() {
+    let other = "config queue 'other'\n option interface br-guest\n option enabled 1\n option download 5000\n";
+    let none = MILK
+        .replace(" option queue eth1\n", "")
+        .replace(" option interface eth1\n", "");
+    // Only a queue that sorts gives downloads their mark back.
+    for (queue, ways) in [
+        (Queue::Sorted(1), Ways::Queue),
+        (Queue::Unsorted(Some(1)), Ways::Any),
+        (Queue::Off, Ways::Any),
+    ] {
+        assert!(queue.ways() == ways, "{queue:?}");
+    }
+    // Set up after the priorities were: nothing names it.
+    assert_eq!(
+        queue(&format!("{other}{SQM}"), &none),
+        Queue::Sorted(20_000)
+    );
+    assert_eq!(queue(other, &none), Queue::Off);
+    let renamed = SQM.replace("queue 'eth1'", "queue 'wan'");
+    assert_eq!(queue(&renamed, MILK), Queue::Sorted(20_000));
+    let elsewhere = SQM.replace("pppoe-wan", "wwan0");
+    assert_eq!(queue(&elsewhere, &none), Queue::Off);
+    let saved = MILK.replace("option interface eth1", "option interface wwan0");
+    assert_eq!(
+        queue(&elsewhere.replace("queue 'eth1'", "queue 'lte'"), &saved),
+        Queue::Sorted(20_000)
+    );
+    // A named queue that's off doesn't hide the one that's on.
+    let both = format!(
+        "{}{}",
+        SQM.replace("enabled 1", "enabled 0"),
+        SQM.replace("queue 'eth1'", "queue 'new'")
+    );
+    assert_eq!(queue(&both, MILK), Queue::Sorted(20_000));
+    let milk = Package::parse("milkflint", MILK).unwrap();
+    assert_eq!(
+        Queue::read(None, &milk, &BTreeSet::from(["eth1"])),
+        Queue::Off
+    );
+}
+
+#[test]
+fn large_downloads_need_a_speed_and_swarms_do_not() {
+    let read = |options: &str, queue: Queue| {
+        let milk = Package::parse(
+            "milkflint",
+            &format!("config priorities 'priorities'\n{options}"),
+        )
+        .unwrap();
+        queue
+            .line(&milk)
+            .and_then(|kbit| Policy::read(&milk, kbit))
+            .map(|p| (p.kbit, p.downloads, p.p2p))
+    };
+    let on = Mode::Background;
+    assert_eq!(read("", Queue::Off), Ok((0, Mode::Off, on)));
+    let set = " option line_down 250000\n";
+    assert_eq!(read(set, Queue::Off), Ok((250_000, on, on)));
+    assert_eq!(read(set, Queue::Unsorted(None)), Ok((250_000, on, on)));
+    // Smart Queue's own speed is the line's while it runs.
+    assert_eq!(read(set, Queue::Sorted(20_000)), Ok((20_000, on, on)));
+    assert_eq!(
+        read(set, Queue::Unsorted(Some(30_000))),
+        Ok((30_000, on, on))
+    );
+    for bad in ["0", "-5", "90.5", "10000001", "fast"] {
+        assert!(
+            read(&format!(" option line_down {bad}\n"), Queue::Off).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(read(" list line_down 250000\n", Queue::Off).is_err());
+    // A download at any pace is none of the detector's business without one.
+    let milk = Package::parse("milkflint", "config priorities 'priorities'\n").unwrap();
+    let p = Policy::read(&milk, 0).unwrap();
+    assert!(replay(&p, &[flow(1)], 9_000_000).is_empty());
 }
 
 #[test]
@@ -778,7 +923,7 @@ fn skip_ambiguous_vpn_clients_and_reject_custom_routes_and_multiple_wans() {
     let addresses =
         json!([{"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]}]);
     let net = Package::parse("network", "").unwrap();
-    let layout = Layout::read(&fw, &net, &dump, &addresses).unwrap();
+    let layout = Layout::read(&fw, &net, &dump, &addresses, Ways::Queue).unwrap();
     let lan = &layout.lans["br-lan"];
     assert!(layout.warning.is_some());
     assert!(lan.skipped(None));
@@ -787,11 +932,142 @@ fn skip_ambiguous_vpn_clients_and_reject_custom_routes_and_multiple_wans() {
     let batch = nft::render(&layout, &policy("[]"));
     assert!(batch.contains("ether saddr != { 02:00:00:00:00:44 } return"));
     let custom = Package::parse("network", "config rule6 'route'\n option lookup 44\n").unwrap();
-    assert!(Layout::read(&fw, &custom, &dump, &addresses).is_err());
+    assert!(Layout::read(&fw, &custom, &dump, &addresses, Ways::Queue).is_err());
     dump["interface"].as_array_mut().unwrap().push(json!({
         "interface":"wan2","up":true,"l3_device":"wan1","route":[{"mask":0}]
     }));
-    assert!(Layout::read(&fw, &net, &dump, &addresses).is_err());
+    assert!(Layout::read(&fw, &net, &dump, &addresses, Ways::Queue).is_err());
+}
+
+/// Two default routes, a VPN's rules and an exit node: `(firewall, network, dump, addresses)`.
+fn many_ways() -> (Package, Package, Value, Value) {
+    let fw = Package::parse("firewall", "config zone\n option name lan\n list network lan\nconfig zone\n option name guest\n list network guest\nconfig rule 'wg_out_mark_lan'\n option target MARK\n option src lan\n list src_mac 02:00:00:00:00:88\n").unwrap();
+    let net = Package::parse("network", "config rule 'wg_out_via'\n option mark 0x10000000/0xf0000000\n option lookup 2100\nconfig rule 'office'\n option src 192.168.1.9\n option lookup 44\n").unwrap();
+    let dump = json!({"interface":[
+        {"interface":"lan","up":true,"proto":"static","l3_device":"br-lan"},
+        {"interface":"guest","up":true,"proto":"static","l3_device":"br-guest"},
+        {"interface":"wan","up":true,"l3_device":"eth1","route":[{"mask":0}]},
+        {"interface":"wwan","up":true,"l3_device":"wwan0","route":[{"mask":0}]},
+        {"interface":"down","up":false,"l3_device":"eth2","route":[{"mask":0}]},
+        {"interface":"wg_out","up":true,"l3_device":"wg_out","route":[{"mask":0,"table":2100}]}
+    ]});
+    let addresses = json!([
+        {"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]},
+        {"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]}
+    ]);
+    (fw, net, dump, addresses)
+}
+
+#[test]
+fn without_a_queue_every_way_out_is_covered() {
+    let (fw, net, dump, addresses) = many_ways();
+    assert_eq!(lan::wans(&dump), BTreeSet::from(["eth1", "wwan0"]));
+    assert!(Layout::read(&fw, &net, &dump, &addresses, Ways::Queue).is_err());
+    let layout = Layout::read(&fw, &net, &dump, &addresses, Ways::Any).unwrap();
+    assert_eq!(layout.warning, None);
+    assert!(layout.lans.values().all(|l| l.skip.is_empty()));
+    assert_eq!(layout.lans.len(), 2);
+    // Only what goes by the marks themselves is in the way.
+    let by_mark = |fw: &str, net: &str| {
+        let fw = Package::parse(
+            "firewall",
+            &format!("config zone\n option name lan\n list network lan\n{fw}"),
+        )
+        .unwrap();
+        let net = Package::parse("network", net).unwrap();
+        Layout::read(&fw, &net, &dump, &addresses, Ways::Any).is_err()
+    };
+    assert!(!by_mark("", ""));
+    for (off, refused) in [("", true), (" option disabled 1\n", false)] {
+        let net = format!("config rule6 'calls'\n option tos 184\n option lookup 44\n{off}");
+        assert_eq!(by_mark("", &net), refused);
+    }
+    for (off, refused) in [("", true), (" option enabled 0\n", false)] {
+        let fw =
+            format!("config rule\n option target MARK\n option dscp EF\n option set_mark 1\n{off}");
+        assert_eq!(by_mark(&fw, ""), refused);
+    }
+}
+
+#[test]
+fn tailscale_leaves_the_queue_alone_except_for_an_exit_nodes_networks() {
+    let (fw, _, mut dump, addresses) = many_ways();
+    let _wwan = dump["interface"].as_array_mut().unwrap().remove(3);
+    let page = "config rule 'tailscale_local'\n option lookup main\nconfig rule6 'tailscale_tailnet6'\n option mark 0x80000/0xff0000\n option invert 1\nconfig rule 'tailscale_own'\n option mark 0x80000/0xff0000\nconfig rule 'tailscale_after'\n option lookup main\n";
+    let read = |net: &str| {
+        let net = Package::parse("network", net).unwrap();
+        Layout::read(&fw, &net, &dump, &addresses, Ways::Queue)
+    };
+    let layout = read(page).unwrap();
+    assert!(!layout.lans["br-lan"].skipped(Some("02:00:00:00:00:01")));
+    let exit = format!(
+        "{page}config rule 'tailscale_exit_guest'\n option in guest\n option lookup 52\nconfig rule 'tailscale_rest'\n option goto 5300\n"
+    );
+    let layout = read(&exit).unwrap();
+    assert!(layout.warning.is_some());
+    assert!(!layout.lans["br-lan"].skipped(Some("02:00:00:00:00:01")));
+    assert!(layout.lans["br-guest"].skipped(Some("02:00:00:00:00:01")));
+    let batch = nft::render(&layout, &policy("[]"));
+    let guest = batch.split("device \"br-guest\"").nth(1).unwrap();
+    let whole = "ip6 daddr @local6 return\nreturn\n";
+    assert!(guest.contains(whole));
+    let home = batch.split("device \"br-lan\"").nth(1).unwrap();
+    assert!(!home.contains(whole));
+    // A rule of someone's own is still refused.
+    assert!(read(&format!("{exit}config rule 'mine'\n option in lan\n")).is_err());
+}
+
+#[test]
+fn a_downloads_mark_is_written_on_its_way_out_to_each_network() {
+    let layout = layout();
+    let table = restore::render(&layout);
+    // The set of a rule reads a connection from the end that opened it, and
+    // the set of a reply from the other.
+    for phrase in [
+        "destroy table netdev mf_priorities\ntable netdev mf_priorities {",
+        "hook ingress device \"br-lan.21\" priority -9;",
+        "hook egress device \"br-lan.21\" priority 0;",
+        "hook egress device \"br-guest\" priority 0;",
+        "ip saddr 192.168.2.0/24 goto learn4",
+        "ip6 saddr 2001:db8:1::/64 goto learn6",
+        "ip daddr @local4 return",
+        "update @marked4 { ip daddr . ip saddr . meta l4proto . th dport . th sport }",
+        "ip6 saddr . ip6 daddr . meta l4proto . th sport . th dport @marked6 goto restore6",
+        "ip dscp 0 return",
+        "@nh,8,1 1 update @bit32_4 { ip daddr",
+        "@nh,13,1 0 delete @bit1_4 { ip daddr",
+        "@nh,4,1 1 update @bit32_6 { ip6 daddr",
+        "@nh,9,1 1 update @bit1_6 { ip6 daddr",
+        "@bit1_4 ip dscp set ip dscp | 1",
+    ] {
+        assert!(table.contains(phrase), "{phrase}");
+    }
+    // Marks only: never ECN, and nothing that could drop or redirect.
+    for forbidden in ["ecn", "mark set", "ct ", "drop", "reject", "priority set"] {
+        assert!(!table.contains(forbidden), "{forbidden}");
+    }
+    // A mark's bits are in place before the connection is looked for by it.
+    let learn = table.split("chain learn4 {").nth(1).unwrap();
+    let learn = learn.split_once("\n}\n").unwrap().0;
+    let at = |s: &str| learn.find(s).unwrap();
+    assert!(at("@bit1_4") < at("update @marked4"));
+    assert!(at("update @marked4") < at("update @noted4"));
+    // nft 1.1 gets both of these wrong: a masked IPv6 mark never matches, and
+    // listing a set with a mark in its key ends in an abort.
+    assert!(!table.contains("dscp &"));
+    let keys: Vec<_> = table.lines().filter(|l| l.starts_with("set ")).collect();
+    assert_eq!(keys.len(), 18);
+    assert!(keys.iter().all(|l| !l.contains("dscp")), "{keys:?}");
+    assert!(!table.contains(". ip dscp") && !table.contains(". ip6 dscp"));
+    // One that stops marking is learned again at once when it starts again.
+    let forget = table.split("chain forget6 {").nth(1).unwrap();
+    let forget = forget.split_once("\n}\n").unwrap().0;
+    for set in ["marked6", "noted6", "bit32_6", "bit1_6"] {
+        assert!(
+            forget.contains(&format!("delete @{set} {{ ip6 daddr")),
+            "{set}"
+        );
+    }
 }
 
 #[test]
@@ -1489,10 +1765,15 @@ fn a_network_whose_hook_went_with_its_device_is_missed() {
     };
     let guest = hook(0, "device \"br-guest\" ");
     let home = hook(1, "device \"br-lan.21\" ");
-    assert!(status::hooked(&table(&(guest.clone() + &home)), devices()));
+    assert!(status::hooked(
+        &table(&(guest.clone() + &home)),
+        status::CLASSIFY,
+        devices()
+    ));
     // Our own batch reads the same way.
     assert!(status::hooked(
         &nft::render(&layout, &policy("[]")),
+        status::CLASSIFY,
         devices()
     ));
     for missing in [
@@ -1508,9 +1789,34 @@ fn a_network_whose_hook_went_with_its_device_is_missed() {
         table(&(hook(1, "") + &guest + &hook(2, "device \"br-lan.21\" "))),
         String::new(),
     ] {
-        assert!(!status::hooked(&missing, devices()), "{missing}");
+        assert!(
+            !status::hooked(&missing, status::CLASSIFY, devices()),
+            "{missing}"
+        );
     }
-    assert!(status::hooked("", std::iter::empty()));
+    assert!(status::hooked("", status::CLASSIFY, std::iter::empty()));
+    // The table that puts downloads' marks back has two hooks a network.
+    let restore = restore::render(&layout);
+    let gone = restore.replacen("hook egress device \"br-lan.21\" ", "hook egress ", 1);
+    assert_ne!(restore, gone);
+    for (hook, still) in [(status::LEARN, true), (status::RESTORE, false)] {
+        assert!(status::hooked(&restore, hook, devices()));
+        assert_eq!(status::hooked(&gone, hook, devices()), still);
+    }
+}
+
+#[test]
+fn only_the_kernels_own_answer_says_marks_cant_be_put_back() {
+    // A timeout, a busy router or a device gone for a moment: tried again.
+    assert_eq!(Restored::failed(Some(true)), Restored::Retrying);
+    assert_eq!(Restored::failed(None), Restored::Retrying);
+    assert_eq!(Restored::failed(Some(false)), Restored::Nowhere);
+    assert_eq!(json!(Restored::Retrying), "retrying");
+    assert_eq!(json!(Restored::Nowhere), "nowhere");
+    // It asks for the hook the table needs, on a device that's always there,
+    // and doesn't name the table itself.
+    assert!(restore::PROBE.contains("type filter hook egress device \"lo\" priority 0;"));
+    assert!(!restore::PROBE.contains("mf_priorities {"));
 }
 
 #[test]
@@ -1523,11 +1829,21 @@ fn installation_identity_and_detector_status_have_separate_lifetimes() {
             detector,
             &root,
             None,
-            None,
+            Some(Marks {
+                queue: "off",
+                restored: Restored::Router,
+                line_kbit: 0,
+                warning: Some("Skipped"),
+            }),
             &[],
             None,
         );
         let reply = root.read_json(STATUS).unwrap();
+        assert_eq!(
+            (&reply["queue"], &reply["restored"], &reply["warning"]),
+            (&json!("off"), &json!("router"), &json!("Skipped"))
+        );
+        assert_eq!(reply["line_kbit"], Value::Null);
         assert_eq!(reply["generation"], "sample");
         assert_eq!(reply["classifier_state"], "active");
         assert_eq!(reply["detector_state"], json!(detector));
@@ -1537,6 +1853,8 @@ fn installation_identity_and_detector_status_have_separate_lifetimes() {
         let reply = root.read_json(STATUS).unwrap();
         assert_eq!(reply.get("generation"), Some(&Value::Null));
         assert_ne!(reply["classifier_state"], "active");
+        // Nothing is installed, so nothing is claimed for it.
+        assert_eq!(reply.get("restored"), Some(&Value::Null));
     }
 }
 

@@ -45,6 +45,14 @@ pub fn widgets(list: &Value) -> Option<Vec<WidgetEntry>> {
         .collect()
 }
 
+/// The fastest line a speed is kept for, kbit/s (100 Gbit/s).
+const MAX_LINE_KBIT: i64 = 100_000_000;
+
+/// A line's speed one way, kbit/s: a whole number from 1.
+pub fn line_kbit(v: Option<&Value>) -> Option<i64> {
+    whole(v, 1, MAX_LINE_KBIT)
+}
+
 /// The samples newer than `since`: ucode's `filter(samples, (x) => x.t >
 /// since)`; `null` when what's stored isn't a list (ucode's `filter` of
 /// anything else).

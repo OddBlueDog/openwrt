@@ -11,6 +11,7 @@ pub mod pkg_update;
 pub mod rtprio;
 pub mod storage;
 pub mod themes;
+pub mod upgrade;
 
 #[cfg(test)]
 use tempfile as _;

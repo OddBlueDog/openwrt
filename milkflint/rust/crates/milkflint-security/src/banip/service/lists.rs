@@ -7,6 +7,8 @@
 use std::sync::Arc;
 
 use milkflint_core::inet::{self, Ip};
+use milkflint_sys::dns_path::bootstrap_servers;
+use milkflint_sys::uci::UciValue;
 use milkflint_sys::{Cmd, Runner};
 use milkflint_ubus::{Bus, Call};
 use serde_json::{Value, json};
@@ -265,7 +267,24 @@ impl<R: Runner + 'static> Banip<R> {
         let mut list = Self::networks_around(&conf, &dump);
         let names = self.servers(&conf, &mut list);
         let wanted: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
-        let resolved = self.resolve(&wanted).await;
+        // the DNS servers where dnsproxy finds them too: an upstream that
+        // filters may refuse the router's own DNS their names
+        let dns: Vec<String> = names
+            .iter()
+            .filter(|(_, whats)| whats.contains(&"dns"))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let bootstrap = conf
+            .pkg("dnsproxy")
+            .filter(|p| p.get("global", "enabled").and_then(UciValue::as_str) == Some("1"))
+            .map_or_else(Vec::new, bootstrap_servers);
+        let (mut resolved, bootstrapped) = tokio::join!(
+            self.resolve(&wanted),
+            Self::resolve_at_each(&bootstrap, &dns)
+        );
+        for (n, more) in bootstrapped {
+            resolved.entry(n).or_default().extend(more);
+        }
         for (n, whats) in &names {
             let mut kinds: Vec<&str> = Vec::new();
             for w in whats {
@@ -273,7 +292,7 @@ impl<R: Runner + 'static> Banip<R> {
                     kinds.push(w);
                 }
             }
-            for a in resolved.get(n).into_iter().flatten() {
+            for a in uc::uniq(resolved.remove(n).unwrap_or_default()) {
                 for w in &kinds {
                     list.push(json!({ "address": a, "what": w, "name": n }));
                 }
@@ -447,7 +466,16 @@ impl<R: Runner + 'static> Banip<R> {
             let value = e.value.clone().unwrap_or_default();
             let targets: Vec<String> = match e.kind {
                 Kind::V4 | Kind::V6 => vec![value.clone()],
-                Kind::Domain => resolved.get(&value).cloned().unwrap_or_default(),
+                // one of the protected names itself is what was found for it,
+                // which the router's own DNS may not know
+                Kind::Domain => {
+                    let known = prot
+                        .iter()
+                        .filter(|p| p.get("name").and_then(Value::as_str) == Some(&value))
+                        .filter_map(|p| p.get("address")?.as_str().map(str::to_owned));
+                    let found = resolved.get(&value).cloned().unwrap_or_default();
+                    uc::uniq(found.into_iter().chain(known))
+                }
                 Kind::Mac => {
                     let mac_spec = value.split(' ').next().unwrap_or_default();
                     for p in prot {

@@ -12,7 +12,10 @@ use super::lan::Layout;
 use super::policy::{Mode, Policy, Protocol, Source, TEAMS, Trust, ZOOM};
 
 pub(super) const TABLE: &str = "mf_priorities";
-pub(super) const CLEAR: &str = "destroy table inet mf_priorities\n";
+/// Both tables: the classifier's, and the one that puts downloads' marks back
+/// without Smart Queue (restore.rs).
+pub(super) const CLEAR: &str =
+    "destroy table inet mf_priorities\ndestroy table netdev mf_priorities\n";
 
 fn overrides(out: &mut String, policy: &Policy, ip: &str, preset: bool) {
     let v6 = ip == "ip6";
@@ -137,6 +140,31 @@ fn classes(out: &mut String, policy: &Policy, ip: &str, family: &str, main: bool
     }
 }
 
+/// The addresses of one family that aren't the internet: the router's, its
+/// networks', and those that never leave a network.
+pub(super) fn local(layout: &Layout, v6: bool) -> String {
+    let special: &[&str] = if v6 {
+        &["::/128", "::1/128", "ff00::/8", "fe80::/10"]
+    } else {
+        &[
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255",
+        ]
+    };
+    coalesce_intervals(
+        layout
+            .local
+            .iter()
+            .filter(|a| a.contains(':') == v6)
+            .map(String::as_str)
+            .chain(special.iter().copied()),
+        v6,
+    )
+}
+
 pub(super) fn render(layout: &Layout, policy: &Policy) -> String {
     let mut out = format!("{CLEAR}table inet mf_priorities {{\n");
     if policy.watch {
@@ -179,26 +207,7 @@ pub(super) fn render(layout: &Layout, policy: &Policy) -> String {
             }
             writeln!(out,"set bulk{family} {{ type {ty} . {ty} . inet_proto . inet_service . inet_service; flags timeout; timeout 10s; size 16384; }}").unwrap_or(());
         }
-        let special: &[&str] = if v6 {
-            &["::/128", "::1/128", "ff00::/8", "fe80::/10"]
-        } else {
-            &[
-                "0.0.0.0/8",
-                "127.0.0.0/8",
-                "169.254.0.0/16",
-                "224.0.0.0/4",
-                "255.255.255.255",
-            ]
-        };
-        let local = coalesce_intervals(
-            layout
-                .local
-                .iter()
-                .filter(|a| a.contains(':') == v6)
-                .map(String::as_str)
-                .chain(special.iter().copied()),
-            v6,
-        );
+        let local = local(layout, v6);
         writeln!(
             out,
             "set local{family} {{ type {ty}; flags interval; elements = {{ {local} }}; }}"

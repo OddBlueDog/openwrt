@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use milkflint_sys::{Clock, Cmd, Runner};
+use milkflint_sys::{Clock, Cmd, Output, Runner};
 use serde_json::{Value, json};
 
 use super::super::model::debug::{
@@ -148,19 +148,6 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             .try_fold(0_i64, |n, v| v.map(|v| n.saturating_add(v)))
     }
 
-    /// tc for the WAN port and its ifb, and `extra`.
-    fn tc_job(&self, extra: Option<(&str, Cmd)>) -> Vec<(String, Cmd)> {
-        let tc = |dev: &str| Cmd::new(TC).args(["-s", "-j", "qdisc", "show", "dev", dev]);
-        let mut cmds = vec![
-            (self.wan.clone(), tc(&self.wan)),
-            (self.ifb.clone(), tc(&self.ifb)),
-        ];
-        if let Some((name, cmd)) = extra {
-            cmds.push((name.to_owned(), cmd));
-        }
-        cmds
-    }
-
     /// wan and wan6: up, and for how long; what `before` said when netifd
     /// doesn't answer.
     async fn wan_status(
@@ -255,14 +242,29 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         }
         let threads = self.net_threads.clone();
         let now = self.read_tick(&threads);
-        let link = minute.then(|| ("link", Cmd::new(ETHTOOL).arg(self.wan.as_str())));
-        let job = self.tc_job(link);
+        // One dump includes queues on PPPoE, VLANs and bridges too.
+        let mut job = vec![(
+            "queues".to_owned(),
+            Cmd::new(TC).args(["-s", "-j", "qdisc", "show"]),
+        )];
+        if minute {
+            job.push(("link".to_owned(), Cmd::new(ETHTOOL).arg(self.wan.as_str())));
+        }
         let sections = self.bounded(job, 2000).await;
         let cake = sections
             .as_ref()
-            .map(|found| cake_now(found, [self.wan.as_str(), self.ifb.as_str()]));
+            .and_then(|found| found.get("queues"))
+            .filter(|tc| tc.success() && !tc.truncated)
+            .and_then(|tc| cake_now(&tc.stdout, [&self.wan, &self.ifb]));
         if let Some(before) = self.cnt.replace(now.clone()) {
             self.tick_lines(&before, &now, cake.as_ref());
+            if sections.is_some() && cake.is_none() {
+                self.debug_line(
+                    "info",
+                    "counters",
+                    "cake: status unavailable (couldn't read tc queues)",
+                );
+            }
         }
         if let Some(mut c) = cake {
             self.qdisc_lines(&c);
@@ -314,10 +316,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             } else {
                 since
             };
-            let mut line = format!(
-                "cake: {}",
-                cake_text(self.cake_prev.as_ref(), c, since, &self.wan, &self.ifb)
-            );
+            let mut line = format!("cake: {}", cake_text(self.cake_prev.as_ref(), c, since));
             if !bql.is_empty() {
                 line.push_str("; bql ");
                 line.push_str(&self.wan);
@@ -330,31 +329,31 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         self.debug_line("info", "counters", &format!("pkt/s: {pkts}"));
     }
 
-    /// A device's root qdisc set up again since the last tick.
+    /// A change of root qdisc can also mean the user switched SQM off.
     fn qdisc_lines(&mut self, c: &super::super::model::debug::Cake) {
         for dev in [self.wan.clone(), self.ifb.clone()] {
             if let Some(prev) = self.cake_prev.as_ref()
                 && prev.root(&dev) != c.root(&dev)
             {
                 let line = format!(
-                    "QDISC {dev}: {} -> {} (SQM set it up again: its counters start over)",
+                    "QDISC {dev}: {} -> {} (queue counters start over)",
                     prev.root(&dev).unwrap_or("none"),
                     c.root(&dev).unwrap_or("none")
                 );
-                self.debug_line("warn", "counters", &line);
+                self.debug_line("info", "counters", &line);
             }
         }
     }
 
     /// Once a minute: the ceilings, the WAN port's link, the WAN, the
     /// services, and what changed since the last minute.
-    async fn minute_lines(&mut self, conn: bool, sections: Option<&HashMap<String, Vec<u8>>>) {
+    async fn minute_lines(&mut self, conn: bool, sections: Option<&HashMap<String, Output>>) {
         let slow = self.slow.take();
         let carrier = self.int_file(&format!("/sys/class/net/{}/carrier_changes", self.wan));
         let timeouts = self.tx_timeouts();
         let speed = sections.map_or_else(
             || slow.as_ref().and_then(|w| w.speed.clone()),
-            |found| link_speed(found.get("link").map(Vec::as_slice)),
+            |found| link_speed(found.get("link").map(|o| o.stdout.as_slice())),
         );
         let wan = self
             .wan_status(conn, slow.as_ref().map(|w| w.wan.as_slice()))
@@ -584,8 +583,15 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
 
     /// The queues: tc, the WAN port's counters and BQL.
     async fn snapshot_queues(&mut self, out: &mut Vec<(&'static str, String)>) {
-        let ethtool = ("ethtool", Cmd::new(ETHTOOL).args(["-S", self.wan.as_str()]));
-        let job = self.tc_job(Some(ethtool));
+        let tc = |dev: &str| Cmd::new(TC).args(["-s", "-j", "qdisc", "show", "dev", dev]);
+        let job = vec![
+            (self.wan.clone(), tc(&self.wan)),
+            (self.ifb.clone(), tc(&self.ifb)),
+            (
+                "ethtool".to_owned(),
+                Cmd::new(ETHTOOL).args(["-S", self.wan.as_str()]),
+            ),
+        ];
         match self.bounded(job, 3000).await {
             None => out.push((
                 "warn",
@@ -595,7 +601,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             Some(found) => {
                 for dev in [self.wan.clone(), self.ifb.clone()] {
                     let mut idle = 0_usize;
-                    for q in qdiscs(found.get(&dev).map(Vec::as_slice)) {
+                    for q in qdiscs(found.get(&dev).map(|o| o.stdout.as_slice())) {
                         match tc_line(&dev, &q) {
                             Some(t) => out.push(("info", t)),
                             None => idle = idle.saturating_add(1),
@@ -605,7 +611,9 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                         out.push(("info", format!("tc {dev}: {idle} more CAKE queues, empty")));
                     }
                 }
-                let e = found.get("ethtool").map_or(&[][..], Vec::as_slice);
+                let e = found
+                    .get("ethtool")
+                    .map_or(&[][..], |o| o.stdout.as_slice());
                 out.push((
                     "info",
                     format!("ethtool -S {}: {}", self.wan, ethtool_nonzero(e)),

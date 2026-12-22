@@ -1,4 +1,5 @@
-//! The feature's handlers: the record, read; devices forgotten.
+//! The feature's handlers: the record, read; devices forgotten; the wired
+//! ones' links.
 
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object, Status};
 use serde_json::{Value, json};
 
 use super::forget::{self, Kernel};
+use super::links::links;
 use super::recorder::read_record;
 use super::wire::{FORGET_POLICY, ForgetArgs, Forgot, Seen};
 
@@ -34,10 +36,14 @@ pub fn objects(root: Root) -> Vec<Object> {
 pub fn objects_with<K: Kernel>(root: Root, kernel: K) -> Vec<Object> {
     let root = Arc::new(root);
     let kernel = Arc::new(kernel);
+    let sys = Arc::clone(&root);
     vec![
         Object::new("milkflint.devices")
             .method("seen", NO_ARGS, move |_: Call, (): ()| {
                 std::future::ready(Ok::<_, HandlerError>(seen(&root)))
+            })
+            .method("links", NO_ARGS, move |_: Call, (): ()| {
+                std::future::ready(Ok::<_, HandlerError>(links(&sys)))
             })
             .method("forget", FORGET_POLICY, move |_: Call, args: ForgetArgs| {
                 let k = Arc::clone(&kernel);
@@ -115,6 +121,11 @@ mod tests {
             .call("milkflint.devices", "seen", &json!({"x": 1}))
             .await;
         assert_eq!(bad, Err(Status::InvalidArgument));
+        let links: Value = client
+            .call("milkflint.devices", "links", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(links, json!({"devices": {}}));
     }
 
     /// Nothing to forget, and nothing touched: a kernel that has no table.

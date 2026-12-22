@@ -184,6 +184,13 @@ const TOOLS: &[(&str, Tool)] = &[
     ("ovpn-event", |_| {
         Some(milkflint_network::openvpn::cli::ovpn_event_main())
     }),
+    // Tailscale turned off: what its keeper set up in dnsmasq goes (the
+    // keeper itself is a daemon)
+    ("tailscale-keeper", |args| {
+        args.first()
+            .is_some_and(|a| a == "tidy")
+            .then(milkflint_network::tailscale::keeper::tidy_main)
+    }),
     // AdGuard Home's init: the VPN devices' dnsproxy's arguments
     ("adguardhome-monitor", |args| {
         args.first()
