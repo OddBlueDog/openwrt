@@ -173,6 +173,20 @@ test('the first time: turned on, then a page to open, and nothing else to decide
   await expect.element(screen.getByRole('link', { name: 'Open the sign-in page' })).not.toBeInTheDocument();
 });
 
+test('a crash is said to be one, not a refusal', async () => {
+  say({ state: 'off', me: null, peers: [] });
+  router.login = { ok: false, auth_url: null, error: 'crashed', detail: 'it crashed (failed to reserve page summary memory)' };
+  const screen = await draw();
+  await screen.getByRole('radio', { name: 'Use an auth key' }).click();
+  await screen.getByLabelText('Auth key', { exact: true }).fill('tskey-auth-secret');
+  say({ state: 'needs_login', me: null, peers: [] });
+  await screen.getByRole('button', { name: 'Connect' }).click();
+  await expect
+    .element(screen.getByRole('alert').getByText(/^Tailscale didn’t run: it crashed \(failed to reserve/))
+    .toBeVisible();
+  await expect.element(screen.getByText(/Tailscale refused/)).not.toBeInTheDocument();
+});
+
 test('an auth key is sent once, and left nowhere', async () => {
   say({ state: 'off', me: null, peers: [] });
   router.login = { ok: false, auth_url: null, error: 'refused', detail: 'invalid key' };

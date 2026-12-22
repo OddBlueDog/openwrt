@@ -64,6 +64,7 @@ import type { Dashboard } from '../use-dashboard';
 import { Dot, Widget, WidgetLink } from '../widget';
 import { CoreWords, InkWay, InternetPlace, Legend, LineLabels, RouterWords } from './details';
 import { type DeviceKind, deviceKind } from './device-kind';
+import type { Leaf, Scene, Stream } from './engine';
 import { addSlowed, awayFrom, coresAverage, LINE_FULL, lineWords, queueNow, type Slowed, slowedCount } from './figures';
 import { type MapLayout, mapLayout, slotsFor } from './geometry';
 import { LineSpeedSheet } from './line-speed';
@@ -90,7 +91,7 @@ import {
   type Shown,
   streamWidth,
 } from './model';
-import { type Leaf, type Scene, type Stage, type Stream, trafficStage } from './stage';
+import { type Stage, trafficStage } from './stage';
 
 const DeviceOpener = lazyPart(
   () => import('../../clients/device-opener'),
@@ -298,6 +299,8 @@ export function TrafficMapCard({ d, live, ap }: { d: Dashboard; live: Polled<Liv
 
   return (
     <Widget
+      // the switch's height, there or not: the map would move as it comes and goes with the number of devices
+      className="**:data-[slot=widget-aside]:min-h-6.5"
       description="Live, to and from each device."
       aside={
         <>
@@ -446,12 +449,12 @@ function TrafficMap({
   const average = coresAverage(d.cores, d.cpu);
 
   // ---- the stage: what moves ----
-  const canvas = useRef<HTMLCanvasElement>(null);
+  const host = useRef<HTMLDivElement>(null);
   const stage = useRef<Stage>(undefined);
   const [elements] = useState(() => new Map<string, HTMLElement>());
   useLayoutEffect(() => {
-    if (canvas.current === null) return undefined;
-    const s = trafficStage(canvas.current, elements);
+    if (host.current === null) return undefined;
+    const s = trafficStage(host.current, elements);
     stage.current = s;
     return () => {
       s.stop();
@@ -471,8 +474,12 @@ function TrafficMap({
   useLayoutEffect(() => {
     if (layout === undefined) return;
     // a list that stops scrolling, or gets shorter, moves without a scroll event
-    if (!scrolls) stage.current?.unscroll();
-    if (scroller.current !== null) onScrolled(scroller.current);
+    if (!scrolls) {
+      stage.current?.unscroll();
+      scroller.current?.removeAttribute('data-scrolled');
+    }
+    // (asking an element about its scrolling has the browser lay the whole page out first: only one that can scroll)
+    else if (scroller.current !== null) onScrolled(scroller.current);
     const { first, pitch, content, height } = layout.list;
     const at = (i: number): number => first + i * pitch;
     const more = folded.length > 0 ? at(rows.length) : Math.min(content, height) - pitch / 2;
@@ -490,11 +497,6 @@ function TrafficMap({
       trunks,
       leaves,
       senders: sendersOf(moving, line, carries),
-      rows: [
-        ...rows.map((r, i) => ({ key: r.key, y: at(i), folded: false })),
-        { key: MORE, y: more, folded: folded.length === 0 },
-        ...hidden.map((x) => ({ key: x.key, y: more, folded: true })),
-      ],
       level: [level('down'), level('up')],
       full: [(uses.down?.share ?? 0) >= LINE_FULL, (uses.up?.share ?? 0) >= LINE_FULL],
       queue: queue.on,
@@ -506,7 +508,11 @@ function TrafficMap({
       // a picked band stays picked out while nothing's under the pointer
       lit: litBy(over ?? (only === undefined ? undefined : { kind: 'branch', key: only.key }), devices, hiddenKeys),
     };
-    stage.current?.show(scene);
+    stage.current?.show(scene, [
+      ...rows.map((r, i) => ({ key: r.key, y: at(i), folded: false })),
+      { key: MORE, y: more, folded: folded.length === 0 },
+      ...hidden.map((x) => ({ key: x.key, y: more, folded: true })),
+    ]);
   });
   const row = (key: string): RefCallback<HTMLElement> => {
     return (el) => {
@@ -581,7 +587,7 @@ function TrafficMap({
         stage.current?.lookAt(0, 0);
       }}
     >
-      <canvas ref={canvas} aria-hidden="true" className="absolute inset-0 size-full" />
+      <div ref={host} aria-hidden="true" className="absolute inset-0" />
       {layout !== undefined && (
         <>
           <InternetPlace layout={layout} way={way} away={away} unmeasured={live?.status.enabled === false} />

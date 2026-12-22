@@ -37,7 +37,7 @@ import {
   WaypointsIcon,
   WifiIcon,
 } from 'lucide-react';
-import type { ReactElement } from 'react';
+import { memo, type ReactElement } from 'react';
 import type { Live as Polled } from '@/lib/query/use-live';
 import type { Live } from '../network-quality/live';
 import { BusiestCard } from './clients-card';
@@ -63,6 +63,23 @@ import { TrafficMapCard } from './traffic-map/card';
 import { UsageCard } from './usage-card';
 import type { Dashboard } from './use-dashboard';
 import { RemoteAccessCard, VpnCard } from './vpn-cards';
+
+/** The ones that show nothing of Home's own reading: a new one leaves them as they are. */
+const own = {
+  ResponsivenessTile: memo(ResponsivenessTile),
+  ResponsivenessCard: memo(ResponsivenessCard),
+  DeviceControlCard: memo(DeviceControlCard),
+  UsageCard: memo(UsageCard),
+  LeasesCard: memo(LeasesCard),
+  GuestCard: memo(GuestCard),
+  BanipCard: memo(BanipCard),
+  DnsFilterCard: memo(DnsFilterCard),
+  DnsFilterInsightsCard: memo(DnsFilterInsightsCard),
+  AdGuardCard: memo(AdGuardCard),
+  AdGuardInsightsCard: memo(AdGuardInsightsCard),
+  VpnCard: memo(VpnCard),
+  RemoteAccessCard: memo(RemoteAccessCard),
+};
 
 /** What every widget is drawn from: Home's own poll, Network Quality's pings, and the router's mode. */
 export interface HomeData {
@@ -113,7 +130,7 @@ export const widgets = {
     icon: ActivityIcon,
     group: 'Internet',
     sizes: [size(2, 2), size(3, 2), size(4, 2), size(1, 1)],
-    render: ({ live, size: s }) => (s.w === 1 ? <ResponsivenessTile live={live} /> : <ResponsivenessCard live={live} />),
+    render: ({ live, size: s }) => (s.w === 1 ? <own.ResponsivenessTile live={live} /> : <own.ResponsivenessCard live={live} />),
   },
   internet: {
     title: 'Internet',
@@ -194,7 +211,7 @@ export const widgets = {
     icon: ShieldUserIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(1, 2), size(2, 2)],
-    render: () => <DeviceControlCard />,
+    render: () => <own.DeviceControlCard />,
     hidden: ({ ap }) => ap,
   },
   usage: {
@@ -203,7 +220,7 @@ export const widgets = {
     icon: ChartColumnIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1)],
-    render: ({ ap }) => <UsageCard ap={ap} />,
+    render: ({ ap }) => <own.UsageCard ap={ap} />,
   },
   'leases-v4': {
     title: 'IPv4 leases',
@@ -211,7 +228,7 @@ export const widgets = {
     icon: NetworkIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(2, 2), size(3, 2), size(4, 1), size(4, 2)],
-    render: ({ size: s }) => <LeasesCard family="v4" size={s} />,
+    render: ({ size: s }) => <own.LeasesCard family="v4" size={s} />,
     hidden: ({ ap }) => ap,
   },
   'leases-v6': {
@@ -220,7 +237,7 @@ export const widgets = {
     icon: ServerIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(2, 2), size(3, 2), size(4, 1), size(4, 2)],
-    render: ({ size: s }) => <LeasesCard family="v6" size={s} />,
+    render: ({ size: s }) => <own.LeasesCard family="v6" size={s} />,
     hidden: ({ ap }) => ap,
   },
   connections: {
@@ -288,7 +305,7 @@ export const widgets = {
     icon: UsersIcon,
     group: 'Wi-Fi',
     sizes: [size(2, 1), size(1, 1)],
-    render: () => <GuestCard />,
+    render: () => <own.GuestCard />,
     // a router-mode page: the main router has the guest network
     hidden: ({ ap }) => ap,
   },
@@ -298,7 +315,7 @@ export const widgets = {
     icon: ShieldXIcon,
     group: 'Blocking',
     sizes: [size(1, 1), size(2, 1)],
-    render: () => <BanipCard />,
+    render: () => <own.BanipCard />,
     // the main router faces the internet
     hidden: ({ ap }) => ap,
   },
@@ -308,7 +325,7 @@ export const widgets = {
     icon: MilkIcon,
     group: 'Blocking',
     sizes: [size(1, 1)],
-    render: () => <DnsFilterCard />,
+    render: () => <own.DnsFilterCard />,
     // the main router answers lookups
     hidden: ({ ap }) => ap,
   },
@@ -318,7 +335,7 @@ export const widgets = {
     icon: ChartAreaIcon,
     group: 'Blocking',
     sizes: [size(4, 2), size(3, 2), size(2, 1)],
-    render: ({ size: s }) => <DnsFilterInsightsCard size={s} />,
+    render: ({ size: s }) => <own.DnsFilterInsightsCard size={s} />,
     hidden: ({ ap }) => ap,
   },
   adguardhome: {
@@ -327,7 +344,7 @@ export const widgets = {
     icon: ShieldBanIcon,
     group: 'Blocking',
     sizes: [size(1, 1)],
-    render: () => <AdGuardCard />,
+    render: () => <own.AdGuardCard />,
     // the main router answers lookups
     hidden: ({ ap }) => ap,
   },
@@ -337,7 +354,7 @@ export const widgets = {
     icon: ScanSearchIcon,
     group: 'Blocking',
     sizes: [size(4, 2), size(3, 2)],
-    render: () => <AdGuardInsightsCard />,
+    render: () => <own.AdGuardInsightsCard />,
     hidden: ({ ap }) => ap,
   },
   vpn: {
@@ -346,7 +363,7 @@ export const widgets = {
     icon: RouteIcon,
     group: 'VPN',
     sizes: [size(1, 1)],
-    render: () => <VpnCard />,
+    render: () => <own.VpnCard />,
     // no internet port of its own to send traffic from
     hidden: ({ ap }) => ap,
   },
@@ -356,7 +373,7 @@ export const widgets = {
     icon: SmartphoneIcon,
     group: 'VPN',
     sizes: [size(1, 1)],
-    render: () => <RemoteAccessCard />,
+    render: () => <own.RemoteAccessCard />,
     // a router-mode page: the main router faces the internet
     hidden: ({ ap }) => ap,
   },

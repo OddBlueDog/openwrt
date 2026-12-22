@@ -19,6 +19,7 @@ import {
   type Slowed,
   slowedCount,
 } from '@/features/dashboard/traffic-map/figures';
+import { type Fine, fineness } from '@/features/dashboard/traffic-map/fineness';
 import { type Drop, type Now, type Places, type Sender, trafficFlow } from '@/features/dashboard/traffic-map/flow';
 import {
   coreArcs,
@@ -53,7 +54,7 @@ import {
   show,
   streamWidth,
 } from '@/features/dashboard/traffic-map/model';
-import { type Spring, spring } from '@/features/dashboard/traffic-map/stage';
+import { glideAt, glidePath, glideTo, resting, type Spring, spring } from '@/features/dashboard/traffic-map/motion';
 import type { Client, Dashboard, Radio } from '@/features/dashboard/use-dashboard';
 import type { Live } from '@/features/network-quality/live';
 
@@ -799,6 +800,67 @@ test('a spring glides: from rest to its target without passing it, the same at a
   assert.ok(step(0) < step(3));
   assert.deepEqual(sixty.at(-1), { at: 100, speed: 0 });
   assert.ok(Math.abs((run(120, 0.2).at(-1)?.at ?? 0) - (run(60, 0.2).at(-1)?.at ?? 0)) < 0.01);
+});
+
+test('a glide is the same spring, wherever it’s worked out: by its time alone, and as the browser is given it', () => {
+  const g = glideTo(resting(0), 300, 8.5, 1000);
+  // stepped frame by frame, or asked for a moment
+  let s: Spring = { at: 0, speed: 0 };
+  for (let i = 0; i < 30; i++) s = spring(s, 300, 1 / 60, 8.5);
+  assert.ok(Math.abs(glideAt(g, 1500).at - s.at) < 0.001);
+  assert.equal(glideAt(g, 900).at, 0, 'not before it sets out');
+  assert.deepEqual(glideAt(g, Infinity), { at: 300, speed: 0 });
+  // sent elsewhere on its way, it goes on from there, no slower at once
+  const on = glideTo(g, 100, 8.5, 1200);
+  assert.deepEqual(glideAt(on, 1200), glideAt(g, 1200));
+  // the browser goes straight between the places it's given: never far off the spring
+  const path = glidePath(on, 1250);
+  assert.ok(path !== undefined);
+  assert.equal(path.places[0]?.offset, 0);
+  assert.deepEqual(path.places.at(-1), { offset: 1, at: 100 });
+  for (const [i, p] of path.places.entries()) {
+    const next = path.places[i + 1];
+    if (next === undefined) break;
+    const middle = glideAt(on, 1250 + (path.ms * (p.offset + next.offset)) / 2).at;
+    assert.ok(Math.abs((p.at + next.at) / 2 - middle) < 1, `${String(i)}: ${String((p.at + next.at) / 2 - middle)} px off`);
+  }
+  assert.equal(glidePath(resting(40), 1250), undefined, 'one that’s there has no way to go');
+});
+
+test('how finely the ball is drawn: coarser while that helps, and as fine as it was when it doesn’t', () => {
+  const run = (f: ReturnType<typeof fineness>, seconds: number, each: (f: Fine) => number): Fine => {
+    for (let t = 0; t < seconds;) {
+      const s = each(f.now());
+      f.step(s);
+      t += s;
+    }
+    return f.now();
+  };
+  const whole = { fine: 1, every: 1 };
+  assert.deepEqual(
+    run(fineness(), 30, () => 1 / 60),
+    whole,
+    'a quick chip',
+  );
+  // one late frame every two seconds, as when the page is busy
+  let n = 0;
+  assert.deepEqual(
+    run(fineness(), 30, () => (n++ % 120 === 0 ? 0.05 : 1 / 60)),
+    whole,
+    'a late frame now and then',
+  );
+  assert.deepEqual(
+    run(fineness(), 30, () => 1 / 30),
+    whole,
+    'a screen that shows 30 a second whatever is drawn',
+  );
+  const weak = run(fineness(), 30, ({ fine, every }) => 0.012 + (0.03 * fine * fine) / every);
+  assert.ok(weak.fine < 1 && weak.every > 0, 'a weak chip gets a coarser one');
+  assert.equal(
+    run(fineness(), 60, ({ fine, every }) => 0.041 + (0.2 * fine * fine) / Math.max(1, every)).every,
+    0,
+    'a hopeless one none',
+  );
 });
 
 test('a device’s kind, from a name that says it, and none from one that doesn’t', () => {

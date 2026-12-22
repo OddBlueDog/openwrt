@@ -1,7 +1,7 @@
 // A live query with the shape usePoll gave pages: the data, the last error,
 // a refresh, and when it last answered and will ask next (for Freshness).
 import { focusManager, type QueryKey, useQuery } from '@tanstack/react-query';
-import { useCallback, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import type { LiveQuery } from './options';
 
 export interface Live<T> {
@@ -26,15 +26,13 @@ export function useLive<T, K extends QueryKey>(options: LiveQuery<T, K>): Live<T
   const refresh = useCallback(() => {
     void refetch();
   }, [refetch]);
+  const { data } = query;
+  const error = query.error ?? undefined;
+  const loading = data === undefined && error === undefined;
   const at = query.dataUpdatedAt === 0 ? undefined : query.dataUpdatedAt;
   const last = Math.max(query.dataUpdatedAt, query.errorUpdatedAt);
-  const delay = typeof options.every === 'number' ? options.every : options.every(query.data);
-  return {
-    data: query.data,
-    error: query.error ?? undefined,
-    loading: query.data === undefined && query.error === null,
-    refresh,
-    at,
-    next: !visible || last === 0 ? undefined : last + delay,
-  };
+  const delay = typeof options.every === 'number' ? options.every : options.every(data);
+  const next = !visible || last === 0 ? undefined : last + delay;
+  // the same object until something in it changes, so what's drawn from it alone needn't be drawn again
+  return useMemo(() => ({ data, error, loading, refresh, at, next }), [data, error, loading, refresh, at, next]);
 }

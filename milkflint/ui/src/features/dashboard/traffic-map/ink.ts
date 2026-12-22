@@ -1,5 +1,6 @@
-// The theme's colours as the traffic map's canvas needs them: as numbers, to
-// mix and to fade. Every tint on the map comes from the theme through here.
+// What the traffic map draws with. The theme's colours as its canvas needs
+// them: as numbers, to mix and to fade; every tint on the map comes from the
+// theme through here. And the canvas itself, the page's or a worker's.
 import { canvasRgb } from '@/theme/color';
 
 export type Rgb = readonly [number, number, number];
@@ -17,6 +18,16 @@ function channels(colour: string): Rgb {
   c.fillRect(0, 0, 1, 1);
   const [red = 0, green = 0, blue = 0] = c.getImageData(0, 0, 1, 1).data;
   return [red, green, blue];
+}
+
+/** What a canvas is drawn on with, on the page or in a worker. */
+export type Pen = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+export const pen = (canvas: HTMLCanvasElement | OffscreenCanvas): Pen | null =>
+  'toDataURL' in canvas ? canvas.getContext('2d') : canvas.getContext('2d');
+/** A canvas that isn't shown: a worker has no document to make one. */
+export function blank(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
+  if (typeof document === 'undefined') return new OffscreenCanvas(width, height);
+  return Object.assign(document.createElement('canvas'), { width, height });
 }
 
 export const mix = (a: Rgb, b: Rgb, part: number): Rgb => {

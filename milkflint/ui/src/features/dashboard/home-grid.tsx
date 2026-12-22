@@ -17,6 +17,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   type ReactElement,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -41,6 +42,7 @@ import {
   sizeClass,
   sizeLabel,
 } from './layout';
+import { useInTurn, useNear } from './turns';
 import { Widget } from './widget';
 import { WidgetInfoContext } from './widget-info';
 import { definition, type HomeData, type WidgetId } from './widgets';
@@ -366,9 +368,7 @@ export function HomeGrid({
       <div className={GRID_CONTAINER_CLASS}>
         <div className={GRID_CLASS}>
           {shown.map((w) => (
-            <div key={w.key} className={cn(FILL, sizeClass(w.size))}>
-              <Slot id={w.id} size={w.size} data={data} />
-            </div>
+            <Place key={w.key} id={w.id} size={w.size} data={data} />
           ))}
         </div>
       </div>
@@ -541,17 +541,30 @@ export function HomeGrid({
   );
 }
 
-function Slot({
-  id,
-  size,
-  data,
-  nothing = false,
-}: {
+interface SlotProps {
   id: WidgetId;
   size: Size;
   data: HomeData;
   nothing?: boolean;
-}): ReactElement {
+}
+
+/** A cell with its widget, which takes few readings while it's out of sight (turns.ts). */
+function Place(props: SlotProps): ReactElement {
+  const { ref, near } = useNear();
+  return (
+    <div ref={ref} className={cn(FILL, sizeClass(props.size))}>
+      <Slot {...props} near={near} />
+    </div>
+  );
+}
+
+/** A widget, which takes a new reading when its turn comes (turns.ts). */
+function Slot({ data, near = true, ...rest }: SlotProps & { near?: boolean }): ReactElement {
+  return <Drawn data={useInTurn(data, near)} {...rest} />;
+}
+
+/** (apart from the slot, so a reading that's still waiting for its turn draws nothing again) */
+const Drawn = memo(function Drawn({ id, size, data, nothing = false }: SlotProps): ReactElement {
   const def = definition(id);
   const info = useMemo(() => ({ title: def.title, icon: def.icon, size }), [def, size]);
   const Render = def.render;
@@ -566,7 +579,7 @@ function Slot({
       )}
     </WidgetInfoContext.Provider>
   );
-}
+});
 
 function EditBar({
   id,

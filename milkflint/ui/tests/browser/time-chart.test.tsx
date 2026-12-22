@@ -71,6 +71,65 @@ test('a chart of its box, named, with its lines, and a hover that reads each lin
   });
 });
 
+test('hovering puts a dot on each line at that time, which follows a new reading; only what shows is on the page', async () => {
+  await page.viewport(900, 600);
+  const chart = (add: number) => (
+    <div style={{ width: 600 }} className="bg-card p-4">
+      <TimeChart
+        lines={[
+          { label: 'Download', color: 'var(--chart-2)', points: pts((i) => 40 + i + add), area: true },
+          { label: 'Upload', color: 'var(--chart-1)', points: pts(() => 10 + add) },
+        ]}
+        from={from}
+        to={from + 58}
+        max={100}
+        step={2}
+        format={String}
+        label="Both ways"
+        className="h-36"
+      />
+    </div>
+  );
+  const screen = await renderWithProviders(chart(0));
+  const img = screen.getByRole('img', { name: 'Both ways' });
+  await expect.element(img).toBeVisible();
+  const all = () => [...img.element().querySelectorAll('circle')];
+  const dots = () =>
+    all()
+      .filter((c) => getComputedStyle(c).visibility === 'visible')
+      .map((c) => ({
+        x: Number(c.getAttribute('cx')),
+        y: Number(c.getAttribute('cy')),
+        r: c.getAttribute('r'),
+        fill: c.getAttribute('fill'),
+      }));
+  // where each line's path has its 15th point
+  const onLines = () =>
+    [...img.element().querySelectorAll('.ts-chart__line path')].map((p) => {
+      const [x, y] = (p.getAttribute('d') ?? '').slice(1).split('L')[14]?.split(',') ?? [];
+      return { x: Number(x), y: Number(y), r: '4', fill: p.getAttribute('stroke') };
+    });
+  expect(dots()).toEqual([]);
+  const box = img.element().getBoundingClientRect();
+  const at = onLines()[0]?.x ?? 0;
+  await userEvent.hover(img, { position: { x: at + 1, y: box.height / 2 } });
+  await vi.waitFor(() => {
+    expect(dots()).toEqual(onLines());
+  });
+  const before = dots();
+  await screen.rerender(chart(20));
+  await vi.waitFor(() => {
+    expect(dots()).toEqual(onLines());
+    expect(dots()[0]?.y).toBeLessThan((before[0]?.y ?? 0) - 5);
+  });
+  expect(all().length).toBe(2);
+  await userEvent.unhover(img);
+  await vi.waitFor(() => {
+    expect(dots()).toEqual([]);
+  });
+  expect(all()).toEqual([]);
+});
+
 test('a set of ticks along the foot in each colour, and a plot from `left` to the right edge', async () => {
   await renderWithProviders(
     <div style={{ width: 500 }}>

@@ -7,7 +7,8 @@
 import { canvasOklch } from '@/theme/color';
 import { BALL_SHADER } from './ball-shader';
 import { BALL, type Front, type Point, TUBE_MIDDLE, TUBE_START, type Way } from './front';
-import { type Colours, css, type Rgb } from './ink';
+import { fineness } from './fineness';
+import { blank, type Colours, css, type Pen, pen, type Rgb } from './ink';
 
 export interface BallNow {
   /** Smart Queue looks after the line, or nobody says: milk. Off: glass and light. */
@@ -26,9 +27,9 @@ export type BallLook = Pick<Colours, 'dark' | 'mono' | 'ways'>;
 export interface Ball {
   step: (seconds: number, now: BallNow) => void;
   /** The light round it, the far half of the rings, and the ball; `ratio` is the canvas's pixels to one of the page's. */
-  draw: (c: CanvasRenderingContext2D, front: Front, look: BallLook, ratio: number) => void;
+  draw: (c: Pen, front: Front, look: BallLook, ratio: number) => void;
   /** What passes before it. */
-  drawFront: (c: CanvasRenderingContext2D, front: Front, look: BallLook) => void;
+  drawFront: (c: Pen, front: Front, look: BallLook) => void;
   /** A place on it that can be seen now, and won't be behind the tubes. */
   city: (front: Front) => number;
   /** Over the ball, from a place on it (0) to a tube's mouth (1). */
@@ -44,6 +45,7 @@ export interface Ball {
   stop: () => void;
 }
 
+const TURN = 2 * Math.PI;
 const RIPPLE_S = 1.5;
 /** As many ripples as the shader takes. */
 const RIPPLES = 10;
@@ -106,10 +108,15 @@ function circuit(random: () => number): Trace[] {
 interface Uniforms {
   time: number;
   clock: number;
+  boil: number;
+  beat: number;
   upset: number;
   flow: number;
   tilt: number;
   spin: number;
+  stir: number;
+  core: number;
+  inner: number;
   milk: number;
   night: number;
   side: number;
@@ -117,7 +124,7 @@ interface Uniforms {
   mono: number;
 }
 interface Chip {
-  canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement | OffscreenCanvas;
   paint: (
     size: number,
     u: Uniforms,
@@ -126,7 +133,8 @@ interface Chip {
     ways: Float32Array,
     inks: readonly [Rgb, Rgb],
   ) => void;
-  lost: () => boolean;
+  /** Lost: the browser took it away. Back: it may be set up again. */
+  state: () => 'here' | 'lost' | 'back';
   stop: () => void;
 }
 
@@ -139,13 +147,16 @@ function inSoftware(g: WebGLRenderingContext): boolean {
 
 /** The shader set up, with the circuit as two pictures of the unrolled shell; undefined where it can't run, or not quickly. */
 function chip(traces: readonly Trace[]): Chip | undefined {
-  const canvas = document.createElement('canvas');
-  const g = canvas.getContext('webgl', {
+  const canvas = blank(1, 1);
+  const wanted: WebGLContextAttributes = {
     alpha: true,
     premultipliedAlpha: true,
     antialias: false,
     failIfMajorPerformanceCaveat: true,
-  });
+    // a slow chip draws it every other frame, and the map shows the last one meanwhile
+    preserveDrawingBuffer: true,
+  };
+  const g = 'toDataURL' in canvas ? canvas.getContext('webgl', wanted) : canvas.getContext('webgl', wanted);
   if (g === null) return undefined;
   // given back at once rather than when it's collected: a browser has only so many
   const giveBack = (): void => {
@@ -186,12 +197,10 @@ function chip(traces: readonly Trace[]): Chip | undefined {
   // each line on the sheet, and once more a turn to either side for the seam
   const flat = traces.map((t) => t.points.map(([lon, lat]) => [(lon / (2 * Math.PI)) * W, (0.5 - lat / Math.PI) * H] as const));
   const sheet = (
-    paint: (x: CanvasRenderingContext2D, points: (readonly [number, number])[], t: Trace) => void,
-  ): HTMLCanvasElement => {
-    const el = document.createElement('canvas');
-    el.width = W;
-    el.height = H;
-    const x = el.getContext('2d');
+    paint: (x: Pen, points: (readonly [number, number])[], t: Trace) => void,
+  ): HTMLCanvasElement | OffscreenCanvas => {
+    const el = blank(W, H);
+    const x = pen(el);
     if (x === null) return el;
     x.fillStyle = css([0, 0, 0]);
     x.fillRect(0, 0, W, H);
@@ -206,7 +215,7 @@ function chip(traces: readonly Trace[]): Chip | undefined {
         );
     return el;
   };
-  const wire = (x: CanvasRenderingContext2D, points: readonly (readonly [number, number])[]): void => {
+  const wire = (x: Pen, points: readonly (readonly [number, number])[]): void => {
     x.beginPath();
     for (const [a, b] of points) x.lineTo(a, b);
     x.stroke();
@@ -275,13 +284,22 @@ function chip(traces: readonly Trace[]): Chip | undefined {
   };
   g.uniform1i(place('lines'), 0);
   g.uniform1i(place('order'), 1);
-  let gone = false;
-  canvas.addEventListener('webglcontextlost', () => {
-    gone = true;
+  let state: 'here' | 'lost' | 'back' = 'here';
+  // (typed as an event of each kind of canvas, which TypeScript can't join)
+  const on = (what: string, act: (e: Event) => void): void => {
+    (canvas as EventTarget).addEventListener(what, act);
+  };
+  // the browser takes it away when the graphics chip changes or falls over, and gives it back if asked
+  on('webglcontextlost', (e) => {
+    e.preventDefault();
+    state = 'lost';
+  });
+  on('webglcontextrestored', () => {
+    state = 'back';
   });
   return {
     canvas,
-    lost: () => gone,
+    state: () => state,
     paint(size, u, level, hits, ways, [down, up]) {
       if (canvas.width !== size) {
         canvas.width = size;
@@ -345,11 +363,51 @@ const RINGS: readonly Ring[] = [
   },
 ];
 
+/** Steps to each stretch of a ring, and how far into the next one each reaches, so none shows between them. */
+const RING_STEPS = 40;
+const RING_OVER = 1.15;
+/** A ring is this many strengths, brightest at the bead that runs round it. */
+const STRENGTHS = 7;
+
+/** A step of a ring at rest: its angle, and where it starts and ends, as cosines and sines. */
+interface RingStep {
+  a: number;
+  c0: number;
+  s0: number;
+  c1: number;
+  s1: number;
+  /** The last of its stretch: what comes next isn't joined to it. */
+  last: boolean;
+}
+const RING_PATHS = RINGS.map((g) => ({
+  ...g,
+  steps: g.parts.flatMap(([from, to]) =>
+    Array.from({ length: RING_STEPS }, (_, k): RingStep => {
+      const each = (to - from) / RING_STEPS;
+      const a = from + each * k;
+      const b = a + each * RING_OVER;
+      return { a, c0: Math.cos(a), s0: Math.sin(a), c1: Math.cos(b), s1: Math.sin(b), last: k === RING_STEPS - 1 };
+    }),
+  ),
+}));
+
+/** What of the rings and motes is on one side of the ball, for one frame. */
+interface Half {
+  /** For each ring, a line for each strength it has there. */
+  rings: { lines: (Path2D | undefined)[]; bead: Point | undefined }[];
+  motes: { x: number; y: number; r: number; alpha: number }[];
+}
+
+/** It's drawn afresh no oftener than this, seconds: it turns too slowly for a 120 Hz screen to show the frames between. */
+const FRESH_S = 0.0092;
+
 const near = (v: number, to: number, rate: number, seconds: number): number => to + (v - to) * Math.exp(-rate * seconds);
 
-export function internetBall(): Ball {
+/** `age`: seconds it has been turning already, so one that's made again goes on where the last one was. */
+export function internetBall(age: number): Ball {
   const random = dice(20261);
-  let drawn = chip(circuit(random));
+  const traces = circuit(random);
+  let drawn = chip(traces);
   const motes = Array.from({ length: 54 }, () => ({
     r: 1.03 + 0.27 * random(),
     a: random() * 7,
@@ -358,10 +416,14 @@ export function internetBall(): Ball {
     pace: (0.12 + 0.3 * random()) * (random() < 0.5 ? 1 : -1),
     size: 0.4 + 0.8 * random() ** 2,
     wink: random() * 7,
-  }));
-  let touches: { way: Way; city: number; t: number }[] = [];
-  let time = 0;
-  let clock = 0;
+  })).map((m) => ({ ...m, cl: Math.cos(m.lean), sl: Math.sin(m.lean), cr: Math.cos(m.roll), sr: Math.sin(m.roll) }));
+  /** What has landed or left lately. Each keeps its place until it's done: the shader tells them apart by it. */
+  const touches: { way: Way; city: number; t: number }[] = Array.from({ length: RIPPLES }, () => ({ way: 0, city: 0, t: 1 }));
+  const hits = new Float32Array(4 * RIPPLES);
+  const by = new Float32Array(RIPPLES);
+  let time = age;
+  // clocks whose pace changes: added up, never worked out from the time
+  let [clock, boil, beat] = [age, age, 0];
   let milk: number | undefined;
   let late = 0;
   let lost = 0;
@@ -370,7 +432,13 @@ export function internetBall(): Ball {
   let look: readonly [number, number] = [0, 0];
   let mono = false;
   // a slow graphics chip gets a coarser ball
-  let [slow, fine] = [0.016, 1];
+  const how = fineness();
+  let frame = 0;
+  /** Since it was last drawn afresh, seconds, and with which colours. */
+  let since = Infinity;
+  let painted: BallLook | undefined;
+  /** What's round it this frame: behind it, and before it. */
+  let halves: readonly [Half, Half] | undefined;
 
   const turn = (): number => time * 0.16 + lean;
   const flow = (): number => Math.min(1, 0.25 + 0.75 * Math.max(...level));
@@ -388,66 +456,100 @@ export function internetBall(): Ball {
     return canvasOklch(l + 9 * pearl, (mono ? late : 1) * chroma * (1 - 0.6 * pearl) * (1 - lost), h, a);
   }
 
-  /** One half of the rings and motes: behind the ball, or before it. */
-  function round(c: CanvasRenderingContext2D, { ball }: Front, { dark }: BallLook, before: boolean): void {
+  /** The rings and motes round a ball that size, as they are now: those behind it, and those before it. */
+  function around(r: number): readonly [Half, Half] {
     const pearl = milk ?? 1;
-    const thin = Math.min(1, ball.r / 70);
-    const ink = (a: number): string => (dark ? light(82, 0.12, 225, a, pearl) : light(56 + 8 * pearl, 0.17, 256, a, pearl));
-    c.save();
-    c.translate(ball.x, ball.y);
-    for (const g of RINGS) {
-      const [cl, sl, cr, sr] = [Math.cos(g.lean), Math.sin(g.lean), Math.cos(g.roll), Math.sin(g.roll)];
+    const thin = Math.min(1, r / 70);
+    const out: readonly [Half, Half] = [
+      { rings: [], motes: [] },
+      { rings: [], motes: [] },
+    ];
+    for (const g of RING_PATHS) {
       const spin = time * g.pace;
-      const head = -spin * 3;
-      const at = (a: number): readonly [number, number, number] => {
-        const [x, y] = [Math.cos(a), Math.sin(a) * cl];
-        return [(x * cr - y * sr) * g.r * ball.r, -(x * sr + y * cr) * g.r * ball.r, Math.sin(a) * sl];
-      };
-      // brightest at the bead that runs round it, and trailing off behind
-      const by = Array.from({ length: 7 }, () => new Path2D());
-      for (const [from, to] of g.parts)
-        for (let k = 0; k < 40; k++) {
-          const a = from + ((to - from) * k) / 40 + spin;
-          const [x0, y0, z] = at(a);
-          if (z > 0 !== before) continue;
-          const [x1, y1] = at(a + ((to - from) * 1.15) / 40);
-          const behind = ((((head - a) * -Math.sign(g.pace)) % (2 * Math.PI)) + 4 * Math.PI) % (2 * Math.PI);
-          const path = by[Math.min(6, Math.floor(7 * Math.exp(-behind * 0.75)))];
-          path?.moveTo(x0, y0);
-          path?.lineTo(x1, y1);
-        }
-      for (const [i, path] of by.entries()) {
-        c.lineWidth = g.thick * thin * (0.7 + 0.1 * i);
-        c.strokeStyle = ink((0.2 + 0.11 * i) * (before ? 1 : 0.5));
-        c.stroke(path);
+      const [cl, sl, cr, sr] = [Math.cos(g.lean), Math.sin(g.lean), Math.cos(g.roll), Math.sin(g.roll)];
+      const [cs, ss] = [Math.cos(spin), Math.sin(spin)];
+      // all its turns as one: a place on it at rest, c and s, is on the map at c * xc + s * xs, c * yc + s * ys
+      const size = g.r * r;
+      const [xc, xs] = [(cs * cr - ss * cl * sr) * size, (-ss * cr - cs * cl * sr) * size];
+      const [yc, ys] = [-(cs * sr + ss * cl * cr) * size, (ss * sr - cs * cl * cr) * size];
+      const lines: readonly [(Path2D | undefined)[], (Path2D | undefined)[]] = [[], []];
+      // the line it's on, while the steps that follow go on with it
+      let on: Path2D | undefined;
+      let [side, strength, x, y]: [0 | 1, number, number, number] = [0, 0, 0, 0];
+      for (const { a, c0, s0, c1, s1, last } of g.steps) {
+        const which = (s0 * cs + c0 * ss) * sl > 0 ? 1 : 0;
+        // brightest at the bead that runs round it (at -3 spin), and trailing off behind
+        const behind = ((((-4 * spin - a) * -Math.sign(g.pace)) % TURN) + 2 * TURN) % TURN;
+        const bright = Math.min(STRENGTHS - 1, Math.floor(STRENGTHS * Math.exp(-behind * 0.75)));
+        if (on === undefined || which !== side || bright !== strength) {
+          on?.lineTo(x, y);
+          [side, strength] = [which, bright];
+          on = lines[side][strength] ??= new Path2D();
+          on.moveTo(c0 * xc + s0 * xs, c0 * yc + s0 * ys);
+        } else on.lineTo(c0 * xc + s0 * xs, c0 * yc + s0 * ys);
+        x = c1 * xc + s1 * xs;
+        y = c1 * yc + s1 * ys;
+        if (!last) continue;
+        on.lineTo(x, y);
+        on = undefined;
       }
-      const [x, y, z] = at(head);
-      if (z > 0 === before) {
-        c.beginPath();
-        c.arc(x, y, 2.3 * thin, 0, 7);
-        c.fillStyle = ink(0.95);
-        c.fill();
-      }
+      const [hc, hs] = [Math.cos(-4 * spin), Math.sin(-4 * spin)];
+      const bead = { x: hc * xc + hs * xs, y: hc * yc + hs * ys };
+      const before = Math.sin(-3 * spin) * sl > 0;
+      out[0].rings.push({ lines: lines[0], bead: before ? undefined : bead });
+      out[1].rings.push({ lines: lines[1], bead: before ? bead : undefined });
     }
     for (const [i, m] of motes.entries()) {
       if (pearl > 0.5 && i % 3 !== 0) continue;
       const a = m.a + time * m.pace;
-      const [x, y, z] = [Math.cos(a), Math.sin(a) * Math.cos(m.lean), Math.sin(a) * Math.sin(m.lean)];
-      if (z > 0 !== before) continue;
-      const px = (x * Math.cos(m.roll) - y * Math.sin(m.roll)) * m.r;
-      const py = -(x * Math.sin(m.roll) + y * Math.cos(m.roll)) * m.r;
+      const [x, up] = [Math.cos(a), Math.sin(a)];
+      const [y, z] = [up * m.cl, up * m.sl];
+      const px = (x * m.cr - y * m.sr) * m.r;
+      const py = -(x * m.sr + y * m.cr) * m.r;
       // not over the tubes and the words beside it
       if (Math.hypot(px, py) > 1 && Math.abs(px) > 0.55) continue;
-      c.beginPath();
-      c.arc(px * ball.r, py * ball.r, m.size * thin * (1 + 0.35 * z), 0, 7);
-      c.fillStyle = ink((0.3 + 0.6 * Math.abs(Math.sin(time * 0.9 + m.wink))) * (before ? 0.9 : 0.45));
-      c.fill();
+      const before = z > 0;
+      out[before ? 1 : 0].motes.push({
+        x: px * r,
+        y: py * r,
+        r: m.size * thin * (1 + 0.35 * z),
+        alpha: (0.3 + 0.6 * Math.abs(Math.sin(time * 0.9 + m.wink))) * (before ? 0.9 : 0.45),
+      });
     }
+    return out;
+  }
+
+  /** One half of them: behind the ball, or before it. */
+  function round(c: Pen, { ball }: Front, { dark }: BallLook, { rings, motes: some }: Half, before: boolean): void {
+    const pearl = milk ?? 1;
+    const thin = Math.min(1, ball.r / 70);
+    const ink = dark ? light(82, 0.12, 225, 1, pearl) : light(56 + 8 * pearl, 0.17, 256, 1, pearl);
+    c.save();
+    c.translate(ball.x, ball.y);
+    // one colour for all of it, let through as each part needs
+    c.strokeStyle = ink;
+    c.fillStyle = ink;
+    const spot = (x: number, y: number, r: number, alpha: number): void => {
+      c.globalAlpha = alpha;
+      c.beginPath();
+      c.arc(x, y, r, 0, 7);
+      c.fill();
+    };
+    for (const [n, { lines, bead }] of rings.entries()) {
+      for (const [i, path] of lines.entries()) {
+        if (path === undefined) continue;
+        c.lineWidth = (RINGS[n]?.thick ?? 1) * thin * (0.7 + 0.1 * i);
+        c.globalAlpha = (0.2 + 0.11 * i) * (before ? 1 : 0.5);
+        c.stroke(path);
+      }
+      if (bead !== undefined) spot(bead.x, bead.y, 2.3 * thin, 0.95);
+    }
+    for (const m of some) spot(m.x, m.y, m.r, m.alpha);
     c.restore();
   }
 
   /** Without the graphics chip: the same two states, plainer. */
-  function plain(c: CanvasRenderingContext2D, { ball }: Front, { dark }: BallLook): void {
+  function plain(c: Pen, { ball }: Front, { dark }: BallLook): void {
     const pearl = milk ?? 1;
     const { x, y, r } = ball;
     const halo = c.createRadialGradient(x, y, r * 0.96, x, y, r * 1.28);
@@ -485,20 +587,21 @@ export function internetBall(): Ball {
   return {
     step(seconds, now) {
       time += seconds;
+      since += seconds;
       milk =
         milk === undefined ? Number(now.milk) : now.milk ? Math.min(1, milk + seconds / 1.6) : Math.max(0, milk - seconds / 1.1);
       late = near(late, now.late, 1.6, seconds);
       lost = near(lost, Number(now.lost), 2.4, seconds);
       level = now.level;
       clock += seconds * (0.6 + flow());
+      boil += seconds * (0.55 + 0.8 * late + 0.35 * flow());
+      beat = (beat + seconds * (1.7 + 3 * late)) % TURN;
       tilt = near(tilt, LEAN + 0.24 * look[1], 3, seconds);
       lean = near(lean, 0.4 * look[0], 3, seconds);
-      for (const t of touches) t.t += seconds / RIPPLE_S;
-      touches = touches.filter((t) => t.t < 1).slice(-RIPPLES);
-      slow = near(slow, seconds, 0.8, seconds);
-      if (slow > 0.027 && fine > 0.5) [slow, fine] = [0.016, Math.max(0.5, fine * 0.75)];
-      else if (slow > 0.04 && drawn !== undefined) {
-        // under 25 a second at its coarsest (the stage counts none longer than 1/20 s): the plain one, then
+      for (const t of touches) t.t = Math.min(1, t.t + seconds / RIPPLE_S);
+      how.step(seconds);
+      if (how.now().every === 0 && drawn !== undefined) {
+        // too much for it even at its coarsest: the plain one, then
         drawn.stop();
         drawn = undefined;
       }
@@ -508,41 +611,56 @@ export function internetBall(): Ball {
       late = now.late;
       lost = Number(now.lost);
       level = now.level;
+      since = Infinity;
     },
     milk: () => milk ?? 1,
     draw(c, front, theme, ratio) {
       mono = theme.mono;
-      round(c, front, theme, false);
-      if (drawn === undefined || drawn.lost()) {
+      halves = around(front.ball.r);
+      round(c, front, theme, halves[0], false);
+      if (drawn?.state() === 'back') {
+        drawn.stop();
+        drawn = chip(traces);
+        [since, frame] = [Infinity, 0];
+      }
+      if (drawn === undefined || drawn.state() === 'lost') {
         plain(c, front, theme);
         return;
       }
       const { x, y, r } = front.ball;
       const half = REACH * r;
-      const hits = new Float32Array(4 * RIPPLES).fill(1);
-      const by = new Float32Array(RIPPLES);
-      for (const [i, t] of touches.entries()) {
-        hits.set([...facing(spot(t.city)), t.t], 4 * i);
-        by[i] = t.way;
+      const { fine, every } = how.now();
+      if ((since >= FRESH_S || painted !== theme) && frame++ % every === 0) {
+        [since, painted] = [0, theme];
+        for (const [i, t] of touches.entries()) {
+          hits.set([...facing(spot(t.city)), t.t], 4 * i);
+          by[i] = t.way;
+        }
+        const angle = turn();
+        const u: Uniforms = {
+          time,
+          clock,
+          boil,
+          beat,
+          upset: late,
+          flow: flow(),
+          tilt,
+          spin: angle % TURN,
+          stir: (angle * 0.55) % TURN,
+          core: (angle * 0.4) % TURN,
+          inner: (angle * 1.8) % TURN,
+          milk: milk ?? 1,
+          night: Number(theme.dark),
+          side: front.side,
+          lost,
+          mono: Number(theme.mono),
+        };
+        drawn.paint(Math.round(2 * half * ratio * fine), u, level, hits, by, theme.ways);
       }
-      const u: Uniforms = {
-        time,
-        clock,
-        upset: late,
-        flow: flow(),
-        tilt,
-        spin: turn() % (2 * Math.PI),
-        milk: milk ?? 1,
-        night: Number(theme.dark),
-        side: front.side,
-        lost,
-        mono: Number(theme.mono),
-      };
-      drawn.paint(Math.round(2 * half * ratio * fine), u, level, hits, by, theme.ways);
       c.drawImage(drawn.canvas, x - half, y - half, 2 * half, 2 * half);
     },
     drawFront(c, front, theme) {
-      round(c, front, theme, true);
+      if (halves !== undefined) round(c, front, theme, halves[1], true);
     },
     city(front) {
       const seen = CITIES.flatMap((s, i) => {
@@ -565,7 +683,9 @@ export function internetBall(): Ball {
       return { x: mix(from.x, lift.x, last.x, mouth.x), y: mix(from.y, lift.y, last.y, mouth.y) };
     },
     touch(way, city) {
-      touches.push({ way, city, t: 0 });
+      // with as many running as the shader takes, one more makes none: cutting another short would show
+      const free = touches.find((t) => t.t >= 1);
+      if (free !== undefined) Object.assign(free, { way, city, t: 0 });
     },
     lookAt(x, y) {
       look = [x, y];

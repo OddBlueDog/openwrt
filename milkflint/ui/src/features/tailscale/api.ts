@@ -98,6 +98,12 @@ const loginErrors: Record<string, string> = {
   timeout: 'Tailscale didn’t answer in time. Check the router’s internet connection, then try again.',
 };
 
+/** What Tailscale said itself; a crash is no refusal, and trying again may do. */
+function loginSaid(error: string | null, detail: string | null): string {
+  if (error === 'crashed') return `Tailscale didn’t run: ${detail ?? 'it crashed'}. Try again; its log may say more.`;
+  return detail === null ? 'Tailscale refused.' : `Tailscale refused: ${detail}`;
+}
+
 export interface LoginChoice {
   /** a key made in the admin console, instead of opening a page */
   authKey?: string;
@@ -112,8 +118,7 @@ export async function login({ authKey, renew }: LoginChoice): Promise<string | n
     ...(renew === undefined ? {} : { renew }),
   });
   if (!r.ok) {
-    const said = r.detail === null ? 'Tailscale refused.' : `Tailscale refused: ${r.detail}`;
-    throw new Error(loginErrors[r.error ?? ''] ?? said);
+    throw new Error(loginErrors[r.error ?? ''] ?? loginSaid(r.error, r.detail));
   }
   return r.auth_url;
 }

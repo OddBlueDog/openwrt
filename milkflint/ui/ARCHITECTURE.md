@@ -45,6 +45,18 @@ Keys are `[feature, resource, params?]`, lower case: `['upnp', 'settings']`, `['
 - A read whose arguments depend on the last answer takes them as a function: the key says what's asked (`['lan', 'connections', asked]`), the function gives the call's arguments when it's made.
 - Something worked out between two answers (a rate, a core's load) is kept in the component by `at`, the answer's time, so a re-render never counts one twice; the fetcher stays a plain read.
 
+### Home: a new reading and what moves
+
+Home takes a reading every two seconds, and drawing all of it is a tenth of a second's work on a slow device. Nothing that moves may wait for that:
+
+- **The traffic map** is drawn by a worker (`traffic-map/worker.ts` runs `engine.ts`), on a canvas the page has handed over (`stage.ts`). The engine knows nothing of the page: it's told what to show as plain data. Where a browser can't do that, the same engine runs on the page. The devices' rows are ordinary elements: their glides are the browser's own animations of `transform` and `opacity`, along the spring the engine works out for their streams (`motion.ts`).
+- **The widgets** take the reading in turns, one a frame, in the page's order (`turns.ts`). One that shows nothing of the reading (`own` in `widgets.tsx`) isn't drawn again for it: what `useLive` returns stays the same object until something in it changes. One out of sight takes a reading only every few seconds, and the newest as it's scrolled near (`useNear`).
+- **What a frame draws** is worked out once and kept while it holds: the streams' lines until a row moves or a reading comes (`engine.ts`), the stone as a picture until its size or the theme changes (`stone.ts`), and the globe is painted at most 60 times a second (`ball.ts`), as it turns too slowly for more to show. Something new that can change one of these must have it drawn again (`tests/browser/traffic-map-drawing.test.tsx`).
+- **The globe's shader** is nearly all the map asks of a graphics chip, and runs for each of its pixels. Before changing it, compare its picture and its time with what was there: a branch that skips noise is worth it, and going by angles where a turn will do isn't.
+- **A chart's dots under the pointer** are on the page only while it's read (`retarget` in `time-chart.tsx`). A hidden one for each point was two fifths of Home's elements, all moved at every reading.
+- Don't ask an element for its size or scroll position in an effect that runs at every reading, unless it needs the answer: after a change, the browser lays the whole page out to give one.
+- What turns or runs in a shader is added up frame by frame, and an angle is kept within one turn by itself. One worked out from another wrapped angle leaps each time that one comes round.
+
 The cache is emptied when the session ends. Nothing retries, and nothing waits for the browser to say it's online: the router is often the network that just went away.
 
 ## Writing

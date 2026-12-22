@@ -2,7 +2,7 @@
 // internet's ball like horns, one for each way, as full as that way of the
 // line is. A full one's glass turns the warning colour.
 import { BALL, type Front, TUBE_HALF, TUBE_MIDDLE, TUBE_START, WAYS } from './front';
-import { type Colours, css, sheen } from './ink';
+import { type Colours, css, type Pen, sheen } from './ink';
 
 /** Under the stone's edge, so no end of it shows. */
 const TUCK = 8;
@@ -13,6 +13,14 @@ interface Horn {
   shape: Path2D;
   walls: Path2D;
 }
+
+/** The surface's two waves, one over the other: how high, how long, how fast, how strong, and how far over the other. */
+const WAVES = [
+  { lap: 2.6, long: 74, pace: 2.2, alpha: { light: 0.16, dark: 0.16 }, over: 2 },
+  { lap: 1.8, long: 52, pace: 3.4, alpha: { light: 0.3, dark: 0.4 }, over: 0 },
+] as const;
+/** From one point along a surface to the next. */
+const STEP = 4;
 
 /** Drawn in the ball's units, for a tube that long. */
 function horn(way: 0 | 1, end: number): Horn {
@@ -46,15 +54,23 @@ function horn(way: 0 | 1, end: number): Horn {
 
 export interface Tubes {
   /** `level` 0 to 1 each way; `time` moves the surface. */
-  draw: (c: CanvasRenderingContext2D, front: Front, colours: Colours, level: readonly [number, number], time: number) => void;
+  draw: (c: Pen, front: Front, colours: Colours, level: readonly [number, number], time: number) => void;
 }
 
 export function lineTubes(): Tubes {
-  let made: { end: number; horns: readonly [Horn, Horn] } | undefined;
+  let made: { end: number; horns: readonly [Horn, Horn]; waves: { sin: number[]; cos: number[] }[] } | undefined;
   return {
     draw(c, front, colours, level, time) {
       const end = front.tubeEnd;
-      if (made?.end !== end) made = { end, horns: [horn(0, end), horn(1, end)] };
+      if (made?.end !== end) {
+        // each wave at rest: adding how far it has run is then two products a point
+        const at = Array.from({ length: Math.floor((end + TUCK) / STEP) + 1 }, (_, i) => i * STEP * 2 * Math.PI);
+        const waves = WAVES.map(({ long }) => ({
+          sin: at.map((a) => Math.sin(a / long)),
+          cos: at.map((a) => Math.cos(a / long)),
+        }));
+        made = { end, horns: [horn(0, end), horn(1, end)], waves };
+      }
       const k = front.ball.r / BALL;
       c.save();
       c.translate(front.ball.x, front.ball.y);
@@ -74,18 +90,20 @@ export function lineTubes(): Tubes {
         const room = full === 0 ? 0 : Math.min(1, (1 - full) * 6);
         const spill = w === 0 ? Math.max(0, (level[0] - 0.8) * 5) * 44 : 0;
         const run = w === 0 ? -1 : 1;
-        for (const [lap, long, pace, alpha, over] of [
-          [2.6, 74, 2.2, 0.16, 2],
-          [1.8, 52, 3.4, colours.dark ? 0.4 : 0.3, 0],
-        ] as const) {
+        for (const [n, { lap, pace, alpha, over }] of WAVES.entries()) {
+          const { sin = [], cos = [] } = made.waves[n] ?? {};
+          const ran = run * time * pace;
+          const [rise, fall] = [lap * room * Math.cos(ran), lap * room * Math.sin(ran)];
+          const surface = top - over * room;
           c.beginPath();
           c.moveTo(0, y + 60);
-          for (let x = 0; x <= end + TUCK; x += 4) {
-            const lift = spill * Math.max(0, 1 - (x - 40) / 86) ** 2;
-            c.lineTo(x, top - lift - over * room + lap * room * Math.sin((x / long) * 2 * Math.PI + run * time * pace));
+          for (let i = 0; i < sin.length; i++) {
+            const x = i * STEP;
+            const lift = spill === 0 ? 0 : spill * Math.max(0, 1 - (x - 40) / 86) ** 2;
+            c.lineTo(x, surface - lift + (sin[i] ?? 0) * rise + (cos[i] ?? 0) * fall);
           }
           c.lineTo(end + TUCK, y + 60);
-          c.fillStyle = css(ink, alpha);
+          c.fillStyle = css(ink, colours.dark ? alpha.dark : alpha.light);
           c.fill();
         }
         c.restore();

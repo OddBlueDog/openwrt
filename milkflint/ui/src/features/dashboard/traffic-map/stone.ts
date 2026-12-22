@@ -4,7 +4,7 @@
 // the glow behind it is all of them together.
 import { LOGO_SIZE, STONE } from '@/lib/logo';
 import { coreArcs, type Front, gateX, laneBack, LANES_EACH, laneY, STONE_BOX, WAYS } from './front';
-import { type Colours, css, mix, shaded, sheen } from './ink';
+import { blank, type Colours, css, mix, type Pen, pen, shaded, sheen } from './ink';
 
 /** The stone's middle in the logo's square. */
 const MIDDLE = [32, 33] as const;
@@ -23,15 +23,15 @@ const FACES: readonly (readonly [readonly number[], string])[] = [
   [[18, 61, 6, 42, 15, 40, 22, 54], shaded(0.07)],
 ];
 
-interface EdgePoint {
+export interface EdgePoint {
   x: number;
   y: number;
   /** Degrees round the stone, clockwise from the right. */
   a: number;
 }
 
-/** Points along the stone's edge, a little outside it, in the stone's units from its middle. */
-function edge(): EdgePoint[] {
+/** Points along the stone's edge, a little outside it, in the stone's units from its middle. The page works them out: a worker has no SVG. */
+export function stoneEdge(): EdgePoint[] {
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   path.setAttribute('d', STONE);
   const long = path.getTotalLength();
@@ -56,7 +56,7 @@ interface Spark {
 export interface Stone {
   step: (seconds: number, cores: readonly number[]) => void;
   draw: (
-    c: CanvasRenderingContext2D,
+    c: Pen,
     front: Front,
     colours: Colours,
     now: {
@@ -66,19 +66,33 @@ export interface Stone {
       /** Smart Queue's lanes show; how lit each is, by way. */
       lanes: readonly (readonly number[])[] | undefined;
     },
+    /** The canvas's pixels to one of the page's. */
+    ratio: number,
   ) => void;
   /** Over the drops: the cores' edges and their sparks. */
-  drawEdges: (c: CanvasRenderingContext2D, front: Front, colours: Colours, cores: readonly number[]) => void;
+  drawEdges: (c: Pen, front: Front, colours: Colours, cores: readonly number[]) => void;
 }
 
-export function routerStone(): Stone {
+/** The stone itself, which never changes, as a picture in the canvas's own pixels: where it goes, and its size, in those. */
+interface Body {
+  picture: HTMLCanvasElement | OffscreenCanvas;
+  x: number;
+  y: number;
+  size: number;
+  /** What it was drawn for. */
+  of: { stone: Front['stone']; ratio: number; ink: Colours['stone'] };
+}
+
+export function routerStone(round: readonly EdgePoint[]): Stone {
   const shape = new Path2D(STONE);
-  const round = edge();
   let arcs: EdgePoint[][] = [];
+  /** Each core's whole stretch of the edge. */
+  let stretches: Path2D[] = [];
+  let body: Body | undefined;
   let sparks: Spark[] = [];
 
   /** Into the stone's units, whichever way the line runs: the stone itself never turns round. */
-  function within(c: CanvasRenderingContext2D, { stone }: Front, paint: () => void): void {
+  function within(c: Pen, { stone }: Front, paint: () => void): void {
     c.save();
     c.translate(stone.x, stone.y);
     c.scale(stone.size / STONE_BOX, stone.size / STONE_BOX);
@@ -87,8 +101,57 @@ export function routerStone(): Stone {
   }
 
   function arcsFor(count: number): EdgePoint[][] {
-    if (arcs.length !== count) arcs = coreArcs(count).map(([from, to]) => round.filter((p) => p.a >= from && p.a <= to));
+    if (arcs.length === count) return arcs;
+    arcs = coreArcs(count).map(([from, to]) => round.filter((p) => p.a >= from && p.a <= to));
+    stretches = arcs.map((arc) => along(arc, 1));
     return arcs;
+  }
+
+  /** The first part of a stretch of the edge, 0 to 1 of it. */
+  function along(arc: readonly EdgePoint[], part: number): Path2D {
+    const path = new Path2D();
+    const count = Math.max(2, Math.ceil(arc.length * part));
+    for (let i = 0; i < count; i++) {
+      const p = arc[i];
+      if (p !== undefined) path.lineTo(p.x, p.y);
+    }
+    return path;
+  }
+
+  /** Struck from the flint, with its faces: drawn once for the place and size it has. */
+  function bodyFor({ stone }: Front, { stone: ink }: Colours, ratio: number): Body | undefined {
+    const was = body?.of;
+    if (
+      was?.ratio === ratio &&
+      was.ink === ink &&
+      was.stone.x === stone.x &&
+      was.stone.y === stone.y &&
+      was.stone.size === stone.size
+    )
+      return body;
+    const scale = (stone.size / LOGO_SIZE) * ratio;
+    const middle = { x: stone.x * ratio, y: stone.y * ratio };
+    // from a whole pixel to a whole pixel, so it goes onto the canvas as it is
+    const reach = Math.ceil(MIDDLE[1] * scale) + 2;
+    const [x, y, size] = [Math.floor(middle.x) - reach, Math.floor(middle.y) - reach, 2 * reach + 1];
+    const picture = blank(size, size);
+    const c = pen(picture);
+    if (c === null) return undefined;
+    c.translate(middle.x - x, middle.y - y);
+    c.scale(scale, scale);
+    c.translate(-MIDDLE[0], -MIDDLE[1]);
+    c.fillStyle = css(ink);
+    c.fill(shape);
+    c.clip(shape);
+    for (const [corners, shade] of FACES) {
+      c.beginPath();
+      for (let i = 0; i < corners.length; i += 2) c.lineTo(corners[i] ?? 0, corners[i + 1] ?? 0);
+      c.closePath();
+      c.fillStyle = shade;
+      c.fill();
+    }
+    body = { picture, x, y, size, of: { stone, ratio, ink } };
+    return body;
   }
 
   return {
@@ -120,7 +183,7 @@ export function routerStone(): Stone {
       sparks = sparks.filter((s) => s.t < s.life && s.y < 0.5 * STONE_BOX);
     },
 
-    draw(c, front, colours, { average, lanes }) {
+    draw(c, front, colours, { average, lanes }, ratio) {
       within(c, front, () => {
         // as far as the card goes, on a phone
         const reach = Math.min(158, (Math.min(front.stone.x, front.stone.y) * STONE_BOX) / front.stone.size);
@@ -131,22 +194,11 @@ export function routerStone(): Stone {
         c.beginPath();
         c.arc(0, 0, reach, 0, 2 * Math.PI);
         c.fill();
-        c.save();
-        const scale = STONE_BOX / LOGO_SIZE;
-        c.scale(scale, scale);
-        c.translate(-MIDDLE[0], -MIDDLE[1]);
-        c.fillStyle = css(colours.stone);
-        c.fill(shape);
-        c.clip(shape);
-        for (const [corners, shade] of FACES) {
-          c.beginPath();
-          for (let i = 0; i < corners.length; i += 2) c.lineTo(corners[i] ?? 0, corners[i + 1] ?? 0);
-          c.closePath();
-          c.fillStyle = shade;
-          c.fill();
-        }
-        c.restore();
-        if (lanes === undefined) return;
+      });
+      const it = bodyFor(front, colours, ratio);
+      if (it !== undefined) c.drawImage(it.picture, it.x / ratio, it.y / ratio, it.size / ratio, it.size / ratio);
+      if (lanes === undefined) return;
+      within(c, front, () => {
         c.scale(front.side, 1);
         c.lineCap = 'round';
         c.lineWidth = 8.5;
@@ -176,26 +228,22 @@ export function routerStone(): Stone {
         c.lineJoin = 'round';
         const thick = Math.max(THICK, (3 * STONE_BOX) / front.stone.size);
         for (const [i, arc] of arcsFor(cores.length).entries()) {
-          const trace = (to: number): void => {
-            c.beginPath();
-            for (const p of arc.slice(0, Math.max(2, Math.ceil(arc.length * to)))) c.lineTo(p.x, p.y);
-          };
-          trace(1);
+          const whole = stretches[i];
           c.lineWidth = thick;
           c.strokeStyle = css(colours.thread);
-          c.stroke();
+          if (whole !== undefined) c.stroke(whole);
           const busy = Math.max(0, Math.min(1, cores[i] ?? 0));
           if (busy < 0.005) continue;
           const ember = mix(mix(colours.thread, colours.ember, 0.55), colours.ember, busy * 1.4);
-          trace(busy);
+          const lit = along(arc, busy);
           if (busy > 0.5) {
             c.lineWidth = thick * 2.3;
             c.strokeStyle = css(ember, 0.56 * (busy - 0.5));
-            c.stroke();
+            c.stroke(lit);
           }
           c.lineWidth = thick;
           c.strokeStyle = css(ember);
-          c.stroke();
+          c.stroke(lit);
         }
         for (const s of sparks) {
           const left = 1 - s.t / s.life;

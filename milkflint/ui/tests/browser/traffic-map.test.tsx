@@ -80,6 +80,7 @@ beforeEach(() => {
 afterEach(async () => {
   await cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   lineSpeed.kept = {};
   pretend.refuse = false;
   pretend.connections = 'some';
@@ -215,8 +216,11 @@ function crowd(n: number, over: Partial<Dashboard> = {}): Dashboard {
 }
 
 test('a list that was scrolled and stops scrolling: the streams go to its rows, not to where they were', async () => {
-  // where the canvas draws the far end of each stream: at the list's edge
-  const drawn = vi.spyOn(CanvasRenderingContext2D.prototype, 'lineTo');
+  // drawn on the page, as where a browser has no workers: a worker's drawing can't be watched from here
+  vi.stubGlobal('Worker', undefined);
+  // a stream is a line that's kept while it stays where it is, and drawn every frame: where each line ends, and which are drawn
+  const lineTo = vi.spyOn(Path2D.prototype, 'lineTo');
+  const drawn = vi.spyOn(CanvasRenderingContext2D.prototype, 'stroke');
   const screen = await draw(crowd(40));
   await screen.getByRole('radio', { name: /^All/ }).click();
   await vi.waitFor(() => {
@@ -241,7 +245,10 @@ test('a list that was scrolled and stops scrolling: the streams go to its rows, 
     return new Promise<void>((done, fail) => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          const ends = drawn.mock.calls.filter(([x]) => Math.abs(x - edge) < 6).map(([, y]) => y);
+          const last = new Map(lineTo.mock.contexts.map((path, i) => [path, lineTo.mock.calls[i]]));
+          const ends = drawn.mock.calls
+            .map(([path]) => last.get(path))
+            .flatMap((end) => (end !== undefined && Math.abs(end[0] - edge) < 6 ? [end[1]] : []));
           try {
             expect(rows.length).toBeGreaterThan(3);
             // each row has its two ways, a little over its middle and under it
@@ -284,10 +291,14 @@ test.each(['pointer', 'keyboard'])('a device that leaves with the %s on it doesn
   // held while it's there: the list doesn't move under a pointer
   const busier = { ...d, clients: d.clients.map((c) => (c.name === 'device-2' ? { ...c, down: 400e6 } : c)) };
   await screen.rerender(home(busier));
+  await expect.element(screen.getByRole('button', { name: /^device-2.*400 Mbit/ })).toBeVisible();
   expect(fives()).toEqual(['device-1', 'device-2']);
   await screen.rerender(home(without(d, 400e6)));
+  await expect.element(last).not.toBeInTheDocument();
   await screen.rerender(home(without(d, 401e6)));
-  expect(fives()).toEqual(['device-2', 'device-1']);
+  await vi.waitFor(() => {
+    expect(fives()).toEqual(['device-2', 'device-1']);
+  });
 });
 
 test('a tap leaves the focus on what it pressed, and that alone holds nothing', async () => {
@@ -299,8 +310,10 @@ test('a tap leaves the focus on what it pressed, and that alone holds nothing', 
   pressed.focus();
   await screen.rerender(home(without(d, 400e6)));
   await screen.rerender(home(without(d, 401e6)));
+  await vi.waitFor(() => {
+    expect(fives()).toEqual(['device-2', 'device-1']);
+  });
   expect(document.activeElement).toBe(pressed);
-  expect(fives()).toEqual(['device-2', 'device-1']);
 });
 
 test('opened from the keyboard with more than fit, the device in focus is in sight', async () => {
@@ -696,6 +709,70 @@ test('on the narrowest phone: the figures end over the first device, and the lin
     for (const part of label.element().querySelectorAll('.truncate'))
       expect(part.scrollWidth).toBeLessThanOrEqual(part.clientWidth);
   }
+});
+
+/** How much of the map's canvas has something on it, 0 to 1. */
+function painted(): number {
+  const map = document.querySelector('canvas');
+  const copy = new OffscreenCanvas(200, 100).getContext('2d', { willReadFrequently: true });
+  if (map === null || copy === null) return 0;
+  copy.drawImage(map, 0, 0, 200, 100);
+  const { data } = copy.getImageData(0, 0, 200, 100);
+  return data.filter((v, i) => i % 4 === 3 && v > 20).length / (200 * 100);
+}
+
+test('the picture is drawn by a worker, on the page where a browser has none, and there too when it can’t draw one', async () => {
+  const Real = Worker;
+  const made: string[] = [];
+  const given = (kind: 'draws' | 'cannot'): typeof Worker =>
+    class extends Real {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        const cannot = URL.createObjectURL(new Blob([`onmessage = () => { postMessage('cannot'); }`]));
+        super(kind === 'draws' ? url : cannot, kind === 'draws' ? options : undefined);
+        made.push(kind);
+      }
+    };
+  for (const [worker, says] of [
+    [given('draws'), ['draws']],
+    [undefined, []],
+    [given('cannot'), ['cannot']],
+  ] as const) {
+    made.length = 0;
+    vi.stubGlobal('Worker', worker);
+    const screen = await draw(household('busy', 250e6, 5e6));
+    await vi.waitFor(() => {
+      expect(painted()).toBeGreaterThan(0.1);
+      expect(getComputedStyle(document.querySelector('canvas') ?? document.body).opacity).toBe('1');
+    });
+    expect(made).toEqual(says);
+    expect(document.querySelectorAll('canvas')).toHaveLength(1);
+    await screen.unmount();
+  }
+});
+
+test('a row glides to its new place by itself, along the way its stream takes', async () => {
+  const d = crowd(4);
+  const screen = await draw(d);
+  const li = (screen.getByRole('button', { name: /^device-3/ }).element() as HTMLElement).closest('li');
+  await vi.waitFor(() => {
+    expect(li?.getAnimations()).toHaveLength(0);
+  });
+  await screen.rerender(home({ ...d, clients: d.clients.map((c) => (c.name === 'device-3' ? { ...c, down: 400e6 } : c)) }));
+  await vi.waitFor(() => {
+    expect(li?.getAnimations()).toHaveLength(1);
+  });
+  const [move] = li?.getAnimations() ?? [];
+  const frames = move?.effect instanceof KeyframeEffect ? move.effect.getKeyframes() : [];
+  // nothing in it the browser would need the page's thread for
+  expect(new Set(frames.flatMap(Object.keys))).toEqual(new Set(['offset', 'computedOffset', 'easing', 'composite', 'transform']));
+  // (its last hundredths of a pixel take a while)
+  await vi.waitFor(
+    () => {
+      expect(li?.getAnimations()).toHaveLength(0);
+    },
+    { timeout: 4000 },
+  );
+  expect(shown()[0]).toBe('device-3');
 });
 
 test('with reduced motion nothing moves: each row is in its place at once, and no frame is asked for', async () => {

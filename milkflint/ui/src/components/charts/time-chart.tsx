@@ -232,8 +232,10 @@ export function TimeChart({
                     ),
                   ];
             })(),
+            // (`retarget`: only the points being read are on the page, not a hidden dot for every point there is)
             whenFocused(dot(data, { x: 't', y: 'v', z: 'line', r: 4, fill: l.color, stroke: 'var(--card)', strokeWidth: 2 }), {
               match: 'x',
+              retarget: true,
             }),
             // a time with a note but no value ("lost") is still there to hover: an unseen point at the foot
             ...(l.notes === undefined

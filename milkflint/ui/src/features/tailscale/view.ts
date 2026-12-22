@@ -91,7 +91,7 @@ export function headline(status: TailscaleStatus | undefined, saved: Pick<Tailsc
       title: 'Tailscale is off',
       badge: 'Off',
       tone: 'secondary',
-      text: 'The router is out of your tailnet for now. It stays signed in, and your blocks are kept.',
+      text: 'The router is out of your tailnet for now. If it was signed in, it still is, and your blocks are kept.',
     };
   if (status === undefined) return { ...starting, title: 'Asking Tailscale', badge: 'Checking' };
   switch (status.state) {

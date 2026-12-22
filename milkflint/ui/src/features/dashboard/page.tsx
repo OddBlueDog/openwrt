@@ -124,7 +124,7 @@ export function DashboardPage(): ReactElement {
   const added = useRef<string | undefined>(undefined);
 
   const layout = draft?.layout ?? home.saved ?? themeLayout;
-  const props: HomeData | undefined = data === undefined ? undefined : { d: data, live, ap };
+  const props = useMemo((): HomeData | undefined => (data === undefined ? undefined : { d: data, live, ap }), [data, live, ap]);
   const editingOn = draft !== undefined;
 
   const editing = useMemo((): Editing | undefined => {
