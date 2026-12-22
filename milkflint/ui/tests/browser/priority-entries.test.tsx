@@ -159,6 +159,23 @@ test('device shortcut preserves the device and waits for an explicit connection 
   });
 });
 
+test('a device’s links start where their heading does, one as tall as the other', async () => {
+  const screen = await draw('/clients');
+  await screen.getByRole('button', { name: 'Edit studio-mac' }).click();
+  const more = screen.getByRole('region', { name: 'More for this device' });
+  await expect.element(more).toBeVisible();
+  const words = (el: Element | undefined): DOMRect => {
+    const range = document.createRange();
+    if (el !== undefined) range.selectNodeContents(el);
+    return range.getBoundingClientRect();
+  };
+  const links = [...more.element().querySelectorAll('button, a')];
+  expect(links.map((el) => el.textContent)).toEqual(['Prioritise traffic', expect.stringMatching(/./)]);
+  const heading = words(more.element().querySelector('h3') ?? undefined);
+  for (const link of links) expect(words(link).left).toBeCloseTo(heading.left, 0);
+  expect(links[0]?.getBoundingClientRect().height).toBeCloseTo(links[1]?.getBoundingClientRect().height ?? 0, 0);
+});
+
 test('Wi-Fi driver opens the comparison at the selected AP and links back to the corresponding field', async () => {
   const screen = await draw('/wifi-driver');
   await screen.getByRole('button', { name: 'Compare traffic priorities' }).last().click();

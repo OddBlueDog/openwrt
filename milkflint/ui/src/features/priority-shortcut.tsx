@@ -20,7 +20,7 @@ export function PriorityShortcut({ entry, dirty, label }: { entry: PriorityEntry
   return (
     <>
       <Button
-        className="w-fit justify-start gap-0.5 text-left whitespace-normal"
+        className="h-auto w-fit justify-start gap-0.5 text-left whitespace-normal"
         variant="link"
         type="button"
         onClick={() => {

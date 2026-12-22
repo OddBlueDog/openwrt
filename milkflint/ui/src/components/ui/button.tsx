@@ -16,7 +16,7 @@ const buttonVariants = cva(
         outline: 'border border-rule bg-card text-foreground shadow-xs hover:border-input hover:bg-accent',
         secondary: 'bg-secondary text-secondary-foreground hover:bg-accent',
         ghost: 'text-foreground hover:bg-accent disabled:bg-transparent',
-        link: 'h-auto px-0 link underline-offset-4 disabled:bg-transparent',
+        link: 'link underline-offset-4 disabled:bg-transparent',
       },
       size: {
         default: 'h-9 px-4',
@@ -25,6 +25,8 @@ const buttonVariants = cva(
         icon: 'size-9',
       },
     },
+    // words in line with the words round them: after the sizes, whose padding would win
+    compoundVariants: [{ variant: 'link', class: 'px-0' }],
     defaultVariants: { variant: 'default', size: 'default' },
   },
 );
