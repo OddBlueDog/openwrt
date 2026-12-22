@@ -1,0 +1,16 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 16:00:00 +0000
+Subject: [PATCH] Exclude emSign Root CA - G1
+
+The PEM bundle cannot express an issuance date cutoff.
+---
+ mozilla/blacklist.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/mozilla/blacklist.txt
++++ b/mozilla/blacklist.txt
+@@ -4,3 +4,4 @@
+ "Explicitly Distrust DigiNotar Root CA"
++"emSign Root CA - G1"
+ 
+ # Expired CAs

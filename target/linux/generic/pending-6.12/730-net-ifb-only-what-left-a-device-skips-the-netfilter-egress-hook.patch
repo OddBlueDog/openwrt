@@ -1,0 +1,219 @@
+From: MilkFlint <milkflint@localhost>
+Date: Tue, 22 Dec 2026 13:00:00 +0000
+Subject: [PATCH] net: ifb: only what left a device skips the netfilter egress
+ hook
+
+ifb_deliver() sets netfilter's egress skip on everything it hands back.
+That's for a packet redirected from a device's egress: it has been through
+that device's egress hook, and goes out of it again. A packet redirected
+from ingress goes to the receive path instead, which has no use for the flag
+and doesn't clear it: with tc_skip_classify set it goes round the part that
+would. So it was still set when the packet was forwarded, and the first
+device it left by, such as a LAN bridge, let it by its egress hook unseen.
+Downloads shaped through an ifb, and not taken onto the flowtable's fast
+path, missed whatever an egress chain there does.
+
+Set the skip only for what goes out again. What keeps an ingress packet from
+being redirected a second time is tc_skip_classify, which is as it was: off
+for the netfilter ingress hook, on for the receive path.
+
+KUnit: a packet handed back to the receive path is without the skip, with
+and without an ingress hook on the device, and one sent out again doesn't
+meet the device's egress hook twice.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -112,13 +112,13 @@
+  * round again: netfilter's fwd and dup don't mark it redirected, and
+  * ifb_xmit() drops what isn't. Below zero: the hook took or dropped it.
+  *
+- * The skips ifb_deliver() set are for that receive path. What the hook
++ * The skip ifb_deliver() set is for that receive path. What the hook
+  * forwards itself (the flowtable's fast path) leaves by another device,
+  * whose tc must see it: with tc_skip_classify still set, the first tc
+  * filter with actions on its way out (a LAN port's redirect to its own
+  * ifb, say) would let it by unseen, as if it were that ifb's own. So the
+- * hook runs without them, and they're set again for the receive path when
+- * it gives the packet back.
++ * hook runs without it, and it's set again for the receive path when the
++ * hook gives the packet back.
+  */
+ static int ifb_nf_ingress(struct sk_buff *skb)
+ {
+@@ -131,16 +131,13 @@
+ #ifdef CONFIG_NET_CLS_ACT
+ 	skb->tc_skip_classify = 0;
+ #endif
+-	nf_skip_egress(skb, false);
+ 	rcu_read_lock();
+ 	ret = nf_hook_ingress(skb);
+ 	rcu_read_unlock();
+-	if (ret >= 0) {
+ #ifdef CONFIG_NET_CLS_ACT
++	if (ret >= 0)
+ 		skb->tc_skip_classify = 1;
+ #endif
+-		nf_skip_egress(skb, true);
+-	}
+ 	return ret;
+ }
+ 
+@@ -150,12 +147,19 @@
+  */
+ static bool ifb_deliver(struct ifb_q_private *txp, struct sk_buff *skb)
+ {
+-	/* Skip tc and netfilter to prevent redirection loop. */
++	/* Skip tc and netfilter to prevent redirection loop.
++	 *
++	 * Netfilter's skip is for what a device's egress sent here: it has been
++	 * through that device's egress hook, and goes out of it again. What came
++	 * in hasn't been through any, and the receive path doesn't clear the
++	 * flag: the first device it was forwarded out of (the LAN bridge) would
++	 * let it by its own egress hook unseen.
++	 */
+ 	skb->redirected = 0;
+ #ifdef CONFIG_NET_CLS_ACT
+ 	skb->tc_skip_classify = 1;
+ #endif
+-	nf_skip_egress(skb, true);
++	nf_skip_egress(skb, !skb->from_ingress);
+ 
+ 	ifb_update_q_stats(&txp->tx_stats, skb->len);
+ 
+--- a/drivers/net/ifb_test.c
++++ b/drivers/net/ifb_test.c
+@@ -54,25 +54,32 @@
+ 	nf_unregister_net_hook(&init_net, &((struct ifb_test_hook *)h)->ops);
+ }
+ 
+-/* A netfilter ingress hook on lo, as a flowtable's is on a WAN port */
+-static struct ifb_test_hook *ifb_test_hook(struct kunit *test,
+-					   unsigned int verdict)
++static struct ifb_test_hook *ifb_test_hook_at(struct kunit *test,
++					      unsigned int hooknum,
++					      unsigned int verdict)
+ {
+ 	struct ifb_test_hook *h;
+ 
+-	if (!IS_ENABLED(CONFIG_NETFILTER_INGRESS))
+-		kunit_skip(test, "no netfilter ingress hook in this kernel");
+ 	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+ 	KUNIT_ASSERT_NOT_NULL(test, h);
+ 	h->verdict = verdict;
+ 	h->ops.hook = ifb_test_hookfn;
+ 	h->ops.priv = h;
+ 	h->ops.pf = NFPROTO_NETDEV;
+-	h->ops.hooknum = NF_NETDEV_INGRESS;
++	h->ops.hooknum = hooknum;
+ 	h->ops.dev = init_net.loopback_dev;
+ 	KUNIT_ASSERT_EQ(test, 0, nf_register_net_hook(&init_net, &h->ops));
+ 	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, ifb_test_unregister, h));
+ 	return h;
++}
++
++/* A netfilter ingress hook on lo, as a flowtable's is on a WAN port */
++static struct ifb_test_hook *ifb_test_hook(struct kunit *test,
++					   unsigned int verdict)
++{
++	if (!IS_ENABLED(CONFIG_NETFILTER_INGRESS))
++		kunit_skip(test, "no netfilter ingress hook in this kernel");
++	return ifb_test_hook_at(test, NF_NETDEV_INGRESS, verdict);
+ }
+ 
+ static void ifb_test_free_skb(void *skb)
+@@ -640,8 +647,84 @@
+ 	KUNIT_EXPECT_EQ(test, after.rq, 0);
+ 	KUNIT_EXPECT_EQ(test, dev->stats.rx_dropped, 1);
+ 	KUNIT_EXPECT_EQ(test, ifb_test_txp(dev)->tx_stats.packets, 0);
++}
++
++/* What the receive path has of a packet ifb handed back */
++static struct {
++	int seen;
++	bool egress_skip;
++} ifb_test_got;
++
++static int ifb_test_rcv(struct sk_buff *skb, struct net_device *dev,
++			struct packet_type *pt, struct net_device *orig_dev)
++{
++	if (skb->mark == IFB_TEST_MARK) {
++		ifb_test_got.seen++;
++#ifdef CONFIG_NET_EGRESS
++		ifb_test_got.egress_skip = skb->nf_skip_egress;
++#endif
++	}
++	kfree_skb(skb);
++	return NET_RX_SUCCESS;
+ }
+ 
++static void ifb_test_remove_pack(void *pt)
++{
++	dev_remove_pack(pt);
++}
++
++/* Handed back to the device it came in on, a packet hasn't been through any
++ * egress hook: it mustn't carry netfilter's skip to the device it's
++ * forwarded out of, whether the ingress device has a hook or not
++ */
++static void ifb_test_egress_hook_in(struct kunit *test)
++{
++	static struct packet_type pt = {
++		.type = htons(ETH_P_802_EX1),
++		.func = ifb_test_rcv,
++	};
++	struct net_device *dev = ifb_test_dev(test, 0);
++	struct ifb_test_after after;
++	struct sk_buff *skb;
++	int i;
++
++	pt.dev = init_net.loopback_dev;
++	dev_add_pack(&pt);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, ifb_test_remove_pack, &pt));
++	ifb_test_set_direct(test, true);
++	for (i = 1; i <= 2; i++) {
++		if (i == 2 && IS_ENABLED(CONFIG_NETFILTER_INGRESS))
++			ifb_test_hook(test, NF_ACCEPT);
++		memset(&ifb_test_got, 0, sizeof(ifb_test_got));
++		skb = ifb_test_redirected(test, true, init_net.loopback_dev->ifindex, i);
++		skb->protocol = htons(ETH_P_802_EX1);
++		ifb_test_xmit(test, dev, skb, NULL, false, &after);
++		KUNIT_EXPECT_EQ(test, ifb_test_got.seen, 1);
++		KUNIT_EXPECT_FALSE(test, ifb_test_got.egress_skip);
++	}
++}
++
++/* Sent on by the device it was leaving by, whose egress hook has seen it
++ * already: not a second time
++ */
++static void ifb_test_egress_hook_out(struct kunit *test)
++{
++	struct net_device *dev = ifb_test_dev(test, 0);
++	struct ifb_test_after after;
++	struct ifb_test_hook *h;
++	struct sk_buff *skb;
++
++	if (!IS_ENABLED(CONFIG_NETFILTER_EGRESS))
++		kunit_skip(test, "no netfilter egress hook in this kernel");
++	h = ifb_test_hook_at(test, NF_NETDEV_EGRESS, NF_ACCEPT);
++	skb = ifb_test_redirected(test, false, init_net.loopback_dev->ifindex, 1);
++	ifb_test_xmit(test, dev, skb, NULL, false, &after);
++	ifb_test_tasklet_done(dev);
++	KUNIT_EXPECT_EQ(test, ifb_test_txp(dev)->tx_stats.packets, 1);
++	KUNIT_EXPECT_EQ(test, dev->stats.tx_dropped, 0);
++	KUNIT_EXPECT_EQ(test, h->seen, 0);
++}
++
+ static struct kunit_case ifb_test_cases[] = {
+ 	KUNIT_CASE(ifb_test_no_hook),
+ 	KUNIT_CASE(ifb_test_accept),
+@@ -660,6 +743,8 @@
+ 	KUNIT_CASE(ifb_test_direct_egress),
+ 	KUNIT_CASE(ifb_test_direct_gone),
+ 	KUNIT_CASE(ifb_test_direct_not_redirected),
++	KUNIT_CASE(ifb_test_egress_hook_in),
++	KUNIT_CASE(ifb_test_egress_hook_out),
+ 	{}
+ };
+ 

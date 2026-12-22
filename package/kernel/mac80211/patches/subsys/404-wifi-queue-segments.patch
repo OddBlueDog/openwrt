@@ -176,8 +176,8 @@ a single old flow in the wireless backport.
  
 -	memset(&tx, 0, sizeof(tx));
 -	__skb_queue_head_init(&tx.skbs);
-+	/* These are all the inputs to the 802.3 authorization and key
-+	 * checks. Initialize again after each dropped packet.
++	/* On the 802.3 hardware rate control path only tx.local, skb,
++	 * sdata, sta and key are initialized. Revisit before other reads.
 +	 */
 +	if ((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
 +	    ieee80211_hw_check(hw, HAS_RATE_CONTROL)) {

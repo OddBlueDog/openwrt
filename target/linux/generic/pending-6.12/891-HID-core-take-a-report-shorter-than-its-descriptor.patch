@@ -1,0 +1,359 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] HID: core: take a report shorter than its descriptor says again
+
+APC's Back-UPS (051d:0002) sends 2 bytes of its 4-byte status, report 22:
+the nine flags, without the padding after them. hid_report_raw_event() used
+to fill what was missing with zeros. Since 6.12.y's b37e6019fe42 ("HID:
+core: Mitigate potential OOB by removing bogus memset()") it drops the
+report and logs
+
+  hid-generic 0003:051D:0002.0003: Event data for report 22 was too short (4 vs 2)
+
+for each one. apcupsd then never learns that there's a battery (ONLINE
+NOBATT) or that the mains went, and doesn't shut anything down.
+
+That commit, 0a3fe972a7cb upstream, was the first answer to writes past the
+end of the buffer, from when the function didn't know the buffer's size.
+2c85c61d1332 ("HID: pass the buffer size to hid_report_raw_event") replaced
+it: a report that doesn't fit in the buffer is refused, and one the device
+only sent part of is filled up, which then stays inside the buffer. 6.12.y
+got the two in the other order (fb3f7ec2606c in June 2026, b37e6019fe42 in
+October), so the older one undid the newer. Put mainline's code back. The
+check of the buffer's size stays as it is.
+
+Add KUnit tests (CONFIG_HID_CORE_KUNIT_TEST) with a report descriptor made
+like the UPS's: a short report's values and padding, values that weren't
+sent, a whole report, one without an ID, and buffers that are too small.
+
+---
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -2061,9 +2061,9 @@
+ 	}
+ 
+ 	if (csize < rsize) {
+-		hid_warn_ratelimited(hid, "Event data for report %d was too short (%d vs %d)\n",
+-				     report->id, rsize, csize);
+-		return -EINVAL;
++		dbg_hid("report %d is too short, (%d < %d)\n", report->id,
++			csize, rsize);
++		memset(cdata + csize, 0, rsize - csize);
+ 	}
+ 
+ 	if ((hid->claimed & HID_CLAIMED_HIDDEV) && hid->hiddev_report_event)
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -1370,6 +1370,16 @@
+ 	  For more information on KUnit and unit tests in general,
+ 	  please refer to the KUnit documentation in
+ 	  Documentation/dev-tools/kunit/.
++
++	  If in doubt, say "N".
++
++config HID_CORE_KUNIT_TEST
++	tristate "KUnit tests for the HID core's incoming reports" if !KUNIT_ALL_TESTS
++	depends on KUNIT
++	default KUNIT_ALL_TESTS
++	help
++	  This builds unit tests for how the HID core takes a device's
++	  reports, short ones among them. It needs no HID driver.
+ 
+ 	  If in doubt, say "N".
+ 
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -158,6 +158,7 @@
+ 
+ hid-uclogic-test-objs		:= hid-uclogic-rdesc-test.o
+ obj-$(CONFIG_HID_KUNIT_TEST)	+= hid-uclogic.o hid-uclogic-test.o
++obj-$(CONFIG_HID_CORE_KUNIT_TEST)	+= hid-core-test.o
+ 
+ obj-$(CONFIG_USB_HID)		+= usbhid/
+ obj-$(CONFIG_USB_MOUSE)		+= usbhid/
+--- /dev/null
++++ b/drivers/hid/hid-core-test.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KUnit tests for the reports hid_report_raw_event() takes from a device.
++ *
++ * Some devices send less than their report descriptor declares. APC's
++ * Back-UPS (051d:0002) declares 4 bytes for its status, report 22, and sends
++ * 2: nine flags, without the padding after them. Such a report is taken, the
++ * missing bytes as zeros, as long as the buffer has room for all of it.
++ */
++
++#include <kunit/test.h>
++#include <linux/hid.h>
++
++#define UPS_STATUS	22	/* input: nine flags, 23 bits of padding */
++#define UPS_LONG	227	/* feature: seven bytes */
++
++/* the flags, in the order of the descriptor below */
++enum { CHARGING, DISCHARGING, AC_PRESENT, BATTERY_PRESENT, LAST_FLAG = 8, FLAGS };
++
++static const __u8 ups_rdesc[] = {
++	0x05, 0x84,		/* Usage Page (Power Device) */
++	0x09, 0x04,		/* Usage (UPS) */
++	0xa1, 0x01,		/* Collection (Application) */
++	0x05, 0x85,		/*   Usage Page (Battery System) */
++	0x15, 0x00,		/*   Logical Minimum (0) */
++	0x85, UPS_STATUS,	/*   Report ID (22) */
++	0x09, 0x44,		/*   Usage (Charging) */
++	0x09, 0x45,		/*   Usage (Discharging) */
++	0x09, 0xd0,		/*   Usage (AC Present) */
++	0x09, 0xd1,		/*   Usage (Battery Present) */
++	0x09, 0x42,		/*   Usage (Below Remaining Capacity Limit) */
++	0x09, 0x43,		/*   Usage (Remaining Time Limit Expired) */
++	0x09, 0x4b,		/*   Usage (Need Replacement) */
++	0x09, 0x46,		/*   Usage (Fully Charged) */
++	0x09, 0x47,		/*   Usage (Fully Discharged) */
++	0x25, 0x01,		/*   Logical Maximum (1) */
++	0x75, 0x01,		/*   Report Size (1) */
++	0x95, FLAGS,		/*   Report Count (9) */
++	0x81, 0x02,		/*   Input (Data, Variable, Absolute) */
++	0x95, 0x17,		/*   Report Count (23) */
++	0x81, 0x03,		/*   Input (Constant) */
++	0x85, UPS_LONG,		/*   Report ID (227) */
++	0x09, 0x83,		/*   Usage (Design Capacity) */
++	0x26, 0xff, 0x00,	/*   Logical Maximum (255) */
++	0x75, 0x08,		/*   Report Size (8) */
++	0x95, 0x07,		/*   Report Count (7) */
++	0xb1, 0x02,		/*   Feature (Data, Variable, Absolute) */
++	0xc0,			/* End Collection */
++};
++
++/* one input report of four bytes, without a report ID */
++static const __u8 plain_rdesc[] = {
++	0x06, 0x00, 0xff,	/* Usage Page (Vendor) */
++	0x09, 0x01,		/* Usage (1) */
++	0xa1, 0x01,		/* Collection (Application) */
++	0x09, 0x02,		/*   Usage (2) */
++	0x15, 0x00,		/*   Logical Minimum (0) */
++	0x26, 0xff, 0x00,	/*   Logical Maximum (255) */
++	0x75, 0x08,		/*   Report Size (8) */
++	0x95, 0x04,		/*   Report Count (4) */
++	0x81, 0x02,		/*   Input (Data, Variable, Absolute) */
++	0xc0,			/* End Collection */
++};
++
++struct hid_core_test {
++	struct hid_device *hdev;
++	int reports;		/* handed to hiddev */
++	int events;		/* values handed to hiddev */
++};
++
++static const struct hid_ll_driver test_ll_driver = {};
++static struct hid_driver test_driver = { .name = "hid-core-test" };
++
++static void test_hiddev_report_event(struct hid_device *hdev, struct hid_report *report)
++{
++	struct hid_core_test *t = hdev->driver_data;
++
++	t->reports++;
++}
++
++static void test_hiddev_hid_event(struct hid_device *hdev, struct hid_field *field,
++				  struct hid_usage *usage, __s32 value)
++{
++	struct hid_core_test *t = hdev->driver_data;
++
++	t->events++;
++}
++
++static void test_destroy_device(void *hdev)
++{
++	hid_destroy_device(hdev);
++}
++
++/* a parsed device whose only listener is hiddev, which apcupsd reads */
++static struct hid_core_test *test_device(struct kunit *test, const __u8 *rdesc, unsigned int size)
++{
++	struct hid_core_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	t->hdev = hid_allocate_device();
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->hdev);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, test_destroy_device, t->hdev));
++	KUNIT_ASSERT_EQ(test, 0, dev_set_name(&t->hdev->dev, "hid-core-test"));
++
++	t->hdev->ll_driver = &test_ll_driver;
++	t->hdev->driver = &test_driver;
++	t->hdev->driver_data = t;
++	t->hdev->hiddev_report_event = test_hiddev_report_event;
++	t->hdev->hiddev_hid_event = test_hiddev_hid_event;
++	KUNIT_ASSERT_EQ(test, 0, hid_parse_report(t->hdev, rdesc, size));
++	KUNIT_ASSERT_EQ(test, 0, hid_open_report(t->hdev));
++	t->hdev->claimed = HID_CLAIMED_HIDDEV;
++	return t;
++}
++
++/* a buffer of exactly @bufsize, so KASAN sees any byte written past it; what
++ * the device didn't send is 0xff, as an earlier report could have left it
++ */
++static u8 *test_buffer(struct kunit *test, size_t bufsize, const u8 *data, size_t size)
++{
++	u8 *buf = kunit_kmalloc(test, bufsize, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	memset(buf, 0xff, bufsize);
++	memcpy(buf, data, min(size, bufsize));
++	return buf;
++}
++
++static __s32 *test_values(struct kunit *test, struct hid_core_test *t,
++			  enum hid_report_type type, unsigned int id)
++{
++	struct hid_report *report = t->hdev->report_enum[type].report_id_hash[id];
++
++	KUNIT_ASSERT_NOT_NULL(test, report);
++	KUNIT_ASSERT_GE(test, report->maxfield, 1);
++	return report->field[0]->value;
++}
++
++/* The UPS's own case: 2 bytes of 4, in the 8 bytes of a USB transfer. */
++static void hid_core_test_short_report(struct kunit *test)
++{
++	static const u8 on_mains[] = { UPS_STATUS, 0x0c, 0x01 };
++	static const u8 on_battery[] = { UPS_STATUS, 0x0a, 0x01 };
++	static const u8 taken[] = { UPS_STATUS, 0x0c, 0x01, 0, 0, 0xff, 0xff, 0xff };
++	struct hid_core_test *t = test_device(test, ups_rdesc, sizeof(ups_rdesc));
++	__s32 *flag = test_values(test, t, HID_INPUT_REPORT, UPS_STATUS);
++	u8 *buf = test_buffer(test, 8, on_mains, sizeof(on_mains));
++
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf, 8,
++						       sizeof(on_mains), 1));
++	KUNIT_EXPECT_EQ(test, 0, flag[DISCHARGING]);
++	KUNIT_EXPECT_EQ(test, 1, flag[AC_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, flag[BATTERY_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, flag[LAST_FLAG]);
++	KUNIT_EXPECT_EQ(test, 1, t->reports);
++	KUNIT_EXPECT_EQ(test, FLAGS, t->events);
++	/* zeros up to the report's end, and nothing touched after it */
++	KUNIT_EXPECT_MEMEQ(test, buf, taken, sizeof(taken));
++
++	/* the plug is pulled */
++	buf = test_buffer(test, 8, on_battery, sizeof(on_battery));
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf, 8,
++						       sizeof(on_battery), 1));
++	KUNIT_EXPECT_EQ(test, 1, flag[DISCHARGING]);
++	KUNIT_EXPECT_EQ(test, 0, flag[AC_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, flag[BATTERY_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 2, t->reports);
++}
++
++/* What wasn't sent reads as 0, not as what the buffer held before. */
++static void hid_core_test_missing_values_are_zero(struct kunit *test)
++{
++	static const u8 status[] = { UPS_STATUS, 0x0c };
++	static const u8 full[] = { UPS_LONG, 1, 2, 3, 4, 5, 6, 7 };
++	struct hid_core_test *t = test_device(test, ups_rdesc, sizeof(ups_rdesc));
++	__s32 *flag = test_values(test, t, HID_INPUT_REPORT, UPS_STATUS);
++	__s32 *val = test_values(test, t, HID_FEATURE_REPORT, UPS_LONG);
++	u8 *buf;
++	int i;
++
++	buf = test_buffer(test, 8, status, sizeof(status));
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf, 8,
++						       sizeof(status), 1));
++	KUNIT_EXPECT_EQ(test, 1, flag[BATTERY_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 0, flag[LAST_FLAG]);
++
++	buf = test_buffer(test, 8, full, sizeof(full));
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_FEATURE_REPORT, buf, 8,
++						       sizeof(full), 0));
++	for (i = 0; i < 7; i++)
++		KUNIT_EXPECT_EQ(test, i + 1, val[i]);
++
++	/* only its ID */
++	buf = test_buffer(test, 8, full, 1);
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_FEATURE_REPORT, buf, 8, 1, 0));
++	for (i = 0; i < 7; i++)
++		KUNIT_EXPECT_EQ(test, 0, val[i]);
++}
++
++static void hid_core_test_full_report(struct kunit *test)
++{
++	static const u8 status[] = { UPS_STATUS, 0x0c, 0x01, 0, 0 };
++	struct hid_core_test *t = test_device(test, ups_rdesc, sizeof(ups_rdesc));
++	__s32 *flag = test_values(test, t, HID_INPUT_REPORT, UPS_STATUS);
++	u8 *buf = test_buffer(test, sizeof(status), status, sizeof(status));
++
++	KUNIT_EXPECT_EQ(test, 0, hid_input_report(t->hdev, HID_INPUT_REPORT, buf,
++						  sizeof(status), 1));
++	KUNIT_EXPECT_EQ(test, 1, flag[AC_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, flag[BATTERY_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, flag[LAST_FLAG]);
++	KUNIT_EXPECT_EQ(test, 1, t->reports);
++}
++
++/* Without a report ID there's no byte before the data. */
++static void hid_core_test_short_report_without_id(struct kunit *test)
++{
++	static const u8 data[] = { 1, 2 };
++	static const u8 taken[] = { 1, 2, 0, 0, 0xff };
++	struct hid_core_test *t = test_device(test, plain_rdesc, sizeof(plain_rdesc));
++	__s32 *val = test_values(test, t, HID_INPUT_REPORT, 0);
++	u8 *buf = test_buffer(test, sizeof(taken), data, sizeof(data));
++
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf,
++						       sizeof(taken), sizeof(data), 1));
++	KUNIT_EXPECT_MEMEQ(test, buf, taken, sizeof(taken));
++	KUNIT_EXPECT_EQ(test, 1, val[0]);
++	KUNIT_EXPECT_EQ(test, 2, val[1]);
++	KUNIT_EXPECT_EQ(test, 0, val[2]);
++	KUNIT_EXPECT_EQ(test, 0, val[3]);
++}
++
++/* A buffer the report doesn't fit in is refused: filling it up would write
++ * past its end. One it just fits in is taken.
++ */
++static void hid_core_test_small_buffer(struct kunit *test)
++{
++	static const u8 status[] = { UPS_STATUS, 0x0c, 0x01 };
++	struct hid_core_test *t = test_device(test, ups_rdesc, sizeof(ups_rdesc));
++	__s32 *flag = test_values(test, t, HID_INPUT_REPORT, UPS_STATUS);
++	size_t bufsize;
++	u8 *buf;
++
++	for (bufsize = sizeof(status); bufsize < 5; bufsize++) {
++		buf = test_buffer(test, bufsize, status, sizeof(status));
++		KUNIT_EXPECT_EQ(test, -EINVAL,
++				hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf, bufsize,
++						      sizeof(status), 1));
++	}
++	/* a transport that doesn't tell the buffer's size: it's the data's */
++	buf = test_buffer(test, sizeof(status), status, sizeof(status));
++	KUNIT_EXPECT_EQ(test, -EINVAL, hid_input_report(t->hdev, HID_INPUT_REPORT, buf,
++							sizeof(status), 1));
++	/* more data than buffer */
++	buf = test_buffer(test, 5, status, sizeof(status));
++	KUNIT_EXPECT_EQ(test, -EINVAL, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf,
++							     5, 6, 1));
++	KUNIT_EXPECT_EQ(test, 0, t->reports);
++	KUNIT_EXPECT_EQ(test, 0, t->events);
++	KUNIT_EXPECT_EQ(test, 0, flag[BATTERY_PRESENT]);
++
++	KUNIT_EXPECT_EQ(test, 0, hid_safe_input_report(t->hdev, HID_INPUT_REPORT, buf, 5,
++						       sizeof(status), 1));
++	KUNIT_EXPECT_EQ(test, 1, flag[BATTERY_PRESENT]);
++	KUNIT_EXPECT_EQ(test, 1, t->reports);
++}
++
++static struct kunit_case hid_core_test_cases[] = {
++	KUNIT_CASE(hid_core_test_short_report),
++	KUNIT_CASE(hid_core_test_missing_values_are_zero),
++	KUNIT_CASE(hid_core_test_full_report),
++	KUNIT_CASE(hid_core_test_short_report_without_id),
++	KUNIT_CASE(hid_core_test_small_buffer),
++	{}
++};
++
++static struct kunit_suite hid_core_test_suite = {
++	.name = "hid-core",
++	.test_cases = hid_core_test_cases,
++};
++kunit_test_suite(hid_core_test_suite);
++
++MODULE_DESCRIPTION("KUnit tests for the HID core's incoming reports");
++MODULE_LICENSE("GPL");

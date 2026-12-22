@@ -1,17 +1,68 @@
 From: MilkFlint <milkflint@localhost>
 Subject: [PATCH] firewall4: restrict optional local forwarding to trusted Flint 2 port pairs
 
-With flow_offloading_bridge_lan, restrict admission to the main wired
-ports and primary AP interfaces on br-lan. Give this mode priority over
-the unrestricted option. Keep the router default off and leave routed
-traffic unchanged.
+Use the lan zone and netifd to resolve wired and AP ports separately
+for each live bridge. Keep the restricted mode opt-in and give it
+precedence even when there are no eligible pairs.
 
 ---
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -578,7 +578,8 @@
+@@ -578,7 +578,60 @@
  	},
  
++	// Only literal interfaces in the lan zone. Intersect netifd's
++	// membership with the running bridge. An AP must also be known to
++	// netifd as an AP. Never treat another wireless mode as Ethernet.
++	lan_bridge_ports: function() {
++		let pairs = [], aps = {}, devices = {}, bus = ubus.connect();
++		let literal = (name) => match(name, /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/);
++
++		if (bus) {
++			devices = bus.call("network.device", "status") || {};
++			let radios = bus.call("network.wireless", "status") || {};
++			bus.disconnect();
++
++			for (let name, radio in radios)
++				for (let iface in radio.interfaces)
++					if (iface.config?.mode == "ap" && iface.ifname)
++						aps[iface.ifname] = true;
++		}
++
++		for (let zone in this.zones()) {
++			if (zone.name != "lan")
++				continue;
++
++			for (let bridge in uniq(zone.match_devices)) {
++				let dev = devices[bridge], wired = [], wifi = [];
++				if (!literal(bridge) || dev?.devtype != "bridge")
++					continue;
++
++				for (let port in dev["bridge-members"]) {
++					if (!literal(port) || !fs.access(`/sys/class/net/${bridge}/brif/${port}`))
++						continue;
++
++					let path = `/sys/class/net/${port}`;
++					if (fs.access(`${path}/phy80211`)) {
++						if (aps[port])
++							push(wifi, port);
++					}
++					else if (+fs.readfile(`${path}/type`) == 1 && !aps[port]) {
++						push(wired, port);
++					}
++				}
++
++				if (length(wired) && length(wifi))
++					push(pairs, { bridge, wired: sort(wired), wifi: sort(wifi) });
++			}
++		}
++
++		if (!length(pairs))
++			this.warn('No wired and Wi-Fi AP ports share a LAN bridge. Skipping local flow offloading');
++
++		return pairs;
++	},
++
  	resolve_bridge_offload: function() {
 -		if (!this.default_option("flow_offloading_bridge"))
 +		if (!this.default_option("flow_offloading_bridge") &&
@@ -19,7 +70,7 @@ traffic unchanged.
  			return false;
  
  		if (!nft_try_bridge_offload()) {
-@@ -2023,6 +2024,7 @@
+@@ -2023,6 +2076,7 @@
  			flow_offloading: [ "bool", "0" ],
  			flow_offloading_hw: [ "bool", "0" ],
  			flow_offloading_bridge: [ "bool", "0" ],
@@ -29,15 +80,18 @@ traffic unchanged.
  		});
 --- a/root/usr/share/firewall4/templates/ruleset.uc
 +++ b/root/usr/share/firewall4/templates/ruleset.uc
-@@ -509,7 +509,14 @@
+@@ -509,7 +509,17 @@
  
  	chain forward {
  		type filter hook forward priority filter; policy accept;
 +{%  if (fw4.default_option("flow_offloading_bridge_lan")): %}
-+		# Explicitly selected Flint 2 LAN only. Limit both directions,
-+		# even when the wider bridge option is also set.
-+		meta ibrname "br-lan" meta obrname "br-lan" iifname { "lan1", "lan2", "lan3", "lan4", "lan5" } oifname { "phy0-ap0", "phy1-ap0" } meta l4proto { tcp, udp } flow add @ft;
-+		meta ibrname "br-lan" meta obrname "br-lan" iifname { "phy0-ap0", "phy1-ap0" } oifname { "lan1", "lan2", "lan3", "lan4", "lan5" } meta l4proto { tcp, udp } flow add @ft;
++{%   for (let p in fw4.lan_bridge_ports()): %}
++{%    let br = fw4.quote(p.bridge, true);
++      let wired = join(", ", map(p.wired, name => fw4.quote(name, true)));
++      let wifi = join(", ", map(p.wifi, name => fw4.quote(name, true))); %}
++		meta ibrname {{ br }} meta obrname {{ br }} iifname { {{ wired }} } oifname { {{ wifi }} } meta l4proto { tcp, udp } flow add @ft;
++		meta ibrname {{ br }} meta obrname {{ br }} iifname { {{ wifi }} } oifname { {{ wired }} } meta l4proto { tcp, udp } flow add @ft;
++{%   endfor %}
 +{%  else %}
  		meta l4proto { tcp, udp } flow add @ft;
 +{%  endif %}
