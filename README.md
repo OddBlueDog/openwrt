@@ -17,7 +17,7 @@ MilkFlint is OpenWrt with a few changes for the Flint 2. It aims for:
 It also has its own web interface for the everyday settings, served at the
 router's address; LuCI stays installed under "Advanced".
 
-MilkFlint is experimental (an alpha). Images are on the
+MilkFlint is experimental (a beta). Images are on the
 [Releases](https://github.com/OddBlueDog/openwrt/releases) page, for the
 GL.iNet GL-MT6000 (Flint 2) only: earlier releases also had images for the
 Zyxel EX5601-T0, which are no longer built.
@@ -48,6 +48,50 @@ open <http://192.168.1.1>. There's no password yet: sign in with it empty and se
 Password. Wi-Fi is off until you set it up on the Wi-Fi page, with your
 country.
 
+### Checking a download
+
+Each image has a `.sha256` file and, from 1.0.0b10, a signature of it,
+`.sha256.sig`. **System → Upgrade** checks both by itself when it downloads
+a release, and refuses one that MilkFlint didn't sign. To check a file you
+downloaded, put the three in one folder with
+[MilkFlint's public key](package/milkflint/milkflint-daemon/files/release-keys)
+saved as `milkflint.pub`, and use `signify` (`signify-osx` in Homebrew;
+`signify-openbsd` in Debian and Ubuntu, where the command has that name too):
+
+```sh
+signify -V -p milkflint.pub -m milkflint-*.sha256
+shasum -a 256 -c milkflint-*.sha256
+```
+
+The first has to say `Signature Verified`, the second `OK`. A router with
+MilkFlint has the key already:
+`usign -V -m <file>.sha256 -P /usr/share/milkflint/release-keys`.
+
+### Packages you added
+
+**System → Upgrade** takes them along. Before anything is installed it shows
+what each one gets from the new firmware, downloads the ones you leave
+ticked and checks them; the new firmware installs them at its first start,
+without needing the internet. Your settings for them are kept, and a
+service you had turned off stays off. What can't come along is listed with
+the reason, and offered again on **System → Packages** afterwards. Erasing
+settings erases added packages too.
+
+The page can also fetch the newest release from here, when you press
+**Check for a new release**. It never looks by itself.
+
+**Upgrading from 1.0.0b9 or older?** That version's Upgrade page takes no
+packages along. In LuCI, choose **System → Backup / Flash Firmware → Flash
+image**, keep settings and tick the option to include a list of installed
+packages. After the restart, open MilkFlint's **System → Packages** and
+choose what to install. LuCI's list can include dependencies. Without a
+saved list the new firmware can't tell what you added.
+
+The versions may differ from the ones you had. A package from a file of
+your own isn't taken along as that file: if a feed has one by its name,
+that's what you can choose. If you rely on an added driver to get online,
+check that the page lists it under "Can come along".
+
 ### Kernel modules
 
 MilkFlint's kernel isn't OpenWrt's, so OpenWrt's kernel modules (`kmod-*`)
@@ -60,11 +104,10 @@ drivers aren't in the feed.
 
 ## This branch
 
-`milkflint-25.12` uses OpenWrt 25.12-SNAPSHOT
-[`r33513-2781973f34`](https://github.com/openwrt/openwrt/commit/2781973f34246c3ec4a06977e5f974c200c397b4)
-with Linux 6.12.121. The file `version` records this revision and
-`feeds.conf.default` pins the five feeds from the 14 December 2026 Filogic
-build. Use `git diff 2781973f34..HEAD` to see MilkFlint's changes. Updates
+`milkflint-25.12` uses [OpenWrt 25.12.7](https://github.com/openwrt/openwrt/tree/v25.12.7)
+with Linux 6.12.122. The release tag records `r33553-be3d18fc70` in
+`version` and pins the five feeds in `feeds.conf.default`. Use
+`git diff 9b2171e9c4..HEAD` to see MilkFlint's changes. Updates
 preserve the branch history and each MilkFlint release has a tag and
 images on the Releases page.
 
@@ -76,6 +119,7 @@ images on the Releases page.
 | `package/milkflint/milkflint-daemon/` | The Rust router-side daemon and helpers (`milkflintd`, built from `milkflint/rust/`) |
 | `package/milkflint/milkflint-dns/` | Filtered Milk's program, the DNS filter (`milkflint-dns`, built from `milkflint/rust/dns/`); off until its page turns it on |
 | `package/milkflint/` | Newer versions of dnsproxy, miniupnpd, nlbwmon and sqm-scripts; they replace the feeds' copies |
+| `package/milkflint/mwan3/` | mwan3 (GPL-2.0) from OpenWrt's packages feed, for the Multi-WAN page: off until it's set up, with a patch that keeps other routing rules in place |
 | `package/milkflint/adguardhome/` | AdGuard Home (GPL-3.0), packaging AdGuard's official Linux arm64 release with MilkFlint's init and jail; off until its page turns it on (see [AdGuard Home](#adguard-home)) |
 | `package/milkflint/gawk/` | GNU awk (GPL-3.0) from OpenWrt's packages feed, installed as `gawk` only (not as the system's `awk`) and without readline, for banIP |
 | `milkflint/ui/` | The web interface's source (React, TypeScript) |
@@ -107,7 +151,7 @@ for their kernel (`CONFIG_VERSION_KMODS_REPO`), which only has the
 releases' kernels: if you change the kernel, its modules are the
 `kmod-*.apk` files in `bin/targets/mediatek/filogic/packages/`.
 
-To build the web interface after changing it (Node.js 24 and pnpm):
+To build the web interface after changing it (Node.js 24 or 26, and pnpm):
 
 ```bash
 cd milkflint/ui
@@ -133,9 +177,9 @@ chain around it: devices still ask the router, which sends their lookups
 to AdGuard Home with their own address, and AdGuard Home sends what it
 doesn't block (and hasn't cached) to the router's dnsmasq, which uses the
 DNS page's servers.
-If AdGuard Home stops answering, the router answers them itself,
-unfiltered, until it does again. MilkFlint is not made or endorsed by
-AdGuard; "AdGuard" is their trademark.
+If AdGuard Home stops answering, lookups fail until it's back, so nothing
+goes unfiltered; a switch on its page has the router answer them itself
+instead. MilkFlint is not made or endorsed by AdGuard; "AdGuard" is their trademark.
 
 **How it's packaged.** `package/milkflint/adguardhome/` downloads AdGuard's
 official `AdGuardHome_linux_arm64.tar.gz` release from GitHub (verified by
