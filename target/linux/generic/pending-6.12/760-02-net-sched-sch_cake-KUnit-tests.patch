@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit 6174485eb28b2ab84030340b632c916d8b9abe72 (base..main):
+Generated from cake/ commit a4231ffe9e61531abf0cd60332299b12c226909d (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -101,6 +101,7 @@ a3d3aa6130fb net/sched: sch_cake: bound the first receive-window probes
 c02a568a051e net/sched: sch_cake: share startup with queued sparse downloads
 5a275f5d3ee9 net/sched: sch_cake: recover from repeated grouped probe stops
 6174485eb28b net/sched: sch_cake: enable recovery hold and WAN delay tracking
+a4231ffe9e61 net/sched: sch_cake: a priority picks a tin only with a major
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -131,10 +132,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..2f157f6
+index 0000000..0e0a4ab
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,16406 @@
+@@ -0,0 +1,16492 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -238,6 +239,14 @@ index 0000000..2f157f6
 +	if (l4_hash)
 +		skb_set_hash(skb, l4_hash, PKT_HASH_TYPE_L4);
 +	return skb;
++}
++
++/* The priority that picks @sch's @nth tin, from 1, as a tc filter sets it: a
++ * cake_mq sub-cake has no handle, and goes by its parent's
++ */
++static u32 cake_test_tin_prio(const struct Qdisc *sch, u32 nth)
++{
++	return TC_H_MAKE(sch->handle ?: sch->parent, nth);
 +}
 +
 +/* What cake_hash() computed for every packet before the host hashes waited
@@ -3255,6 +3264,7 @@ index 0000000..2f157f6
 +	q->config->rate_bps = rate;
 +	q->config->tin_mode = tin_mode;
 +	spin_lock_init(qdisc_lock(sch));
++	sch->handle = TC_H_MAKE(2 << 16, 0);
 +	sch->limit = 10240;
 +	q->tins = cake_test_alloc(test, CAKE_MAX_TINS * sizeof(*q->tins));
 +	for (t = 0; t < CAKE_MAX_TINS; t++) {
@@ -3509,7 +3519,7 @@ index 0000000..2f157f6
 +	for (i = 0; i < 8; i++) {
 +		skb[i] = cake_test_skb(test, false, IPPROTO_UDP, 5, 41000 + i, 0);
 +		/* steered to a tin by priority, as a tc filter can */
-+		skb[i]->priority = TC_H_MAKE(sch->handle, tins[i / 2] + 1);
++		skb[i]->priority = cake_test_tin_prio(sch, tins[i / 2] + 1);
 +		if (!tins[i / 2])
 +			tin0_backlog += skb[i]->len;
 +		kunit_remove_action(test, cake_test_free_skb, skb[i]);
@@ -4674,8 +4684,9 @@ index 0000000..2f157f6
 +/* cake_mq on @mq's device as cake_mq_init() leaves it, its first @n
 + * sub-cakes live: the root's config, shared by every sub-cake, at @rate in
 + * @tin_mode with triple-isolate; its host tables; each live sub-cake's tins
-+ * and flows set up, its lock and watchdogs ready, its handle 2: on, and
-+ * emptied and its watchdogs cancelled with the test
++ * and flows set up, its lock and watchdogs ready, and emptied and its
++ * watchdogs cancelled with the test. The root is 1:, and the sub-cakes its
++ * classes 1:1 on, without a handle (mq_init_common()).
 + */
 +static struct Qdisc *cake_test_mq_root(struct kunit *test, struct cake_test_mq *mq, int n,
 +				       u64 rate, u8 tin_mode)
@@ -4686,6 +4697,7 @@ index 0000000..2f157f6
 +	int i, t, j;
 +
 +	root->dev_queue = netdev_get_tx_queue(mq->dev, 0);
++	root->handle = TC_H_MAKE(1 << 16, 0);
 +	cake_config_init(cfg, true);
 +	cfg->rate_bps = rate;
 +	cfg->tin_mode = tin_mode;
@@ -4701,7 +4713,8 @@ index 0000000..2f157f6
 +			continue;
 +		spin_lock_init(qdisc_lock(sch));
 +		sch->limit = 10240;
-+		sch->handle = TC_H_MAKE((i + 2) << 16, 0);
++		sch->parent = TC_H_MAKE(root->handle, i + 1);
++		sch->flags |= TCQ_F_ONETXQUEUE | TCQ_F_NOPARENT;
 +		q->tins = cake_test_alloc(test, CAKE_MAX_TINS * sizeof(*q->tins));
 +		for (t = 0; t < CAKE_MAX_TINS; t++) {
 +			struct cake_tin_data *b = &q->tins[t];
@@ -4819,7 +4832,7 @@ index 0000000..2f157f6
 +									  10 + 2 * s + h, 40000 + t, 0);
 +
 +					kunit_remove_action(test, cake_test_free_skb, x);
-+					x->priority = TC_H_MAKE(mq->sch[s]->handle, t + 1);
++					x->priority = cake_test_tin_prio(mq->sch[s], t + 1);
 +					/* full-sized to CAKE: a flow's quantum lasts one */
 +					qdisc_skb_cb(x)->pkt_len = 1514;
 +					skb[s][t][h][i] = x;
@@ -4831,7 +4844,7 @@ index 0000000..2f157f6
 +	}
 +	late = cake_test_skb(test, false, IPPROTO_TCP, 12, 40002, 0);
 +	kunit_remove_action(test, cake_test_free_skb, late);
-+	late->priority = TC_H_MAKE(mq->sch[1]->handle, 3);
++	late->priority = cake_test_tin_prio(mq->sch[1], 3);
 +
 +	/* three packets for each of two hosts' flows in each tin; half sent,
 +	 * their flows bulk; then a fourth for each, so every tin has some
@@ -4853,7 +4866,7 @@ index 0000000..2f157f6
 +				ok &= cake_test_in(mq->sch[s], skb[s][t][h][3]);
 +	}
 +	/* sub-cake 0's buffer full: a drop builds its heap */
-+	extra[0]->priority = TC_H_MAKE(mq->sch[0]->handle, 2);
++	extra[0]->priority = cake_test_tin_prio(mq->sch[0], 2);
 +	q0->buffer_limit = q0->buffer_used;
 +	cake_test_in(mq->sch[0], extra[0]);
 +	q0->buffer_limit = ~0;
@@ -5983,7 +5996,7 @@ index 0000000..2f157f6
 +	KUNIT_ASSERT_NOT_NULL(test, root);
 +	kunit_remove_action(test, cake_test_free_skb, skb);
 +	/* the Bulk tin: diffserv4's first by priority (bulk_order) */
-+	skb->priority = TC_H_MAKE(mq->sch[0]->handle, 1);
++	skb->priority = cake_test_tin_prio(mq->sch[0], 1);
 +	rcu_read_lock_bh();
 +	ok = cake_test_enqueue(mq->sch[0], skb) == NET_XMIT_SUCCESS;
 +	ok &= cake_test_out(mq->sch[0], skb);
@@ -5996,6 +6009,79 @@ index 0000000..2f157f6
 +	cake_mq_publish(q, ktime_get_ns());
 +	KUNIT_EXPECT_EQ(test, q->mq_weight, CAKE_MQ_UNIT >> 4);
 +	KUNIT_EXPECT_EQ(test, q->mq_seen_tins, 0);
++}
++
++/* How many packets @sch, in diffserv4, puts in another tin than it should.
++ * One of each mark with every TC_PRIO_* and none goes by its mark, and so
++ * does one whose priority is for another qdisc. One whose priority is for
++ * @sch goes to the tin it names, if @steer: @sch has a major to name.
++ */
++static u32 cake_test_tins_wrong(struct Qdisc *sch, struct sk_buff *skb, bool steer)
++{
++	static const struct {
++		u8 dscp, tin;
++	} marks[] = {
++		{ 0, 0 }, { 8, 1 },	/* CS1: Bulk */
++		{ 34, 2 }, { 38, 2 },	/* AF41, AF43: Video */
++		{ 46, 3 },		/* EF: Voice */
++	};
++	struct cake_sched_data *q = qdisc_priv(sch);
++	u32 wrong = 0, prio;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(marks); i++) {
++		struct cake_tin_data *own = &q->tins[marks[i].tin];
++
++		ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, marks[i].dscp << 2);
++		for (prio = 0; prio <= TC_PRIO_MAX; prio++) {
++			skb->priority = prio;
++			wrong += cake_select_tin(sch, skb, ktime_get()) != own;
++			skb->priority = TC_H_MAKE(7 << 16, prio);
++			wrong += cake_select_tin(sch, skb, ktime_get()) != own;
++		}
++		for (prio = 1; steer && prio <= 4; prio++) {
++			skb->priority = cake_test_tin_prio(sch, prio);
++			wrong += cake_select_tin(sch, skb, ktime_get()) !=
++				 &q->tins[bulk_order[prio - 1]];
++		}
++		/* there is no fifth */
++		skb->priority = cake_test_tin_prio(sch, 5);
++		wrong += cake_select_tin(sch, skb, ktime_get()) != own;
++	}
++	return wrong;
++}
++
++/* A priority picks the tin only with the qdisc's own major. cake_mq's
++ * sub-cakes have handle 0, which every plain priority's major matched: an
++ * IPv4 AF41 packet, TC_PRIO_BULK once forwarded, went to Best Effort and an
++ * AF43 one, TC_PRIO_INTERACTIVE_BULK, to Voice, both Video by their marks.
++ * And cake_mq's own major picked nothing. The same for a cake with no handle,
++ * as net.core.default_qdisc makes it; one with a handle is as before.
++ */
++static void cake_test_prio_picks_tin(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct Qdisc *root = cake_test_mq_root(test, mq, 2, 12500000, CAKE_DIFFSERV_DIFFSERV4);
++	struct sk_buff *skb = cake_test_skb(test, false, IPPROTO_UDP, 5, 41000, 0);
++	struct cake_test_mq *plain = cake_test_mq_alloc(test);
++	u32 wrong[4];
++
++	KUNIT_ASSERT_NOT_NULL(test, root);
++	cake_test_cake_live(test, plain, 0, 12500000, CAKE_DIFFSERV_DIFFSERV4);
++
++	rcu_read_lock_bh();
++	wrong[0] = cake_test_tins_wrong(mq->sch[0], skb, true);
++	wrong[1] = cake_test_tins_wrong(mq->sch[1], skb, true);
++	wrong[2] = cake_test_tins_wrong(plain->sch[0], skb, true);
++	plain->sch[0]->handle = 0;
++	wrong[3] = cake_test_tins_wrong(plain->sch[0], skb, false);
++	rcu_read_unlock_bh();
++
++	KUNIT_EXPECT_EQ(test, mq->sch[0]->handle, 0);
++	KUNIT_EXPECT_EQ(test, wrong[0], 0);
++	KUNIT_EXPECT_EQ(test, wrong[1], 0);
++	KUNIT_EXPECT_EQ(test, wrong[2], 0);
++	KUNIT_EXPECT_EQ(test, wrong[3], 0);
 +}
 +
 +/* With its failsafe due, the shaper lets the next packet go at once, as
@@ -6995,7 +7081,7 @@ index 0000000..2f157f6
 +	cake_test_pkts(test, skb, 2, 5, 100);
 +	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
 +	for (i = 0; i < 2; i++)
-+		skb[i]->priority = TC_H_MAKE(sch->handle, 1);	/* tin 0 */
++		skb[i]->priority = cake_test_tin_prio(sch, 1);	/* tin 0 */
 +	rcu_read_lock_bh();
 +	for (i = 0; i < 2; i++)
 +		ret |= !cake_test_in(sch, skb[i]);
@@ -7425,7 +7511,7 @@ index 0000000..2f157f6
 +				       40000 + prandom_u32_state(&rnd) % 16, 0);
 +		qdisc_skb_cb(skb[i])->pkt_len = 64 + prandom_u32_state(&rnd) % 1450;
 +		/* a tin each, of those there are */
-+		skb[i]->priority = 1 + prandom_u32_state(&rnd) % 8;
++		skb[i]->priority = cake_test_tin_prio(sch, 1 + prandom_u32_state(&rnd) % 8);
 +	}
 +	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
 +
@@ -8769,7 +8855,7 @@ index 0000000..2f157f6
 +
 +	KUNIT_ASSERT_NOT_NULL(test, root);
 +	kunit_remove_action(test, cake_test_free_skb, skb);
-+	skb->priority = TC_H_MAKE(mq->sch[0]->handle, 3);	/* tin 2 */
++	skb->priority = cake_test_tin_prio(mq->sch[0], 3);	/* tin 2 */
 +	qdisc_skb_cb(skb)->pkt_len = 1514;
 +
 +	rcu_read_lock_bh();
@@ -8836,9 +8922,9 @@ index 0000000..2f157f6
 +		skb[i] = cake_test_skb(test, false, IPPROTO_UDP, 5 + i, 42000 + i, 0);
 +		qdisc_skb_cb(skb[i])->pkt_len = 1514;
 +	}
-+	skb[0]->priority = TC_H_MAKE(sch->handle, 3);	/* tin 2 */
-+	skb[1]->priority = TC_H_MAKE(sch->handle, 3);	/* tin 2 */
-+	skb[2]->priority = TC_H_MAKE(sch->handle, 1);	/* tin 0 */
++	skb[0]->priority = cake_test_tin_prio(sch, 3);	/* tin 2 */
++	skb[1]->priority = cake_test_tin_prio(sch, 3);	/* tin 2 */
++	skb[2]->priority = cake_test_tin_prio(sch, 1);	/* tin 0 */
 +
 +	kunit_remove_action(test, cake_test_free_skb, skb[0]);
 +	rcu_read_lock_bh();
@@ -16377,6 +16463,7 @@ index 0000000..2f157f6
 +	KUNIT_CASE(cake_test_mq_bulk_burst),
 +	KUNIT_CASE(cake_test_mq_bulk_demand),
 +	KUNIT_CASE(cake_test_mq_bulk_seen),
++	KUNIT_CASE(cake_test_prio_picks_tin),
 +	KUNIT_CASE(cake_test_mq_host_load_shared),
 +	KUNIT_CASE(cake_test_mq_host_queues),
 +	KUNIT_CASE(cake_test_mq_host_retag),
