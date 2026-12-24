@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit a4231ffe9e61531abf0cd60332299b12c226909d (base..main):
+Generated from cake/ commit 653c1c47218724ab2dc4df8e933004b1d7f9d2c8 (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -102,6 +102,15 @@ c02a568a051e net/sched: sch_cake: share startup with queued sparse downloads
 5a275f5d3ee9 net/sched: sch_cake: recover from repeated grouped probe stops
 6174485eb28b net/sched: sch_cake: enable recovery hold and WAN delay tracking
 a4231ffe9e61 net/sched: sch_cake: a priority picks a tin only with a major
+18dfd42aeb70 net/sched: sch_cake: remove rtt_interval
+30b2a125e270 net/sched: sch_cake: rwnd_clamp: a lone download in a tin has the whole line
+adb868e7b57a net/sched: sch_cake: cobalt_one_step: one step to the next signal, not two
+e28898871e1b net/sched: sch_cake: no watchdog slack where it seldom saves a wake
+a38a097f2e77 net/sched: sch_cake: sparse_wake: Best Effort's small packets on time too
+0068748ba974 net/sched: sch_cake: dscp_restore's memo is one connection's
+8653190501ce net/sched: sch_cake: test the stall grant beside pings and other downloads
+59efec2ba87e net/sched: sch_cake: rtt_track: two comments from before rwnd_clamp
+653c1c472187 net/sched: sch_cake: KUnit: sparse_ahead's rate test counts every pause
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -132,10 +141,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..0e0a4ab
+index 0000000..a5a1544
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,16492 @@
+@@ -0,0 +1,16307 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -2703,6 +2712,49 @@ index 0000000..0e0a4ab
 +	return r;
 +}
 +
++/* The slack only where a late wake saves one: the packets waiting take less
++ * than it each, by their average at the shaper's rate. Not for full-size ones
++ * under 40 Mbit/s, nor for large GSO packets at 820; for ACKs even at 5.
++ */
++static void cake_test_wake_slack_slow(struct kunit *test)
++{
++	static const struct { u32 mbit, qlen, len; bool slack; } c[] = {
++		{ 1000, 1, 1514, true }, { 820, 100, 1514, true }, { 41, 1, 1514, true },
++		{ 40, 1, 1514, false }, { 20, 300, 1514, false }, { 1, 1, 64, false },
++		{ 5, 40, 84, true }, { 90, 500, 64, true },
++		{ 820, 10, 65226, false }, { 820, 10, 9000, true }, { 820, 1, 30276, true },
++		/* the whole of the largest memory limit, in 1514s */
++		{ 820, 2836000, 1514, true }, { 1, 2836000, 1514, false },
++	};
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct hrtimer *timer = &q->watchdog.timer;
++	u64 at = ktime_get_ns() + 10 * NSEC_PER_SEC;
++	struct Qdisc *sch = mq->sch[0];
++	int i;
++
++	qdisc_watchdog_init(&q->watchdog, sch);
++	qdisc_watchdog_init(&q->mq_watchdog, sch);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_cancel_watchdogs, q));
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		cake_set_rate(b, c[i].mbit * 125000ULL, 1514, 5 * NSEC_PER_MSEC,
++			      100 * NSEC_PER_MSEC);
++		q->rate_ns = b->tin_rate_ns;
++		q->rate_shft = b->tin_rate_shft;
++		sch->q.qlen = c[i].qlen;
++		sch->qstats.backlog = c[i].qlen * c[i].len;
++		/* later each time: the timer is set again, not left */
++		at += NSEC_PER_SEC;
++		cake_watchdog(q, at);
++		KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires_tv64(timer), at);
++		KUNIT_EXPECT_EQ_MSG(test, hrtimer_get_expires_tv64(timer) - at,
++				    c[i].slack * CAKE_WAKE_SLACK_US * NSEC_PER_USEC, "case %d", i);
++	}
++	sch->q.qlen = 0;
++	sch->qstats.backlog = 0;
++}
++
 +/* Woken late, a run sends every packet that came due: at 500 Mbit/s a
 + * 1514-byte packet takes ~24 us, so 100 us of slack sends five a wakeup.
 + * No packet leaves early or more than the slack late, so the rate holds and
@@ -2740,13 +2792,11 @@ index 0000000..0e0a4ab
 +static struct {
 +	unsigned int ecn_fail_count, l4s_ramp, sparse_ahead_us, wake_slack_us;
 +	bool dscp_restore, mq_bulk_ahead, mq_bulk_split, priority_wake;
++	bool cobalt_one_step, sparse_wake;
 +	/* rtt_track: the switch, the table and the hooks' static key */
 +	bool rtt_track, rtt_on, rtt_gone;
 +	struct cake_rtt_table *rtt_table;
 +	struct cake_rtt_wan *rtt_wan;
-+	/* rtt_interval and its static key */
-+	unsigned int rtt_interval;
-+	bool rtt_iv_on;
 +	/* rwnd_clamp: the switch and its static key */
 +	unsigned int rwnd_clamp;
 +	bool rwnd_on;
@@ -3236,7 +3286,7 @@ index 0000000..0e0a4ab
 +	KUNIT_ASSERT_TRUE(test, e.v.ecn_ignored);
 +	for (i = 0; i < 100000 && e.v.count; i++) {
 +		e.now = max(ktime_add_ns(e.now, 1), e.v.drop_next);
-+		cobalt_queue_empty(&e.v, &e.p, e.now, 0);
++		cobalt_queue_empty(&e.v, &e.p, e.now);
 +	}
 +	KUNIT_EXPECT_EQ(test, e.v.count, 0);
 +	KUNIT_EXPECT_FALSE(test, e.v.ecn_ignored);
@@ -5450,7 +5500,7 @@ index 0000000..0e0a4ab
 +
 +	for (busy = 0; busy < 2; busy++) {
 +		struct cake_test_mq *mq = cake_test_mq_alloc(test);
-+		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 1250000,
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 125000000,
 +								CAKE_DIFFSERV_DIFFSERV4);
 +		struct hrtimer *timer = &q->watchdog.timer;
 +		struct Qdisc *sch = mq->sch[0];
@@ -5628,6 +5678,75 @@ index 0000000..0e0a4ab
 +	KUNIT_EXPECT_FALSE(test, cake_priority_due(q, at));
 +}
 +
++/* sparse_wake: a small sparse packet in Best Effort, or in besteffort's one
++ * tin, has the watchdog on time as one in Voice has; not a full-size one, nor
++ * one behind a flow with more queued, nor while a tin above goes first with a
++ * packet that isn't one; and Bulk's never. Off, none of it.
++ */
++static void cake_test_sparse_wake(struct kunit *test)
++{
++	static const struct { u8 mode, dscp; u32 len; int n; bool above, on; } c[] = {
++		{ CAKE_DIFFSERV_DIFFSERV4, 0, 100, 1, false, true },
++		{ CAKE_DIFFSERV_DIFFSERV3, 0, 512, 1, false, true },
++		{ CAKE_DIFFSERV_BESTEFFORT, 0, 100, 1, false, true },
++		{ CAKE_DIFFSERV_DIFFSERV4, 0, 513, 1, false, false },
++		{ CAKE_DIFFSERV_DIFFSERV4, 0, 100, 2, false, false },
++		{ CAKE_DIFFSERV_DIFFSERV4, 0, 100, 1, true, false },
++		{ CAKE_DIFFSERV_DIFFSERV4, 8, 100, 1, false, false },
++		{ CAKE_DIFFSERV_DIFFSERV8, 0, 100, 1, false, false },
++	};
++	int i, on;
++
++	for (i = 0; i < 2 * ARRAY_SIZE(c); i++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 125000000,
++								c[i / 2].mode);
++		struct hrtimer *timer = &q->watchdog.timer;
++		struct Qdisc *sch = mq->sch[0];
++		ktime_t due = ktime_add_ms(ktime_get(), 10000);
++		struct sk_buff *skb[2], *voice;
++		s64 late, first = 0, want;
++		bool ok = true;
++		int k;
++
++		on = i & 1;
++		KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++		WRITE_ONCE(sparse_wake, on);
++		/* of its own: Voice's has nothing to do with Best Effort's */
++		WRITE_ONCE(priority_wake, false);
++		cake_test_pkts(test, skb, c[i / 2].n, 5, c[i / 2].len);
++		cake_test_pkts(test, &voice, 1, 6, 1514);
++		cake_test_set_dsfield(voice, 46 << 2);
++		rcu_read_lock_bh();
++		q->time_next_packet = due;
++		q->failsafe_next_packet = due;
++		if (c[i / 2].above)
++			ok &= cake_test_in(sch, voice);
++		else
++			kfree_skb(voice);
++		for (k = 0; k < c[i / 2].n; k++) {
++			cake_test_set_dsfield(skb[k], c[i / 2].dscp << 2);
++			ok &= cake_test_in(sch, skb[k]);
++			if (!k)
++				first = hrtimer_get_expires_tv64(timer) - ktime_to_ns(due);
++		}
++		/* set afresh: one already on time is left so */
++		qdisc_watchdog_cancel(&q->watchdog);
++		ok &= !cake_dequeue(sch);
++		late = hrtimer_get_expires_tv64(timer) - ktime_to_ns(due);
++		rcu_read_unlock_bh();
++		KUNIT_EXPECT_TRUE(test, ok);
++		KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires(timer), due);
++		want = on && c[i / 2].on ? 0 : CAKE_WAKE_SLACK_US * NSEC_PER_USEC;
++		KUNIT_EXPECT_EQ_MSG(test, late, want, "case %d on %d", i / 2, on);
++		/* the packet that finds the CAKE empty sets it the same way */
++		if (c[i / 2].n == 1)
++			KUNIT_EXPECT_EQ_MSG(test, first, want, "case %d on %d", i / 2, on);
++		WRITE_ONCE(priority_wake, true);
++	}
++	WRITE_ONCE(sparse_wake, false);
++}
++
 +/* A successful send also arms the watchdog. The Video packet behind
 + * Voice is due and alone, but only small enough without link overhead.
 + */
@@ -5647,6 +5766,8 @@ index 0000000..0e0a4ab
 +
 +		KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
 +		q->config->rate_overhead = overhead;
++		/* over what the packet left takes at this rate */
++		WRITE_ONCE(wake_slack_us, USEC_PER_SEC);
 +		cake_test_pkts(test, &video, 1, 5, 512);
 +		cake_test_pkts(test, &voice, 1, 6, 1514);
 +		cake_test_set_dsfield(video, 34 << 2);
@@ -5661,7 +5782,7 @@ index 0000000..0e0a4ab
 +		KUNIT_ASSERT_TRUE(test, ok);
 +		KUNIT_EXPECT_EQ(test, sch->q.qlen, 1);
 +		KUNIT_EXPECT_EQ(test, soft, q->time_next_packet);
-+		KUNIT_EXPECT_EQ(test, hard - soft, overhead * CAKE_WAKE_SLACK_US * NSEC_PER_USEC);
++		KUNIT_EXPECT_EQ(test, hard - soft, overhead * NSEC_PER_SEC);
 +	}
 +}
 +
@@ -7910,11 +8031,13 @@ index 0000000..0e0a4ab
 +			kfree_skb(out);
 +			rcu_read_unlock_bh();
 +			now = ktime_get_ns();
-+			gap[on] = max(gap[on], now - last);
++			/* the loop takes some 10 us: longer is a pause */
++			if (now - last > 100 * NSEC_PER_USEC)
++				gap[on] += now - last;
 +			last = now;
 +			udelay(10);
 +		}
-+		kunit_info(test, "sparse_ahead_us %d: %llu bytes in 10 ms, longest pause %llu us",
++		kunit_info(test, "sparse_ahead_us %d: %llu bytes in 10 ms, %llu us of pauses",
 +			   on ? 1000 : 0, sent[on], div_u64(gap[on], 1000));
 +	}
 +	/* 1 ms at the rate, a packet either way at the end, and the pauses */
@@ -8258,6 +8381,105 @@ index 0000000..0e0a4ab
 +	KUNIT_EXPECT_EQ(test, cake_test_memo_dscp(mq, 0, skb2, 0, now, &tin2), 46);
 +	KUNIT_EXPECT_EQ(test, tin1, q->tin_index[46]);
 +	KUNIT_EXPECT_EQ(test, tin2, q->tin_index[46]);
++}
++
++/* The memo is one connection's: another with the same flow hash, or in the
++ * same queue with the same tag, looks its own up, and so does the first when
++ * it comes back
++ */
++static void cake_test_dscp_memo_connection(struct kunit *test)
++{
++	static const struct { u8 host; int sent; u8 want; } c[] = {
++		{ 2, 46, 46 }, { 2, 10, 46 }, { 3, 26, 26 }, { 3, 10, 26 }, { 2, 34, 34 },
++		{ 4, 0, 0 }, { 2, 18, 18 },
++	};
++	ktime_t now = ktime_get();
++	int mode, i;
++
++	if (!rcu_access_pointer(nf_ct_hook))
++		kunit_skip(test, "nf_conntrack isn't loaded");
++	for (mode = 0; mode < 2; mode++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q;
++
++		q = cake_test_memo_cake(test, mq, 0, mode ? CAKE_DIFFSERV_DIFFSERV4 :
++				    CAKE_DIFFSERV_BESTEFFORT, CAKE_FLOW_TRIPLE);
++		for (i = 0; i < ARRAY_SIZE(c); i++) {
++			struct sk_buff *skb = cake_test_download_host(test, c[i].host, c[i].sent);
++			u32 tin = 0;
++			u8 got;
++
++			if (mode) {
++				skb_set_hash(skb, 0x12345678, PKT_HASH_TYPE_L4);
++				got = cake_test_memo_dscp(mq, 0, skb, 0, now, &tin);
++				KUNIT_EXPECT_EQ(test, tin, q->tin_index[c[i].want]);
++			} else {
++				rcu_read_lock_bh();
++				q->tins[0].tags[7] = 0x12345678;
++				cake_restore_memo(q, &q->tins[0], 7, skb, now);
++				rcu_read_unlock_bh();
++				got = cake_test_dsfield(skb) >> 2;
++			}
++			KUNIT_EXPECT_EQ_MSG(test, got, c[i].want, "mode %d packet %d", mode, i);
++		}
++	}
++}
++
++/* What a packet's connection is told by: every part of its addresses, its
++ * protocol and its ports, IPv4 and IPv6; the same for each of its packets,
++ * whatever their DSCP, length and TTL. A fragment, an IPv6 extension header
++ * and a packet cut short before its ports can't be told.
++ */
++static void cake_test_dscp_check(struct kunit *test)
++{
++	u32 seen[14], check, again;
++	int v6, k, j, n;
++
++	for (v6 = 0; v6 < 2; v6++) {
++		n = 0;
++		for (k = 0; k < 7; k++) {
++			struct sk_buff *skb = cake_test_skb(test, v6, k == 5 ? IPPROTO_UDP :
++							    k == 6 ? IPPROTO_ICMP : IPPROTO_TCP,
++							    k == 1 ? 3 : 2, k == 2 ? 40001 : 40000,
++							    0);
++
++			if (k == 3)
++				tcp_hdr(skb)->dest = htons(80);
++			if (k == 4 && v6)
++				ipv6_hdr(skb)->daddr.s6_addr[7]++;
++			else if (k == 4)
++				ip_hdr(skb)->daddr = htonl(0x01010102);
++			/* the same ports whichever the protocol */
++			if (k == 5)
++				udp_hdr(skb)->dest = htons(443);
++			KUNIT_ASSERT_TRUE(test, cake_dscp_check(skb, &check));
++			for (j = 0; j < n; j++)
++				KUNIT_EXPECT_NE_MSG(test, seen[j], check, "v6 %d: %d as %d", v6, k, j);
++			seen[n++] = check;
++			cake_test_set_dsfield(skb, 46 << 2);
++			if (v6)
++				ipv6_hdr(skb)->hop_limit--;
++			else
++				ip_hdr(skb)->ttl--;
++			skb_put_zero(skb, 100);
++			KUNIT_ASSERT_TRUE(test, cake_dscp_check(skb, &again));
++			KUNIT_EXPECT_EQ(test, again, check);
++		}
++	}
++	for (k = 0; k < 5; k++) {
++		struct sk_buff *skb = cake_test_skb(test, k == 2 || k == 4, IPPROTO_TCP, 2, 40000,
++						    0);
++
++		if (k == 0)
++			ip_hdr(skb)->frag_off = htons(IP_MF);
++		else if (k == 1)
++			ip_hdr(skb)->frag_off = htons(100);
++		else if (k == 2)
++			ipv6_hdr(skb)->nexthdr = NEXTHDR_FRAGMENT;
++		else
++			__skb_trim(skb, skb_transport_offset(skb) + 3);
++		KUNIT_EXPECT_FALSE_MSG(test, cake_dscp_check(skb, &check), "case %d", k);
++	}
 +}
 +#endif
 +
@@ -9695,10 +9917,6 @@ index 0000000..0e0a4ab
 +		s.full += c->full;
 +		s.late += c->late;
 +		s.clash += c->clash;
-+		s.iv_short += c->iv_short;
-+		s.iv_long += c->iv_long;
-+		s.iv_raised += c->iv_raised;
-+		s.iv_ns += c->iv_ns;
 +	}
 +	return s;
 +}
@@ -12210,311 +12428,10 @@ index 0000000..0e0a4ab
 +		kunit_info(test, "a TCP ACK, %s: %llu ns", what[mode], div_u64(best[mode], n));
 +}
 +
-+/* rtt_interval: a flow's own COBALT interval from its connection's round
-+ * trips. The connections here are set up with their estimates as given, of
-+ * generation 0, each side's filter holding one figure (cake_rtt_est()) from
-+ * a sample at CAKE_TEST_IV_MS, the clock the figures are taken at.
-+ */
-+#define CAKE_TEST_IV_MS		1000000
-+
-+static void cake_test_iv_conn(struct cake_rtt_conn *c, u32 wan_us, u32 lan_us)
-+{
-+	memset(c, 0, sizeof(*c));
-+	c->far.cur = wan_us ?: CAKE_RTT_NONE;
-+	c->far.prev = CAKE_RTT_NONE;
-+	c->far.at = wan_us ? CAKE_TEST_IV_MS : 0;
-+	c->home.cur = lan_us ?: CAKE_RTT_NONE;
-+	c->home.prev = CAKE_RTT_NONE;
-+	c->home.at = lan_us ? CAKE_TEST_IV_MS : 0;
-+}
-+
-+/* @c's figure in a tin of @target and @interval, at CAKE_TEST_IV_MS */
-+static u16 cake_test_iv_own(const struct cake_rtt_conn *c, u32 pct, u64 target, u64 interval)
-+{
-+	return cake_own_rtt(c, 0, CAKE_TEST_IV_MS, pct, target, interval);
-+}
-+
-+/* The interval a flow of @c's gets in a tin of @target and @interval (ns) */
-+static u64 cake_test_iv_of(const struct cake_rtt_conn *c, u32 pct, u64 target, u64 interval)
-+{
-+	u16 own = cake_test_iv_own(c, pct, target, interval);
-+
-+	return own ? cobalt_own_interval(own, interval, target) : interval;
-+}
-+
-+/* rtt_interval on for the rest of the test (put back by the suite's exit) */
-+static void cake_test_iv_on(unsigned int pct)
-+{
-+	WRITE_ONCE(rtt_interval, pct);
-+	static_branch_enable(&cake_rtt_iv_on);
-+}
-+
-+/* The interval for given round trips: percent of the loop (WAN + LAN) plus
-+ * the target, rounded up by less than own_rtt's unit; at least twice the
-+ * target; the tin's (0 kept) once it is no shorter than that, or past
-+ * own_rtt's range
-+ */
-+static void cake_test_iv_figure(struct kunit *test)
-+{
-+	static const struct {
-+		u32 wan_us, lan_us, pct;
-+		u32 target_us, interval_us;	/* the tin's */
-+		u32 want_us;			/* 0: the tin's interval, own_rtt 0 */
-+	} cases[] = {
-+		/* near servers on a wired LAN, rtt 100ms's tin */
-+		{ 8000, 400, 100, 5000, 100000, 13400 },
-+		{ 20000, 400, 100, 5000, 100000, 25400 },
-+		{ 8000, 400, 200, 5000, 100000, 21800 },
-+		{ 20000, 400, 50, 5000, 100000, 15200 },
-+		/* over Wi-Fi: the LAN side's round trip counts */
-+		{ 20000, 10000, 100, 5000, 100000, 35000 },
-+		/* a far server: shorter by its target's worth, or the tin's */
-+		{ 80000, 400, 100, 5000, 100000, 85400 },
-+		{ 80000, 400, 200, 5000, 100000, 0 },
-+		/* the floor: twice the target */
-+		{ 2000, 500, 100, 5000, 100000, 10000 },
-+		{ 8000, 400, 50, 5000, 100000, 10000 },
-+		{ 1, 1, 1, 5000, 100000, 10000 },
-+		/* the cap: no shorter than the tin's interval is the tin's */
-+		{ 94000, 900, 100, 5000, 100000, 99900 },
-+		{ 94000, 1000, 100, 5000, 100000, 0 },
-+		{ 95000, 1000, 100, 5000, 100000, 0 },
-+		/* a slow tin: a longer target, its interval longer by as much */
-+		{ 8000, 400, 100, 15000, 110000, 30000 },
-+		{ 20000, 400, 100, 15000, 110000, 35400 },
-+		/* a tin whose interval is twice its target: never shorter */
-+		{ 2000, 500, 100, 60000, 120000, 0 },
-+		/* rtt 300ms: up to own_rtt's range (268 ms), then the tin's */
-+		{ 250000, 1000, 100, 15000, 300000, 266000 },
-+		{ 280000, 1000, 100, 15000, 300000, 0 },
-+		/* the largest figures and percent: no overflow */
-+		{ CAKE_RTT_ECHO_US, CAKE_RTT_ECHO_US, CAKE_RTT_IV_MAX, 5000, 100000, 0 },
-+		{ CAKE_RTT_ECHO_US, CAKE_RTT_ECHO_US, CAKE_RTT_IV_MAX, 5000, U32_MAX / 1000, 0 },
-+	};
-+	struct cake_rtt_conn c;
-+	int i;
-+
-+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-+		u64 target = (u64)cases[i].target_us * NSEC_PER_USEC;
-+		u64 interval = (u64)cases[i].interval_us * NSEC_PER_USEC;
-+		u64 want = (u64)cases[i].want_us * NSEC_PER_USEC;
-+		u16 own;
-+		u64 iv;
-+
-+		cake_test_iv_conn(&c, cases[i].wan_us, cases[i].lan_us);
-+		own = cake_test_iv_own(&c, cases[i].pct, target, interval);
-+		iv = cake_test_iv_of(&c, cases[i].pct, target, interval);
-+		if (!want) {
-+			KUNIT_EXPECT_EQ_MSG(test, own, 0, "case %d", i);
-+			KUNIT_EXPECT_EQ_MSG(test, iv, interval, "case %d", i);
-+			continue;
-+		}
-+		KUNIT_EXPECT_NE_MSG(test, own, 0, "case %d", i);
-+		KUNIT_EXPECT_GE_MSG(test, iv, want, "case %d", i);
-+		KUNIT_EXPECT_LT_MSG(test, iv, want + (1 << CAKE_OWN_RTT_SHIFT), "case %d", i);
-+		KUNIT_EXPECT_LT_MSG(test, iv, interval, "case %d", i);
-+	}
-+
-+	/* the effective target at dequeue: many bulk flows' floor of 12 ms
-+	 * over a 5 ms target, for an 8.4 ms loop: 8.4 + 12, at least 24
-+	 */
-+	cake_test_iv_conn(&c, 8000, 400);
-+	KUNIT_EXPECT_EQ(test, cobalt_own_interval(cake_test_iv_own(&c, 100, 5 * NSEC_PER_MSEC,
-+							       100 * NSEC_PER_MSEC),
-+						  100 * NSEC_PER_MSEC, 12 * NSEC_PER_MSEC),
-+			24 * NSEC_PER_MSEC);
-+	cake_test_iv_conn(&c, 20000, 400);
-+	KUNIT_EXPECT_EQ(test, cobalt_own_interval(cake_test_iv_own(&c, 100, 5 * NSEC_PER_MSEC,
-+							       100 * NSEC_PER_MSEC),
-+						  100 * NSEC_PER_MSEC, 12 * NSEC_PER_MSEC),
-+			12 * NSEC_PER_MSEC + round_up(20400 * NSEC_PER_USEC,
-+						      1 << CAKE_OWN_RTT_SHIFT));
-+	/* and never past the tin's */
-+	KUNIT_EXPECT_EQ(test, cobalt_own_interval(U16_MAX, 100 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC),
-+			100 * NSEC_PER_MSEC);
-+}
-+
-+/* No figure, the tin's interval: no connection (not TCP, not tracked), or
-+ * no estimate of either side yet
-+ */
-+static void cake_test_iv_no_estimate(struct kunit *test)
-+{
-+	const u64 target = 5 * NSEC_PER_MSEC, interval = 100 * NSEC_PER_MSEC;
-+	struct cake_rtt_stats st = {};
-+	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
-+	struct cake_flow *flow = &b->flows[0];
-+	struct cake_rtt_conn c;
-+
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(NULL, 100, target, interval), 0);
-+	cake_test_iv_conn(&c, 0, 0);
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	cake_test_iv_conn(&c, 20000, 0);
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	cake_test_iv_conn(&c, 0, 400);
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	cake_test_iv_conn(&c, 20000, 400);
-+	KUNIT_EXPECT_NE(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	/* the filters' "none" in either bin of a side */
-+	c.far.cur = CAKE_RTT_NONE;
-+	c.far.prev = 20000;
-+	KUNIT_EXPECT_NE(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	c.far.prev = CAKE_RTT_NONE;
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	/* a half of another generation (the slot's last connection's) */
-+	c.far.prev = 20000;
-+	c.far.gen = 1;
-+	KUNIT_EXPECT_EQ(test, cake_test_iv_own(&c, 100, target, interval), 0);
-+	c.home.gen = 1;
-+	KUNIT_EXPECT_NE(test, cake_own_rtt(&c, 1, CAKE_TEST_IV_MS, 100, target, interval), 0);
-+	c.far.gen = 0;
-+	c.home.gen = 0;
-+	c.far.prev = CAKE_RTT_NONE;
-+
-+	/* a flow starting without one has the tin's, and says so */
-+	b->cparams.target = target;
-+	b->cparams.interval = interval;
-+	flow->cvars.own_rtt = 1234;
-+	cake_rtt_iv_note(b, flow, cake_test_iv_own(NULL, 100, target, interval), &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	cake_rtt_iv_note(b, flow, cake_test_iv_own(&c, 100, target, interval), &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	KUNIT_EXPECT_EQ(test, st.iv_long, 2);
-+	KUNIT_EXPECT_EQ(test, st.iv_short, 0);
-+}
-+
-+/* A flow (a queue) carrying two connections, A 10 ms away and B 30 ms, and
-+ * packets without a figure: while it holds packets its figure only goes up,
-+ * to the tin's for a packet without one; once empty, the next packet's own
-+ */
-+static void cake_test_iv_bucket(struct kunit *test)
-+{
-+	const u64 target = 5 * NSEC_PER_MSEC, interval = 100 * NSEC_PER_MSEC;
-+	struct sk_buff *skb = cake_test_skb(test, false, IPPROTO_TCP, 2, 40000, 0);
-+	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
-+	struct cake_flow *flow = &b->flows[0];
-+	struct cake_rtt_stats st = {};
-+	struct cake_rtt_conn a, c;
-+	u16 fa, fb;
-+
-+	b->cparams.target = target;
-+	b->cparams.interval = interval;
-+	cake_test_iv_conn(&a, 9500, 500);
-+	cake_test_iv_conn(&c, 29500, 500);
-+	fa = cake_test_iv_own(&a, 100, target, interval);
-+	fb = cake_test_iv_own(&c, 100, target, interval);
-+	KUNIT_ASSERT_GT(test, fb, fa);
-+	KUNIT_ASSERT_GT(test, fa, 0);
-+
-+	/* A into the empty queue, then B: B's */
-+	cake_rtt_iv_note(b, flow, fa, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	flow->head = skb;
-+	cake_rtt_iv_note(b, flow, fb, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fb);
-+	/* A again, B's packets perhaps still queued: B's */
-+	cake_rtt_iv_note(b, flow, fa, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fb);
-+	/* a packet without a figure: the tin's, whatever comes after */
-+	cake_rtt_iv_note(b, flow, 0, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	cake_rtt_iv_note(b, flow, fa, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	/* emptied: afresh from the next packet's */
-+	flow->head = NULL;
-+	cake_rtt_iv_note(b, flow, fa, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	/* B first, then A: B's */
-+	flow->head = NULL;
-+	cake_rtt_iv_note(b, flow, fb, &st);
-+	flow->head = skb;
-+	cake_rtt_iv_note(b, flow, fa, &st);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fb);
-+	flow->head = NULL;
-+
-+	KUNIT_EXPECT_EQ(test, st.iv_short, 3);
-+	KUNIT_EXPECT_EQ(test, st.iv_long, 0);
-+	KUNIT_EXPECT_EQ(test, st.iv_raised, 2);
-+	KUNIT_EXPECT_EQ(test, st.iv_ns, 2 * cobalt_own_interval(fa, interval, target) +
-+					cobalt_own_interval(fb, interval, target));
-+}
-+
-+/* An estimate's age: a figure while both sides' newest samples are at most
-+ * CAKE_RTT_IV_AGE_MS old, none after (either side), none without a sample.
-+ * A connection without timestamps, its handshake all it has, keeps that
-+ * figure as long, then the tin's.
-+ */
-+static void cake_test_iv_age(struct kunit *test)
-+{
-+	const u64 target = 5 * NSEC_PER_MSEC, interval = 100 * NSEC_PER_MSEC;
-+	const u32 t = CAKE_TEST_IV_MS, lim = CAKE_RTT_IV_AGE_MS;
-+	struct cake_test_rtt syn = { .out = true, .flags = TCPHDR_SYN, .seq = 1000, .mss = 1460 };
-+	struct cake_test_rtt synack = { .flags = TCPHDR_SYN | TCPHDR_ACK, .seq = 5000,
-+					.ack = 1001, .mss = 1400 };
-+	struct cake_test_rtt ack = { .out = true, .seq = 1001, .ack = 5001, .data = 1000 };
-+	const u64 t0 = CAKE_TEST_RTT_T0, ms = NSEC_PER_MSEC;
-+	struct cake_rtt_table *tab;
-+	struct cake_rtt_conn c, *hc;
-+	u32 now0;
-+	u8 gen;
-+
-+	KUNIT_EXPECT_EQ(test, lim, 15000);
-+	cake_test_iv_conn(&c, 20000, 400);
-+	KUNIT_EXPECT_NE(test, cake_own_rtt(&c, 0, t + lim, 100, target, interval), 0);
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(&c, 0, t + lim + 1, 100, target, interval), 0);
-+	/* either side alone too old */
-+	c.home.at = t + 10000;
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(&c, 0, t + lim + 1, 100, target, interval), 0);
-+	c.home.at = t;
-+	c.far.at = t + 10000;
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(&c, 0, t + lim + 1, 100, target, interval), 0);
-+	c.home.at = t + 10000;
-+	KUNIT_EXPECT_NE(test, cake_own_rtt(&c, 0, t + 10000 + lim, 100, target, interval), 0);
-+	/* an estimate without a sample's time (none): no figure */
-+	c.far.at = 0;
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(&c, 0, t, 100, target, interval), 0);
-+
-+	/* the handshake only, no timestamps: WAN 30 ms, LAN 4 ms */
-+	tab = cake_test_rtt_table(test, false);
-+	hc = cake_test_rtt_pass(test, tab, &syn, t0, t0);
-+	KUNIT_ASSERT_NOT_NULL(test, hc);
-+	cake_test_rtt_pass(test, tab, &synack, t0 + 30 * ms, t0 + 30 * ms);
-+	cake_test_rtt_pass(test, tab, &ack, t0 + 34 * ms, t0 + 34 * ms);
-+	gen = cake_test_rtt_gen(tab, hc);
-+	KUNIT_ASSERT_TRUE(test, cake_rtt_flags(hc, gen) & CAKE_RTT_F_HS_ONLY);
-+	now0 = cake_rtt_ms(t0 + 34 * ms);
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(hc, gen, now0 + 14000, 100, target, interval),
-+			DIV_ROUND_UP(34000 * NSEC_PER_USEC, 1 << CAKE_OWN_RTT_SHIFT));
-+	/* its data, minutes on, brings no new sample */
-+	ack.seq += 1000;
-+	cake_test_rtt_pass(test, tab, &ack, t0 + 16034 * ms, t0 + 16034 * ms);
-+	KUNIT_EXPECT_EQ(test, cake_own_rtt(hc, gen, now0 + 16000, 100, target, interval), 0);
-+}
-+
-+/* @own steps as @ref does: the same packets at the same times, the same
-+ * signals, the same COBALT state but for the idle timeout
-+ */
-+static bool cake_test_iv_same(struct kunit *test, const struct cake_test_ecn *own,
-+			      const struct cake_test_ecn *ref, int step)
-+{
-+	bool same = own->v.count == ref->v.count &&
-+		    own->v.rec_inv_sqrt == ref->v.rec_inv_sqrt &&
-+		    own->v.dropping == ref->v.dropping &&
-+		    own->v.ecn_marked == ref->v.ecn_marked &&
-+		    own->v.ecn_ignored == ref->v.ecn_ignored &&
-+		    own->v.ecn_strikes == ref->v.ecn_strikes &&
-+		    own->marks == ref->marks && own->drops == ref->drops &&
-+		    (!ref->v.count || own->v.drop_next == ref->v.drop_next);
-+
-+	KUNIT_EXPECT_TRUE_MSG(test, same, "step %d: count %u/%u marks %u/%u drops %u/%u", step,
-+			      own->v.count, ref->v.count, own->marks, ref->marks, own->drops,
-+			      ref->drops);
-+	return same;
-+}
-+
 +/* One packet each to @e[0..n-1], ECN @ecn, after waiting @sojourn, @at ns
 + * after each one's last; their bulk flows @bulk
 + */
-+static void cake_test_iv_packet(struct cake_test_ecn *e, int n, struct sk_buff *skb, u8 ecn,
++static void cake_test_cobalt_packet(struct cake_test_ecn *e, int n, struct sk_buff *skb, u8 ecn,
 +				u64 sojourn, u64 at, u32 bulk)
 +{
 +	int i;
@@ -12548,18 +12465,18 @@ index 0000000..0e0a4ab
 +
 +		KUNIT_ASSERT_EQ(test, e.v.count, 0);
 +		KUNIT_EXPECT_EQ(test, e.v.rec_inv_sqrt, U32_MAX);
-+		cake_test_iv_packet(&e, 1, skb, ecn, over, 80 * ms, 1);
++		cake_test_cobalt_packet(&e, 1, skb, ecn, over, 80 * ms, 1);
 +		KUNIT_EXPECT_TRUE(test, e.v.dropping);
 +		KUNIT_EXPECT_EQ(test, e.v.count, 1);
 +		KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval - 1));
-+		cake_test_iv_packet(&e, 1, skb, ecn, over, NSEC_PER_USEC, 1);
-+		cake_test_iv_packet(&e, 1, skb, ecn, over, e.p.interval - NSEC_PER_USEC - 2, 1);
++		cake_test_cobalt_packet(&e, 1, skb, ecn, over, NSEC_PER_USEC, 1);
++		cake_test_cobalt_packet(&e, 1, skb, ecn, over, e.p.interval - NSEC_PER_USEC - 2, 1);
 +		KUNIT_EXPECT_EQ(test, e.drops + e.marks, pass);
-+		cake_test_iv_packet(&e, 1, skb, ecn, over, 1, 1);
++		cake_test_cobalt_packet(&e, 1, skb, ecn, over, 1, 1);
 +		KUNIT_EXPECT_EQ(test, e.drops, 1);
 +		KUNIT_EXPECT_EQ(test, e.marks, pass);
 +		KUNIT_EXPECT_EQ(test, e.v.count, 2);
-+		cake_test_iv_packet(&e, 1, skb, ecn, 0, 2 * e.p.interval, 1);
++		cake_test_cobalt_packet(&e, 1, skb, ecn, 0, 2 * e.p.interval, 1);
 +		KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval));
 +	}
 +}
@@ -12575,392 +12492,75 @@ index 0000000..0e0a4ab
 +	struct cake_test_ecn e;
 +
 +	cake_test_ecn_init(&e);
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
 +	KUNIT_EXPECT_FALSE(test, e.v.dropping);
 +	KUNIT_EXPECT_EQ(test, e.v.count, 1);
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, ms, 1);
 +	KUNIT_EXPECT_EQ(test, e.marks, 0);
 +	KUNIT_EXPECT_EQ(test, e.v.drop_next, ktime_add_ns(e.now, e.p.interval - 1));
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, e.p.interval, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, 0, ms, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, e.p.interval, 1);
 +	KUNIT_EXPECT_EQ(test, e.marks, 1);
 +	KUNIT_EXPECT_GT(test, e.v.drop_next, e.now);
-+	cake_test_iv_packet(&e, 1, skb, INET_ECN_ECT_0, over, 3 * e.p.interval, 1);
++	cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, 3 * e.p.interval, 1);
 +	KUNIT_EXPECT_EQ(test, e.marks, 2);
 +	KUNIT_EXPECT_EQ(test, e.v.drop_next, e.now);
 +}
 +
-+/* COBALT's timing with a flow's own interval: in step with a COBALT whose
-+ * tin has that interval (the first signal an interval over target, the next
-+ * at interval / sqrt(count), the switch to drops of a flow that ignores
-+ * marks, the count's decay waiting and emptied), and as many times sooner
-+ * than at the tin's own; the effective target's floor; the idle timeout the
-+ * tin's. With the key off, the figure isn't read.
++/* Over target again with a signal due, at counts from 1 up: signalled at
++ * once, and the next signal exactly one step later with cobalt_one_step,
++ * two without it, as upstream; nothing in between, and the count one more
++ * after each signal whichever it is. With no signal due the switch changes
++ * nothing: a whole step from now.
 + */
-+static void cake_test_iv_cobalt(struct kunit *test)
++static void cake_test_cobalt_return(struct kunit *test)
 +{
++	static const u32 counts[] = { 1, 2, 3, 4, 7, 16, 100 };
 +	struct sk_buff *skb = cake_test_skb(test, true, IPPROTO_TCP, 2, 40000, 0);
-+	const u64 us = NSEC_PER_USEC, ms = NSEC_PER_MSEC;
-+	/* [0] its own (10 ms + the 2.5 ms target), [1] a tin of that interval,
-+	 * [2] the tin's 50 ms
-+	 */
-+	struct cake_test_ecn e[3];
-+	const u16 own = DIV_ROUND_UP_ULL(10 * ms, 1 << CAKE_OWN_RTT_SHIFT);
-+	u64 switched[3] = {};
-+	int i, step;
++	const u64 ms = NSEC_PER_MSEC, over = 20 * ms;
++	int i, on;
 +
-+	for (i = 0; i < 3; i++)
-+		cake_test_ecn_init(&e[i]);
-+	e[0].v.own_rtt = own;
-+	e[1].p.interval = e[0].p.target + ((u64)own << CAKE_OWN_RTT_SHIFT);
-+	cake_test_iv_on(100);
++	for (i = 0; i < 2 * ARRAY_SIZE(counts); i++) {
++		u32 count = counts[i / 2];
++		struct cobalt_vars ref = {};
++		struct cake_test_ecn e;
++		u64 first, second, want;
 +
-+	/* an ECT(0) flow that ignores its marks, 20 ms over: marked, then
-+	 * dropped, the three in step but the tin's 4 times later
-+	 */
-+	for (step = 0; step < 4000; step++) {
-+		cake_test_iv_packet(e, 3, skb, INET_ECN_ECT_0, 20 * ms, 250 * us, 1);
-+		for (i = 0; i < 3; i++)
-+			if (!switched[i] && e[i].v.ecn_ignored)
-+				switched[i] = e[i].now - CAKE_TEST_NOW;
-+		if (!cake_test_iv_same(test, &e[0], &e[1], step))
-+			break;
-+		if (switched[2])
-+			break;
++		on = i & 1;
++		WRITE_ONCE(cobalt_one_step, on);
++		cobalt_set_count(&ref, count);
++		cake_test_ecn_init(&e);
++		first = ktime_to_ns(cobalt_control(0, e.p.interval, ref.rec_inv_sqrt));
++
++		/* due a moment ago, and under target since */
++		e.v = ref;
++		e.v.drop_next = ktime_sub_ns(e.now, ms);
++		ref.count++;
++		cobalt_invsqrt(&ref);
++		second = ktime_to_ns(cobalt_control(0, e.p.interval, ref.rec_inv_sqrt));
++		want = on ? second : first + second;
++
++		cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, 0, 1);
++		KUNIT_EXPECT_EQ(test, e.marks, 1);
++		KUNIT_EXPECT_EQ(test, e.v.count, count + 1);
++		KUNIT_EXPECT_EQ_MSG(test, ktime_to_ns(ktime_sub(e.v.drop_next, e.now)), want,
++				    "count %u, one step %d", count, on);
++		cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, want - 1, 1);
++		KUNIT_EXPECT_EQ(test, e.marks, 1);
++		cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, 1, 1);
++		KUNIT_EXPECT_EQ(test, e.marks, 2);
++		KUNIT_EXPECT_EQ(test, e.v.count, count + 2);
++
++		/* back before anything is due */
++		cake_test_ecn_init(&e);
++		cobalt_set_count(&e.v, count);
++		e.v.drop_next = ktime_add_ns(e.now, ms);
++		cake_test_cobalt_packet(&e, 1, skb, INET_ECN_ECT_0, over, 0, 1);
++		KUNIT_EXPECT_EQ(test, e.marks, 0);
++		KUNIT_EXPECT_EQ(test, e.v.count, count);
++		KUNIT_EXPECT_EQ(test, ktime_to_ns(ktime_sub(e.v.drop_next, e.now)), first);
 +	}
-+	KUNIT_EXPECT_GT(test, switched[0], 0);
-+	KUNIT_EXPECT_EQ(test, switched[0], switched[1]);
-+	/* 12.5 ms against 50: the switch a quarter of the time in, to within
-+	 * the steps of a quarter of a millisecond
-+	 */
-+	KUNIT_EXPECT_LE(test, switched[0], switched[2] / 4 + ms);
-+	KUNIT_EXPECT_GE(test, switched[0] + ms, switched[2] / 4);
-+	KUNIT_EXPECT_GT(test, e[0].drops, 0);
-+
-+	/* under target: the count steps down, in step */
-+	for (step = 0; e[1].v.count > 1 && step < 20000; step++) {
-+		cake_test_iv_packet(e, 2, skb, INET_ECN_ECT_0, 1 * ms, 250 * us, 1);
-+		if (!cake_test_iv_same(test, &e[0], &e[1], step))
-+			break;
-+	}
-+	KUNIT_EXPECT_EQ(test, e[0].v.count, 1);
-+	/* emptied, the last step: then idle for the tin's interval, not its own */
-+	e[0].now = e[0].v.drop_next;
-+	e[1].now = e[1].v.drop_next;
-+	cobalt_queue_empty(&e[0].v, &e[0].p, e[0].now, 1);
-+	cobalt_queue_empty(&e[1].v, &e[1].p, e[1].now, 1);
-+	cake_test_iv_same(test, &e[0], &e[1], -1);
-+	KUNIT_EXPECT_EQ(test, e[0].v.count, 0);
-+	cake_test_iv_packet(e, 2, skb, INET_ECN_ECT_0, 1 * ms, 1, 1);
-+	KUNIT_EXPECT_EQ(test, e[0].v.drop_next, ktime_add_ns(e[0].now, e[0].p.interval));
-+	KUNIT_EXPECT_EQ(test, e[1].v.drop_next, ktime_add_ns(e[1].now, e[1].p.interval));
-+
-+	/* emptied with a count: decays as the tin of its interval does */
-+	for (i = 0; i < 2; i++) {
-+		cobalt_set_count(&e[i].v, 40);
-+		e[i].v.drop_next = e[i].now;
-+	}
-+	for (step = 0; e[1].v.count && step < 100; step++)
-+		for (i = 0; i < 2; i++) {
-+			e[i].now = e[i].v.drop_next;
-+			cobalt_queue_empty(&e[i].v, &e[i].p, e[i].now, 1);
-+		}
-+	KUNIT_EXPECT_EQ(test, e[0].v.count, 0);
-+	KUNIT_EXPECT_EQ(test, e[0].now, e[1].now);
-+
-+	/* many bulk flows: 500 of 12 us each, twice over, a floor of 12 ms over
-+	 * the 2.5 ms target: 12 + max(10, 12) ms
-+	 */
-+	for (i = 0; i < 2; i++)
-+		cake_test_ecn_init(&e[i]);
-+	e[0].v.own_rtt = own;
-+	e[1].p.interval = 24 * ms;
-+	for (step = 0; step < 400; step++) {
-+		cake_test_iv_packet(e, 2, skb, INET_ECN_NOT_ECT, 30 * ms, 250 * us, 500);
-+		if (!cake_test_iv_same(test, &e[0], &e[1], step))
-+			break;
-+	}
-+	KUNIT_EXPECT_GT(test, e[0].drops, 2);
-+	/* and emptied, its count decays by the same 24 ms as it built up */
-+	KUNIT_ASSERT_GT(test, e[1].v.count, 1);
-+	for (step = 0; e[1].v.count && step < 100; step++)
-+		for (i = 0; i < 2; i++) {
-+			e[i].now = e[i].v.drop_next;
-+			cobalt_queue_empty(&e[i].v, &e[i].p, e[i].now, 500);
-+			if (i)
-+				cake_test_iv_same(test, &e[0], &e[1], step);
-+		}
-+	KUNIT_EXPECT_EQ(test, e[0].v.count, 0);
-+	KUNIT_EXPECT_EQ(test, e[0].now, e[1].now);
-+
-+	/* off: the figure isn't read, the tin's 50 ms */
-+	static_branch_disable(&cake_rtt_iv_on);
-+	cake_test_ecn_init(&e[0]);
-+	cake_test_ecn_init(&e[2]);
-+	e[0].v.own_rtt = own;
-+	for (step = 0; step < 600; step++) {
-+		cake_test_iv_packet(e, 1, skb, INET_ECN_NOT_ECT, 20 * ms, 250 * us, 1);
-+		cake_test_iv_packet(&e[2], 1, skb, INET_ECN_NOT_ECT, 20 * ms, 250 * us, 1);
-+		if (!cake_test_iv_same(test, &e[0], &e[2], step))
-+			break;
-+	}
-+	KUNIT_EXPECT_GT(test, e[2].drops, 2);
-+}
-+
-+/* A connection of @t's on @home_port with the round trips given, fresh,
-+ * as the CAKE @sch (on the WAN device) has seen its packets: its entry, or
-+ * NULL. Only the home end's packets pass here, so the far half is set up
-+ * for the slot's generation by hand.
-+ */
-+static struct cake_rtt_conn *cake_test_iv_live_conn(struct kunit *test, struct cake_rtt_table *t,
-+						     struct Qdisc *sch, u16 home_port, u32 wan_us,
-+						     u32 lan_us)
-+{
-+	struct cake_test_rtt s = { .out = true, .home_port = home_port, .ts = true, .tsval = 1,
-+				   .data = 100 };
-+	u32 now_ms = cake_rtt_when(cake_rtt_ms(ktime_get_ns()));
-+	struct cake_rtt_conn *c;
-+	struct sk_buff *out;
-+
-+	cake_test_rtt_in(test, sch, &s);
-+	out = cake_test_rtt_out(sch);
-+	if (out)
-+		kfree_skb(out);
-+	c = cake_test_rtt_find(test, t, &s);
-+	if (c) {
-+		c->far.gen = cake_test_rtt_gen(t, c);
-+		c->far.cur = wan_us;
-+		c->far.prev = CAKE_RTT_NONE;
-+		c->far.at = now_ms;
-+		c->home.cur = lan_us;
-+		c->home.prev = CAKE_RTT_NONE;
-+		c->home.at = now_ms;
-+	}
-+	return c;
-+}
-+
-+/* @c's figure in tin @b now, at 100 percent */
-+static u16 cake_test_iv_live_own(struct cake_rtt_table *t, const struct cake_rtt_conn *c,
-+				 const struct cake_tin_data *b)
-+{
-+	return cake_own_rtt(c, cake_test_rtt_gen(t, c), cake_rtt_ms(ktime_get_ns()), 100,
-+			    b->cparams.target, b->cparams.interval);
-+}
-+
-+/* The flow of @b holding packets (one at most here), or NULL */
-+static struct cake_flow *cake_test_iv_busy(struct cake_tin_data *b)
-+{
-+	int i;
-+
-+	for (i = 0; i < CAKE_QUEUES; i++)
-+		if (b->flows[i].head)
-+			return &b->flows[i];
-+	return NULL;
-+}
-+
-+/* Every flow of @b with own_rtt @own */
-+static void cake_test_iv_mark(struct cake_tin_data *b, u16 own)
-+{
-+	int i;
-+
-+	for (i = 0; i < CAKE_QUEUES; i++)
-+		b->flows[i].cvars.own_rtt = own;
-+}
-+
-+/* Everything out of @sch, freed */
-+static void cake_test_iv_drain(struct Qdisc *sch)
-+{
-+	struct sk_buff *out;
-+
-+	while ((out = cake_test_rtt_out(sch)))
-+		kfree_skb(out);
-+}
-+
-+/* Through cake_enqueue(): a CAKE on the WAN device gives a connection's
-+ * flow its figure, a GSO packet's segments one; two connections in a
-+ * host's queue (srchost) take the longer one, a UDP packet the tin's, and
-+ * the queue emptied starts afresh; an estimate whose newest sample is too
-+ * old gives none. Off (rtt_interval 0), a flow's figure is left alone; a
-+ * CAKE where nothing is measured (not in rtt_wan) sets its flows' to the
-+ * tin's. And cake_mq's sub-cakes, each its own flows.
-+ */
-+static void cake_test_iv_live(struct kunit *test)
-+{
-+	struct cake_test_mq *mq = cake_test_mq_alloc(test);
-+	struct cake_sched_data *q = cake_test_rtt_cake(test, mq, 0);
-+	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
-+	struct cake_test_rtt a = { .out = true, .home_port = 41001, .ts = true, .tsval = 5,
-+				   .data = 100 };
-+	struct cake_test_rtt bb = a, udp = { .out = true, .proto = IPPROTO_UDP, .data = 100 };
-+	struct cake_tin_data *b = &q->tins[0];
-+	struct cake_rtt_conn *ca, *cb;
-+	struct cake_rtt_stats st;
-+	struct cake_flow *flow;
-+	struct sk_buff *out;
-+	u32 at;
-+	u16 fa, fb;
-+	int n;
-+
-+	bb.home_port = 41002;
-+	ca = cake_test_iv_live_conn(test, t, mq->sch[0], a.home_port, 9500, 500);
-+	cb = cake_test_iv_live_conn(test, t, mq->sch[0], bb.home_port, 29500, 500);
-+	KUNIT_ASSERT_NOT_NULL(test, ca);
-+	KUNIT_ASSERT_NOT_NULL(test, cb);
-+	fa = cake_test_iv_live_own(t, ca, b);
-+	fb = cake_test_iv_live_own(t, cb, b);
-+	KUNIT_ASSERT_GT(test, fa, 0);
-+	KUNIT_ASSERT_GT(test, fb, fa);
-+
-+	/* off: nothing written */
-+	cake_test_iv_mark(b, 777);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 777);
-+	out = cake_test_rtt_out(mq->sch[0]);
-+	KUNIT_ASSERT_NOT_NULL(test, out);
-+	kfree_skb(out);
-+
-+	/* on: A's, a GSO packet's segments, all of A's */
-+	cake_test_iv_on(100);
-+	a.tsval++;
-+	a.segs = 4;
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	KUNIT_EXPECT_EQ(test, cake_test_rtt_stats(t).iv_short, 1);
-+	for (n = 0; (out = cake_test_rtt_out(mq->sch[0])); n++)
-+		kfree_skb(out);
-+	KUNIT_EXPECT_GE(test, n, 1);
-+	a.segs = 0;
-+
-+	/* A and B in one host's queue: B's while it holds packets, the tin's
-+	 * after a UDP packet, afresh once emptied
-+	 */
-+	q->config->flow_mode = CAKE_FLOW_SRC_IP | CAKE_FLOW_NAT_FLAG;
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	cake_test_rtt_in(test, mq->sch[0], &bb);
-+	KUNIT_EXPECT_EQ(test, mq->sch[0]->q.qlen, 2);
-+	KUNIT_EXPECT_PTR_NE(test, flow->head, flow->tail);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fb);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fb);
-+	cake_test_rtt_in(test, mq->sch[0], &udp);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	cake_test_iv_drain(mq->sch[0]);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	cake_test_iv_drain(mq->sch[0]);
-+	KUNIT_EXPECT_EQ(test, cake_test_rtt_stats(t).iv_raised, 2);
-+
-+	/* A's WAN side last sampled 16 s ago: no figure; 14 s ago: its own */
-+	at = ca->far.at;
-+	ca->far.at = cake_rtt_when(cake_rtt_ms(ktime_get_ns()) - 16000);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	cake_test_iv_drain(mq->sch[0]);
-+	ca->far.at = cake_rtt_when(cake_rtt_ms(ktime_get_ns()) - 14000);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, fa);
-+	cake_test_iv_drain(mq->sch[0]);
-+	ca->far.at = at;
-+
-+	/* rtt_interval 0 again: the flows' figures left as they were */
-+	static_branch_disable(&cake_rtt_iv_on);
-+	WRITE_ONCE(rtt_interval, 0);
-+	cake_test_iv_mark(b, 777);
-+	cake_test_rtt_in(test, mq->sch[0], &bb);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 777);
-+	cake_test_iv_drain(mq->sch[0]);
-+
-+	/* a CAKE where nothing is measured: notes nothing, and a figure its
-+	 * flow kept from when it measured goes
-+	 */
-+	cake_test_iv_on(100);
-+	KUNIT_ASSERT_EQ(test, cake_test_rtt_names("lo"), 0);
-+	st = cake_test_rtt_stats(t);
-+	cake_test_rtt_in(test, mq->sch[0], &a);
-+	flow = cake_test_iv_busy(b);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_EQ(test, flow->cvars.own_rtt, 0);
-+	KUNIT_EXPECT_EQ(test, cake_test_rtt_stats(t).iv_short + cake_test_rtt_stats(t).iv_long,
-+			st.iv_short + st.iv_long);
-+	cake_test_iv_drain(mq->sch[0]);
-+	KUNIT_ASSERT_EQ(test, cake_test_rtt_names("caketest,lo"), 0);
-+
-+	/* cake_mq: A's packets on two sub-cakes, each flow with A's figure */
-+	{
-+		struct cake_test_mq *m2 = cake_test_mq_alloc(test);
-+		int i;
-+
-+		cake_test_mq_root(test, m2, 2, 0, CAKE_DIFFSERV_BESTEFFORT);
-+		/* a connection of the cake_mq's own: A's entry is the first
-+		 * CAKE's instance's
-+		 */
-+		ca = cake_test_iv_live_conn(test, t, m2->sch[0], 41003, 9500, 500);
-+		KUNIT_ASSERT_NOT_NULL(test, ca);
-+		a.home_port = 41003;
-+		for (i = 0; i < 2; i++) {
-+			struct cake_sched_data *sq = qdisc_priv(m2->sch[i]);
-+
-+			cake_test_rtt_in(test, m2->sch[i], &a);
-+			flow = cake_test_iv_busy(&sq->tins[0]);
-+			KUNIT_ASSERT_NOT_NULL(test, flow);
-+			KUNIT_EXPECT_EQ_MSG(test, flow->cvars.own_rtt,
-+					    cake_test_iv_live_own(t, ca, &sq->tins[0]),
-+					    "sub-cake %d", i);
-+			KUNIT_EXPECT_NE(test, flow->cvars.own_rtt, 0);
-+			cake_test_iv_drain(m2->sch[i]);
-+		}
-+	}
-+}
-+
-+/* rtt_interval itself: 0 to CAKE_RTT_IV_MAX; its key on only while it and
-+ * rtt_track both are; rtt_stats with its counters while it is on
-+ */
-+static void cake_test_iv_param(struct kunit *test)
-+{
-+	char *buf = cake_test_alloc(test, PAGE_SIZE);
-+	u64 c[4];
-+
-+	KUNIT_EXPECT_EQ(test, cake_rtt_interval_set("100", NULL), 0);
-+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtt_interval), 100);
-+	KUNIT_EXPECT_FALSE(test, static_key_enabled(&cake_rtt_iv_on));
-+	KUNIT_EXPECT_EQ(test, cake_rtt_interval_set("1001", NULL), -EINVAL);
-+	KUNIT_EXPECT_NE(test, cake_rtt_interval_set("ten", NULL), 0);
-+	KUNIT_EXPECT_NE(test, cake_rtt_interval_set("-1", NULL), 0);
-+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtt_interval), 100);
-+
-+	KUNIT_ASSERT_EQ(test, cake_rtt_track_set("1", NULL), 0);
-+	KUNIT_EXPECT_TRUE(test, static_key_enabled(&cake_rtt_iv_on));
-+	cake_rtt_stats_get(buf, NULL);
-+	KUNIT_EXPECT_EQ(test, sscanf(strstr(buf, " iv_short=") ?: "",
-+				     " iv_short=%llu iv_long=%llu iv_raised=%llu iv_mean_us=%llu",
-+				     &c[0], &c[1], &c[2], &c[3]), 4);
-+	KUNIT_EXPECT_EQ(test, buf[strlen(buf) - 1], '\n');
-+	KUNIT_EXPECT_EQ(test, cake_rtt_interval_set("0", NULL), 0);
-+	KUNIT_EXPECT_FALSE(test, static_key_enabled(&cake_rtt_iv_on));
-+	cake_rtt_stats_get(buf, NULL);
-+	KUNIT_EXPECT_NULL(test, strstr(buf, "iv_"));
-+	KUNIT_EXPECT_EQ(test, cake_rtt_interval_set("1000", NULL), 0);
-+	KUNIT_EXPECT_TRUE(test, static_key_enabled(&cake_rtt_iv_on));
-+	KUNIT_EXPECT_EQ(test, cake_rtt_track_set("0", NULL), 0);
-+	KUNIT_EXPECT_FALSE(test, static_key_enabled(&cake_rtt_iv_on));
-+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtt_interval), 1000);
-+	KUNIT_EXPECT_EQ(test, cake_rtt_interval_set("0", NULL), 0);
 +}
 +
 +/* rwnd_clamp. A connection's handshake (cake_test_rwnd_conn()): the home end
@@ -13021,6 +12621,18 @@ index 0000000..0e0a4ab
 +	return skb;
 +}
 +
++/* A CAKE of one tin, for the clamp's hooks alone: cake_test_rwnd_tin() */
++struct cake_test_rwnd_cake {
++	struct cake_sched_data	q;
++	struct cake_tin_data	tin;
++};
++
++/* The CAKE of @b, a tin of cake_test_rwnd_tin()'s; none for the upload's */
++static struct cake_sched_data *cake_test_rwnd_q(const struct cake_tin_data *b)
++{
++	return b ? &container_of(b, struct cake_test_rwnd_cake, tin)->q : NULL;
++}
++
 +/* @skb through the hooks as it reaches CAKE at @now, in cake_rtt_enqueue_skb()'s
 + * order, at instance @tag (the far end's in tin @b of a CAKE of flow mode
 + * @mode, with @flows bulk flows), and marked, its enqueue time @now: its
@@ -13038,7 +12650,8 @@ index 0000000..0e0a4ab
 +	local_bh_disable();
 +	c = __cake_rtt_enqueue(t, skb, out, now, tag, &m, &ref, &p);
 +	if (c && static_branch_unlikely(&cake_rwnd_on))
-+		cake_rwnd_enqueue(&ref, c, b, mode, flows, skb, &p, out, now, &m);
++		cake_rwnd_enqueue(&ref, c, cake_test_rwnd_q(b), b, mode, flows, skb, &p, out,
++				  now, &m);
 +	cake_rtt_mark_skb(skb, &m);
 +	get_cobalt_cb(skb)->enqueue_time = ns_to_ktime(now);
 +	local_bh_enable();
@@ -13067,18 +12680,23 @@ index 0000000..0e0a4ab
 +		if (f & CAKE_RTT_CB_OUT)
 +			cake_rwnd_out(t, skb, now);
 +		else
-+			cake_rwnd_dequeue(t, skb, now, tag, b, left, false);
++			cake_rwnd_dequeue(t, skb, now, tag, cake_test_rwnd_q(b), b, left, false);
 +	}
 +	if (f)
 +		cake_rtt_dequeue(t, skb, now, tag);
 +	local_bh_enable();
 +}
 +
-+/* A tin of a CAKE shaped at @rate bytes/s, its target 5 ms, one bulk flow */
++/* A tin of a CAKE shaped at @rate bytes/s, its only one, its target 5 ms,
++ * one bulk flow
++ */
 +static struct cake_tin_data *cake_test_rwnd_tin(struct kunit *test, u64 rate)
 +{
-+	struct cake_tin_data *b = cake_test_alloc(test, sizeof(*b));
++	struct cake_test_rwnd_cake *cake = cake_test_alloc(test, sizeof(*cake));
++	struct cake_tin_data *b = &cake->tin;
 +
++	cake->q.tins = b;
++	cake->q.tin_cnt = 1;
 +	cake_init_flowchains(b);
 +	b->tin_rate_bps = rate;
 +	b->cparams.target = 5 * NSEC_PER_MSEC;
@@ -13737,7 +13355,7 @@ index 0000000..0e0a4ab
 +			       CAKE_TEST_RTT_UP, &m, &ref, &p);
 +	if (c) {
 +		before_edge = READ_ONCE(c->home.right_edge);
-+		cake_rwnd_enqueue(&ref, c, NULL, CAKE_TEST_RWND_MODE, 0, skb, &p, true,
++		cake_rwnd_enqueue(&ref, c, NULL, NULL, CAKE_TEST_RWND_MODE, 0, skb, &p, true,
 +				  CAKE_TEST_RTT_T0 + 100 * NSEC_PER_MSEC, &m);
 +		edge = ack + (ntohs(th->window) << 7);
 +		/* one held back past the other side's ACKs by more than its
@@ -14247,7 +13865,7 @@ index 0000000..0e0a4ab
 +		skb = cake_test_rtt_skb(test, &data);
 +		cake_test_rwnd_in(t, skb, false, now, b, 1);
 +		KUNIT_ASSERT_TRUE(test, get_cobalt_cb(skb)->rtt & CAKE_RTT_CB_RWND);
-+		want = cake_rwnd_ceiling(b, n, c->rw.frac, 22000, 1000, 14600);
++		want = cake_rwnd_ceiling(b->tin_rate_bps, n, c->rw.frac, 22000, 1000, 14600);
 +		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, want, "start %u", i + 1);
 +		flow = &b->flows[i + 3];
 +		flow->head = skb;
@@ -14391,7 +14009,7 @@ index 0000000..0e0a4ab
 +		c->rw.qmin = 0;
 +		c->rw.bytes = 86000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, (pass + 1) * 43000, 1000, state);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, (pass + 1) * 43000, 1000, state);
 +		local_bh_enable();
 +		st = cake_test_rwnd_stats(t);
 +		KUNIT_EXPECT_EQ_MSG(test, st.paired, pairs[pass], "pass %u", pass);
@@ -14510,7 +14128,7 @@ index 0000000..0e0a4ab
 +		c->rw.qmin = q[pass];
 +		c->rw.bytes = 86000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, 43000, a, state);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, 43000, a, state);
 +		local_bh_enable();
 +		st = cake_test_rwnd_stats(t);
 +		KUNIT_EXPECT_EQ_MSG(test, st.would_hold, want[pass], "pass %u", pass);
@@ -14554,7 +14172,7 @@ index 0000000..0e0a4ab
 +		c->rw.qmin = 0;
 +		c->rw.bytes = 172000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, (pass + 1) * 43000, 1000,
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, (pass + 1) * 43000, 1000,
 +			      CAKE_RWND_S_RUN | CAKE_RWND_S_HIT);
 +		local_bh_enable();
 +		KUNIT_EXPECT_TRUE(test, c->rw.state & CAKE_RWND_S_PROBE);
@@ -14597,7 +14215,7 @@ index 0000000..0e0a4ab
 +		c->rw.bytes = 172000;
 +		now += 43000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, now, 1000, CAKE_RWND_S_RUN |
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, now, 1000, CAKE_RWND_S_RUN |
 +			      CAKE_RWND_S_HIT | CAKE_RWND_S_PROBE);
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
@@ -14607,7 +14225,7 @@ index 0000000..0e0a4ab
 +		c->rw.bytes = 172000;
 +		now += 43000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, now, 1000, CAKE_RWND_S_RUN | CAKE_RWND_S_HIT);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, now, 1000, CAKE_RWND_S_RUN | CAKE_RWND_S_HIT);
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 1);
 +		KUNIT_EXPECT_EQ(test, c->rw.probe_left, 4000);
@@ -14963,7 +14581,7 @@ index 0000000..0e0a4ab
 +		c->rw.qmin = q[pass];
 +		c->rw.bytes = 86000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, 43000, 1000,
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, 43000, 1000,
 +			      CAKE_RWND_S_RUN | CAKE_RWND_S_HIT | CAKE_RWND_S_RECOVERY);
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ_MSG(test, cake_test_rwnd_stats(t).held, holds[pass], "#%u", pass);
@@ -15047,7 +14665,7 @@ index 0000000..0e0a4ab
 +		}
 +		now += 43 * ms;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now), 1000, c->rw.state);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, cake_rtt_us(now), 1000, c->rw.state);
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ(test, c->rw.state, CAKE_RWND_S_RUN);
 +		KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 0);
@@ -15070,7 +14688,7 @@ index 0000000..0e0a4ab
 +	c->rw.bytes = 86000;
 +	c->rw.qmin = 0;
 +	local_bh_disable();
-+	cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now + 43 * ms), 1000,
++	cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, cake_rtt_us(now + 43 * ms), 1000,
 +		      c->rw.state | CAKE_RWND_S_HIT);
 +	local_bh_enable();
 +	KUNIT_EXPECT_EQ(test, c->rw.probe_streak, 1);
@@ -15115,7 +14733,7 @@ index 0000000..0e0a4ab
 +		KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_RECOVERY), on);
 +		c->rw.bytes = 86000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, cake_rtt_us(now) + 43000, 1000, c->rw.state);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, cake_rtt_us(now) + 43000, 1000, c->rw.state);
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ(test, !!(c->rw.state & CAKE_RWND_S_PROBE), !on);
 +		KUNIT_EXPECT_EQ(test, c->rw.win, 46336);
@@ -15551,65 +15169,6 @@ index 0000000..0e0a4ab
 +	}
 +}
 +
-+/* Both switches at once, rtt_interval at 200 and rwnd_clamp at 2, through
-+ * cake_enqueue() and cake_dequeue(): the far end's data in its flow with an
-+ * interval of its own and marked for the clamp, the home end's ACK lowered
-+ */
-+static void cake_test_rwnd_with_iv(struct kunit *test)
-+{
-+	struct cake_test_mq *mq = cake_test_mq_alloc(test);
-+	struct cake_sched_data *down;
-+	struct cake_rtt_table *t;
-+	struct cake_rtt_conn *c;
-+	struct cake_flow *flow;
-+	struct sk_buff *out;
-+	struct cake_test_rtt syn = { .out = true, .home_port = 40002, .flags = TCPHDR_SYN,
-+				     .seq = 1000, .mss = 1460, .ws = true, .wscale = 7, .ts = true,
-+				     .tsval = 100 };
-+	struct cake_test_rtt synack = { .home_port = 40002, .flags = TCPHDR_SYN | TCPHDR_ACK,
-+					.seq = 5000, .ack = 1001, .mss = 1400, .ws = true,
-+					.wscale = 9, .ts = true, .tsval = 900, .tsecr = 100 };
-+	struct cake_test_rtt ack = { .out = true, .home_port = 40002, .seq = 1001, .ack = 5001,
-+				     .ts = true, .tsval = 101, .tsecr = 900 };
-+	struct cake_test_rtt data = { .home_port = 40002, .seq = 5001, .ack = 1001, .data = 1448,
-+				      .ts = true, .tsval = 901, .tsecr = 101 };
-+
-+	cake_test_rtt_cake(test, mq, 0);
-+	down = cake_test_cake_live(test, mq, 1, 125000000, CAKE_DIFFSERV_BESTEFFORT);
-+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, mq->sch[1]));
-+	t = cake_test_rtt_table(test, true);
-+	cake_test_rwnd_set(test, 2);
-+	cake_test_iv_on(200);
-+
-+	cake_test_rwnd_into(test, mq->sch[0], &syn, 65535);
-+	cake_test_rwnd_from(test, mq->sch[0]);
-+	udelay(20);
-+	cake_test_rwnd_into(test, mq->sch[1], &synack, 65535);
-+	cake_test_rwnd_from(test, mq->sch[1]);
-+	udelay(20);
-+	cake_test_rwnd_into(test, mq->sch[0], &ack, 512);
-+	cake_test_rwnd_from(test, mq->sch[0]);
-+	c = cake_test_rtt_find(test, t, &ack);
-+	KUNIT_ASSERT_NOT_NULL(test, c);
-+
-+	cake_test_rwnd_into(test, mq->sch[1], &data, 0);
-+	flow = cake_test_iv_busy(&down->tins[0]);
-+	KUNIT_ASSERT_NOT_NULL(test, flow);
-+	KUNIT_EXPECT_NE(test, flow->cvars.own_rtt, 0);
-+	out = cake_test_rwnd_from(test, mq->sch[1]);
-+	KUNIT_EXPECT_TRUE(test, get_cobalt_cb(out)->rtt & CAKE_RTT_CB_RWND);
-+	KUNIT_EXPECT_GT(test, cake_test_rwnd_clamp_of(t, c), 0);
-+
-+	ack.ack = 6449;
-+	ack.tsval = 102;
-+	ack.tsecr = 901;
-+	cake_test_rwnd_into(test, mq->sch[0], &ack, 65535);
-+	out = cake_test_rwnd_from(test, mq->sch[0]);
-+	KUNIT_EXPECT_EQ(test, ntohs(tcp_hdr(out)->window),
-+			DIV_ROUND_UP(cake_test_rwnd_clamp_of(t, c), 128));
-+	KUNIT_EXPECT_TRUE(test, cake_test_rwnd_csum_ok(out, &ack));
-+	KUNIT_EXPECT_GE(test, cake_test_rtt_stats(t).iv_short, 1);
-+}
 +#endif
 +
 +/* What rwnd_clamp costs: an ACK through the hooks (cake_rtt_enqueue() and
@@ -15659,8 +15218,9 @@ index 0000000..0e0a4ab
 +					c = __cake_rtt_enqueue(t, skb, true, now, CAKE_TEST_RTT_UP,
 +							       &m, &ref, &p);
 +					if (mode && c)
-+						cake_rwnd_enqueue(&ref, c, b, CAKE_TEST_RWND_MODE,
-+								  1, skb, &p, true, now, &m);
++						cake_rwnd_enqueue(&ref, c, cake_test_rwnd_q(b), b,
++								  CAKE_TEST_RWND_MODE, 1, skb, &p,
++								  true, now, &m);
 +					continue;
 +				}
 +				seq += 1448;
@@ -15668,13 +15228,14 @@ index 0000000..0e0a4ab
 +				c = __cake_rtt_enqueue(t, data, false, at, CAKE_TEST_RTT_DOWN, &m,
 +						       &ref, &p);
 +				if (mode == 3 && c)
-+					cake_rwnd_enqueue(&ref, c, b, CAKE_TEST_RWND_MODE, 1, data,
++					cake_rwnd_enqueue(&ref, c, cake_test_rwnd_q(b), b,
++							  CAKE_TEST_RWND_MODE, 1, data,
 +							  &p, false, at, &m);
 +				cake_rtt_mark_skb(data, &m);
 +				marked += !!(m.flags & CAKE_RTT_CB_RWND);
 +				if (m.flags & CAKE_RTT_CB_RWND)
 +					cake_rwnd_dequeue(t, data, at, CAKE_TEST_RTT_DOWN,
-+							  b, 0, false);
++							  cake_test_rwnd_q(b), b, 0, false);
 +				if (m.flags)
 +					cake_rtt_dequeue(t, data, at, CAKE_TEST_RTT_DOWN);
 +			}
@@ -15706,6 +15267,9 @@ index 0000000..0e0a4ab
 +	cake_test_params.dscp_restore = READ_ONCE(dscp_restore);
 +	cake_test_params.mq_bulk_ahead = READ_ONCE(mq_bulk_ahead);
 +	cake_test_params.mq_bulk_split = READ_ONCE(mq_bulk_split);
++	cake_test_params.cobalt_one_step = READ_ONCE(cobalt_one_step);
++	cake_test_params.sparse_wake = READ_ONCE(sparse_wake);
++	WRITE_ONCE(sparse_wake, false);
 +	WRITE_ONCE(ecn_fail_count, CAKE_ECN_FAIL_COUNT);
 +	WRITE_ONCE(l4s_ramp, CAKE_L4S_RAMP);
 +	WRITE_ONCE(sparse_ahead_us, 0);
@@ -15714,6 +15278,7 @@ index 0000000..0e0a4ab
 +	WRITE_ONCE(dscp_restore, false);
 +	WRITE_ONCE(mq_bulk_ahead, true);
 +	WRITE_ONCE(mq_bulk_split, true);
++	WRITE_ONCE(cobalt_one_step, false);
 +	/* rtt_track off, its table (if the module was loaded with it on) put
 +	 * aside, not freed
 +	 */
@@ -15731,10 +15296,6 @@ index 0000000..0e0a4ab
 +	/* as cake_rtt_wan_set(): the names before the count */
 +	smp_store_release(&cake_rtt_wan_seq, cake_rtt_wan_seq + 2);
 +	kernel_param_unlock(THIS_MODULE);
-+	cake_test_params.rtt_interval = READ_ONCE(rtt_interval);
-+	cake_test_params.rtt_iv_on = static_key_enabled(&cake_rtt_iv_on);
-+	static_branch_disable(&cake_rtt_iv_on);
-+	WRITE_ONCE(rtt_interval, 0);
 +	/* rwnd_clamp off (directly: the setter would clear the table put
 +	 * aside as it is turned on again)
 +	 */
@@ -15770,6 +15331,8 @@ index 0000000..0e0a4ab
 +	WRITE_ONCE(dscp_restore, cake_test_params.dscp_restore);
 +	WRITE_ONCE(mq_bulk_ahead, cake_test_params.mq_bulk_ahead);
 +	WRITE_ONCE(mq_bulk_split, cake_test_params.mq_bulk_split);
++	WRITE_ONCE(cobalt_one_step, cake_test_params.cobalt_one_step);
++	WRITE_ONCE(sparse_wake, cake_test_params.sparse_wake);
 +	/* before the test's own actions: a table of its own is freed by one */
 +	rcu_assign_pointer(cake_rtt, cake_test_params.rtt_table);
 +	if (cake_test_params.rtt_on)
@@ -15785,11 +15348,6 @@ index 0000000..0e0a4ab
 +	kernel_param_unlock(THIS_MODULE);
 +	if (wan)
 +		kfree_rcu(wan, rcu);
-+	WRITE_ONCE(rtt_interval, cake_test_params.rtt_interval);
-+	if (cake_test_params.rtt_iv_on)
-+		static_branch_enable(&cake_rtt_iv_on);
-+	else
-+		static_branch_disable(&cake_rtt_iv_on);
 +	WRITE_ONCE(rwnd_group_stop, cake_test_params.group_stop);
 +	WRITE_ONCE(rwnd_stall_grant, cake_test_params.stall_grant);
 +	WRITE_ONCE(rwnd_recovery_hold, cake_test_params.recovery_hold);
@@ -16004,7 +15562,7 @@ index 0000000..0e0a4ab
 +	};
 +	struct cake_tin_data *b = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
 +	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
-+	struct cake_sched_data *q = cake_test_alloc(test, sizeof(*q));
++	struct cake_sched_data *q = cake_test_rwnd_q(b);
 +	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
 +	u64 now = CAKE_TEST_RTT_T0 + 32 * NSEC_PER_MSEC;
 +	u32 start = cake_rtt_us(now), seq = 5001;
@@ -16069,7 +15627,7 @@ index 0000000..0e0a4ab
 +		WRITE_ONCE(rwnd_stall_grant, k != SWITCH_OFF);
 +		WRITE_ONCE(rwnd_group_stop, k != GROUP_OFF);
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, start + 44000, 1000, c->rw.state);
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, start + 44000, 1000, c->rw.state);
 +		local_bh_enable();
 +		WRITE_ONCE(rwnd_stall_grant, true);
 +		WRITE_ONCE(rwnd_group_stop, true);
@@ -16205,7 +15763,7 @@ index 0000000..0e0a4ab
 +	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
 +	u16 state = CAKE_RWND_S_RUN | CAKE_RWND_S_EDGE | CAKE_RWND_S_TAIL |
 +		   CAKE_RWND_S_STALL;
-+	u32 cap = cake_rwnd_ceiling(b, 1, U16_MAX, 22000, 1000, 14600);
++	u32 cap = cake_rwnd_ceiling(b->tin_rate_bps, 1, U16_MAX, 22000, 1000, 14600);
 +	struct cake_rtt_conn *c;
 +	u32 slot, now = 0;
 +	u8 gen;
@@ -16222,7 +15780,7 @@ index 0000000..0e0a4ab
 +		c->rw.bytes = 96000;
 +		now += 44000;
 +		local_bh_disable();
-+		cake_rwnd_end(t, slot, &i, b, now, 1000, state | (k ? CAKE_RWND_S_HIT : 0));
++		cake_rwnd_end(t, slot, &i, cake_test_rwnd_q(b), b, now, 1000, state | (k ? CAKE_RWND_S_HIT : 0));
 +		local_bh_enable();
 +		KUNIT_EXPECT_EQ(test, c->rw.win, k ? cap : cap - 333);
 +		KUNIT_EXPECT_FALSE(test, c->rw.state & CAKE_RWND_S_STALL);
@@ -16233,6 +15791,269 @@ index 0000000..0e0a4ab
 +	c->rw.state = state;
 +	cake_rwnd_start(c, 65536, U16_MAX, 1460, gen, 8001);
 +	KUNIT_EXPECT_EQ(test, c->rw.state, 0);
++}
++
++/* What a tin can have, in every mode: the whole rate while no other tin has
++ * a bulk flow, whatever sparse traffic they have, and its own while one does
++ */
++static void cake_test_rwnd_rate(struct kunit *test)
++{
++	static const u8 modes[] = {
++		CAKE_DIFFSERV_BESTEFFORT, CAKE_DIFFSERV_PRECEDENCE, CAKE_DIFFSERV_DIFFSERV8,
++		CAKE_DIFFSERV_DIFFSERV4, CAKE_DIFFSERV_DIFFSERV3,
++	};
++	const u64 rate = 102500000;	/* 820 Mbit/s */
++	int m, tin, other;
++
++	for (m = 0; m < ARRAY_SIZE(modes); m++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, rate, modes[m]);
++
++		for (tin = 0; tin < q->tin_cnt; tin++) {
++			struct cake_tin_data *b = &q->tins[tin];
++
++			b->bulk_flow_count = 3;
++			for (other = 0; other < q->tin_cnt; other++)
++				q->tins[other].sparse_flow_count = 2;
++			KUNIT_EXPECT_EQ_MSG(test, cake_rwnd_rate(q, b), rate, "mode %u tin %d",
++					    modes[m], tin);
++			for (other = 0; other < q->tin_cnt; other++) {
++				if (other == tin)
++					continue;
++				q->tins[other].bulk_flow_count = 1;
++				KUNIT_EXPECT_EQ_MSG(test, cake_rwnd_rate(q, b), b->tin_rate_bps,
++						    "mode %u tin %d with %d", modes[m], tin, other);
++				q->tins[other].bulk_flow_count = 0;
++			}
++			b->bulk_flow_count = 0;
++		}
++	}
++}
++
++#ifdef CONFIG_NET_REDIRECT
++/* The home end's @port opens a connection through the upload CAKE and the
++ * download CAKE of @mq (cake_test_rtt_cake() at 0, a live one at 1): its
++ * entry, its round trips then set to 20 and 2 ms
++ */
++static struct cake_rtt_conn *cake_test_rwnd_open(struct kunit *test, struct cake_test_mq *mq,
++						 struct cake_rtt_table *t, u16 port)
++{
++	struct cake_test_rtt syn = { .out = true, .home_port = port, .flags = TCPHDR_SYN,
++				     .seq = 1000, .mss = 1460, .ws = true, .wscale = 7,
++				     .ts = true, .tsval = 100 };
++	struct cake_test_rtt synack = { .home_port = port, .flags = TCPHDR_SYN | TCPHDR_ACK,
++					.seq = 5000, .ack = 1001, .mss = 1400, .ws = true,
++					.wscale = 9, .ts = true, .tsval = 900, .tsecr = 100 };
++	struct cake_test_rtt ack = { .out = true, .home_port = port, .seq = 1001, .ack = 5001,
++				     .ts = true, .tsval = 101, .tsecr = 900 };
++	struct cake_rtt_conn *c;
++
++	cake_test_rwnd_into(test, mq->sch[0], &syn, 65535);
++	cake_test_rwnd_from(test, mq->sch[0]);
++	udelay(20);
++	cake_test_rwnd_into(test, mq->sch[1], &synack, 65535);
++	cake_test_rwnd_from(test, mq->sch[1]);
++	udelay(20);
++	cake_test_rwnd_into(test, mq->sch[0], &ack, 512);
++	cake_test_rwnd_from(test, mq->sch[0]);
++	c = cake_test_rtt_find(test, t, &ack);
++	KUNIT_ASSERT_NOT_NULL(test, c);
++	c->far.cur = 20000;
++	c->far.prev = CAKE_RTT_NONE;
++	c->home.cur = 2000;
++	c->home.prev = CAKE_RTT_NONE;
++	return c;
++}
++
++/* A download in each tier of diffserv4, through cake_enqueue(): alone on the
++ * line it starts at the whole rate's window, not at its tier's part of it (a
++ * sixteenth for Bulk); with Best Effort busy, at its tier's
++ */
++static void cake_test_rwnd_tier_start(struct kunit *test)
++{
++	static const struct { u8 dscp, tin; } tiers[] = {
++		{ 8, 1 },	/* CS1: Bulk */
++		{ 34, 2 },	/* AF41: Video */
++		{ 46, 3 },	/* EF: Voice */
++	};
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	const u64 rate = 102500000;	/* 820 Mbit/s */
++	struct cake_sched_data *down;
++	struct cake_rtt_table *t;
++	int k;
++
++	cake_test_rtt_cake(test, mq, 0);
++	down = cake_test_cake_live(test, mq, 1, rate, CAKE_DIFFSERV_DIFFSERV4);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, mq->sch[1]));
++	down->config->rate_flags &= ~CAKE_FLAG_SPLIT_GSO;
++	t = cake_test_rtt_table(test, true);
++	cake_test_rwnd_set(test, 1);
++
++	for (k = 0; k < 2 * ARRAY_SIZE(tiers); k++) {
++		const struct cake_tin_data *b = &down->tins[tiers[k / 2].tin];
++		struct cake_test_rtt data = { .home_port = 42000 + k, .seq = 5001, .ack = 1001,
++					      .data = 1448, .ts = true, .tsval = 901,
++					      /* the SYN's again: no new sample */
++					      .tsecr = 100 };
++		struct cake_rtt_conn *c = cake_test_rwnd_open(test, mq, t, data.home_port);
++		struct sk_buff *skb = cake_test_rwnd_skb(test, &data, 0);
++		bool busy = k & 1;
++		u32 want;
++
++		KUNIT_ASSERT_EQ(test, b->tin_rate_bps, rate >> (tiers[k / 2].tin == 1 ? 4 :
++								tiers[k / 2].tin == 2 ? 1 : 2));
++		kunit_remove_action(test, cake_test_free_skb, skb);
++		cake_test_set_dsfield(skb, tiers[k / 2].dscp << 2);
++		skb->redirected = 1;
++		skb->from_ingress = 1;
++		skb->skb_iif = LOOPBACK_IFINDEX;
++		/* only while it comes in: Best Effort has no flow to serve */
++		down->tins[0].bulk_flow_count = busy;
++		rcu_read_lock_bh();
++		cake_test_enqueue(mq->sch[1], skb);
++		rcu_read_unlock_bh();
++		down->tins[0].bulk_flow_count = 0;
++		KUNIT_ASSERT_GT(test, b->tin_backlog, 0);
++		want = cake_rwnd_ceiling(busy ? b->tin_rate_bps : rate, 1, c->rw.frac, 22000,
++					 1000, 14600);
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, want, "tier %d busy %d", k / 2, busy);
++		cake_test_rwnd_from(test, mq->sch[1]);
++	}
++}
++
++/* The stall's grants beside pings and DNS in the same tin, through
++ * cake_enqueue() and cake_dequeue(): a download of 16-segment groups, three an
++ * interval, each draining the queue. The first interval arms the grant and
++ * each one after gives an MSS. A ping changes nothing, whether it comes ahead
++ * of a group or while one waits: the group before left the download in debt,
++ * so the ping goes out first either way, and its flow has left the count by
++ * the group's turn. Another download still queued as a group goes does: no
++ * grant from that interval, nor from the next, whose first group still finds
++ * its empty flow in the count; the one after arms it again, and they go on.
++ */
++static void cake_test_rwnd_stall_pings(struct kunit *test)
++{
++	enum { NONE, AHEAD, BEHIND, BULK };
++	static const struct { u8 with, mss; } iv[] = {
++		{ NONE, 0 }, { NONE, 1 }, { AHEAD, 1 }, { BEHIND, 1 }, { BEHIND, 1 },
++		{ BULK, 0 }, { BEHIND, 0 }, { AHEAD, 0 }, { AHEAD, 1 }, { NONE, 1 },
++		{ BULK, 0 }, { NONE, 0 }, { NONE, 0 }, { NONE, 1 }, { BEHIND, 1 },
++	};
++	struct cake_test_rtt data = { .home_port = 42100, .seq = 5001, .ack = 1001, .data = 1448,
++				      .ts = true, .tsval = 901, .tsecr = 100 };
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *down;
++	struct cake_rtt_table *t;
++	struct cake_rtt_conn *c;
++	struct sk_buff *other[40];
++	int i, g, k, n;
++	u32 win;
++
++	cake_test_rtt_cake(test, mq, 0);
++	down = cake_test_cake_live(test, mq, 1, 102500000, CAKE_DIFFSERV_BESTEFFORT);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, mq->sch[1]));
++	down->config->rate_flags &= ~CAKE_FLAG_SPLIT_GSO;
++	/* however slow the VM is: no wait here counts as a queue */
++	down->tins[0].cparams.target = NSEC_PER_SEC;
++	t = cake_test_rtt_table(test, true);
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_open(test, mq, t, data.home_port);
++
++	cake_test_rwnd_into(test, mq->sch[1], &data, 0);
++	cake_test_rwnd_from(test, mq->sch[1]);
++	data.seq += data.data;
++	KUNIT_ASSERT_TRUE(test, READ_ONCE(c->rw.state) & CAKE_RWND_S_RUN);
++	data.segs = 16;
++	win = 100000;
++	cake_rwnd_set(c, win, c->rw.gen);
++	c->rw.state |= CAKE_RWND_S_PROBE;
++	c->rw.probe_streak = 1;
++	c->rw.probe_left = cake_rwnd_budget(c->rw.qtarget, c->rw.mss, c->rw.probe_streak);
++
++	for (i = 0; i < ARRAY_SIZE(iv); i++) {
++		/* what the sender's own packets and the ACKs would have set */
++		KUNIT_EXPECT_TRUE_MSG(test, c->rw.state & CAKE_RWND_S_PROBE, "interval %d", i);
++		c->rw.state |= CAKE_RWND_S_EDGE | CAKE_RWND_S_HIT;
++		for (g = 0; g < 3; g++) {
++			/* the last group ends the interval */
++			c->rw.start = cake_rtt_us(ktime_get_ns()) - (g == 2 ? c->rw.span : 0);
++			n = iv[i].with == NONE ? 0 : iv[i].with == BULK ? ARRAY_SIZE(other) : 1;
++			cake_test_pkts(test, other, n, 9, iv[i].with == BULK ? 1514 : 98);
++			if (iv[i].with == BEHIND)
++				cake_test_rwnd_into(test, mq->sch[1], &data, 0);
++			rcu_read_lock_bh();
++			for (k = 0; k < n; k++)
++				cake_test_in(mq->sch[1], other[k]);
++			rcu_read_unlock_bh();
++			if (iv[i].with != BEHIND)
++				cake_test_rwnd_into(test, mq->sch[1], &data, 0);
++			for (k = 0; k <= ARRAY_SIZE(other) && mq->sch[1]->q.qlen; k++) {
++				down->time_next_packet = ktime_get();
++				cake_test_rwnd_from(test, mq->sch[1]);
++			}
++			KUNIT_ASSERT_EQ(test, mq->sch[1]->q.qlen, 0);
++			data.seq += data.segs * data.data;
++		}
++		win += iv[i].mss * c->rw.mss;
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, win, "interval %d", i);
++	}
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 8);
++}
++#endif
++
++/* A lone Bulk download whose grouped packets stop every probe gets its MSS
++ * per interval past the window of Bulk's own sixteenth, up to the whole
++ * rate's; with Best Effort busy it is left where it is
++ */
++static void cake_test_rwnd_tier_stall(struct kunit *test)
++{
++	struct cake_tin_data *own = cake_test_rwnd_tin(test, CAKE_TEST_RWND_RATE);
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 102500000,
++							CAKE_DIFFSERV_DIFFSERV4);
++	const struct cake_rtt_info i = { .wan_us = 20000, .lan_us = 2000 };
++	const u16 state = CAKE_RWND_S_RUN | CAKE_RWND_S_EDGE | CAKE_RWND_S_TAIL |
++			  CAKE_RWND_S_STALL | CAKE_RWND_S_HIT;
++	struct cake_rtt_table *t = cake_test_rtt_table(test, true);
++	struct cake_tin_data *b = &q->tins[1];
++	u32 tier = cake_rwnd_ceiling(b->tin_rate_bps, 1, U16_MAX, 22000, 1000, 14600);
++	u32 line = cake_rwnd_ceiling(102500000, 1, U16_MAX, 22000, 1000, 14600);
++	u32 slot, now = 0, win = tier - 1460;
++	struct cake_rtt_conn *c;
++	int k;
++
++	KUNIT_ASSERT_GT(test, line, 15 * tier);
++	cake_test_rwnd_set(test, 1);
++	c = cake_test_rwnd_conn(test, t, own, 41840, 7, 9, false, 64);
++	slot = c - t->conns;
++	b->bulk_flow_count = 1;
++	cake_rwnd_start(c, win, U16_MAX, 1460, cake_test_rtt_gen(t, c), 5001);
++	for (k = 0; k < 40; k++) {
++		bool busy = k >= 20 && k < 30;
++
++		q->tins[0].bulk_flow_count = busy;
++		c->rw.qmin = 0;
++		c->rw.bytes = 96000;
++		now += 44000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, q, b, now, 1000, state);
++		local_bh_enable();
++		win += busy ? 0 : 1460;
++		KUNIT_EXPECT_EQ_MSG(test, c->rw.win, win, "interval %d", k);
++	}
++	KUNIT_EXPECT_GT(test, c->rw.win, tier + 25 * 1460);
++	KUNIT_EXPECT_EQ(test, cake_test_rwnd_stats(t).ggrant, 30);
++	/* and no further than the whole rate's */
++	cake_rwnd_set(c, line - 100, cake_test_rtt_gen(t, c));
++	for (k = 0; k < 2; k++) {
++		c->rw.qmin = 0;
++		c->rw.bytes = 96000;
++		now += 44000;
++		local_bh_disable();
++		cake_rwnd_end(t, slot, &i, q, b, now, 1000, state);
++		local_bh_enable();
++		KUNIT_EXPECT_EQ(test, c->rw.win, line);
++	}
 +}
 +
 +/* A probe ends as its connection's queue passes Q. A GSO packet CAKE kept
@@ -16375,6 +16196,8 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_dscp_memo_tag),
 +	KUNIT_CASE(cake_test_dscp_memo_off),
 +	KUNIT_CASE(cake_test_dscp_memo_diffserv4),
++	KUNIT_CASE(cake_test_dscp_memo_connection),
++	KUNIT_CASE(cake_test_dscp_check),
 +#endif
 +	KUNIT_CASE(cake_test_hash_matches_eager),
 +	KUNIT_CASE(cake_test_hash_reallocates_idle_flow),
@@ -16391,6 +16214,7 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_nat_conntrack),
 +#endif
 +	KUNIT_CASE(cake_test_wake_slack),
++	KUNIT_CASE(cake_test_wake_slack_slow),
 +	KUNIT_CASE(cake_test_wake_slack_batches),
 +	KUNIT_CASE(cake_test_failsafe_due_no_watchdog),
 +#ifdef CONFIG_NET_REDIRECT
@@ -16457,6 +16281,7 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_priority_wake_mq),
 +	KUNIT_CASE(cake_test_priority_wake_tins),
 +	KUNIT_CASE(cake_test_priority_wake_after_send),
++	KUNIT_CASE(cake_test_sparse_wake),
 +	KUNIT_CASE(cake_test_mq_bulk_ahead),
 +	KUNIT_CASE(cake_test_mq_bulk_bypass),
 +	KUNIT_CASE(cake_test_mq_bulk_budget_order),
@@ -16563,15 +16388,9 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_rtt_mq_overtaken),
 +	KUNIT_CASE(cake_test_rtt_cross_table),
 +	KUNIT_CASE(cake_test_rtt_cost),
-+	KUNIT_CASE(cake_test_iv_figure),
-+	KUNIT_CASE(cake_test_iv_no_estimate),
-+	KUNIT_CASE(cake_test_iv_age),
-+	KUNIT_CASE(cake_test_iv_bucket),
 +	KUNIT_CASE(cake_test_cobalt_first_signal),
 +	KUNIT_CASE(cake_test_cobalt_reentry),
-+	KUNIT_CASE(cake_test_iv_cobalt),
-+	KUNIT_CASE(cake_test_iv_live),
-+	KUNIT_CASE(cake_test_iv_param),
++	KUNIT_CASE(cake_test_cobalt_return),
 +	KUNIT_CASE(cake_test_rwnd_param),
 +	KUNIT_CASE(cake_test_rwnd_csum),
 +	KUNIT_CASE(cake_test_rwnd_csum_nonlinear),
@@ -16607,7 +16426,6 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_rwnd_late),
 +#ifdef CONFIG_NET_REDIRECT
 +	KUNIT_CASE(cake_test_rwnd_path),
-+	KUNIT_CASE(cake_test_rwnd_with_iv),
 +#endif
 +	KUNIT_CASE(cake_test_rwnd_cost),
 +	KUNIT_CASE(cake_test_rwnd_group),
@@ -16617,6 +16435,12 @@ index 0000000..0e0a4ab
 +	KUNIT_CASE(cake_test_rwnd_stall_edge),
 +	KUNIT_CASE(cake_test_rwnd_stall_mq),
 +	KUNIT_CASE(cake_test_rwnd_stall_limits),
++	KUNIT_CASE(cake_test_rwnd_rate),
++	KUNIT_CASE(cake_test_rwnd_tier_stall),
++#ifdef CONFIG_NET_REDIRECT
++	KUNIT_CASE(cake_test_rwnd_tier_start),
++	KUNIT_CASE(cake_test_rwnd_stall_pings),
++#endif
 +	{}
 +};
 +
