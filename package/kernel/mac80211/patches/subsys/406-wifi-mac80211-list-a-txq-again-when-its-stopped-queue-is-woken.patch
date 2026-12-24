@@ -1,0 +1,46 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 10:50:00 +0000
+Subject: [PATCH] wifi: mac80211: list a txq again when its stopped queue is
+ woken
+
+When a stopped hardware queue is woken, __ieee80211_wake_txqs() calls the
+driver for every txq that a dequeue found stopped. A driver that takes its
+txqs from the active list (ieee80211_next_txq()) then looks there, and finds
+the txq only if it had given it back after the failed dequeue.
+
+mt76 doesn't for a station that sleeps: the hardware buffers for it, one
+frame at a time, and the txq comes back when that frame is done. So a frame
+that arrived for a sleeping station while the queues were stopped, during a
+scan above all, stayed where it was after they were woken, until another
+frame for the same station and TID came.
+
+Every other place that wakes a driver lists the txq first. Do it here too. A
+txq that turns out to be empty is dropped from the list as usual.
+
+---
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -361,8 +361,13 @@ static void __ieee80211_wake_txqs(struct ieee80211_sub
+ 						&txqi->flags))
+ 				continue;
+ 
++			/*
++			 * A driver that takes its txqs from the active list
++			 * has this one no longer there if it didn't give it
++			 * back when the dequeue failed.
++			 */
+ 			spin_unlock(&fq->lock);
+-			drv_wake_tx_queue(local, txqi);
++			schedule_and_wake_txq(local, txqi);
+ 			spin_lock(&fq->lock);
+ 		}
+ 	}
+@@ -383,7 +388,7 @@ static void __ieee80211_wake_txqs(struct ieee80211_sub
+ 
+ 	spin_unlock(&fq->lock);
+ 
+-	drv_wake_tx_queue(local, txqi);
++	schedule_and_wake_txq(local, txqi);
+ 	local_bh_enable();
+ 	return;
+ out:
