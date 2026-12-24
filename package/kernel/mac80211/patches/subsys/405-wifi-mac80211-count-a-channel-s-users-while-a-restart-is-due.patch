@@ -1,0 +1,104 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 10:40:00 +0000
+Subject: [PATCH] wifi: mac80211: count a channel's users while a restart is due
+
+ieee80211_restart_hw() sets in_reconfig at once and without a lock. The
+restart itself begins later, when it gets the RTNL and the wiphy lock. An
+operation that holds them goes on until then, and another can come first.
+
+For the channel contexts, in_reconfig stands for one step of the restart: a
+multi-link station's links go back to the driver, on the channels they still
+have. So a link that was given a channel before the restart began wasn't put
+on the context's list of links, and one that gave its channel up stayed on it:
+
+ - An access point that starts while the driver resets the chip (its channel
+   waits for the reset, which ends by asking for the restart) isn't on the
+   list. When it stops, list_del() works on what the stop before that left
+   behind: the kernel panics. And the channel looks unused, so it is freed as
+   soon as another interface on it stops.
+
+ - An interface that is deleted meanwhile is freed with its link still on the
+   list.
+
+Give that step a flag of its own, set and read under the wiphy lock.
+
+---
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1504,6 +1504,14 @@ struct ieee80211_local {
+ 
+ 	/* device is during a HW reconfig */
+ 	bool in_reconfig;
++
++	/*
++	 * ieee80211_reconfig() gives a multi-link station's links back to the
++	 * driver, on the channels they have (wiphy mutex). Not the same as
++	 * in_reconfig: that is set as soon as a restart is asked for, while
++	 * interfaces can still take channels and give them up.
++	 */
++	bool reconfig_links;
+ 
+ 	/* reconfiguration failed ... suppress some warnings etc. */
+ 	bool reconfig_failure;
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -2136,6 +2136,7 @@ int ieee80211_reconfig(struct ieee80211_local *local)
+ 		ieee80211_reenable_keys(sdata);
+ 
+ 	/* re-enable multi-link for client interfaces */
++	local->reconfig_links = local->in_reconfig;
+ 	list_for_each_entry(sdata, &local->interfaces, list) {
+ 		if (sdata->restart_active_links)
+ 			ieee80211_set_active_links(&sdata->vif,
+@@ -2148,6 +2149,7 @@ int ieee80211_reconfig(struct ieee80211_local *local)
+ 			wiphy_work_queue(sdata->local->hw.wiphy,
+ 					 &sdata->activate_links_work);
+ 	}
++	local->reconfig_links = false;
+ 
+ 	/* Reconfigure sched scan if it was interrupted by FW restart */
+ 	sched_scan_sdata = rcu_dereference_protected(local->sched_scan_sdata,
+--- a/net/mac80211/chan.c
++++ b/net/mac80211/chan.c
+@@ -787,7 +787,7 @@ ieee80211_new_chanctx(struct ieee80211_local *local,
+ 		return ERR_PTR(err);
+ 	}
+ 	/* We ignored a driver error, see _ieee80211_set_active_links */
+-	WARN_ON_ONCE(err && !local->in_reconfig);
++	WARN_ON_ONCE(err && !local->reconfig_links);
+ 
+ 	list_add_rcu(&ctx->list, &local->chanctx_list);
+ 	return ctx;
+@@ -920,7 +920,7 @@ static int ieee80211_assign_link_chanctx(struct ieee80
+ 	conf = rcu_dereference_protected(link->conf->chanctx_conf,
+ 					 lockdep_is_held(&local->hw.wiphy->mtx));
+ 
+-	if (conf && !local->in_reconfig) {
++	if (conf && !local->reconfig_links) {
+ 		curr_ctx = container_of(conf, struct ieee80211_chanctx, conf);
+ 
+ 		drv_unassign_vif_chanctx(local, sdata, link->conf, curr_ctx);
+@@ -935,12 +935,12 @@ static int ieee80211_assign_link_chanctx(struct ieee80
+ 		ret = drv_assign_vif_chanctx(local, sdata, link->conf, new_ctx);
+ 		if (assign_on_failure || !ret) {
+ 			/* Need to continue, see _ieee80211_set_active_links */
+-			WARN_ON_ONCE(ret && !local->in_reconfig);
++			WARN_ON_ONCE(ret && !local->reconfig_links);
+ 			ret = 0;
+ 
+ 			/* succeeded, so commit it to the data structures */
+ 			conf = &new_ctx->conf;
+-			if (!local->in_reconfig)
++			if (!local->reconfig_links)
+ 				list_add(&link->assigned_chanctx_list,
+ 					 &new_ctx->assigned_links);
+ 		}
+@@ -1963,7 +1963,7 @@ int _ieee80211_link_use_channel(struct ieee80211_link_
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	if (!local->in_reconfig)
++	if (!local->reconfig_links)
+ 		__ieee80211_link_release_channel(link, false);
+ 
+ 	ctx = ieee80211_find_chanctx(local, link, chanreq, mode);
