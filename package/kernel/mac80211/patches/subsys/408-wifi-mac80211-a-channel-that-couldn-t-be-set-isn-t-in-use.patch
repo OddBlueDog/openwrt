@@ -1,0 +1,40 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 15:40:00 +0000
+Subject: [PATCH] wifi: mac80211: a channel that couldn't be set isn't in use
+
+For a driver without channel contexts of its own, a new context sets the
+channel, and hw.conf has it from then on, whether the driver could set it or
+not. If it couldn't, the context goes again, but hw.conf stays as it is.
+
+So when an access point couldn't be started because the firmware crashed on the
+channel, and hostapd starts it again after the reset,
+ieee80211_calc_hw_conf_chan() finds the channel in hw.conf and leaves it out.
+The restart had none to restore. The access point is on, on a radio that has no
+channel.
+
+Go back to the default channel then, as when a context goes.
+
+---
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -277,10 +277,19 @@
+ 				  struct ieee80211_chanctx_conf *ctx)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
++	int ret;
+ 
+ 	local->hw.conf.radar_enabled = ctx->radar_enabled;
+ 
+-	return _ieee80211_hw_conf_chan(local, ctx);
++	ret = _ieee80211_hw_conf_chan(local, ctx);
++	/*
++	 * The context isn't used then. hw.conf has its channel already, though,
++	 * and whoever wants the same channel next would not have it set again.
++	 */
++	if (ret)
++		ieee80211_emulate_remove_chanctx(hw, ctx);
++
++	return ret;
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_add_chanctx);
+ 
