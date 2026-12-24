@@ -65,10 +65,17 @@ hostapd_ucode_update_bss_list(struct hostapd_iface *iface, uc_value_t *bss)
 static void
 hostapd_ucode_update_interfaces(void)
 {
-	uc_value_t *ifs = ucv_object_new(vm);
-	uc_value_t *if_bss = ucv_object_new(vm);
+	uc_value_t *ifs, *if_bss;
 	int i;
 
+	/* Only hostapd has these. wpa_supplicant runs this code too, for a
+	 * mesh interface's bss_add.
+	 */
+	if (!interfaces)
+		return;
+
+	ifs = ucv_object_new(vm);
+	if_bss = ucv_object_new(vm);
 	for (i = 0; i < interfaces->count; i++) {
 		struct hostapd_iface *iface = interfaces->iface[i];
 
