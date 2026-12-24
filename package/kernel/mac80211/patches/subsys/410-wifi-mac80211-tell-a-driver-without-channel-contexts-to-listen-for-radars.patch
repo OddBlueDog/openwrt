@@ -1,0 +1,46 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 20:00:00 +0000
+Subject: [PATCH] wifi: mac80211: tell a driver without channel contexts to
+ listen for radars
+
+mac80211 sets a channel first and knows only then whether its user has to
+listen for radars. It used to set the channel once more for that, with
+radar_enabled. Since channel contexts are emulated for the drivers without
+them, ieee80211_emulate_change_chanctx() only stores the flag: the channel is
+the one that is set, so the driver isn't called.
+
+mt76 starts its radar detector when it sets a channel with the flag. So it
+didn't run, neither during a radar check nor while an access point used the
+channel, until something else set the channel again: a scan, or a restart
+after a full chip reset.
+
+Set the channel again when the flag changes, as before.
+
+---
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -309,10 +309,23 @@
+ 				      u32 changed)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
++	u32 conf_changed;
+ 
+ 	local->hw.conf.radar_enabled = ctx->radar_enabled;
+ 
+-	_ieee80211_hw_conf_chan(local, ctx);
++	if (!local->open_count)
++		return;
++
++	conf_changed = ieee80211_calc_hw_conf_chan(local, ctx);
++	/*
++	 * Whether radars have to be listened for is known only after the
++	 * channel was set, and the channel is still the same. A driver takes
++	 * the flag, and starts or stops its detector, when it sets one.
++	 */
++	if (changed & IEEE80211_CHANCTX_CHANGE_RADAR)
++		conf_changed |= IEEE80211_CONF_CHANGE_CHANNEL;
++	if (conf_changed)
++		drv_config(local, -1, conf_changed);
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_change_chanctx);
+ 
