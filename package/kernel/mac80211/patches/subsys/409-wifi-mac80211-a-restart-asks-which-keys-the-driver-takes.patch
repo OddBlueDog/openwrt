@@ -1,0 +1,29 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 15:40:00 +0000
+Subject: [PATCH] wifi: mac80211: a restart asks which keys the driver takes
+
+ieee80211_reenable_keys() counts every key as one that needs tailroom, and
+ieee80211_key_enable_hw_accel() takes those off again that the driver takes. One
+that it refuses still has KEY_FLAG_UPLOADED_TO_HARDWARE from before the restart,
+so it is counted a second time when it is removed. The interface's count stays
+too high until it is closed, when ieee80211_free_keys() warns about it.
+
+mt7915 refuses the key of a station that has gone to another access point of the
+device. Clear the flag first.
+
+---
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -995,8 +995,11 @@
+ 
+ 	if (ieee80211_sdata_running(sdata)) {
+ 		list_for_each_entry(key, &sdata->key_list, list) {
+-			if (!(key->flags & KEY_FLAG_TAINTED))
++			if (!(key->flags & KEY_FLAG_TAINTED)) {
++				/* the driver may not take it this time */
++				key->flags &= ~KEY_FLAG_UPLOADED_TO_HARDWARE;
+ 				increment_tailroom_need_count(sdata);
++			}
+ 			ieee80211_key_enable_hw_accel(key);
+ 		}
+ 	}
