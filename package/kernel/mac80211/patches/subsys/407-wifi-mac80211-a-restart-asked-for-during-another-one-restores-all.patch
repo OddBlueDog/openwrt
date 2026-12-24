@@ -1,0 +1,40 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 24 Dec 2026 11:50:00 +0000
+Subject: [PATCH] wifi: mac80211: a restart asked for during another one restores
+ all
+
+ieee80211_restart_hw() sets in_reconfig and stops the queues. The restart
+clears the flag and wakes them when it is done. If the hardware is reset once
+more while it runs, the driver asks for another restart, and that one then
+begins with the flag cleared and the queues running.
+
+Without the flag, ieee80211_calc_hw_conf_chan() finds that the channel is the
+one it had set and leaves it out. The interfaces are back on a radio that has
+no channel, no transmit power and no radar detector, and nothing says so.
+
+Set the flag and stop the queues again when a restart begins without them.
+
+---
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -484,6 +484,20 @@ static void ieee80211_restart_work(struct work_struct
+ 	rtnl_lock();
+ 	/* we might do interface manipulations, so need both */
+ 	wiphy_lock(local->hw.wiphy);
++
++	/*
++	 * Asked for while an earlier restart ran, whose end has cleared the
++	 * flag and woken the queues.
++	 */
++	if (!local->in_reconfig) {
++		ieee80211_stop_queues_by_reason(&local->hw,
++						IEEE80211_MAX_QUEUE_MAP,
++						IEEE80211_QUEUE_STOP_REASON_SUSPEND,
++						false);
++		local->in_reconfig = true;
++		barrier();
++	}
++
+ 	wiphy_work_flush(local->hw.wiphy, NULL);
+ 
+ 	WARN(test_bit(SCAN_HW_SCANNING, &local->scanning),
