@@ -1,0 +1,32 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: hostapd: RELOAD_WPA_PSK also drops a station whose password changed VLAN
+
+A station's VLAN comes from the wpa_psk_file entry its password matched,
+and is only assigned during the 4-way handshake. After the file is edited
+so that the same password names another VLAN, its PMK still matches, so
+the station stayed on the old VLAN until it happened to reconnect.
+Disconnect it, as one whose password was removed.
+
+---
+--- a/hostapd/ctrl_iface.c
++++ b/hostapd/ctrl_iface.c
+@@ -1403,6 +1403,7 @@
+ 	int pmk_match;
+ 	int sta_match;
+ 	int bss_match;
++	int vlan_match;
+ 	int reason;
+ 
+ 	pmk = wpa_auth_get_pmk(sta->wpa_sm, &pmk_len);
+@@ -1413,8 +1414,10 @@
+ 		sta_match = psk->group == 0 &&
+ 			ether_addr_equal(sta->addr, psk->addr);
+ 		bss_match = psk->group == 1;
++		/* a password whose VLAN changed: reconnecting moves it */
++		vlan_match = !psk->vlan_id || psk->vlan_id == sta->vlan_id;
+ 
+-		if (pmk_match && (sta_match || bss_match))
++		if (pmk_match && (sta_match || bss_match) && vlan_match)
+ 			return 0;
+ 	}
+ 
