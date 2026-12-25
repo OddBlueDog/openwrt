@@ -1,0 +1,64 @@
+From: MilkFlint <milkflint@localhost>
+Date: Fri, 25 Dec 2026 18:35:22 +0000
+Subject: [PATCH] net: ifb: direct_xmit on by default
+
+What CAKE lets through on a shaped download's ifb goes back to the receive
+path from CAKE's own dequeue rather than from a tasklet one softirq later,
+which each batch waited for, behind whatever else the CPU's softirqs had to
+do. When that isn't safe (a qdisc that may bypass its queue, packets queued
+ahead, an ifb inside another's hand-back) ifb takes the tasklet as before
+(ifb_direct_ok()).
+
+The parameter stays, writable at runtime.
+
+KUnit: with nothing set, a download under CAKE goes back from the dequeue.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -49,9 +49,9 @@
+  * hold the qdisc's busylock across the send, and a packet sent on from here
+  * that came back to the same qdisc would wait on it for ever. One level deep
+  * per CPU: what an ifb hands back that reaches another ifb takes that one's
+- * tasklet. Writable at runtime; off by default.
++ * tasklet. Writable at runtime; on by default.
+  */
+-static bool direct_xmit;
++static bool direct_xmit = true;
+ module_param(direct_xmit, bool, 0644);
+ MODULE_PARM_DESC(direct_xmit, "Hand ingress-redirected packets back from the qdisc's dequeue rather than from a tasklet, under a qdisc without bypass (CAKE)");
+ 
+--- a/drivers/net/ifb_test.c
++++ b/drivers/net/ifb_test.c
+@@ -479,6 +479,22 @@
+ 	tasklet_kill(&ifb_test_txp(dev)->ifb_tasklet);
+ }
+ 
++/* With nothing set, a shaped download goes back from the dequeue: the suite
++ * runs as the module loads, before anyone could turn that off
++ */
++static void ifb_test_direct_default(struct kunit *test)
++{
++	struct ifb_test_hook *h = ifb_test_hook(test, NF_STOLEN);
++	struct net_device *dev = ifb_test_dev(test, 0);
++	struct ifb_test_after after;
++
++	ifb_test_xmit(test, dev, ifb_test_redirected(test, true, init_net.loopback_dev->ifindex, 1),
++		      h, false, &after);
++	KUNIT_EXPECT_EQ(test, after.seen, 1);
++	KUNIT_EXPECT_EQ(test, after.rq, 0);
++	KUNIT_EXPECT_EQ(test, after.pending, 0);
++}
++
+ /* direct_xmit on, under CAKE (no bypass): the packet goes back to its
+  * device from ifb_xmit() itself, through the netfilter ingress hook, with
+  * nothing queued and no tasklet run
+@@ -652,6 +668,7 @@
+ 	KUNIT_CASE(ifb_test_fraglist_features),
+ 	KUNIT_CASE(ifb_test_fraglist_split_v4),
+ 	KUNIT_CASE(ifb_test_fraglist_split_v6),
++	KUNIT_CASE(ifb_test_direct_default),
+ 	KUNIT_CASE(ifb_test_direct),
+ 	KUNIT_CASE(ifb_test_direct_off),
+ 	KUNIT_CASE(ifb_test_direct_bypass),
