@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: MilkFlint changes
 
-Generated from cake/ commit 653c1c47218724ab2dc4df8e933004b1d7f9d2c8 (base..main):
+Generated from cake/ commit fd6fc182ef4171328e782631bc3b3d231c6cb9f2 (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -111,9 +111,10 @@ a38a097f2e77 net/sched: sch_cake: sparse_wake: Best Effort's small packets on ti
 8653190501ce net/sched: sch_cake: test the stall grant beside pings and other downloads
 59efec2ba87e net/sched: sch_cake: rtt_track: two comments from before rwnd_clamp
 653c1c472187 net/sched: sch_cake: KUnit: sparse_ahead's rate test counts every pause
+fd6fc182ef41 net/sched: sch_cake: the shaper's watchdog on time by default
 ---
 diff --git a/net/sched/sch_cake.c b/net/sched/sch_cake.c
-index 7b0d9cf..ae5afee 100644
+index 7b0d9cf..3b2256b 100644
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
 @@ -51,6 +51,7 @@
@@ -2148,7 +2149,7 @@ index 7b0d9cf..ae5afee 100644
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
  	struct tcf_proto *filter;
-@@ -1740,111 +2895,3955 @@ static u32 cake_classify(struct Qdisc *sch, struct cake_tin_data **t,
+@@ -1740,111 +2895,3958 @@ static u32 cake_classify(struct Qdisc *sch, struct cake_tin_data **t,
  			host = TC_H_MAJ(res.classid) >> 16;
  	}
  hash:
@@ -2602,19 +2603,22 @@ index 7b0d9cf..ae5afee 100644
 + * packet that came due meanwhile. The shaper never sends ahead of its
 + * schedule, so the rate and cake_mq's share hold: a packet just waits up to
 + * this much longer (twice, if a later hold finds the timer already set
-+ * within its range). 0: on time, as upstream.
++ * within its range). That wait is every packet's, a ping's too, in each
++ * direction. So the default is 0: on time, as upstream, and no slack for
++ * anything below to take back.
 + *
-+ * Where the packets waiting take that long or longer each, on average, a
-+ * late wake seldom finds a second one due and mostly just holds the first
-+ * back, so the watchdog is on time there (cake_slack_batches()). That's below
-+ * about 40 Mbit/s for full-size packets, and at any rate for GSO packets
-+ * large enough, sent whole. It takes some more wakes where small packets wait
-+ * among those, as ACKs in a slow upload; ACKs alone still go in batches.
++ * With a slack, where the packets waiting take that long or longer each, on
++ * average, a late wake seldom finds a second one due and mostly just holds
++ * the first back, so the watchdog is on time there (cake_slack_batches()).
++ * For 300 us that's below about 40 Mbit/s for full-size packets, and at any
++ * rate for GSO packets large enough, sent whole. It takes some more wakes
++ * where small packets wait among those, as ACKs in a slow upload; ACKs alone
++ * still go in batches.
 + */
-+#define CAKE_WAKE_SLACK_US	300
++#define CAKE_WAKE_SLACK_US	0
 +static unsigned int wake_slack_us __read_mostly = CAKE_WAKE_SLACK_US;
 +module_param(wake_slack_us, uint, 0644);
-+MODULE_PARM_DESC(wake_slack_us, "how late the shaper's watchdog may wake (us, 0: on time)");
++MODULE_PARM_DESC(wake_slack_us, "how late the shaper's watchdog may wake (us, default 0: on time)");
 +
 +static bool priority_wake __read_mostly = true;
 +module_param(priority_wake, bool, 0644);
@@ -6189,7 +6193,7 @@ index 7b0d9cf..ae5afee 100644
  				cake_advance_shaper(q, b, ack, now, true);
  
  			qdisc_tree_reduce_backlog(sch, 1, ack_pkt_len);
-@@ -1860,17 +6859,27 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+@@ -1860,17 +6862,27 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  		b->backlogs[idx]    += len - ack_pkt_len;
  		b->tin_backlog      += len - ack_pkt_len;
  		sch->qstats.backlog += len - ack_pkt_len;
@@ -6221,7 +6225,7 @@ index 7b0d9cf..ae5afee 100644
  		if (packet_interval > NSEC_PER_SEC)
  			packet_interval = NSEC_PER_SEC;
  
-@@ -1899,13 +6908,12 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+@@ -1899,13 +6911,12 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  			if (ktime_after(now,
  					ktime_add_ms(q->last_reconfig_time,
  						     250))) {
@@ -6238,7 +6242,7 @@ index 7b0d9cf..ae5afee 100644
  	}
  
  	/* flowchain */
-@@ -1919,7 +6927,7 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+@@ -1919,7 +6930,7 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  		flow->set = CAKE_SET_SPARSE;
  		b->sparse_flow_count++;
  
@@ -6247,7 +6251,7 @@ index 7b0d9cf..ae5afee 100644
  	} else if (flow->set == CAKE_SET_SPARSE_WAIT) {
  		/* this flow was empty, accounted as a sparse flow, but actually
  		 * in the bulk rotation.
-@@ -1928,121 +6936,546 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+@@ -1928,121 +6939,546 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  		b->sparse_flow_count--;
  		b->bulk_flow_count++;
  
@@ -6870,7 +6874,7 @@ index 7b0d9cf..ae5afee 100644
  
  	/* global hard shaper */
  	if (ktime_after(q->time_next_packet, now) &&
-@@ -2050,43 +7483,30 @@ begin:
+@@ -2050,43 +7486,30 @@ begin:
  		u64 next = min(ktime_to_ns(q->time_next_packet),
  			       ktime_to_ns(q->failsafe_next_packet));
  
@@ -6932,7 +6936,7 @@ index 7b0d9cf..ae5afee 100644
  	} else {
  		/* In shaped mode, choose:
  		 * - Highest-priority tin with queue and meeting schedule, or
-@@ -2116,39 +7536,50 @@ begin:
+@@ -2116,39 +7539,50 @@ begin:
  		/* No point in going further if no packets to deliver. */
  		if (unlikely(!(b->sparse_flow_count + b->bulk_flow_count)))
  			return NULL;
@@ -6996,7 +7000,7 @@ index 7b0d9cf..ae5afee 100644
  
  				flow->set = CAKE_SET_BULK;
  			} else {
-@@ -2160,86 +7591,74 @@ retry:
+@@ -2160,86 +7594,74 @@ retry:
  			}
  		}
  
@@ -7121,7 +7125,7 @@ index 7b0d9cf..ae5afee 100644
  
  	/* collect delay stats */
  	delay = ktime_to_ns(ktime_sub(now, cobalt_get_enqueue_time(skb)));
-@@ -2250,34 +7669,66 @@ retry:
+@@ -2250,34 +7672,66 @@ retry:
  				  delay < b->base_delay ? 2 : 8);
  
  	len = cake_advance_shaper(q, b, skb, now, false);
@@ -7205,7 +7209,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  static void cake_reset(struct Qdisc *sch)
-@@ -2288,8 +7739,27 @@ static void cake_reset(struct Qdisc *sch)
+@@ -2288,8 +7742,27 @@ static void cake_reset(struct Qdisc *sch)
  	if (!q->tins)
  		return;
  
@@ -7234,7 +7238,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
-@@ -2323,6 +7793,7 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
+@@ -2323,6 +7796,7 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
  	u64 byte_target_ns;
  	u8  rate_shft = 0;
  	u64 rate_ns = 0;
@@ -7242,7 +7246,7 @@ index 7b0d9cf..ae5afee 100644
  
  	b->flow_quantum = 1514;
  	if (rate) {
-@@ -2330,10 +7801,10 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
+@@ -2330,10 +7804,10 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
  		rate_shft = 34;
  		rate_ns = ((u64)NSEC_PER_SEC) << rate_shft;
  		rate_ns = div64_u64(rate_ns, max(MIN_RATE, rate));
@@ -7257,7 +7261,7 @@ index 7b0d9cf..ae5afee 100644
  	} /* else unlimited, ie. zero delay */
  
  	b->tin_rate_bps  = rate;
-@@ -2351,6 +7822,7 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
+@@ -2351,6 +7825,7 @@ static void cake_set_rate(struct cake_tin_data *b, u64 rate, u32 mtu,
  		   max(rtt_est_ns + b->cparams.target - target_ns,
  		       b->cparams.target * 2));
  	b->cparams.mtu_time = byte_target_ns;
@@ -7265,7 +7269,7 @@ index 7b0d9cf..ae5afee 100644
  	b->cparams.p_inc = 1 << 24; /* 1/256 */
  	b->cparams.p_dec = 1 << 20; /* 1/4096 */
  }
-@@ -2366,7 +7838,8 @@ static int cake_config_besteffort(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2366,7 +7841,8 @@ static int cake_config_besteffort(struct Qdisc *sch, u64 rate, u32 mtu)
  	q->tin_order = normal_order;
  
  	cake_set_rate(b, rate, mtu,
@@ -7275,7 +7279,7 @@ index 7b0d9cf..ae5afee 100644
  	b->tin_quantum = 65535;
  
  	return 0;
-@@ -2386,8 +7859,9 @@ static int cake_config_precedence(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2386,8 +7862,9 @@ static int cake_config_precedence(struct Qdisc *sch, u64 rate, u32 mtu)
  	for (i = 0; i < q->tin_cnt; i++) {
  		struct cake_tin_data *b = &q->tins[i];
  
@@ -7287,7 +7291,7 @@ index 7b0d9cf..ae5afee 100644
  
  		b->tin_quantum = max_t(u16, 1U, quantum);
  
-@@ -2476,8 +7950,9 @@ static int cake_config_diffserv8(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2476,8 +7953,9 @@ static int cake_config_diffserv8(struct Qdisc *sch, u64 rate, u32 mtu)
  	for (i = 0; i < q->tin_cnt; i++) {
  		struct cake_tin_data *b = &q->tins[i];
  
@@ -7299,7 +7303,7 @@ index 7b0d9cf..ae5afee 100644
  
  		b->tin_quantum = max_t(u16, 1U, quantum);
  
-@@ -2514,14 +7989,15 @@ static int cake_config_diffserv4(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2514,14 +7992,15 @@ static int cake_config_diffserv4(struct Qdisc *sch, u64 rate, u32 mtu)
  	q->tin_order = bulk_order;
  
  	/* class characteristics */
@@ -7323,7 +7327,7 @@ index 7b0d9cf..ae5afee 100644
  
  	/* bandwidth-sharing weights */
  	q->tins[0].tin_quantum = quantum;
-@@ -2549,12 +8025,14 @@ static int cake_config_diffserv3(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2549,12 +8028,14 @@ static int cake_config_diffserv3(struct Qdisc *sch, u64 rate, u32 mtu)
  	q->tin_order = bulk_order;
  
  	/* class characteristics */
@@ -7344,7 +7348,7 @@ index 7b0d9cf..ae5afee 100644
  
  	/* bandwidth-sharing weights */
  	q->tins[0].tin_quantum = quantum;
-@@ -2564,6 +8042,38 @@ static int cake_config_diffserv3(struct Qdisc *sch, u64 rate, u32 mtu)
+@@ -2564,6 +8045,38 @@ static int cake_config_diffserv3(struct Qdisc *sch, u64 rate, u32 mtu)
  	return 0;
  }
  
@@ -7383,7 +7387,7 @@ index 7b0d9cf..ae5afee 100644
  static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
  {
  	u32 mtu = likely(rate_adjust) ? 0 : psched_mtu(qdisc_dev(sch));
-@@ -2571,7 +8081,10 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
+@@ -2571,7 +8084,10 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
  	struct cake_sched_config *q = qd->config;
  	int c, ft;
  
@@ -7395,7 +7399,7 @@ index 7b0d9cf..ae5afee 100644
  	case CAKE_DIFFSERV_BESTEFFORT:
  		ft = cake_config_besteffort(sch, rate, mtu);
  		break;
-@@ -2594,28 +8107,115 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
+@@ -2594,28 +8110,115 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
  		break;
  	}
  
@@ -7518,7 +7522,7 @@ index 7b0d9cf..ae5afee 100644
  
  		do_div(t, USEC_PER_SEC / 4);
  		qd->buffer_limit = max_t(u32, t, 4U << 20);
-@@ -2627,7 +8227,45 @@ static void cake_reconfigure(struct Qdisc *sch)
+@@ -2627,7 +8230,45 @@ static void cake_reconfigure(struct Qdisc *sch)
  
  	qd->buffer_limit = min(qd->buffer_limit,
  			       max(sch->limit * psched_mtu(qdisc_dev(sch)),
@@ -7565,7 +7569,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
-@@ -2742,11 +8380,8 @@ static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
+@@ -2742,11 +8383,8 @@ static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
  			rate_flags &= ~CAKE_FLAG_SPLIT_GSO;
  	}
  
@@ -7578,7 +7582,7 @@ index 7b0d9cf..ae5afee 100644
  
  	WRITE_ONCE(q->rate_flags, rate_flags);
  	WRITE_ONCE(q->flow_mode, flow_mode);
-@@ -2760,6 +8395,7 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
+@@ -2760,6 +8398,7 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
  	struct cake_sched_data *qd = qdisc_priv(sch);
  	struct cake_sched_config *q = qd->config;
  	bool overhead_changed = false;
@@ -7586,7 +7590,7 @@ index 7b0d9cf..ae5afee 100644
  	int ret;
  
  	if (q->is_shared) {
-@@ -2767,9 +8403,16 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
+@@ -2767,9 +8406,16 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
  		return -EOPNOTSUPP;
  	}
  
@@ -7604,7 +7608,7 @@ index 7b0d9cf..ae5afee 100644
  
  	if (overhead_changed) {
  		qd->max_netlen = 0;
-@@ -2778,13 +8421,22 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
+@@ -2778,13 +8424,22 @@ static int cake_change(struct Qdisc *sch, struct nlattr *opt,
  		qd->min_adjlen = ~0;
  	}
  
@@ -7631,7 +7635,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  static void cake_destroy(struct Qdisc *sch)
-@@ -2792,6 +8444,7 @@ static void cake_destroy(struct Qdisc *sch)
+@@ -2792,6 +8447,7 @@ static void cake_destroy(struct Qdisc *sch)
  	struct cake_sched_data *q = qdisc_priv(sch);
  
  	qdisc_watchdog_cancel(&q->watchdog);
@@ -7639,7 +7643,7 @@ index 7b0d9cf..ae5afee 100644
  	tcf_block_put(q->block);
  	kvfree(q->tins);
  }
-@@ -2827,6 +8480,7 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -2827,6 +8483,7 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
  	qd->config = q;
  
  	qdisc_watchdog_init(&qd->watchdog, sch);
@@ -7647,7 +7651,7 @@ index 7b0d9cf..ae5afee 100644
  
  	if (opt) {
  		err = cake_change(sch, opt, extack);
-@@ -2838,10 +8492,6 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -2838,10 +8495,6 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
  	if (err)
  		return err;
  
@@ -7658,7 +7662,7 @@ index 7b0d9cf..ae5afee 100644
  	qd->tins = kvcalloc(CAKE_MAX_TINS, sizeof(struct cake_tin_data),
  			    GFP_KERNEL);
  	if (!qd->tins)
-@@ -2850,23 +8500,16 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -2850,23 +8503,16 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
  	for (i = 0; i < CAKE_MAX_TINS; i++) {
  		struct cake_tin_data *b = qd->tins + i;
  
@@ -7683,7 +7687,7 @@ index 7b0d9cf..ae5afee 100644
  		}
  	}
  
-@@ -2880,11 +8523,23 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -2880,11 +8526,23 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
  	return 0;
  }
  
@@ -7707,7 +7711,7 @@ index 7b0d9cf..ae5afee 100644
  	cake_reconfigure(sch);
  }
  
-@@ -3155,7 +8810,7 @@ static int cake_dump_class_stats(struct Qdisc *sch, unsigned long cl,
+@@ -3155,7 +8813,7 @@ static int cake_dump_class_stats(struct Qdisc *sch, unsigned long cl,
  			goto nla_put_failure;			       \
  	} while (0)
  
@@ -7716,7 +7720,7 @@ index 7b0d9cf..ae5afee 100644
  		PUT_STAT_U32(DROPPING, flow->cvars.dropping);
  		PUT_STAT_U32(COBALT_COUNT, flow->cvars.count);
  		PUT_STAT_U32(P_DROP, flow->cvars.p_drop);
-@@ -3239,9 +8894,48 @@ struct cake_mq_sched {
+@@ -3239,9 +8897,48 @@ struct cake_mq_sched {
  	struct cake_sched_config cake_config;
  };
  
@@ -7765,7 +7769,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
-@@ -3259,6 +8953,15 @@ static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -3259,6 +8956,15 @@ static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
  			return ret;
  	}
  
@@ -7781,7 +7785,7 @@ index 7b0d9cf..ae5afee 100644
  	ret = mq_init_common(sch, opt, extack, &cake_qdisc_ops);
  	if (ret)
  		return ret;
-@@ -3281,6 +8984,7 @@ static int cake_mq_change(struct Qdisc *sch, struct nlattr *opt,
+@@ -3281,6 +8987,7 @@ static int cake_mq_change(struct Qdisc *sch, struct nlattr *opt,
  			  struct netlink_ext_ack *extack)
  {
  	struct cake_mq_sched *priv = qdisc_priv(sch);
@@ -7789,7 +7793,7 @@ index 7b0d9cf..ae5afee 100644
  	struct net_device *dev = qdisc_dev(sch);
  	bool overhead_changed = false;
  	unsigned int ntx;
-@@ -3294,16 +8998,15 @@ static int cake_mq_change(struct Qdisc *sch, struct nlattr *opt,
+@@ -3294,16 +9001,15 @@ static int cake_mq_change(struct Qdisc *sch, struct nlattr *opt,
  		struct Qdisc *chld = rtnl_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
  		struct cake_sched_data *qd = qdisc_priv(chld);
  
@@ -7813,7 +7817,7 @@ index 7b0d9cf..ae5afee 100644
  			sch_tree_unlock(chld);
  		}
  	}
-@@ -3344,16 +9047,23 @@ MODULE_ALIAS_NET_SCH("cake_mq");
+@@ -3344,16 +9050,23 @@ MODULE_ALIAS_NET_SCH("cake_mq");
  
  static int __init cake_module_init(void)
  {
@@ -7840,7 +7844,7 @@ index 7b0d9cf..ae5afee 100644
  	return ret;
  }
  
-@@ -3361,6 +9071,7 @@ static void __exit cake_module_exit(void)
+@@ -3361,6 +9074,7 @@ static void __exit cake_module_exit(void)
  {
  	unregister_qdisc(&cake_qdisc_ops);
  	unregister_qdisc(&cake_mq_qdisc_ops);
@@ -7848,7 +7852,7 @@ index 7b0d9cf..ae5afee 100644
  }
  
  module_init(cake_module_init)
-@@ -3369,3 +9080,7 @@ MODULE_AUTHOR("Jonathan Morton");
+@@ -3369,3 +9083,7 @@ MODULE_AUTHOR("Jonathan Morton");
  MODULE_LICENSE("Dual BSD/GPL");
  MODULE_DESCRIPTION("The CAKE shaper.");
  MODULE_IMPORT_NS(NET_SCHED_INTERNAL);

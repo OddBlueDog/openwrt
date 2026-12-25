@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit 653c1c47218724ab2dc4df8e933004b1d7f9d2c8 (base..main):
+Generated from cake/ commit fd6fc182ef4171328e782631bc3b3d231c6cb9f2 (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -111,6 +111,7 @@ a38a097f2e77 net/sched: sch_cake: sparse_wake: Best Effort's small packets on ti
 8653190501ce net/sched: sch_cake: test the stall grant beside pings and other downloads
 59efec2ba87e net/sched: sch_cake: rtt_track: two comments from before rwnd_clamp
 653c1c472187 net/sched: sch_cake: KUnit: sparse_ahead's rate test counts every pause
+fd6fc182ef41 net/sched: sch_cake: the shaper's watchdog on time by default
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -141,10 +142,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..a5a1544
+index 0000000..23c1a60
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,16307 @@
+@@ -0,0 +1,16422 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -2633,6 +2634,9 @@ index 0000000..a5a1544
 +}
 +#endif
 +
++/* a slack for the tests of what it does: the default is none */
++#define CAKE_TEST_WAKE_SLACK_US	300
++
 +/* The watchdog wakes no earlier than the shaper's next packet and at most
 + * the slack after it: an hrtimer set for that range
 + */
@@ -2712,11 +2716,10 @@ index 0000000..a5a1544
 +	return r;
 +}
 +
-+/* The slack only where a late wake saves one: the packets waiting take less
-+ * than it each, by their average at the shaper's rate. Not for full-size ones
-+ * under 40 Mbit/s, nor for large GSO packets at 820; for ACKs even at 5.
++/* The watchdog as set for a queue of each kind, with wake_slack_us at @us:
++ * on time, but for those whose packets waiting take less than 300 us each
 + */
-+static void cake_test_wake_slack_slow(struct kunit *test)
++static void cake_test_wake_slack_queues(struct kunit *test, u32 us)
 +{
 +	static const struct { u32 mbit, qlen, len; bool slack; } c[] = {
 +		{ 1000, 1, 1514, true }, { 820, 100, 1514, true }, { 41, 1, 1514, true },
@@ -2737,6 +2740,7 @@ index 0000000..a5a1544
 +	qdisc_watchdog_init(&q->watchdog, sch);
 +	qdisc_watchdog_init(&q->mq_watchdog, sch);
 +	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_cancel_watchdogs, q));
++	WRITE_ONCE(wake_slack_us, us);
 +	for (i = 0; i < ARRAY_SIZE(c); i++) {
 +		cake_set_rate(b, c[i].mbit * 125000ULL, 1514, 5 * NSEC_PER_MSEC,
 +			      100 * NSEC_PER_MSEC);
@@ -2749,10 +2753,60 @@ index 0000000..a5a1544
 +		cake_watchdog(q, at);
 +		KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires_tv64(timer), at);
 +		KUNIT_EXPECT_EQ_MSG(test, hrtimer_get_expires_tv64(timer) - at,
-+				    c[i].slack * CAKE_WAKE_SLACK_US * NSEC_PER_USEC, "case %d", i);
++				    c[i].slack * us * NSEC_PER_USEC, "case %d", i);
 +	}
 +	sch->q.qlen = 0;
 +	sch->qstats.backlog = 0;
++}
++
++/* The slack only where a late wake saves one: the packets waiting take less
++ * than it each, by their average at the shaper's rate. Not for full-size ones
++ * under 40 Mbit/s, nor for large GSO packets at 820; for ACKs even at 5.
++ */
++static void cake_test_wake_slack_slow(struct kunit *test)
++{
++	cake_test_wake_slack_queues(test, CAKE_TEST_WAKE_SLACK_US);
++}
++
++/* The default: on time at every rate, for every queue */
++static void cake_test_wake_slack_default(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, CAKE_WAKE_SLACK_US, 0);
++	KUNIT_EXPECT_EQ(test, READ_ONCE(wake_slack_us), CAKE_WAKE_SLACK_US);
++	cake_test_wake_slack_queues(test, READ_ONCE(wake_slack_us));
++}
++
++/* wake_slack_us changed while a hold's timer is pending: from the default to
++ * a slack, the timer set on time stays (it isn't later than asked for); back
++ * to the default, the next hold for the same moment brings the late one
++ * forward.
++ */
++static void cake_test_wake_slack_switch(struct kunit *test)
++{
++	struct cake_test_mq *mq = cake_test_mq_alloc(test);
++	struct cake_sched_data *q = cake_test_mq_q(mq, 0);
++	struct hrtimer *timer = &q->watchdog.timer;
++	u64 at = ktime_get_ns() + 10 * NSEC_PER_SEC;
++
++	qdisc_watchdog_init(&q->watchdog, mq->sch[0]);
++	cake_watchdog(q, at);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires_tv64(timer), at);
++
++	WRITE_ONCE(wake_slack_us, CAKE_TEST_WAKE_SLACK_US);
++	cake_watchdog(q, at);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires_tv64(timer), at);
++	at += NSEC_PER_MSEC;
++	cake_watchdog(q, at);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires_tv64(timer), at);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires_tv64(timer),
++			at + CAKE_TEST_WAKE_SLACK_US * NSEC_PER_USEC);
++
++	WRITE_ONCE(wake_slack_us, CAKE_WAKE_SLACK_US);
++	cake_watchdog(q, at);
++	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(timer));
++	KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires_tv64(timer), at);
++	KUNIT_EXPECT_EQ(test, hrtimer_get_expires_tv64(timer), at);
++	qdisc_watchdog_cancel(&q->watchdog);
 +}
 +
 +/* Woken late, a run sends every packet that came due: at 500 Mbit/s a
@@ -5490,6 +5544,63 @@ index 0000000..a5a1544
 +	KUNIT_EXPECT_EQ(test, cake_mq_tins_weight(q), 0);
 +}
 +
++/* No slack by default: a held CAKE has its timer set for when the packet is
++ * due and not a moment later, by the enqueue that finds it empty,
++ * by the next one and by the dequeue that finds the shaper holding, whatever
++ * the packet (Best Effort's small ones and its full-size and GSO ones, Bulk's,
++ * Voice's) and with or without the switches that take a slack back.
++ */
++static void cake_test_wake_on_time(struct kunit *test)
++{
++	static const struct { u8 mode, dscp; u32 len; } c[] = {
++		{ CAKE_DIFFSERV_BESTEFFORT, 0, 100 }, { CAKE_DIFFSERV_BESTEFFORT, 0, 1514 },
++		{ CAKE_DIFFSERV_BESTEFFORT, 0, 9000 }, { CAKE_DIFFSERV_DIFFSERV4, 0, 100 },
++		{ CAKE_DIFFSERV_DIFFSERV4, 0, 1514 }, { CAKE_DIFFSERV_DIFFSERV4, 8, 1514 },
++		{ CAKE_DIFFSERV_DIFFSERV4, 46, 100 }, { CAKE_DIFFSERV_DIFFSERV3, 46, 1514 },
++	};
++	int i;
++
++	for (i = 0; i < 2 * ARRAY_SIZE(c); i++) {
++		struct cake_test_mq *mq = cake_test_mq_alloc(test);
++		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 125000000,
++								c[i / 2].mode);
++		struct hrtimer *timer = &q->watchdog.timer;
++		struct Qdisc *sch = mq->sch[0];
++		ktime_t due = ktime_add_ms(ktime_get(), 10000);
++		ktime_t empty, more, held;
++		struct sk_buff *skb[2], *out;
++		bool ok;
++
++		KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, cake_test_reset, sch));
++		WRITE_ONCE(priority_wake, i & 1);
++		WRITE_ONCE(sparse_wake, i & 1);
++		cake_test_pkts(test, skb, 2, 5, c[i / 2].len);
++		cake_test_set_dsfield(skb[0], c[i / 2].dscp << 2);
++		cake_test_set_dsfield(skb[1], c[i / 2].dscp << 2);
++		rcu_read_lock_bh();
++		q->time_next_packet = due;
++		q->failsafe_next_packet = due;
++		ok = cake_test_in(sch, skb[0]);
++		empty = hrtimer_get_expires(timer);
++		ok &= cake_test_in(sch, skb[1]);
++		more = hrtimer_get_expires(timer);
++		/* set afresh: one already on time is left so */
++		qdisc_watchdog_cancel(&q->watchdog);
++		out = cake_dequeue(sch);
++		held = hrtimer_get_expires(timer);
++		rcu_read_unlock_bh();
++		KUNIT_EXPECT_TRUE(test, ok);
++		KUNIT_EXPECT_PTR_EQ(test, out, NULL);
++		kfree_skb(out);
++		KUNIT_EXPECT_EQ_MSG(test, empty, due, "case %d", i);
++		KUNIT_EXPECT_EQ_MSG(test, more, due, "case %d", i);
++		KUNIT_EXPECT_EQ_MSG(test, held, due, "case %d", i);
++		KUNIT_EXPECT_EQ_MSG(test, hrtimer_get_softexpires(timer), due, "case %d", i);
++		WRITE_ONCE(priority_wake, true);
++		WRITE_ONCE(sparse_wake, false);
++	}
++}
++
 +/* Inspect the actual hard expiry, not the time the VM happens to run a
 + * callback.  A priority packet is either the first packet on a held
 + * qdisc or joins a held Best Effort queue with a timer already pending.
@@ -5498,6 +5609,7 @@ index 0000000..a5a1544
 +{
 +	int busy;
 +
++	WRITE_ONCE(wake_slack_us, CAKE_TEST_WAKE_SLACK_US);
 +	for (busy = 0; busy < 2; busy++) {
 +		struct cake_test_mq *mq = cake_test_mq_alloc(test);
 +		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 125000000,
@@ -5533,7 +5645,7 @@ index 0000000..a5a1544
 +		kfree_skb(out);
 +		KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(timer));
 +		if (busy)
-+			KUNIT_EXPECT_EQ(test, initial, due + CAKE_WAKE_SLACK_US * NSEC_PER_USEC);
++			KUNIT_EXPECT_EQ(test, initial, due + CAKE_TEST_WAKE_SLACK_US * NSEC_PER_USEC);
 +		else
 +			KUNIT_EXPECT_EQ(test, first, due);
 +		KUNIT_EXPECT_EQ(test, soft, due);
@@ -5697,6 +5809,7 @@ index 0000000..a5a1544
 +	};
 +	int i, on;
 +
++	WRITE_ONCE(wake_slack_us, CAKE_TEST_WAKE_SLACK_US);
 +	for (i = 0; i < 2 * ARRAY_SIZE(c); i++) {
 +		struct cake_test_mq *mq = cake_test_mq_alloc(test);
 +		struct cake_sched_data *q = cake_test_cake_live(test, mq, 0, 125000000,
@@ -5737,7 +5850,7 @@ index 0000000..a5a1544
 +		rcu_read_unlock_bh();
 +		KUNIT_EXPECT_TRUE(test, ok);
 +		KUNIT_EXPECT_EQ(test, hrtimer_get_softexpires(timer), due);
-+		want = on && c[i / 2].on ? 0 : CAKE_WAKE_SLACK_US * NSEC_PER_USEC;
++		want = on && c[i / 2].on ? 0 : CAKE_TEST_WAKE_SLACK_US * NSEC_PER_USEC;
 +		KUNIT_EXPECT_EQ_MSG(test, late, want, "case %d on %d", i / 2, on);
 +		/* the packet that finds the CAKE empty sets it the same way */
 +		if (c[i / 2].n == 1)
@@ -16215,6 +16328,9 @@ index 0000000..a5a1544
 +#endif
 +	KUNIT_CASE(cake_test_wake_slack),
 +	KUNIT_CASE(cake_test_wake_slack_slow),
++	KUNIT_CASE(cake_test_wake_slack_default),
++	KUNIT_CASE(cake_test_wake_on_time),
++	KUNIT_CASE(cake_test_wake_slack_switch),
 +	KUNIT_CASE(cake_test_wake_slack_batches),
 +	KUNIT_CASE(cake_test_failsafe_due_no_watchdog),
 +#ifdef CONFIG_NET_REDIRECT
