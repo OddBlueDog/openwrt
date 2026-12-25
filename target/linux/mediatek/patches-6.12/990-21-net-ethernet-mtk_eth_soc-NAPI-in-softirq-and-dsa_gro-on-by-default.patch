@@ -1,0 +1,63 @@
+From: MilkFlint <milkflint@localhost>
+Date: Fri, 25 Dec 2026 18:35:22 +0000
+Subject: [PATCH] net: ethernet: mtk_eth_soc: NAPI in softirq, and dsa_gro on by
+ default
+
+OpenWrt runs this driver's NAPI in threads (702). A frame then waits twice:
+for its interrupt, and for the CPU to reach the thread the interrupt woke.
+With PREEMPT_NONE that's when whatever runs there sleeps or uses up its
+time: another thread, the Wi-Fi driver's or a program. Real-time priority
+for the threads shortens that wait only to have them run ahead of
+ksoftirqd, which has the rest of the packet's way.
+
+Without threads the poll runs in the softirq the interrupt raises, as it
+returns, on the CPU that took it. The interrupts' affinity is then the
+layout: packet steering has ring N's on CPU N, and what was transmitted on
+CPU 0. The Wi-Fi driver's NAPI stays threaded, so that a scheduler places
+the heavy half of the work.
+
+And dsa_gro on by default: what the switch's ports receive goes into GRO on
+its port in that same poll, rather than through the conduit's receive path
+and then the port's gro_cells, a second NAPI pass on the same CPU. It still
+falls back by itself while something on the conduit wants the tagged frames
+(tcpdump -i eth0, tc or netfilter ingress, XDP). Its static key starts on
+with it.
+
+dsa_gro stays writable at runtime.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2489,10 +2489,10 @@
+  * runs in an unthreaded NET_RX softirq. Only while nothing on the conduit
+  * itself would see the frames tagged (mtk_dsa_rcv_here()); tcpdump -i eth0,
+  * say, puts them back on the usual path. Their RPS is then the port's
+- * (lanN's rx-0), not the conduit's. Writable at runtime; off by default.
++ * (lanN's rx-0), not the conduit's. Writable at runtime; on by default.
+  */
+-static bool dsa_gro;
+-static DEFINE_STATIC_KEY_FALSE(dsa_gro_key);
++static bool dsa_gro = true;
++static DEFINE_STATIC_KEY_TRUE(dsa_gro_key);
+ 
+ static int set_dsa_gro(const char *val, const struct kernel_param *kp)
+ {
+@@ -2518,7 +2518,7 @@
+ 
+ static bool mtk_dsa_rcv_here(struct net_device *dev, const struct sk_buff *skb)
+ {
+-	if (!static_branch_unlikely(&dsa_gro_key) || skb->protocol != htons(ETH_P_XDSA))
++	if (!static_branch_likely(&dsa_gro_key) || skb->protocol != htons(ETH_P_XDSA))
+ 		return false;
+ 	/* taps on the conduit (tcpdump -i eth0), a protocol handler bound to
+ 	 * it, an rx_handler, generic XDP, tc or netfilter ingress on it
+@@ -6468,8 +6468,6 @@
+ 		dev_err(eth->dev, "failed to allocate dummy device\n");
+ 		goto err_unreg_netdev;
+ 	}
+-	eth->dummy_dev->threaded = 1;
+-	strcpy(eth->dummy_dev->name, "mtk_eth");
+ 	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
+ 	netif_napi_add(eth->dummy_dev, &eth->rx_napi[0].napi, mtk_napi_rx);
+ 
