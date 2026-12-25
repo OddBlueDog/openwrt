@@ -304,24 +304,33 @@ function iface_vlan(interface, config, vlans) {
 	let path = `/var/run/hostapd-${config.ifname}.vlan`;
 
 	let file = fs.open(path, 'w');
+	let listed = false;
 	for (let k, vlan in vlans)
 		if (vlan.config.name && vlan.config.vid) {
 			let ifname = `${config.ifname}-${vlan.config.name}`;
 			file.write(`${vlan.config.vid} ${ifname}\n`);
 			netifd.set_vlan(interface, ifname, k);
+			listed = true;
 		}
 	file.close();
 
 	set_default(config, 'vlan_file', path);
 	append_vars(config, [ 'vlan_file' ]);
 
-	if (!config.vlan_possible || !config.dynamic_vlan)
+	// netifd bridges a wifi-vlan's interface. Left to itself, hostapd would
+	// also put it in a bridge of its own (brvlan<vid>), and it needs telling
+	// even without dynamic_vlan: a wifi-station's password names a VLAN too.
+	let dynamic = config.vlan_possible && config.dynamic_vlan;
+	if (dynamic || (listed && !config.vlan_bridge)) {
+		set_default(config, 'vlan_no_bridge', !config.vlan_bridge);
+		append_vars(config, [ 'vlan_no_bridge' ]);
+	}
+
+	if (!dynamic)
 		return;
-	
-	set_default(config, 'vlan_no_bridge', !config.vlan_bridge);
 
 	append_vars(config, [
-		'dynamic_vlan', 'vlan_naming', 'vlan_bridge', 'vlan_no_bridge',
+		'dynamic_vlan', 'vlan_naming', 'vlan_bridge',
 		'vlan_tagged_interface'
 	]);
 }
