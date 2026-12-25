@@ -1,0 +1,691 @@
+From: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+Date: Fri, 25 Dec 2026 18:35:22 +0000
+Subject: [PATCH] netfilter: nf_flow_table: teardown flows on bridge FDB
+ roaming
+
+A routed flow that leaves by a bridge port keeps that port. When a station
+roams between bridge ports its packets go to the old one until the flow
+expires, which can be more than 30 seconds and, for a busy flow, isn't at
+all: the client's download stops.
+
+br_fdb_update() emits SWITCHDEV_FDB_DEL_TO_DEVICE with the old port before
+it updates the entry, and the bridge does for an entry it drops too. Listen
+for that event and tear down every flow whose direct-output destination is
+that address, so the connection makes a new flow with the new port.
+
+[ MilkFlint: from Bo-Cun Chen's patch in pesa1234's tree
+  (next-r5.0.0.rss.sfo-sqm.mtk, pending-6.18/709), for 6.12. Changes:
+  - no reference to the namespace of an event sent while that namespace is
+    being deleted: its count is zero already, and get_net() would have taken
+    one to memory about to be freed;
+  - the bridge family's flows left to nf_flow_table_bridge, which has them
+    follow the fdb itself;
+  - without the debug messages;
+  - a KUnit suite, nf_flow_table_fdb. ]
+
+Based-on-patch-by: Chad Monroe <chad@monroe.io>
+Link: https://github.com/pesa1234/mtk-openwrt-feeds/commit/2099fc641def024f047130a18762551900eb94ff
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -749,7 +749,8 @@
+ 	default KUNIT_ALL_TESTS
+ 	help
+ 	  KUnit tests for what the flow table's software fast path leaves on
+-	  a forwarded packet, built into the nf_flow_table module and run
++	  a forwarded packet, and for the flows that end when a bridge moves
++	  or drops an address, built into the nf_flow_table module and run
+ 	  when it loads.
+ 
+ config NF_FLOW_TABLE_PROCFS
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -4,6 +4,7 @@
+ #include <linux/module.h>
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
++#include <linux/etherdevice.h>
+ #include <linux/netdevice.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
+@@ -12,6 +13,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include <net/switchdev.h>
+ 
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
+@@ -761,7 +763,163 @@
+ 	mutex_unlock(&flowtable_lock);
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_cleanup);
++
++#ifdef CONFIG_NET_SWITCHDEV
++/* A routed flow that leaves by a bridge port (FLOW_OFFLOAD_XMIT_DIRECT: the
++ * flow table has the ports, as for hardware offload) keeps the port its
++ * neighbour was behind. When a Wi-Fi client roams to another access point, or
++ * a host is moved to another port, its packets would go to the old one until
++ * the flow times out, and a busy flow doesn't.
++ *
++ * The bridge tells switchdev of the old port before it moves the address, and
++ * when it drops one (aged out, its port down), with or without hardware under
++ * the ports. Every flow towards the address goes then, and the connection's
++ * next packets make a new one, by the port the address is behind now.
++ */
++static struct workqueue_struct *nf_flow_fdb_wq;
++
++struct nf_flow_fdb_work {
++	struct work_struct	work;
++	struct net		*net;
++	u8			addr[ETH_ALEN];
++	bool			found;
++};
++
++/* Whether one of @flow's directions goes straight to @addr. The bridge
++ * family's flows aren't looked at: nf_flow_table_bridge has them follow the
++ * fdb itself.
++ */
++static bool nf_flow_sent_to(const struct flow_offload *flow,
++			    const struct net *net, const u8 *addr)
++{
++	int dir;
++
++	if (flow->type != NF_FLOW_OFFLOAD_ROUTE ||
++	    !net_eq(nf_ct_net(flow->ct), net))
++		return false;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++
++		/* only those have an address there, not a route */
++		if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
++		    ether_addr_equal(tuple->out.h_dest, addr))
++			return true;
++	}
++	return false;
++}
+ 
++static void nf_flow_table_do_fdb_cleanup(struct nf_flowtable *flow_table,
++					 struct flow_offload *flow, void *data)
++{
++	struct nf_flow_fdb_work *w = data;
++
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    !nf_flow_sent_to(flow, w->net, w->addr))
++		return;
++
++	flow_offload_teardown(flow);
++	w->found = true;
++}
++
++/* flowtable_lock sleeps, so not from the notifier */
++static void nf_flow_fdb_work_fn(struct work_struct *work)
++{
++	struct nf_flow_fdb_work *w = container_of(work, struct nf_flow_fdb_work, work);
++	struct nf_flowtable *flowtable;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list) {
++		w->found = false;
++		nf_flow_table_iterate(flowtable, nf_flow_table_do_fdb_cleanup, w);
++		if (!w->found)
++			continue;
++		/* the flows are only marked: as nf_flow_table_gc_cleanup(), have
++		 * gc take them out now, and wait for the hardware to
++		 */
++		flush_delayed_work(&flowtable->gc_work);
++		nf_flow_table_offload_flush(flowtable);
++	}
++	mutex_unlock(&flowtable_lock);
++
++	put_net(w->net);
++	kfree(w);
++}
++
++static int nf_flow_table_fdb_event(struct notifier_block *this,
++				   unsigned long event, void *ptr)
++{
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++	const struct switchdev_notifier_fdb_info *info;
++	struct nf_flow_fdb_work *w;
++	struct net *net;
++
++	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE)
++		return NOTIFY_DONE;
++
++	/* the bridge's own addresses, and an entry for the bridge itself, have
++	 * nothing sent to them by a port
++	 */
++	info = container_of(ptr, struct switchdev_notifier_fdb_info, info);
++	if (info->is_local || !is_valid_ether_addr(info->addr) ||
++	    netif_is_bridge_master(dev))
++		return NOTIFY_DONE;
++
++	/* a bridge goes with its namespace too, the last reference to that
++	 * gone already: its flow tables go as well
++	 */
++	net = maybe_get_net(dev_net(dev));
++	if (!net)
++		return NOTIFY_DONE;
++
++	w = kmalloc(sizeof(*w), GFP_ATOMIC);
++	if (!w) {
++		put_net(net);
++		return NOTIFY_DONE;
++	}
++	INIT_WORK(&w->work, nf_flow_fdb_work_fn);
++	w->net = net;
++	ether_addr_copy(w->addr, info->addr);
++	queue_work(nf_flow_fdb_wq, &w->work);
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block nf_flow_table_fdb_nb = {
++	.notifier_call	= nf_flow_table_fdb_event,
++};
++
++static int __init nf_flow_table_fdb_init(void)
++{
++	int err;
++
++	nf_flow_fdb_wq = alloc_workqueue("nf_ft_fdb", WQ_UNBOUND, 0);
++	if (!nf_flow_fdb_wq)
++		return -ENOMEM;
++
++	err = register_switchdev_notifier(&nf_flow_table_fdb_nb);
++	if (err)
++		destroy_workqueue(nf_flow_fdb_wq);
++	return err;
++}
++
++static void nf_flow_table_fdb_exit(void)
++{
++	unregister_switchdev_notifier(&nf_flow_table_fdb_nb);
++	/* runs what is still queued */
++	destroy_workqueue(nf_flow_fdb_wq);
++}
++#else
++static inline int nf_flow_table_fdb_init(void)
++{
++	return 0;
++}
++
++static inline void nf_flow_table_fdb_exit(void)
++{
++}
++#endif /* CONFIG_NET_SWITCHDEV */
++
+ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ {
+ 	mutex_lock(&flowtable_lock);
+@@ -860,8 +1018,14 @@
+ 	if (ret)
+ 		goto out_bpf;
+ 
++	ret = nf_flow_table_fdb_init();
++	if (ret)
++		goto out_fdb;
++
+ 	return 0;
+ 
++out_fdb:
++	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ out_bpf:
+ 	nf_flow_table_offload_exit();
+ out_offload:
+@@ -871,6 +1035,7 @@
+ 
+ static void __exit nf_flow_table_module_exit(void)
+ {
++	nf_flow_table_fdb_exit();
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
+ 	nf_flow_table_offload_exit();
+@@ -883,3 +1048,7 @@
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Pablo Neira Ayuso <pablo@netfilter.org>");
+ MODULE_DESCRIPTION("Netfilter flow table module");
++
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE_KUNIT_TEST) && defined(CONFIG_NET_SWITCHDEV)
++#include "nf_flow_table_fdb_test.c"
++#endif
+--- /dev/null
++++ b/net/netfilter/nf_flow_table_fdb_test.c
+@@ -0,0 +1,434 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* KUnit tests for the flows that end when a bridge moves or drops the address
++ * they go to (nf_flow_table_fdb_event()), with real flow tables and the
++ * events as a bridge sends them. Built into nf_flow_table.ko (#included at the
++ * end of nf_flow_table_core.c) when CONFIG_NF_FLOW_TABLE_KUNIT_TEST is set;
++ * the suite runs when it loads.
++ */
++#include <kunit/test.h>
++#include <linux/if_bridge.h>
++
++#define NF_FLOW_FDB_TEST_FLOWS	64
++
++struct nf_flow_fdb_test {
++	struct nf_flowtable table[2];
++	int tables;
++	struct nf_conn *ct[NF_FLOW_FDB_TEST_FLOWS];
++	int flows;
++	/* a bridge port, the bridge and a namespace of their own */
++	struct net_device *port;
++};
++
++static const struct nf_flowtable_type nf_flow_fdb_test_type = {
++	.family	= NFPROTO_INET,
++};
++
++/* the client that roams, and one that doesn't */
++static const u8 nf_flow_fdb_test_a[ETH_ALEN] __aligned(2) = { 2, 0, 0, 0, 0, 0xa };
++static const u8 nf_flow_fdb_test_b[ETH_ALEN] __aligned(2) = { 2, 0, 0, 0, 0, 0xb };
++
++static void nf_flow_fdb_test_free_netdev(void *dev)
++{
++	free_netdev(dev);
++}
++
++static struct net_device *nf_flow_fdb_test_dev(struct kunit *test, struct net *net)
++{
++	struct net_device *dev = alloc_netdev(0, "nfflowfdb%d", NET_NAME_UNKNOWN, ether_setup);
++
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, nf_flow_fdb_test_free_netdev,
++							   dev));
++	dev_net_set(dev, net);
++	return dev;
++}
++
++/* a flow table the kernel knows, its gc running */
++static struct nf_flowtable *nf_flow_fdb_test_table(struct kunit *test)
++{
++	struct nf_flow_fdb_test *ctx = test->priv;
++	struct nf_flowtable *table;
++
++	KUNIT_ASSERT_LT(test, ctx->tables, ARRAY_SIZE(ctx->table));
++	table = &ctx->table[ctx->tables];
++	table->type = &nf_flow_fdb_test_type;
++	KUNIT_ASSERT_EQ(test, 0, nf_flow_table_init(table));
++	ctx->tables++;
++	return table;
++}
++
++/* A routed TCP connection in @table, each a source port of its own. Both of
++ * its directions leave by a route (without one, which dst_release() takes)
++ * with an address of its own left in the bytes a direct one has it in, until
++ * nf_flow_fdb_test_to() sends one straight to a host.
++ */
++static struct flow_offload *nf_flow_fdb_test_flow(struct kunit *test,
++						  struct nf_flowtable *table)
++{
++	struct nf_flow_fdb_test *ctx = test->priv;
++	struct nf_conntrack_tuple *t;
++	struct flow_offload *flow;
++	struct nf_conn *ct;
++	int dir;
++
++	KUNIT_ASSERT_LT(test, ctx->flows, ARRAY_SIZE(ctx->ct));
++	ct = kunit_kzalloc(test, sizeof(*ct), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ct);
++	refcount_set(&ct->ct_general.use, 1);
++	spin_lock_init(&ct->lock);
++	write_pnet(&ct->ct_net, &init_net);
++	ct->proto.tcp.state = TCP_CONNTRACK_ESTABLISHED;
++	for (dir = 0; dir < IP_CT_DIR_MAX; dir++) {
++		t = &ct->tuplehash[dir].tuple;
++		t->src.l3num = NFPROTO_IPV4;
++		t->src.u3.ip = htonl(0xc0a8010a + dir);
++		t->dst.u3.ip = htonl(0xc0a8010a + !dir);
++		t->src.u.tcp.port = htons(dir ? 443 : 40000 + ctx->flows);
++		t->dst.u.tcp.port = htons(dir ? 40000 + ctx->flows : 443);
++		t->dst.protonum = IPPROTO_TCP;
++		t->dst.dir = dir;
++	}
++	ctx->ct[ctx->flows++] = ct;
++
++	flow = flow_offload_alloc(ct);
++	KUNIT_ASSERT_NOT_NULL(test, flow);
++	flow->type = NF_FLOW_OFFLOAD_ROUTE;
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		flow->tuplehash[dir].tuple.xmit_type = FLOW_OFFLOAD_XMIT_NEIGH;
++		ether_addr_copy(flow->tuplehash[dir].tuple.out.h_dest, nf_flow_fdb_test_a);
++	}
++	KUNIT_ASSERT_EQ(test, 0, flow_offload_add(table, flow));
++	return flow;
++}
++
++static void nf_flow_fdb_test_to(struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir, const u8 *addr)
++{
++	ether_addr_copy(flow->tuplehash[dir].tuple.out.h_dest, addr);
++	flow->tuplehash[dir].tuple.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
++}
++
++/* how many flows @table has */
++static int nf_flow_fdb_test_count(struct nf_flowtable *table)
++{
++	return atomic_read(&table->rhashtable.nelems) / 2;
++}
++
++/* The event through switchdev, as br_switchdev_fdb_notify() sends it, from
++ * the atomic context a received frame has the bridge in
++ */
++static void nf_flow_fdb_test_send(struct net_device *dev, unsigned long event,
++				  const u8 *addr, bool is_local)
++{
++	struct switchdev_notifier_fdb_info info = {
++		.addr		= addr,
++		.is_local	= is_local,
++	};
++
++	rcu_read_lock_bh();
++	call_switchdev_notifiers(event, dev, &info.info, NULL);
++	rcu_read_unlock_bh();
++}
++
++/* the address leaves the port, and what that set off is done */
++static void nf_flow_fdb_test_gone(struct kunit *test, const u8 *addr)
++{
++	struct nf_flow_fdb_test *ctx = test->priv;
++
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_DEL_TO_DEVICE, addr, false);
++	flush_workqueue(nf_flow_fdb_wq);
++}
++
++/* A download: the flow's reply goes straight to the client's port. The client
++ * roams, and the flow is out of the table when the work is done, not at some
++ * later gc, its connection no longer held by it or marked offloaded.
++ */
++static void nf_flow_fdb_test_roam(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct flow_offload *flow = nf_flow_fdb_test_flow(test, table);
++	struct nf_flow_fdb_test *ctx = test->priv;
++
++	set_bit(IPS_OFFLOAD_BIT, &ctx->ct[0]->status);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	KUNIT_ASSERT_EQ(test, nf_flow_fdb_test_count(table), 1);
++	KUNIT_ASSERT_EQ(test, refcount_read(&ctx->ct[0]->ct_general.use), 2);
++
++	nf_flow_fdb_test_gone(test, nf_flow_fdb_test_a);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 0);
++	KUNIT_EXPECT_FALSE(test, test_bit(IPS_OFFLOAD_BIT, &ctx->ct[0]->status));
++	rcu_barrier();
++	KUNIT_EXPECT_EQ(test, refcount_read(&ctx->ct[0]->ct_general.use), 1);
++}
++
++/* Either direction counts: the client may have opened the connection or not,
++ * or both hosts may be behind the bridge
++ */
++static void nf_flow_fdb_test_directions(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct flow_offload *flow;
++
++	flow = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_ORIGINAL, nf_flow_fdb_test_a);
++	flow = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	flow = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_ORIGINAL, nf_flow_fdb_test_b);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	KUNIT_ASSERT_EQ(test, nf_flow_fdb_test_count(table), 3);
++
++	nf_flow_fdb_test_gone(test, nf_flow_fdb_test_a);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 0);
++}
++
++/* What doesn't go straight to the client stays, untouched: flows to another
++ * host, those that leave by a route (the bridge itself finds the port for
++ * them) whatever their bytes there are, and a bridge family's
++ */
++static void nf_flow_fdb_test_others(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct flow_offload *flow[4];
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(flow); i++)
++		flow[i] = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow[0], FLOW_OFFLOAD_DIR_ORIGINAL, nf_flow_fdb_test_b);
++	nf_flow_fdb_test_to(flow[0], FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_b);
++	/* flow[1]: both directions by a route */
++	flow[2]->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.xmit_type = FLOW_OFFLOAD_XMIT_TC;
++	flow[3]->type = NF_FLOW_OFFLOAD_BRIDGE;
++	nf_flow_fdb_test_to(flow[3], FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++
++	nf_flow_fdb_test_gone(test, nf_flow_fdb_test_a);
++	KUNIT_ASSERT_EQ(test, nf_flow_fdb_test_count(table), ARRAY_SIZE(flow));
++	for (i = 0; i < ARRAY_SIZE(flow); i++)
++		KUNIT_EXPECT_FALSE_MSG(test, test_bit(NF_FLOW_TEARDOWN, &flow[i]->flags),
++				       "flow %d", i);
++
++	/* and the other host's go with the other host */
++	nf_flow_fdb_test_gone(test, nf_flow_fdb_test_b);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), ARRAY_SIZE(flow) - 1);
++}
++
++/* Every table is looked through: the client has flows in both */
++static void nf_flow_fdb_test_tables(struct kunit *test)
++{
++	struct nf_flowtable *one = nf_flow_fdb_test_table(test);
++	struct nf_flowtable *two = nf_flow_fdb_test_table(test);
++	int i;
++
++	for (i = 0; i < 3; i++)
++		nf_flow_fdb_test_to(nf_flow_fdb_test_flow(test, i ? two : one),
++				    FLOW_OFFLOAD_DIR_REPLY,
++				    i < 2 ? nf_flow_fdb_test_a : nf_flow_fdb_test_b);
++	nf_flow_fdb_test_gone(test, nf_flow_fdb_test_a);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(one), 0);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(two), 1);
++}
++
++/* The connection's next packet makes a new flow, towards the new port: the
++ * move that ended the old one is over, and doesn't end that one too. A second
++ * move does.
++ */
++static void nf_flow_fdb_test_again(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		struct flow_offload *flow = nf_flow_fdb_test_flow(test, table);
++
++		nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++		flush_workqueue(nf_flow_fdb_wq);
++		nf_flow_table_gc_run(table);
++		KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 1);
++		nf_flow_fdb_test_gone(test, nf_flow_fdb_test_a);
++		KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 0);
++	}
++}
++
++/* An access point goes: all its clients' addresses at once, before the first
++ * is dealt with
++ */
++static void nf_flow_fdb_test_burst(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct nf_flow_fdb_test *ctx = test->priv;
++	u8 addr[ETH_ALEN] __aligned(2);
++	int i;
++
++	ether_addr_copy(addr, nf_flow_fdb_test_a);
++	for (i = 0; i < NF_FLOW_FDB_TEST_FLOWS; i++) {
++		addr[4] = i;
++		nf_flow_fdb_test_to(nf_flow_fdb_test_flow(test, table),
++				    FLOW_OFFLOAD_DIR_REPLY, addr);
++	}
++	KUNIT_ASSERT_EQ(test, nf_flow_fdb_test_count(table), NF_FLOW_FDB_TEST_FLOWS);
++	/* all but the last */
++	for (i = 0; i < NF_FLOW_FDB_TEST_FLOWS - 1; i++) {
++		addr[4] = i;
++		nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_DEL_TO_DEVICE, addr, false);
++	}
++	/* the address isn't the event's to keep */
++	eth_zero_addr(addr);
++	flush_workqueue(nf_flow_fdb_wq);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 1);
++}
++
++/* Events that move nothing end nothing: an address learnt, or heard of from
++ * a driver, the bridge's own, an entry for the bridge itself, and addresses
++ * no host has
++ */
++static void nf_flow_fdb_test_events(struct kunit *test)
++{
++	static const u8 multicast[ETH_ALEN] __aligned(2) = { 1, 0, 0x5e, 0, 0, 1 };
++	static const u8 none[ETH_ALEN] __aligned(2);
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct net_device *bridge = nf_flow_fdb_test_dev(test, &init_net);
++	struct nf_flow_fdb_test *ctx = test->priv;
++	struct flow_offload *flow;
++
++	bridge->priv_flags |= IFF_EBRIDGE;
++	flow = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	flow = nf_flow_fdb_test_flow(test, table);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, multicast);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_ORIGINAL, none);
++
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_ADD_TO_DEVICE, nf_flow_fdb_test_a, false);
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_ADD_TO_BRIDGE, nf_flow_fdb_test_a, false);
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_OFFLOADED, nf_flow_fdb_test_a, false);
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_DEL_TO_DEVICE, nf_flow_fdb_test_a, true);
++	nf_flow_fdb_test_send(bridge, SWITCHDEV_FDB_DEL_TO_DEVICE, nf_flow_fdb_test_a, false);
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_DEL_TO_DEVICE, multicast, false);
++	nf_flow_fdb_test_send(ctx->port, SWITCHDEV_FDB_DEL_TO_DEVICE, none, false);
++	flush_workqueue(nf_flow_fdb_wq);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 2);
++}
++
++static struct net *nf_flow_fdb_test_net(struct kunit *test, int refs)
++{
++	struct net *net = kunit_kzalloc(test, sizeof(*net), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, net);
++	refcount_set(&net->ns.count, refs);
++	return net;
++}
++
++/* The same address behind a bridge of another namespace (two test hosts, a
++ * container's): only that namespace's flows go, and the reference the work
++ * held on it is given back
++ */
++static void nf_flow_fdb_test_other_net(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct net *net = nf_flow_fdb_test_net(test, 1);
++	struct net_device *port;
++
++	if (!IS_ENABLED(CONFIG_NET_NS))
++		kunit_skip(test, "one namespace only");
++	port = nf_flow_fdb_test_dev(test, net);
++	nf_flow_fdb_test_to(nf_flow_fdb_test_flow(test, table),
++			    FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	nf_flow_fdb_test_send(port, SWITCHDEV_FDB_DEL_TO_DEVICE, nf_flow_fdb_test_a, false);
++	flush_workqueue(nf_flow_fdb_wq);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 1);
++	KUNIT_EXPECT_EQ(test, refcount_read(&net->ns.count), 1);
++}
++
++/* A namespace on its way out, its references gone, deletes its bridges, which
++ * drop their addresses: no reference is taken then (it would be one to freed
++ * memory), and nothing is left to do
++ */
++static void nf_flow_fdb_test_dying_net(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct net *net = nf_flow_fdb_test_net(test, 0);
++	struct net_device *port;
++
++	if (!IS_ENABLED(CONFIG_NET_NS))
++		kunit_skip(test, "one namespace only");
++	port = nf_flow_fdb_test_dev(test, net);
++	nf_flow_fdb_test_to(nf_flow_fdb_test_flow(test, table),
++			    FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	nf_flow_fdb_test_send(port, SWITCHDEV_FDB_DEL_TO_DEVICE, nf_flow_fdb_test_a, false);
++	flush_workqueue(nf_flow_fdb_wq);
++	KUNIT_EXPECT_EQ(test, refcount_read(&net->ns.count), 0);
++	KUNIT_EXPECT_EQ(test, nf_flow_fdb_test_count(table), 1);
++}
++
++/* A flow already ending isn't ended again, and alone gives gc nothing to be
++ * run for
++ */
++static void nf_flow_fdb_test_ending(struct kunit *test)
++{
++	struct nf_flowtable *table = nf_flow_fdb_test_table(test);
++	struct flow_offload *flow = nf_flow_fdb_test_flow(test, table);
++	struct nf_flow_fdb_work w = { .net = &init_net };
++
++	ether_addr_copy(w.addr, nf_flow_fdb_test_a);
++	nf_flow_fdb_test_to(flow, FLOW_OFFLOAD_DIR_REPLY, nf_flow_fdb_test_a);
++	KUNIT_EXPECT_TRUE(test, nf_flow_sent_to(flow, &init_net, nf_flow_fdb_test_a));
++	/* gc must leave it be meanwhile, as one with work pending */
++	set_bit(NF_FLOW_PENDING, &flow->flags);
++	set_bit(NF_FLOW_TEARDOWN, &flow->flags);
++	nf_flow_table_iterate(table, nf_flow_table_do_fdb_cleanup, &w);
++	KUNIT_EXPECT_FALSE(test, w.found);
++
++	clear_bit(NF_FLOW_TEARDOWN, &flow->flags);
++	nf_flow_table_iterate(table, nf_flow_table_do_fdb_cleanup, &w);
++	KUNIT_EXPECT_TRUE(test, w.found);
++	KUNIT_EXPECT_TRUE(test, test_bit(NF_FLOW_TEARDOWN, &flow->flags));
++	clear_bit(NF_FLOW_PENDING, &flow->flags);
++}
++
++static int nf_flow_fdb_test_init(struct kunit *test)
++{
++	struct nf_flow_fdb_test *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++	test->priv = ctx;
++	ctx->port = nf_flow_fdb_test_dev(test, &init_net);
++	return 0;
++}
++
++static void nf_flow_fdb_test_exit(struct kunit *test)
++{
++	struct nf_flow_fdb_test *ctx = test->priv;
++	int i;
++
++	if (!ctx)
++		return;
++	flush_workqueue(nf_flow_fdb_wq);
++	for (i = 0; i < ctx->tables; i++)
++		nf_flow_table_free(&ctx->table[i]);
++	/* the flows, and with them their references to the connections */
++	rcu_barrier();
++	for (i = 0; i < ctx->flows; i++)
++		KUNIT_EXPECT_EQ(test, refcount_read(&ctx->ct[i]->ct_general.use), 1);
++}
++
++static struct kunit_case nf_flow_fdb_test_cases[] = {
++	KUNIT_CASE(nf_flow_fdb_test_roam),
++	KUNIT_CASE(nf_flow_fdb_test_directions),
++	KUNIT_CASE(nf_flow_fdb_test_others),
++	KUNIT_CASE(nf_flow_fdb_test_tables),
++	KUNIT_CASE(nf_flow_fdb_test_again),
++	KUNIT_CASE(nf_flow_fdb_test_burst),
++	KUNIT_CASE(nf_flow_fdb_test_events),
++	KUNIT_CASE(nf_flow_fdb_test_other_net),
++	KUNIT_CASE(nf_flow_fdb_test_dying_net),
++	KUNIT_CASE(nf_flow_fdb_test_ending),
++	{}
++};
++
++static struct kunit_suite nf_flow_fdb_test_suite = {
++	.name = "nf_flow_table_fdb",
++	.init = nf_flow_fdb_test_init,
++	.exit = nf_flow_fdb_test_exit,
++	.test_cases = nf_flow_fdb_test_cases,
++};
++
++kunit_test_suite(nf_flow_fdb_test_suite);
