@@ -80,6 +80,7 @@ function handle_link(dev, data, up)
 			let hairpin = (to_unicast || !!config.proxy_arp) && !config.isolate;
 			writefile(`/sys/class/net/${dev}/brport/multicast_to_unicast`, to_unicast ? '1' : '0');
 			writefile(`/sys/class/net/${dev}/brport/hairpin_mode`, hairpin ? '1' : '0');
+			writefile(`/sys/class/net/${dev}/brport/isolated`, config.bridge_isolate ? '1' : '0');
 		}
 	}
 
