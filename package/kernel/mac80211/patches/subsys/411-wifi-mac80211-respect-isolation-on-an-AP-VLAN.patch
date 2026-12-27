@@ -1,0 +1,55 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] wifi: mac80211: respect isolation on an AP VLAN
+
+Respect the bridge port's isolation on a password-assigned VLAN.
+Without this check mac80211 sends packets directly to another station
+on the same VLAN and radio, bypassing the bridge. Let the bridge handle
+these frames in both normal and fast RX. Leave the rest of the SSID
+alone.
+
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -15,6 +15,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
+ #include <linux/rcupdate.h>
+ #include <linux/export.h>
+ #include <linux/kcov.h>
+@@ -2682,6 +2683,17 @@
+ 	}
+ }
+ 
++/* The bridge port of a dynamic VLAN can be isolated independently of
++ * the AP. Check under the RX path's RCU lock on each frame, since the
++ * setting can change while the station's fast-RX cache stays valid.
++ */
++static bool ieee80211_rx_vlan_isolated(enum nl80211_iftype type,
++				       struct net_device *dev)
++{
++	return type == NL80211_IFTYPE_AP_VLAN &&
++	       br_port_flag_is_set(dev, BR_ISOLATED);
++}
++
+ /*
+  * requires that rx->skb is a frame with ethernet header
+  */
+@@ -2713,6 +2725,7 @@
+ 	if ((sdata->vif.type == NL80211_IFTYPE_AP ||
+ 	     sdata->vif.type == NL80211_IFTYPE_AP_VLAN) &&
+ 	    !(sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS) &&
++	    !ieee80211_rx_vlan_isolated(sdata->vif.type, dev) &&
+ 	    ehdr->h_proto != rx->sdata->control_port_protocol &&
+ 	    (sdata->vif.type != NL80211_IFTYPE_AP_VLAN || !sdata->u.vlan.sta)) {
+ 		if (is_multicast_ether_addr(ehdr->h_dest) &&
+@@ -4813,7 +4826,8 @@
+ 	stats->bytes += orig_len;
+ 	u64_stats_update_end(&stats->syncp);
+ 
+-	if (fast_rx->internal_forward) {
++	if (fast_rx->internal_forward &&
++	    !ieee80211_rx_vlan_isolated(fast_rx->vif_type, fast_rx->dev)) {
+ 		struct sk_buff *xmit_skb = NULL;
+ 		if (is_multicast_ether_addr(da)) {
+ 			xmit_skb = skb_copy(skb, GFP_ATOMIC);
