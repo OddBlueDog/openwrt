@@ -1,0 +1,68 @@
+--- a/bridge.c
++++ b/bridge.c
+@@ -136,6 +136,8 @@
+ 	uint16_t pvid;
+ 	bool present;
+ 	bool active;
++	bool ipv6_override;
++	bool saved_ipv6;
+ 	char name[];
+ };
+ 
+@@ -310,6 +312,24 @@
+ 	}
+ }
+ 
++static void
++bridge_release_member(struct bridge_member *bm)
++{
++	struct device *dev = bm->dev.dev;
++
++	if (bm->ipv6_override) {
++		/* Only undo the default we applied, not a device option.
++		 * A new user (e.g. WAN) can claim the port before we leave.
++		 * device_release() restores the sysctl only for the last user. */
++		bm->ipv6_override = false;
++		dev->settings.flags &= ~DEV_OPT_IPV6;
++		dev->settings.ipv6 = bm->saved_ipv6;
++		if (dev->active > 1 && (dev->orig_settings.flags & DEV_OPT_IPV6))
++			system_if_apply_settings(dev, &dev->orig_settings, DEV_OPT_IPV6);
++	}
++	device_release(&bm->dev);
++}
++
+ static int
+ bridge_disable_member(struct bridge_member *bm, bool keep_dev)
+ {
+@@ -325,12 +345,7 @@
+ 
+ 	system_bridge_delif(&bst->dev, bm->dev.dev);
+ 	if (!keep_dev)
+-		device_release(&bm->dev);
+-
+-	if (bm->dev.dev->settings.flags & DEV_OPT_IPV6) {
+-		bm->dev.dev->settings.ipv6 = 1;
+-		bm->dev.dev->settings.flags &= ~DEV_OPT_IPV6;
+-	}
++		bridge_release_member(bm);
+ 
+ 	device_broadcast_event(&bst->dev, DEV_EVENT_TOPO_CHANGE);
+ 
+@@ -610,6 +625,8 @@
+ 
+ 	/* Disable IPv6 for bridge members */
+ 	if (!(bm->dev.dev->settings.flags & DEV_OPT_IPV6)) {
++		bm->ipv6_override = true;
++		bm->saved_ipv6 = bm->dev.dev->settings.ipv6;
+ 		bm->dev.dev->settings.ipv6 = 0;
+ 		bm->dev.dev->settings.flags |= DEV_OPT_IPV6;
+ 	}
+@@ -649,7 +666,7 @@
+ 	bst->n_failed++;
+ 	bm->present = false;
+ 	bst->n_present--;
+-	device_release(&bm->dev);
++	bridge_release_member(bm);
+ 
+ 	return ret;
+ }
