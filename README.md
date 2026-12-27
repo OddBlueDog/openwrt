@@ -2,6 +2,13 @@
 
 # MilkFlint: OpenWrt for the GL.iNet Flint 2 (GL-MT6000)
 
+> **This is the original repository for MilkFlint and its web interface.**
+> Developers of third-party builds are independent of this project.
+> You’re welcome to use the code under its licences. If you publish your
+> own build, please give it a different name and logo.
+>
+> [Why I built MilkFlint](https://thomascoward.co.uk/blog/why-i-built-milkflint/)
+
 MilkFlint is OpenWrt with a few changes for the Flint 2. It aims for:
 
 - **Stable 5 GHz Wi-Fi**: a fork of the open-source mt76 driver with fixes
