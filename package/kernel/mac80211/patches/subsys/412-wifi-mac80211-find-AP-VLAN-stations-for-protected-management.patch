@@ -1,0 +1,24 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] wifi: mac80211: find AP VLAN stations for protected management
+
+A station assigned to an AP VLAN still receives management frames
+from the AP. Look up the station across this BSS for robust management
+frames so that key selection can apply the negotiated protection. In
+particular a protected client must receive the BSS transition request
+that steers it to the other radio. Keep data lookup VLAN-specific.
+
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -1284,7 +1284,11 @@ ieee80211_tx_prepare(struct ieee80211_sub_if_data *sdata,
+ 			tx->sta = rcu_dereference(sdata->u.vlan.sta);
+ 			if (!tx->sta && sdata->wdev.use_4addr)
+ 				return TX_DROP;
+-		} else if (tx->sdata->control_port_protocol == tx->skb->protocol) {
++		} else if (sdata->control_port_protocol == skb->protocol ||
++			   (sdata->vif.type == NL80211_IFTYPE_AP &&
++			    ieee80211_is_robust_mgmt_frame(skb))) {
++			/* The AP sends management frames for its VLANs.
++			 * Key selection needs the station to apply MFP. */
+ 			tx->sta = sta_info_get_bss(sdata, hdr->addr1);
+ 		}
+ 		if (!tx->sta && !is_multicast_ether_addr(hdr->addr1)) {
