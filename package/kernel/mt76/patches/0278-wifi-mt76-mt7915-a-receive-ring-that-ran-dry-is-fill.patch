@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:45:48 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a receive ring that ran dry is filled
+ again
+
+A receive ring gets its new buffers in its poll, and a received frame is
+what asks for a poll. If memory was so short for so long that the hardware
+had used up all of a ring's buffers, no frame came any more, and so neither
+did a poll or a buffer: the radio heard nothing, or the firmware's events
+didn't arrive, until the next full reset.
+
+The watchdog, which runs every 100 ms, asks for the poll of a ring that has
+less than half of its buffers. It does so first: the answer to a query
+needs a buffer too, and an answer that doesn't come means a full reset.
+
+KUnit: a ring that ran dry while memory was short fills up afterwards, and
+one that has its buffers isn't polled.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dma.c                   | 36 ++++++++++++++++++++++++++++++++--
+ dma.h                   |  1 +
+ mt7915/mac.c            |  5 +++++
+ mt7915/tests/mac-test.c | 21 +++++++++++++++++++-
+ tests/dma-test.c        | 43 +++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 103 insertions(+), 3 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index dfd3a354..782cd58b 100644
+--- a/dma.c
++++ b/dma.c
+@@ -1244,6 +1244,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+ 	return ret;
+ }
+ 
++static void *mt76_dma_rx_alloc_buf(struct mt76_queue *q, u32 *offset)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_dma_rx_alloc_buf, q, offset);
++
++	return mt76_get_page_pool_buf(q, offset, q->buf_size);
++}
++
+ static int
+ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 		     bool allow_direct)
+@@ -1257,13 +1264,13 @@ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 	while (q->queued < q->ndesc - 1) {
+ 		struct mt76_queue_buf qbuf = {};
+ 		void *buf = NULL;
+-		int offset;
++		u32 offset;
+ 
+ 		if (mt76_queue_is_wed_rro_ind(q) ||
+ 		    mt76_queue_is_wed_rro_rxdmad_c(q))
+ 			goto done;
+ 
+-		buf = mt76_get_page_pool_buf(q, &offset, q->buf_size);
++		buf = mt76_dma_rx_alloc_buf(q, &offset);
+ 		if (!buf)
+ 			break;
+ 
+@@ -1635,6 +1642,31 @@ int mt76_dma_rx_poll(struct napi_struct *napi, int budget)
+ }
+ EXPORT_SYMBOL_GPL(mt76_dma_rx_poll);
+ 
++/*
++ * Only its poll gives an rx ring new buffers, and only a received frame asks
++ * for one. If memory ran out until the hardware had used all it had, neither
++ * happens again: a driver calls this every now and then for such a ring.
++ */
++void mt76_dma_rx_refill(struct mt76_dev *dev)
++{
++	int i;
++
++	KUNIT_STATIC_STUB_REDIRECT(mt76_dma_rx_refill, dev);
++
++	local_bh_disable();
++	mt76_for_each_q_rx(dev, i) {
++		struct mt76_queue *q = &dev->q_rx[i];
++
++		/* WED fills its own */
++		if (mt76_queue_is_wed_rx(q) || mt76_queue_is_wed_rro(q) ||
++		    READ_ONCE(q->queued) >= q->ndesc / 2)
++			continue;
++		napi_schedule(&dev->napi[i]);
++	}
++	local_bh_enable();
++}
++EXPORT_SYMBOL_GPL(mt76_dma_rx_refill);
++
+ static void
+ mt76_dma_rx_queue_init(struct mt76_dev *dev, enum mt76_rxq_id qid,
+ 		       int (*poll)(struct napi_struct *napi, int budget))
+diff --git a/dma.h b/dma.h
+index 7694764f..7732575d 100644
+--- a/dma.h
++++ b/dma.h
+@@ -168,6 +168,7 @@ enum mt76_dma_wed_ind_reason {
+ };
+ 
+ int mt76_dma_rx_poll(struct napi_struct *napi, int budget);
++void mt76_dma_rx_refill(struct mt76_dev *dev);
+ void mt76_dma_attach(struct mt76_dev *dev);
+ void mt76_dma_cleanup(struct mt76_dev *dev);
+ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index d1541d19..8798b7fe 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2770,6 +2770,11 @@ void mt7915_mac_work(struct work_struct *work)
+ 					       mac_work.work);
+ 	phy = mphy->priv;
+ 
++	/* First: the firmware's answers to the queries below, and to the
++	 * command that may have the mutex, need a buffer too.
++	 */
++	mt76_dma_rx_refill(mphy->dev);
++
+ 	mutex_lock(&mphy->dev->mutex);
+ 
+ 	/*
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index 6d0571a4..f1d38433 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -7027,9 +7027,22 @@ static void mt7915_test_muru_reply(struct mt76_test_fake *fake,
+ 		mt7915_test_mib_reply(fake, msg, reply);
+ }
+ 
++/* how many messages the firmware had got when the rx rings were looked after,
++ * or -1 with the mutex taken
++ */
++static int mt7915_test_refill_msgs;
++
++static void mt7915_test_refill(struct mt76_dev *dev)
++{
++	mt7915_test_refill_msgs = mutex_is_locked(&dev->mutex) ? -1 :
++				  mt76_test_fake->n_msgs;
++}
++
+ /* The watchdog work, every 100 ms: the noise floor each time; every 5th
+  * time the channel survey, the MIB counters and the rx-stuck checks; every
+  * 100th (when enabled) the MU stats. It re-arms itself while its radio runs.
++ * An rx ring that ran dry comes first: the answers need its buffers, and the
++ * mutex may be held by a command that waits for one.
+  */
+ static void mt7915_test_mac_work(struct kunit *test)
+ {
+@@ -7037,7 +7050,7 @@ static void mt7915_test_mac_work(struct kunit *test)
+ 	struct mt7915_dev *dev = env->dev;
+ 	struct mt76_test_fake *fake = mt76_test_fake;
+ 	struct mt7915_test_irpi *irpi;
+-	int i;
++	int i, n_msgs;
+ 
+ 	irpi = kunit_kzalloc(test, sizeof(*irpi), GFP_KERNEL);
+ 	KUNIT_ASSERT_NOT_NULL(test, irpi);
+@@ -7076,7 +7089,13 @@ static void mt7915_test_mac_work(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(MURU_CTRL)), 0);
+ 
++	mt7915_test_refill_msgs = -1;
++	kunit_activate_static_stub(test, mt76_dma_rx_refill,
++				   mt7915_test_refill);
++	n_msgs = fake->n_msgs;
+ 	mt7915_mac_work(&dev->mphy.mac_work.work);
++	KUNIT_EXPECT_EQ(test, mt7915_test_refill_msgs, n_msgs);
++	kunit_deactivate_static_stub(test, mt76_dma_rx_refill);
+ 	KUNIT_EXPECT_EQ(test, dev->mphy.mac_work_count, 0);
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(GET_MIB_INFO)), 1);
+diff --git a/tests/dma-test.c b/tests/dma-test.c
+index e1f2f166..2e70629f 100644
+--- a/tests/dma-test.c
++++ b/tests/dma-test.c
+@@ -3283,6 +3283,48 @@ static struct kunit_case mt76_dma_test_cases[] = {
+ 	{}
+ };
+ 
++static void *mt76_dma_test_no_memory(struct mt76_queue *q, u32 *offset)
++{
++	return NULL;
++}
++
++/* Memory is short just while the hardware uses up a ring's buffers. It has
++ * none to receive into then, so no interrupt asks for a poll, and only a poll
++ * fills the ring: mt76_dma_rx_refill() asks for it. A ring that has most of
++ * its buffers is left alone.
++ */
++static void mt76_dma_test_rx_refill(struct kunit *test)
++{
++	struct mt76_dma_test *t = mt76_dma_test_init(test, NULL);
++	unsigned long end = jiffies + HZ;
++	struct napi_struct *napi;
++	struct mt76_queue *q;
++	int i;
++
++	napi = mt76_dma_test_napi(t, MT_RXQ_MAIN);
++	q = mt76_dma_test_rx_queue(t, MT_RXQ_MAIN, 8, 0);
++	KUNIT_ASSERT_EQ(test, mt76_dma_rx_fill(t->dev, q, false), 7);
++
++	kunit_activate_static_stub(test, mt76_dma_rx_alloc_buf,
++				   mt76_dma_test_no_memory);
++	for (i = 0; i < 7; i++)
++		mt76_dma_test_rx_frame(t, q, i, 100, i);
++	KUNIT_EXPECT_EQ(test, mt76_dma_test_poll(t, q, 64), 7);
++	KUNIT_EXPECT_EQ(test, q->queued, 0);
++	kunit_deactivate_static_stub(test, mt76_dma_rx_alloc_buf);
++
++	mt76_dma_rx_refill(t->dev);
++	while (READ_ONCE(q->queued) < 7 && time_before(jiffies, end))
++		msleep(10);
++	KUNIT_EXPECT_EQ(test, q->queued, 7);
++
++	local_bh_disable();
++	mt76_dma_rx_refill(t->dev);
++	KUNIT_EXPECT_FALSE(test, test_bit(NAPI_STATE_SCHED, &napi->state));
++	local_bh_enable();
++	skb_queue_purge(&t->rx);
++}
++
+ static struct kunit_case mt76_dma_test_rx_cases[] = {
+ 	KUNIT_CASE(mt76_dma_test_rx_fill),
+ 	KUNIT_CASE(mt76_dma_test_rx_process),
+@@ -3301,6 +3343,7 @@ static struct kunit_case mt76_dma_test_rx_cases[] = {
+ 	KUNIT_CASE(mt76_dma_test_rx_reset_wed_txfree),
+ 	KUNIT_CASE(mt76_dma_test_rx_poll),
+ 	KUNIT_CASE(mt76_dma_test_rx_poll_budget),
++	KUNIT_CASE(mt76_dma_test_rx_refill),
+ 	KUNIT_CASE(mt76_dma_test_init_cleanup),
+ 	{}
+ };

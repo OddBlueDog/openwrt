@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:03:12 +0000
+Subject: [PATCH] wifi: mt76: a frame that waits over a full reset can't hang
+ the tx worker
+
+After a full reset, mac80211's restart adds every station and interface
+again, and mt76_wcid_init() started the wcid's queues and its entry on
+phy->tx_list afresh. But a frame sent to it since the reset may still wait
+there: the firmware died in a scan, so the radio counts as off its channel,
+and died again while Wi-Fi came back. (mac80211 tells every client then
+that its block ack sessions are over.)
+
+That frame was lost, which is how the test in random order found it: a leak
+on the debug kernel, once in 400 sequences. Worse, the wcid was still on
+phy->tx_list. With another one there, the list then led into this entry and
+never out of it, and the tx worker would have gone round there for ever:
+nothing more is sent on either radio until a reboot. Upstream has the same
+code.
+
+Leave the queues and the entry of such a wcid as they are. The reset left
+them empty and in order, and what has come since goes out when the radio is
+on its channel again. Another reset before that frees it: so far the wcid
+only went off the list, and its frames stayed behind.
+
+KUnit: mt76_tx_test_pending_over_reset (two stations: the list didn't end),
+mt76_test_reset_device_unpublished and
+mt7915_main_test_add_interface_after_reset. All fail without this.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mac80211.c               | 42 ++++++++++++++++++++---
+ mt7915/tests/main-test.c | 15 ++++++++-
+ tests/core-test.c        |  5 ++-
+ tests/tx-test.c          | 73 ++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 129 insertions(+), 6 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index 5d810dbf..326f39e1 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -925,12 +925,37 @@ static void mt76_reset_list(struct list_head *head, spinlock_t *lock)
+ 	spin_unlock_bh(lock);
+ }
+ 
++/*
++ * What is still on a phy's tx list isn't published: frames wait for a station
++ * or an interface that mac80211 hasn't added again since the last full reset.
++ * They go like all others. Left behind, off the list, they would wait until
++ * another one is sent there.
++ */
++static void mt76_reset_tx_list(struct mt76_phy *phy)
++{
++	struct mt76_wcid *wcid;
++
++	/* a phy not registered yet */
++	if (!phy->tx_list.next)
++		INIT_LIST_HEAD(&phy->tx_list);
++
++	spin_lock_bh(&phy->tx_lock);
++	while ((wcid = list_first_entry_or_null(&phy->tx_list, struct mt76_wcid,
++						tx_list))) {
++		list_del_init(&wcid->tx_list);
++		spin_unlock_bh(&phy->tx_lock);
++		mt76_wcid_cleanup(phy->dev, wcid);
++		spin_lock_bh(&phy->tx_lock);
++	}
++	spin_unlock_bh(&phy->tx_lock);
++}
++
+ static void mt76_reset_phy(struct mt76_phy *phy)
+ {
+ 	if (!phy)
+ 		return;
+ 
+-	mt76_reset_list(&phy->tx_list, &phy->tx_lock);
++	mt76_reset_tx_list(phy);
+ 	phy->num_sta = 0;
+ 	phy->chanctx = NULL;
+ 	mt76_roc_complete(phy);
+@@ -2272,9 +2297,18 @@ void mt76_wcid_init(struct mt76_wcid *wcid, u8 band_idx)
+ 	wcid->heard = mt76_tx_silent_now();
+ 	clear_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
+ 
+-	INIT_LIST_HEAD(&wcid->tx_list);
+-	skb_queue_head_init(&wcid->tx_pending);
+-	skb_queue_head_init(&wcid->tx_offchannel);
++	/*
++	 * A full reset left these empty. When the wcid is added again after
++	 * one, a frame sent to it since may still wait, with the wcid on
++	 * phy->tx_list for it. Started afresh, the frame would be lost, and the
++	 * list would lead into this entry and never out of it: the tx worker
++	 * would go round there for ever.
++	 */
++	if (!test_bit(MT_WCID_FLAG_RESET, &wcid->flags)) {
++		INIT_LIST_HEAD(&wcid->tx_list);
++		skb_queue_head_init(&wcid->tx_pending);
++		skb_queue_head_init(&wcid->tx_offchannel);
++	}
+ 
+ 	INIT_LIST_HEAD(&wcid->list);
+ 	idr_init(&wcid->pktid);
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index af820a6a..13c5a7a7 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4765,7 +4765,8 @@ static void mt7915_main_test_schedule_txq(struct ieee80211_hw *hw,
+  * An interface mac80211 adds again after a full reset gets its txq (its
+  * multicast frames) given back: the tx scheduler took it off the active
+  * list while mt76_reset_device() had the interface's wcid unpublished. A
+- * new interface has none to give back.
++ * new interface has none to give back. A management frame sent on it since the
++ * reset still waits, on a tx list that is in order.
+  */
+ static void mt7915_main_test_add_interface_after_reset(struct kunit *test)
+ {
+@@ -4774,10 +4775,12 @@ static void mt7915_main_test_add_interface_after_reset(struct kunit *test)
+ 	struct ieee80211_vif *vif;
+ 	struct mt7915_vif *mvif;
+ 	struct ieee80211_txq *txq;
++	struct sk_buff *skb;
+ 
+ 	memset(&mt7915_main_test_sched, 0, sizeof(mt7915_main_test_sched));
+ 	kunit_activate_static_stub(test, __ieee80211_schedule_txq,
+ 				   mt7915_main_test_schedule_txq);
++	mt76_worker_disable(&dev->mt76.tx_worker);
+ 
+ 	vif = mt7915_main_test_vif(test, NL80211_IFTYPE_AP, 1);
+ 	txq = kunit_kzalloc(test, sizeof(*txq) + sizeof(struct mt76_txq),
+@@ -4797,6 +4800,10 @@ static void mt7915_main_test_add_interface_after_reset(struct kunit *test)
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	KUNIT_EXPECT_TRUE(test, test_bit(MT_WCID_FLAG_RESET,
+ 					 &mvif->sta.wcid.flags));
++	skb = alloc_skb(64, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, skb);
++	skb_put_zero(skb, 24);
++	mt76_tx(&dev->mphy, NULL, &mvif->sta.wcid, skb);
+ 
+ 	/* ieee80211_reconfig(): the interface first */
+ 	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, vif), 0);
+@@ -4809,6 +4816,12 @@ static void mt7915_main_test_add_interface_after_reset(struct kunit *test)
+ 	KUNIT_EXPECT_PTR_EQ(test,
+ 			    rcu_access_pointer(dev->mt76.wcid[mvif->sta.wcid.idx]),
+ 			    &mvif->sta.wcid);
++	KUNIT_EXPECT_PTR_EQ(test, skb_peek(&mvif->sta.wcid.tx_pending), skb);
++	KUNIT_EXPECT_PTR_EQ(test, mvif->sta.wcid.tx_list.next,
++			    &dev->mphy.tx_list);
++
++	mt76_wcid_cleanup(&dev->mt76, &mvif->sta.wcid);
++	mt76_worker_enable(&dev->mt76.tx_worker);
+ }
+ 
+ /*
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 2e2635ed..62ff1caf 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -4610,7 +4610,8 @@ static void mt76_test_reset_device_tx_status(struct kunit *test)
+  * heads re-initialised, its own unlink afterwards writes its stale pointers
+  * into them, and a station linked since the reset is gone from the lists
+  * though its nodes say it is on them (so it's never polled or scheduled
+- * again).
++ * again). Its frames go too, as those of the stations in the table: off the tx
++ * list, they would wait until another one is sent to it.
+  */
+ static void mt76_test_reset_device_unpublished(struct kunit *test)
+ {
+@@ -4634,6 +4635,8 @@ static void mt76_test_reset_device_unpublished(struct kunit *test)
+ 
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&gone->poll_list));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&gone->tx_list));
++	KUNIT_EXPECT_TRUE(test, skb_queue_empty(&gone->tx_pending));
++	KUNIT_EXPECT_EQ(test, atomic_read(&mt76_test_nfreed), 1);
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&dev->sta_poll_list));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&dev->phy.tx_list));
+ 
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index 9fd720e6..1cfc7271 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -592,6 +592,78 @@ static void mt76_tx_test_schedule_offchannel(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
+ }
+ 
++static int mt76_tx_test_sta_add(struct mt76_dev *dev, struct ieee80211_vif *vif,
++				struct ieee80211_sta *sta)
++{
++	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
++
++	/* the restarted chip gives out its entries anew */
++	wcid->idx += 10;
++	wcid->sta = 1;
++	return 0;
++}
++
++/* mac80211's restart after a full reset adds the stations again. What it has
++ * sent them since the reset may still wait, as here: the firmware died in a
++ * scan, and the radio counts as off its channel. The frames stay, and so do the
++ * stations on the tx list. If adding a station started its entry afresh, the
++ * list would lead into that one and never out again, and the tx worker with it.
++ */
++static void mt76_tx_test_pending_over_reset(struct kunit *test)
++{
++	static const struct mt76_driver_ops drv = {
++		.tx_complete_skb = mt76_tx_test_complete,
++		.sta_add = mt76_tx_test_sta_add,
++	};
++	struct mt76_tx_test *t = mt76_tx_test_init(test, &drv);
++	struct mt76_phy *phy = &t->dev->phy;
++	struct ieee80211_sta *sta[2];
++	struct mt76_wcid *wcid[2];
++	struct ieee80211_vif *vif;
++	struct sk_buff *skb[2];
++	struct list_head *pos;
++	int i, n = 0;
++
++	vif = kunit_kzalloc(test, sizeof(*vif) + sizeof(struct mt76_vif_link),
++			    GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, vif);
++	for (i = 0; i < 2; i++) {
++		wcid[i] = mt76_tx_test_wcid(t, 1 + i, 0, true, true);
++		sta[i] = wcid_to_sta(wcid[i]);
++	}
++
++	phy->offchannel = true;
++	mt76_reset_device(t->dev);
++	for (i = 0; i < 2; i++) {
++		skb[i] = mt76_tx_test_frame(t, MT76_TX_TEST_MGMT(ACTION),
++					    IEEE80211_AC_VO);
++		mt76_tx(phy, sta[i], wcid[i], skb[i]);
++	}
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 0);
++
++	for (i = 0; i < 2; i++)
++		KUNIT_ASSERT_EQ(test, mt76_sta_state(t->dev->hw, vif, sta[i],
++						     IEEE80211_STA_NOTEXIST,
++						     IEEE80211_STA_NONE), 0);
++	list_for_each(pos, &phy->tx_list)
++		if (++n > 2)
++			break;
++	KUNIT_ASSERT_EQ(test, n, 2);
++
++	/* on its channel again: they go out, to the stations' new entries */
++	phy->offchannel = false;
++	mt76_txq_schedule_pending(phy);
++	KUNIT_ASSERT_EQ(test, t->n_queued, 2);
++	for (i = 0; i < 2; i++) {
++		KUNIT_EXPECT_PTR_EQ(test, t->rec[i].skb, skb[i]);
++		KUNIT_EXPECT_PTR_EQ(test, t->rec[i].sta, sta[i]);
++		KUNIT_EXPECT_EQ(test, t->rec[i].wcid->idx, 11 + i);
++	}
++	KUNIT_EXPECT_TRUE(test, list_empty(&phy->tx_list));
++	KUNIT_EXPECT_EQ(test, t->n_freed, 0);
++}
++
+ /* A stopped hardware queue ends the pass. The stations keep their frames
+  * and stay on the tx list, even with only pending (not off-channel) frames
+  * left, so they aren't stranded: the next pass sends them.
+@@ -4150,6 +4222,7 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_tx_offchannel),
+ 	KUNIT_CASE(mt76_tx_test_schedule_pending),
+ 	KUNIT_CASE(mt76_tx_test_schedule_offchannel),
++	KUNIT_CASE(mt76_tx_test_pending_over_reset),
+ 	KUNIT_CASE(mt76_tx_test_schedule_stopped),
+ 	KUNIT_CASE(mt76_tx_test_schedule_held),
+ 	KUNIT_CASE(mt76_tx_test_schedule_mgmt_txq),

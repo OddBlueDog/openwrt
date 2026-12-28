@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:40 +0000
+Subject: [PATCH] wifi: mt76: the reset finds a station whose removal has begun
+
+mac80211 removes a station in two steps: mt76_sta_pre_rcu_remove() takes it
+out of dev->wcid[], and the rest follows after an RCU grace period. A full
+reset in between didn't find the station there, and so didn't mark it as gone
+from the chip. The rest of the removal then took back what wasn't the
+station's any more. The radio's count of stations, which the reset had set to
+0, went to -1. The station's index was given free, though it could be somebody
+else's by then, and the next station would have got the same one. Commands for
+that index went to the chip as well.
+
+It takes no bad luck to get there: the first thing about a client that leaves
+is a command for each of its block-ack sessions, so that can be when a dead
+firmware is noticed, and the reset begins while the client is being removed.
+
+Keep the stations that are being removed on a list, and mark those too.
+
+KUnit: mt76_test_reset_device_leaving, which failed without the fix. The
+driver's calls in random order (mt7915-random) found it.
+
+Fixes: 2ad54774346f ("wifi: mt76: a station removed after a full reset, before it was re-added")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mac80211.c        | 62 +++++++++++++++++++++++++++++------------------
+ mt76.h            |  3 +++
+ tests/core-test.c | 58 ++++++++++++++++++++++++++++++++++++++------
+ 3 files changed, 91 insertions(+), 32 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index e5a96d2e..5d810dbf 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -771,6 +771,7 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
+ 	idr_init(&dev->rx_token);
+ 
+ 	INIT_LIST_HEAD(&dev->wcid_list);
++	INIT_LIST_HEAD(&dev->leaving);
+ 	INIT_LIST_HEAD(&dev->sta_poll_list);
+ 	spin_lock_init(&dev->sta_poll_lock);
+ 
+@@ -909,13 +910,11 @@ EXPORT_SYMBOL_GPL(mt76_free_device);
+ 
+ /*
+  * Empty a list for a full reset by unlinking its entries, not only by
+- * re-initialising its head. An entry the reset doesn't reach otherwise (a
+- * station mt76_sta_pre_rcu_remove() unpublished just before it, whose
+- * removal waits for the mutex) would keep its pointers into the list, and its
+- * own unlink after the reset would write them back into the head: the stations
+- * linked since are dropped from the list while their nodes still say they are
+- * on it, so they are never added again. A head never initialised (a phy not
+- * registered yet) has no entries.
++ * re-initialising its head. An entry the reset doesn't reach otherwise would
++ * keep its pointers into the list, and its own unlink after the reset would
++ * write them back into the head: the stations linked since are dropped from the
++ * list while their nodes still say they are on it, so they are never added
++ * again. A head never initialised (a phy not registered yet) has no entries.
+  */
+ static void mt76_reset_list(struct list_head *head, spinlock_t *lock)
+ {
+@@ -937,8 +936,28 @@ static void mt76_reset_phy(struct mt76_phy *phy)
+ 	mt76_roc_complete(phy);
+ }
+ 
++static void mt76_reset_wcid(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	wcid->sta = 0;
++	/*
++	 * The restarted firmware has every station awake and reports
++	 * only changes, so a station dozing now would stay limited to
++	 * one frame in flight once mac80211 re-adds it.
++	 */
++	if (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING)
++		clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++	/* nor held for its silence: its frames in flight were the
++	 * reset's to free, and it is added again as new
++	 */
++	clear_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
++	/* for mt76_sta_add(), when mac80211 re-adds the station */
++	set_bit(MT_WCID_FLAG_RESET, &wcid->flags);
++	mt76_wcid_cleanup(dev, wcid);
++}
++
+ void mt76_reset_device(struct mt76_dev *dev)
+ {
++	struct mt76_wcid *wcid;
+ 	int i;
+ 
+ 	/*
+@@ -951,31 +970,23 @@ void mt76_reset_device(struct mt76_dev *dev)
+ 
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->wcid); i++) {
+-		struct mt76_wcid *wcid;
+-
+ 		wcid = rcu_dereference(dev->wcid[i]);
+ 		if (!wcid)
+ 			continue;
+ 
+-		wcid->sta = 0;
+-		/*
+-		 * The restarted firmware has every station awake and reports
+-		 * only changes, so a station dozing now would stay limited to
+-		 * one frame in flight once mac80211 re-adds it.
+-		 */
+-		if (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING)
+-			clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
+-		/* nor held for its silence: its frames in flight were the
+-		 * reset's to free, and it is added again as new
+-		 */
+-		clear_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
+-		/* for mt76_sta_add(), when mac80211 re-adds the station */
+-		set_bit(MT_WCID_FLAG_RESET, &wcid->flags);
+ 		rcu_assign_pointer(dev->wcid[i], NULL);
+-		mt76_wcid_cleanup(dev, wcid);
++		mt76_reset_wcid(dev, wcid);
+ 	}
+ 	rcu_read_unlock();
+ 
++	/*
++	 * Nor does the restarted firmware know a station whose removal has
++	 * begun. The rest of it waits for the reset's mutex, and has nothing to
++	 * take back then: its index may be someone else's.
++	 */
++	list_for_each_entry(wcid, &dev->leaving, leaving)
++		mt76_reset_wcid(dev, wcid);
++
+ 	mt76_reset_list(&dev->wcid_list, &dev->status_lock);
+ 	mt76_reset_list(&dev->sta_poll_list, &dev->sta_poll_lock);
+ 	dev->vif_mask = 0;
+@@ -2140,6 +2151,7 @@ void __mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 	for (i = 0; i < ARRAY_SIZE(wcid->aggr); i++)
+ 		mt76_rx_aggr_stop(dev, wcid, i);
+ 
++	list_del_init(&wcid->leaving);
+ 	mt76_wcid_cleanup(dev, wcid);
+ 
+ 	if (dev->drv->sta_remove)
+@@ -2235,6 +2247,7 @@ void mt76_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
+ 		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
++	list_add_tail(&wcid->leaving, &dev->leaving);
+ 	mutex_unlock(&dev->mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_pre_rcu_remove);
+@@ -2267,6 +2280,7 @@ void mt76_wcid_init(struct mt76_wcid *wcid, u8 band_idx)
+ 	idr_init(&wcid->pktid);
+ 
+ 	INIT_LIST_HEAD(&wcid->poll_list);
++	INIT_LIST_HEAD(&wcid->leaving);
+ }
+ EXPORT_SYMBOL_GPL(mt76_wcid_init);
+ 
+diff --git a/mt76.h b/mt76.h
+index c828d6fd..70fc0222 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -503,6 +503,7 @@ struct mt76_wcid {
+ 	struct mt76_sta_stats stats;
+ 
+ 	struct list_head poll_list;
++	struct list_head leaving;	/* dev->leaving */
+ 
+ 	struct mt76_wcid *def_wcid;
+ };
+@@ -1267,6 +1268,8 @@ struct mt76_dev {
+ 	struct mt76_wcid global_wcid;
+ 	struct mt76_wcid __rcu *wcid[MT76_N_WCIDS];
+ 	struct list_head wcid_list;
++	/* stations that aren't in wcid[] any more, but not removed yet */
++	struct list_head leaving;
+ 
+ 	struct list_head sta_poll_list;
+ 	spinlock_t sta_poll_lock;
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 760c64ae..2e2635ed 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -4604,14 +4604,13 @@ static void mt76_test_reset_device_tx_status(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&dev->wcid_list));
+ }
+ 
+-/* A station whose removal began just before a full reset is unpublished
+- * already (mt76_sta_pre_rcu_remove()), so the reset's walk over the published
+- * wcids misses it, and the rest of its removal waits for the reset to finish.
+- * It may still be on the poll list and, with frames queued, on its phy's tx
+- * list. The reset takes it off both: with only the heads re-initialised, its
+- * own unlink afterwards writes its stale pointers into them, and a station
+- * linked since the reset is gone from the lists though its nodes say it is on
+- * them (so it's never polled or scheduled again).
++/* A station that a full reset doesn't find, neither in the table nor among
++ * those that are being removed, may still be on the poll list and, with frames
++ * queued, on its phy's tx list. The reset takes it off both: with only the
++ * heads re-initialised, its own unlink afterwards writes its stale pointers
++ * into them, and a station linked since the reset is gone from the lists
++ * though its nodes say it is on them (so it's never polled or scheduled
++ * again).
+  */
+ static void mt76_test_reset_device_unpublished(struct kunit *test)
+ {
+@@ -4663,6 +4662,48 @@ static void mt76_test_reset_device_unpublished(struct kunit *test)
+ 	mt76_wcid_cleanup(dev, back);
+ }
+ 
++/* A station's removal has begun, and the rest of it waits for the mutex while
++ * the chip is reset. When it goes on, the count of stations has started again,
++ * and its index is that of another station: both stay as they are.
++ */
++static void mt76_test_reset_device_leaving(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++	struct ieee80211_sta *sta = mt76_test_sta(test), *next = mt76_test_sta(test);
++	struct ieee80211_vif *vif = mt76_test_vif(test);
++
++	mt76_test_drv.sta_add_idx = 9;
++	mt76_wcid_mask_set(dev->wcid_mask, 9);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(dev->hw, vif, sta,
++					     IEEE80211_STA_NOTEXIST,
++					     IEEE80211_STA_NONE), 0);
++	mt76_sta_pre_rcu_remove(dev->hw, vif, sta);
++	mt76_reset_device(dev);
++	KUNIT_EXPECT_EQ(test, dev->wcid_mask[0], 0);
++
++	mt76_wcid_mask_set(dev->wcid_mask, 9);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(dev->hw, vif, next,
++					     IEEE80211_STA_NOTEXIST,
++					     IEEE80211_STA_NONE), 0);
++	KUNIT_EXPECT_EQ(test, mt76_sta_state(dev->hw, vif, sta,
++					     IEEE80211_STA_NONE,
++					     IEEE80211_STA_NOTEXIST), 0);
++	KUNIT_EXPECT_PTR_EQ(test, rcu_access_pointer(dev->wcid[9]),
++			    mt76_test_sta_wcid(next));
++	KUNIT_EXPECT_EQ(test, dev->wcid_mask[0], BIT(9));
++	KUNIT_EXPECT_EQ(test, dev->phy.num_sta, 1);
++	KUNIT_EXPECT_TRUE(test, list_empty(&dev->leaving));
++
++	/* without a reset, it's a station's own that it takes back */
++	mt76_sta_pre_rcu_remove(dev->hw, vif, next);
++	KUNIT_EXPECT_EQ(test, mt76_sta_state(dev->hw, vif, next,
++					     IEEE80211_STA_NONE,
++					     IEEE80211_STA_NOTEXIST), 0);
++	KUNIT_EXPECT_EQ(test, dev->wcid_mask[0], 0);
++	KUNIT_EXPECT_EQ(test, dev->phy.num_sta, 0);
++	KUNIT_EXPECT_TRUE(test, list_empty(&dev->leaving));
++}
++
+ static struct {
+ 	int n;
+ 	struct ieee80211_hw *hw;
+@@ -5162,6 +5203,7 @@ static struct kunit_case mt76_core_sta_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_reset_device),
+ 	KUNIT_CASE(mt76_test_reset_device_hw_ps),
+ 	KUNIT_CASE(mt76_test_reset_device_unpublished),
++	KUNIT_CASE(mt76_test_reset_device_leaving),
+ 	KUNIT_CASE(mt76_test_reset_device_tx_status),
+ 	KUNIT_CASE(mt76_test_sta_readd_after_reset),
+ 	KUNIT_CASE(mt76_test_schedule_list_held),

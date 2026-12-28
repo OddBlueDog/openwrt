@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:21:04 +0000
+Subject: [PATCH] wifi: mt76: mt7915: nothing for an index from before a full
+ reset
+
+A full reset takes every interface and station out of the chip, and their
+indexes are given out again. mac80211's restart adds them all again, with
+everything it knows. But the restart waits for the RTNL and the wiphy
+lock, and whoever has those when the reset ends goes on first: hostapd
+sets a key, lets a client on, changes the access point or stops it, or the
+user changes a setting of the driver. Such a command went to the chip with
+the index from before the reset, which the chip doesn't know, or has for
+another station.
+
+Leave those out. The restart hands over the key, the client's state, the
+BSS and the driver's settings for it as they are by then. What it doesn't
+hand over is refused: a block-ack session or a TWT agreement, for which
+the client asks again, and a station's own transmit power. A key that is
+set while a reset is due or runs waits for it, instead of failing.
+
+KUnit: all of these between a reset and the restart, and a client whose
+handshake the reset comes into: nothing reaches the chip before the
+restart, which then hands over both keys.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/mac.c                 |   6 +-
+ mt7915/main.c                |  38 ++++++--
+ mt7915/mcu.c                 |   7 ++
+ mt7915/mt7915.h              |  11 +++
+ mt7915/tests/mac-test.c      |   6 ++
+ mt7915/tests/main-test.c     | 167 ++++++++++++++++++++++++++++++++++-
+ mt7915/tests/recovery-test.c | 108 ++++++++++++++++++++++
+ 7 files changed, 335 insertions(+), 8 deletions(-)
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 8798b7fe..fa684ffd 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1675,8 +1675,12 @@ mt7915_wait_reset_state(struct mt7915_dev *dev, u32 state)
+ static void
+ mt7915_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct ieee80211_hw *hw = priv;
+ 
++	if (mt7915_wcid_lost(&mvif->sta.wcid))
++		return;
++
+ 	switch (vif->type) {
+ 	case NL80211_IFTYPE_MESH_POINT:
+ 	case NL80211_IFTYPE_ADHOC:
+@@ -3228,7 +3232,7 @@ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	if (mt7915_mac_check_twt_req(twt))
++	if (mt7915_mac_check_twt_req(twt) || mt7915_wcid_lost(&msta->wcid))
+ 		goto unlock;
+ 
+ 	flow = &msta->twt.flow[flowid];
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 4bad7500..e9e65b23 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -552,6 +552,12 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (cmd == SET_KEY) {
++		mt7915_wait_reset(phy, false);
++		if (mt7915_wcid_lost(wcid))
++			goto out;
++	}
++
+ 	if (cmd == SET_KEY && !sta && !mvif->mt76.cipher) {
+ 		mvif->mt76.cipher = mt76_connac_mcu_get_cipher(key->cipher);
+ 		mt7915_mcu_add_bss_info(phy, vif, true);
+@@ -807,12 +813,16 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
+ 				    struct ieee80211_bss_conf *info,
+ 				    u64 changed)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	int set_bss_info = -1, set_sta = -1;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (mt7915_wcid_lost(&mvif->sta.wcid))
++		goto out;
++
+ 	/*
+ 	 * station mode uses BSSID to map the wlan entry to a peer,
+ 	 * and then peer references bss_info_rfch to set bandwidth cap.
+@@ -872,6 +882,7 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
+ 	if (set_sta == 0)
+ 		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 
++out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -974,10 +985,12 @@ static void
+ mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	       struct ieee80211_bss_conf *link_conf)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
++	if (!mt7915_wcid_lost(&mvif->sta.wcid))
++		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -1803,10 +1816,11 @@ static int
+ mt7915_post_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			   struct ieee80211_bss_conf *link_conf)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = phy->dev;
+ 	u32 changed = IEEE80211_RC_BW_CHANGED;
+-	int ret;
++	int ret = 0;
+ 
+ 	/* The firmware keeps the channel it was given when the BSS and its
+ 	 * stations were added: in the BSS's RF_CH record, in each station's
+@@ -1817,7 +1831,8 @@ mt7915_post_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	 * update the BSS goes on as it did before this hook.
+ 	 */
+ 	mutex_lock(&dev->mt76.mutex);
+-	ret = mt7915_mcu_update_bss_rfch(phy, vif);
++	if (!mt7915_wcid_lost(&mvif->sta.wcid))
++		ret = mt7915_mcu_update_bss_rfch(phy, vif);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	if (ret)
+ 		dev_warn(dev->mt76.dev,
+@@ -1935,6 +1950,7 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ {
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+ 	s16 txpower = sta->deflink.txpwr.power;
+ 	int ret;
+ 
+@@ -1943,6 +1959,12 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	/* mac80211's restart doesn't hand this one over */
++	if (mt7915_wcid_lost(wcid)) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	/* NOTE: temporarily use 0 as minimum limit, which is a
+ 	 * global setting and will be applied to all stations.
+ 	 */
+@@ -2405,10 +2427,11 @@ struct mt7915_spr_apply_data {
+ 
+ static void mt7915_spr_apply_iter(void *_data, u8 *mac, struct ieee80211_vif *vif)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct mt7915_spr_apply_data *data = _data;
+ 	int ret;
+ 
+-	if (!vif->bss_conf.he_support)
++	if (!vif->bss_conf.he_support || mt7915_wcid_lost(&mvif->sta.wcid))
+ 		return;
+ 
+ 	ret = mt7915_mcu_add_obss_spr(data->phy, vif, &vif->bss_conf.he_obss_pd);
+@@ -2552,6 +2575,9 @@ static void mt7915_muru_apply_iter(void *_data, u8 *mac,
+ 			data->any_mimo_dl = true;
+ 	}
+ 
++	if (mt7915_wcid_lost(&mvif->sta.wcid))
++		return;
++
+ 	ret = mt7915_mcu_set_muru_dl_ul(data->phy->dev, MURU_DL_UL_TYPE_BSS,
+ 					mvif->mt76.idx, MURU_DL_UL_EN_MASK,
+ 					flags);
+@@ -2647,9 +2673,11 @@ static void mt7915_twt_lost_iter(void *data, struct ieee80211_sta *sta)
+ static void mt7915_bss_color_restore_iter(void *data, u8 *mac,
+ 					  struct ieee80211_vif *vif)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct ieee80211_hw *hw = data;
+ 
+-	if (vif->bss_conf.he_support && vif->bss_conf.he_bss_color.enabled)
++	if (vif->bss_conf.he_support && vif->bss_conf.he_bss_color.enabled &&
++	    !mt7915_wcid_lost(&mvif->sta.wcid))
+ 		mt7915_update_bss_color(hw, vif, &vif->bss_conf.he_bss_color);
+ }
+ 
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 1c8f1604..918c7e4d 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1141,6 +1141,10 @@ int mt7915_mcu_add_tx_ba(struct mt7915_dev *dev,
+ 	struct mt7915_vif *mvif = msta->vif;
+ 	int ret;
+ 
++	/* mac80211's restart ends its sessions */
++	if (mt7915_wcid_lost(&msta->wcid))
++		return enable ? -EBUSY : 0;
++
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	/* The peer takes no A-MSDU in this session whatever the firmware
+ 	 * makes of the update: a command that fails halfway can leave the
+@@ -1176,6 +1180,9 @@ int mt7915_mcu_add_rx_ba(struct mt7915_dev *dev,
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)params->sta->drv_priv;
+ 	struct mt7915_vif *mvif = msta->vif;
+ 
++	if (mt7915_wcid_lost(&msta->wcid))
++		return enable ? -EBUSY : 0;
++
+ 	return mt76_connac_mcu_sta_ba(&dev->mt76, &mvif->mt76, params,
+ 				      MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      enable, false);
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 8a0dfdfd..b2492b32 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -571,6 +571,17 @@ mt7915_get_rdd_idx(struct mt7915_phy *phy, bool is_background)
+ 	return phy->mt76->band_idx;
+ }
+ 
++/*
++ * A full reset takes all that mac80211 gave the chip out of it, and from then
++ * on the index an interface or a station had can be somebody else's. What
++ * hostapd or mac80211 do to one before mac80211's restart has added it again
++ * is for the restart to hand over, which does so with all there is.
++ */
++static inline bool mt7915_wcid_lost(struct mt76_wcid *wcid)
++{
++	return test_bit(MT_WCID_FLAG_RESET, &wcid->flags);
++}
++
+ static inline struct mt7915_phy *
+ mt7915_hw_phy(struct ieee80211_hw *hw)
+ {
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index aed0b3d9..ffdb0485 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -5923,6 +5923,12 @@ static void mt7915_test_update_vif_beacon(struct kunit *test)
+ 		KUNIT_EXPECT_TRUE(test, mt7915_test_has_tlv(msg,
+ 				  BSS_INFO_OFFLOAD));
+ 	}
++
++	/* a full reset has taken it out, and it isn't added again yet */
++	set_bit(MT_WCID_FLAG_RESET, &mvif->sta.wcid.flags);
++	vif->type = NL80211_IFTYPE_AP;
++	mt7915_update_vif_beacon(dev->mt76.hw, vif->addr, vif);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 3);
+ }
+ 
+ /* --- the MT7915's own register layout and firmware steps ---------------- */
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 2f179304..57af49a0 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4857,7 +4857,8 @@ static void mt7915_main_test_add_interface_twice(struct kunit *test)
+ 
+ static int mt7915_main_test_resets;
+ 
+-static bool mt7915_main_test_dead;
++/* the chip doesn't come up; the recovery due is one that fails */
++static bool mt7915_main_test_dead, mt7915_main_test_fails;
+ 
+ /* The same for a station. mac80211 restores all of them twice if a second reset
+  * was over before its restart after the first one began.
+@@ -4909,6 +4910,13 @@ static void mt7915_main_test_add_sta_twice(struct kunit *test)
+  */
+ static void mt7915_main_test_reset_done(struct mt7915_dev *dev)
+ {
++	if (mt7915_main_test_fails) {
++		mt7915_main_test_fails = false;
++		dev->recovery.restart = true;
++		queue_work(dev->mt76.wq, &dev->reset_work);
++		return;
++	}
++
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt7915_main_test_resets++;
+ 	dev->recovery.restart = false;
+@@ -4941,6 +4949,7 @@ static struct mt7915_dev *mt7915_main_test_reset_dev(struct kunit *test)
+ 	INIT_DELAYED_WORK(&dev->hold_work, mt7915_main_test_hold_work);
+ 	mt7915_main_test_resets = 0;
+ 	mt7915_main_test_dead = false;
++	mt7915_main_test_fails = false;
+ 	return dev;
+ }
+ 
+@@ -5295,7 +5304,7 @@ static void mt7915_main_test_open_waits(struct kunit *test)
+ 	mt7915_main_test_dead = false;
+ 
+ 	/* The power is no reason to end the wait, nor is the channel mac80211
+-	 * goes back to when an AP is stopped or after a scan, or the RTS
++	 * goes back to when an AP is stopped or after a scan, a key or the RTS
+ 	 * threshold.
+ 	 */
+ 	mt7915_main_test_held(dev);
+@@ -5309,6 +5318,10 @@ static void mt7915_main_test_open_waits(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt7915_config(hw, -1,
+ 					    IEEE80211_CONF_CHANGE_CHANNEL), 0);
+ 	clear_bit(MT76_SCANNING, &dev->mphy.state);
++	set_bit(MT_WCID_FLAG_RESET, &mt7915_main_test_mvif(vif)->sta.wcid.flags);
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL,
++			mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 1,
++					     16)), 0);
+ 	KUNIT_EXPECT_EQ(test, mt7915_set_rts_threshold(hw, -1, 500), 0);
+ 	KUNIT_EXPECT_EQ(test, mt7915_main_test_resets, 6);
+ 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dev->hold_work));
+@@ -5329,6 +5342,154 @@ static void mt7915_main_test_open_waits(struct kunit *test)
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+ }
+ 
++/*
++ * What hostapd sets while a reset is due waits for it as well: a client's
++ * settings would be lost. If a recovery that keeps the firmware running fails,
++ * the full reset after it is waited for, too. What mac80211's restart is about
++ * to hand over isn't sent before that.
++ */
++static void mt7915_main_test_settings_wait(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_reset_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_vif *vif = mt7915_main_test_ap(test, hw, 1);
++	struct ieee80211_key_conf *key;
++
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 1, 16);
++	mt7915_main_test_clear(fake);
++
++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++	queue_work(dev->mt76.wq, &dev->reset_work);
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL, key), 0);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resets, 1);
++	/* the reset of this test has left the interface where it was */
++	KUNIT_EXPECT_NOT_NULL(test, mt7915_main_test_first(
++						MCU_EXT_CMD(STA_REC_UPDATE)));
++
++	mt7915_main_test_fails = true;
++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++	queue_work(dev->mt76.wq, &dev->reset_work);
++	mt7915_main_test_clear(fake);
++	KUNIT_EXPECT_EQ(test, mt7915_set_rts_threshold(hw, -1, 500), 0);
++	KUNIT_EXPECT_FALSE(test, mt7915_main_test_fails);
++	KUNIT_EXPECT_EQ(test, mt7915_main_test_resets, 2);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 1);
++
++	dev->phy.restart_pending = true;
++	mt7915_main_test_clear(fake);
++	KUNIT_EXPECT_EQ(test, mt7915_set_rts_threshold(hw, -1, 500), 0);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++}
++
++/* What the driver has for each BSS besides mac80211's settings: written by the
++ * user at any time, and restored at the end of mac80211's restart.
++ */
++static void mt7915_main_test_lost_settings(struct mt7915_dev *dev,
++					   struct ieee80211_vif *vif)
++{
++	struct mt7915_spr_apply_data spr = { .phy = &dev->phy };
++	struct mt7915_muru_apply_data muru = { .phy = &dev->phy };
++
++	vif->bss_conf.he_support = true;
++	vif->bss_conf.he_bss_color.enabled = true;
++	vif->bss_conf.he_obss_pd.enable = true;
++	mutex_lock(&dev->mt76.mutex);
++	mt7915_bss_color_restore_iter(dev->mt76.hw, vif->addr, vif);
++	mt7915_spr_apply_iter(&spr, vif->addr, vif);
++	mt7915_muru_apply_iter(&muru, vif->addr, vif);
++	mutex_unlock(&dev->mt76.mutex);
++}
++
++/*
++ * A full reset has taken an interface and its client out of the chip, and
++ * mac80211's restart hasn't added them again yet. What hostapd still does to
++ * them, or a client asks for, doesn't reach the chip, where their indexes are
++ * nobody's or another one's by now: the restart hands it over, and a client
++ * whose request is declined asks again.
++ */
++static void mt7915_main_test_lost_in_reset(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_vif *vif = mt7915_main_test_ap(test, hw, 1);
++	struct ieee80211_sta *sta = mt7915_main_test_add_sta(test, hw, vif, 1);
++	struct mt7915_sta *msta = mt7915_main_test_msta(sta);
++	struct mt76_txq *mtxq = (struct mt76_txq *)sta->txq[5]->drv_priv;
++	struct ieee80211_ampdu_params p;
++	struct ieee80211_key_conf *key;
++
++	KUNIT_ASSERT_EQ(test, mt7915_sta_state(hw, vif, sta, IEEE80211_STA_AUTH,
++					       IEEE80211_STA_ASSOC), 0);
++	mt7915_main_test_ba_params(&p, sta, IEEE80211_AMPDU_TX_START);
++	mt7915_ampdu_action(hw, vif, &p);
++	p.action = IEEE80211_AMPDU_TX_OPERATIONAL;
++	KUNIT_ASSERT_EQ(test, mt7915_ampdu_action(hw, vif, &p), 0);
++	KUNIT_ASSERT_TRUE(test, mtxq->aggr);
++
++	/* as mt7915_mac_full_reset() */
++	mutex_lock(&dev->mt76.mutex);
++	dev->phy.omac_mask = 0;
++	mt76_reset_device(&dev->mt76);
++	mutex_unlock(&dev->mt76.mutex);
++	mt7915_main_test_clear(fake);
++
++	mt7915_bss_info_changed(hw, vif, &vif->bss_conf,
++				BSS_CHANGED_QOS | BSS_CHANGED_ERP_CTS_PROT |
++				BSS_CHANGED_ERP_SLOT | BSS_CHANGED_BEACON |
++				BSS_CHANGED_BEACON_ENABLED);
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 1, 16);
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL, key), 0);
++	/* mac80211 encrypts for the client until the chip has its key */
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 0, 16);
++	key->flags |= IEEE80211_KEY_FLAG_PAIRWISE;
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, sta, key),
++			-EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, mt7915_sta_state(hw, vif, sta,
++					       IEEE80211_STA_ASSOC,
++					       IEEE80211_STA_AUTHORIZED), 0);
++	KUNIT_EXPECT_FALSE(test, msta->wcid.sta);
++	KUNIT_EXPECT_EQ(test, mt7915_post_channel_switch(hw, vif,
++							 &vif->bss_conf), 0);
++	KUNIT_EXPECT_EQ(test, mt7915_sta_set_txpwr(hw, vif, sta), -EBUSY);
++	mt7915_main_test_lost_settings(dev, vif);
++
++	mt7915_main_test_ba_params(&p, sta, IEEE80211_AMPDU_RX_START);
++	KUNIT_EXPECT_LT(test, mt7915_ampdu_action(hw, vif, &p), 0);
++	KUNIT_EXPECT_NULL(test, rcu_access_pointer(msta->wcid.aggr[p.tid]));
++	p.action = IEEE80211_AMPDU_RX_STOP;
++	KUNIT_EXPECT_EQ(test, mt7915_ampdu_action(hw, vif, &p), 0);
++	p.action = IEEE80211_AMPDU_TX_STOP_FLUSH;
++	KUNIT_EXPECT_EQ(test, mt7915_ampdu_action(hw, vif, &p), 0);
++	KUNIT_EXPECT_FALSE(test, mtxq->aggr);
++
++	mt7915_stop_ap(hw, vif, &vif->bss_conf);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++	flush_work(&dev->rc_work);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++
++	/* the restart: all of it goes there again */
++	dev->phy.restart_pending = true;
++	KUNIT_ASSERT_EQ(test, mt7915_start(hw), 0);
++	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, vif), 0);
++	mt7915_main_test_clear(fake);
++	mt7915_bss_info_changed(hw, vif, &vif->bss_conf, BSS_CHANGED_QOS);
++	KUNIT_EXPECT_GT(test, fake->n_msgs, 0);
++	mt7915_main_test_clear(fake);
++	key = mt7915_main_test_key(test, WLAN_CIPHER_SUITE_CCMP, 1, 16);
++	KUNIT_EXPECT_EQ(test, mt7915_set_key(hw, SET_KEY, vif, NULL, key), 0);
++	KUNIT_EXPECT_GT(test, fake->n_msgs, 0);
++	mt7915_main_test_clear(fake);
++	mt7915_main_test_lost_settings(dev, vif);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++					MCU_EXT_CMD(BSS_INFO_UPDATE)), 1);
++	KUNIT_EXPECT_GT(test, mt76_test_count_msgs(fake,
++					MCU_EXT_CMD(SET_SPR)), 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++					MCU_EXT_CMD(MURU_CTRL)), 1);
++}
++
+ /* tx BA: starting is immediate and only marks the tid; once operational
+  * the txq aggregates and the firmware gets an originator entry; stopping
+  * (flush) undoes both. A session without A-MSDU turns A-MSDU off for the
+@@ -7309,6 +7470,8 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_reset_in_step),
+ 	KUNIT_CASE(mt7915_main_test_restart_fails),
+ 	KUNIT_CASE(mt7915_main_test_open_waits),
++	KUNIT_CASE(mt7915_main_test_settings_wait),
++	KUNIT_CASE(mt7915_main_test_lost_in_reset),
+ 	KUNIT_CASE(mt7915_main_test_ampdu_tx),
+ 	KUNIT_CASE(mt7915_main_test_sta_flags),
+ 	KUNIT_CASE(mt7915_main_test_sta_airtime),
+diff --git a/mt7915/tests/recovery-test.c b/mt7915/tests/recovery-test.c
+index 66091d2e..dfabe68a 100644
+--- a/mt7915/tests/recovery-test.c
++++ b/mt7915/tests/recovery-test.c
+@@ -56,6 +56,7 @@ static struct {
+ 	int hang;	/* how often from now on, < 0: always */
+ 	bool hung;	/* no answer to anything until it is loaded again */
+ 	bool dead;	/* nor then */
++	int lost;	/* commands for what a reset has taken out of the chip */
+ 	const struct ieee80211_ops *mac_ops;
+ 	struct ieee80211_ops gate_ops;
+ 	struct completion gate;
+@@ -84,11 +85,31 @@ static bool mt7915_recovery_test_hangs(const struct mt76_test_msg *msg)
+ 	return true;
+ }
+ 
++/* for an interface or a station that isn't in the chip, or not since the last
++ * reset
++ */
++static bool mt7915_recovery_test_lost(const struct mt76_test_msg *msg)
++{
++	const struct sta_req_hdr *hdr = (const void *)msg->data;
++	struct mt76_dev *mdev = &mt7915_recovery.dev->mt76;
++	int idx = hdr->wlan_idx_hi << 8 | hdr->wlan_idx_lo;
++
++	if (msg->cmd != MCU_EXT_CMD(BSS_INFO_UPDATE) &&
++	    msg->cmd != MCU_EXT_CMD(STA_REC_UPDATE))
++		return false;
++	if (!(mdev->vif_mask & BIT_ULL(hdr->bss_idx)))
++		return true;
++	return msg->cmd == MCU_EXT_CMD(STA_REC_UPDATE) &&
++	       !(mdev->wcid_mask[idx / 32] & BIT(idx % 32));
++}
++
+ static int mt7915_recovery_test_mcu(struct mt76_test_fake *fake,
+ 				    const struct mt76_test_msg *msg)
+ {
+ 	if (READ_ONCE(mt7915_recovery.dead))
+ 		return 1;
++	if (mt7915_recovery_test_lost(msg))
++		WRITE_ONCE(mt7915_recovery.lost, mt7915_recovery.lost + 1);
+ 	/* the first command after a reset of the chip */
+ 	if (msg->cmd == MCU_CMD(PATCH_SEM_CONTROL))
+ 		WRITE_ONCE(mt7915_recovery.hung, false);
+@@ -491,6 +512,7 @@ static void mt7915_recovery_test_expect_up(struct kunit *test,
+ 	KUNIT_EXPECT_FALSE(test, test_bit(MT76_RESET, &phy2->state));
+ 	KUNIT_EXPECT_FALSE(test, ieee80211_queue_stopped(dev->mt76.hw, 0));
+ 	KUNIT_EXPECT_FALSE(test, ieee80211_queue_stopped(phy2->hw, 0));
++	KUNIT_EXPECT_EQ(test, mt7915_recovery.lost, 0);
+ }
+ 
+ /* the firmware's watchdog fires: the end of mt7915_irq_tasklet() */
+@@ -876,6 +898,90 @@ static void mt7915_recovery_test_dead(struct kunit *test)
+ 	mt7915_recovery_test_expect_up(test, dev, &i);
+ }
+ 
++/* the keys that the firmware that runs now has been given */
++static int mt7915_recovery_test_keys(void)
++{
++	struct mt76_test_msg *msg;
++	int n = 0;
++
++	list_for_each_entry_reverse(msg, &mt76_test_fake->msgs, list) {
++		/* a key's TLV comes alone */
++		if (msg->cmd == MCU_EXT_CMD(STA_REC_UPDATE) &&
++		    get_unaligned_le16(msg->data + sizeof(struct sta_req_hdr)) ==
++		    STA_REC_KEY_V2)
++			n++;
++		if (msg->cmd == MCU_CMD(FW_START_REQ))
++			break;
++	}
++	return n;
++}
++
++/* A client is in the middle of its handshake when the firmware crashes, and
++ * hostapd has the network lock when the reset is over: it goes on first. The
++ * keys, the client let on and a changed setting reach the chip with mac80211's
++ * restart, and not before it: the chip doesn't know the interface and the
++ * client yet.
++ */
++static void mt7915_recovery_test_hostapd_first(struct kunit *test)
++{
++	static const u8 tk[WLAN_KEY_LEN_CCMP] = { 1, 2, 3, 4 };
++	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
++	struct mt7915_recovery_ifaces i = mt7915_recovery_test_ifaces(test, dev);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct wiphy *wiphy = dev->mt76.hw->wiphy;
++	const struct cfg80211_ops *ops = wiphy_to_rdev(wiphy)->ops;
++	struct station_parameters params = {
++		.sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED),
++		.listen_interval = -1,
++		.support_p2p_ps = -1,
++		.link_sta_params.link_id = -1,
++	};
++	struct bss_parameters bss = {
++		.link_id = -1,
++		.use_cts_prot = 1,
++		.use_short_preamble = -1,
++		.use_short_slot_time = 0,
++		.ap_isolate = -1,
++		.ht_opmode = -1,
++		.p2p_ctwindow = -1,
++		.p2p_opp_ps = -1,
++	};
++	struct key_params key = {
++		.key = tk,
++		.key_len = sizeof(tk),
++		.cipher = WLAN_CIPHER_SUITE_CCMP,
++	};
++	const u8 *client = mt7915_recovery_test_client;
++	int n;
++
++	wiphy_lock(wiphy);
++	KUNIT_EXPECT_EQ(test, ops->change_station(wiphy, i.ap, client,
++						  &params), 0);
++	wiphy_unlock(wiphy);
++
++	rtnl_lock();
++	mt7915_recovery_test_crash(dev);
++	flush_work(&dev->dump_work);
++	flush_work(&dev->reset_work);
++	n = fake->n_msgs;
++	wiphy_lock(wiphy);
++	KUNIT_EXPECT_EQ(test, ops->add_key(wiphy, i.ap, -1, 1, false, NULL,
++					   &key), 0);
++	KUNIT_EXPECT_EQ(test, ops->add_key(wiphy, i.ap, -1, 0, true, client,
++					   &key), 0);
++	params.sta_flags_set = params.sta_flags_mask;
++	KUNIT_EXPECT_EQ(test, ops->change_station(wiphy, i.ap, client,
++						  &params), 0);
++	KUNIT_EXPECT_EQ(test, ops->change_bss(wiphy, i.ap, &bss), 0);
++	wiphy_unlock(wiphy);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, n);
++	rtnl_unlock();
++
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_settle(test));
++	mt7915_recovery_test_expect_up(test, dev, &i);
++	KUNIT_EXPECT_EQ(test, mt7915_recovery_test_keys(), 2);
++}
++
+ /* a radar check on channel @chan, as nl80211 starts one */
+ static int mt7915_recovery_test_start_cac(struct net_device *ndev,
+ 					  struct ieee80211_channel *chan)
+@@ -957,6 +1063,7 @@ static void mt7915_recovery_test_radar_check(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_channel_set(phy2));
+ 	KUNIT_EXPECT_EQ(test, phy2->chandef.chan->hw_value, next->hw_value);
+ 	KUNIT_EXPECT_NE(test, next->dfs_state, NL80211_DFS_UNAVAILABLE);
++	KUNIT_EXPECT_EQ(test, mt7915_recovery.lost, 0);
+ }
+ 
+ /* the first command on the first radio, which mac80211 has already, hangs */
+@@ -1011,6 +1118,7 @@ static struct kunit_case mt7915_recovery_test_cases[] = {
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_open_ends_wait),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_ap_ends_wait),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_dead),
++	KUNIT_CASE_SLOW(mt7915_recovery_test_hostapd_first),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_radar_check),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_crash_in_probe),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_unload),

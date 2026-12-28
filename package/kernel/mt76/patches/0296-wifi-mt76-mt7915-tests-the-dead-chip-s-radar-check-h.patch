@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:54:31 +0000
+Subject: [PATCH] wifi: mt76: mt7915: tests: the dead chip's radar check has
+ its own channel
+
+mt7915_recovery_test_radar_check failed now and then: the channel wasn't
+marked as off limits at the end. The driver had marked it. cfg80211
+cleared it again a moment later.
+
+The test before it finishes a radar check on the same channel, and
+cfg80211 tells every radio in the VM that it is free. Without anyone on
+it, each of them forgets that after two seconds. That work waits for the
+RTNL, which the dead chip's reset holds for ten seconds. Once it gets it,
+it clears the channel on all radios, and the mark this test looks for with
+it.
+
+Use channel 56, which no other test checks. Both tests in turns on the
+emulated CPU: 7 of 16 runs failed before, none of 16 now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/tests/recovery-test.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/mt7915/tests/recovery-test.c b/mt7915/tests/recovery-test.c
+index 16d0fdcf..2dd8673c 100644
+--- a/mt7915/tests/recovery-test.c
++++ b/mt7915/tests/recovery-test.c
+@@ -1157,7 +1157,11 @@ static void mt7915_recovery_test_radar_check(struct kunit *test)
+ 	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
+ 	struct mt76_phy *phy2 = mt7915_ext_phy(dev)->mt76;
+ 	struct wiphy *wiphy = phy2->hw->wiphy;
+-	struct ieee80211_channel *chan = ieee80211_get_channel(wiphy, 5260);
++	/* Not the channel the test before this one checked: every radio here
++	 * remembers that check for two seconds, and cfg80211 forgetting it on
++	 * one of them clears the channel on all, the mark below with it.
++	 */
++	struct ieee80211_channel *chan = ieee80211_get_channel(wiphy, 5280);
+ 	struct ieee80211_channel *next = ieee80211_get_channel(wiphy, 5500);
+ 	struct wireless_dev *wdev;
+ 	struct net_device *ap;

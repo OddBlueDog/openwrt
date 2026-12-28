@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:55:59 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a client that moves ends its TWT
+ agreements
+
+When another of the router's access points lets a client on, the driver takes
+the client's old entry out of the chip. The TWT agreements of that entry stayed,
+in the chip and in the driver's list, until hostapd removed it. The chip has 16
+places for them, for all clients on both radios.
+
+End them with the entry, as for a client that leaves: both use mt7915_sta_off()
+now. A request that is only handled once the client has moved on is refused. It
+would be left behind in the same way.
+
+KUnit: mt7915_main_test_left_twt, and a late request in mt7915_test_twt_reject.
+Both failed before. The driver's calls in random order (mt7915-random) found it.
+
+Fixes: 5fe42ec88fd1 ("mt76: mt7915: ensure that only one sta entry is active per mac address")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/mac.c             |  4 ++-
+ mt7915/main.c            | 50 +++++++++++++++------------
+ mt7915/tests/mac-test.c  |  8 +++++
+ mt7915/tests/main-test.c | 75 +++++++++++++++++++++++++++++++++++-----
+ 4 files changed, 104 insertions(+), 33 deletions(-)
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 748baa2e..82a78556 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -3235,7 +3235,9 @@ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	if (mt7915_mac_check_twt_req(twt) || mt7915_wcid_lost(&msta->wcid))
++	/* the last: from a client that is at another access point by now */
++	if (mt7915_mac_check_twt_req(twt) || mt7915_wcid_lost(&msta->wcid) ||
++	    !msta->wcid.sta)
+ 		goto unlock;
+ 
+ 	flow = &msta->twt.flow[flowid];
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 5a08a1c0..85849d62 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1143,6 +1143,28 @@ static void mt7915_rx_search_update(struct mt7915_dev *dev, const u8 *addr)
+ 		latest->rx_off = false;
+ }
+ 
++/* The station is gone, though its entry stays until mac80211 removes it. */
++static void mt7915_sta_off(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			   struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	int i;
++
++	/*
++	 * Not re-added since a full reset: the restarted firmware has
++	 * no record or TWT agreement of it (mt7915_mac_twt_reset()).
++	 */
++	if (!test_bit(MT_WCID_FLAG_RESET, &msta->wcid.flags)) {
++		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
++			mt7915_mac_twt_teardown_flow(dev, msta, i);
++
++		mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, false);
++	}
++	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
++	msta->wcid.sta_disabled = 1;
++	msta->wcid.sta = 0;
++}
++
+ /* Once an access point has let the client on, it has left those before it. */
+ static void mt7915_drop_left_entries(struct mt7915_dev *dev, const u8 *addr)
+ {
+@@ -1154,14 +1176,9 @@ static void mt7915_drop_left_entries(struct mt7915_dev *dev, const u8 *addr)
+ 		if ((s32)(latest->assoc_nr - msta->assoc_nr) <= 0)
+ 			continue;
+ 
+-		mt7915_mcu_add_sta(dev, container_of((void *)msta->vif,
+-						     struct ieee80211_vif,
+-						     drv_priv),
+-				   wcid_to_sta(&msta->wcid),
+-				   CONN_STATE_DISCONNECT, false);
+-		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+-		msta->wcid.sta_disabled = 1;
+-		msta->wcid.sta = 0;
++		mt7915_sta_off(dev, container_of((void *)msta->vif,
++						 struct ieee80211_vif, drv_priv),
++			       wcid_to_sta(&msta->wcid));
+ 	}
+ }
+ 
+@@ -1170,8 +1187,8 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta, enum mt76_sta_event ev)
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+-	int i, ret;
+ 	u32 addr;
++	int ret;
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
+@@ -1228,20 +1245,7 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		return ret;
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
+-		/*
+-		 * Not re-added since a full reset: the restarted firmware has
+-		 * no record or TWT agreement of it (mt7915_mac_twt_reset()).
+-		 */
+-		if (!test_bit(MT_WCID_FLAG_RESET, &msta->wcid.flags)) {
+-			for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
+-				mt7915_mac_twt_teardown_flow(dev, msta, i);
+-
+-			mt7915_mcu_add_sta(dev, vif, sta,
+-					   CONN_STATE_DISCONNECT, false);
+-		}
+-		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+-		msta->wcid.sta_disabled = 1;
+-		msta->wcid.sta = 0;
++		mt7915_sta_off(dev, vif, sta);
+ 		/* it left before it was let on: the one before it goes on */
+ 		mt7915_rx_search_update(dev, sta->addr);
+ 		return 0;
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index ffdb0485..dace9718 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -4709,6 +4709,14 @@ static void mt7915_test_twt_reject(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt7915_test_twt_answer(twt), TWT_SETUP_CMD_REJECT);
+ 	dev->twt.n_agrt = 0;
+ 
++	/* the client is at another access point by now */
++	a->wcid.sta = 0;
++	twt = mt7915_test_twt_req(test, TWT_SETUP_CMD_REQUEST, 10, 1024, 64, 0);
++	mt7915_mac_add_twt_setup(hw, sta, twt);
++	KUNIT_EXPECT_EQ(test, mt7915_test_twt_answer(twt), TWT_SETUP_CMD_REJECT);
++	KUNIT_EXPECT_EQ(test, dev->twt.n_agrt, 0);
++	a->wcid.sta = 1;
++
+ 	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
+ 
+ 	/* shorter than the firmware's minimum: the minimum, with a time to
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 23194a81..af820a6a 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -4393,6 +4393,20 @@ static void mt7915_main_test_sta_event_locked(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&dev->mt76.mutex));
+ }
+ 
++/* the station has the TWT agreement 1, the chip's entry 3 */
++static void mt7915_main_test_add_twt(struct mt7915_dev *dev,
++				     struct mt7915_sta *msta)
++{
++	struct mt7915_twt_flow *flow = &msta->twt.flow[1];
++
++	flow->id = 1;
++	flow->table_id = 3;
++	msta->twt.flowid_mask = BIT(1);
++	dev->twt.table_mask = BIT(3);
++	dev->twt.n_agrt = 1;
++	list_add_tail(&flow->list, &dev->twt_list);
++}
++
+ /* Disassociation tears down the station's TWT agreements, disconnects it
+  * in the firmware and stops tx to it.
+  */
+@@ -4404,7 +4418,6 @@ static void mt7915_main_test_sta_disassoc(struct kunit *test)
+ 	struct ieee80211_vif *vif;
+ 	struct ieee80211_sta *sta;
+ 	struct mt7915_sta *msta;
+-	struct mt7915_twt_flow *flow;
+ 	struct sta_rec_basic *sbasic;
+ 
+ 	vif = mt7915_main_test_ap(test, hw, 1);
+@@ -4412,14 +4425,7 @@ static void mt7915_main_test_sta_disassoc(struct kunit *test)
+ 	msta = mt7915_main_test_msta(sta);
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_AUTH,
+ 					     IEEE80211_STA_ASSOC), 0);
+-
+-	flow = &msta->twt.flow[1];
+-	flow->id = 1;
+-	flow->table_id = 3;
+-	msta->twt.flowid_mask = BIT(1);
+-	dev->twt.table_mask = BIT(3);
+-	dev->twt.n_agrt = 1;
+-	list_add_tail(&flow->list, &dev->twt_list);
++	mt7915_main_test_add_twt(dev, msta);
+ 	mt7915_main_test_clear(fake);
+ 
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_ASSOC,
+@@ -7084,6 +7090,56 @@ static void mt7915_main_test_rx_off_restart(struct kunit *test)
+ 	}
+ }
+ 
++/* A client that goes to another access point takes no TWT agreement with it: the
++ * chip has room for 16 of them. It ends when the new one lets the client on, as
++ * the old entry does, and not only when hostapd removes that.
++ */
++static void mt7915_main_test_left_twt(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *ap1, *ap2;
++	struct ieee80211_sta *sta, *sta2;
++	struct mt76_test_msg *msg;
++	struct mt7915_sta *old;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	sta = mt7915_main_test_add_sta(test, hw, ap1, 7);
++	sta2 = mt7915_main_test_add_sta(test, hw2, ap2, 7);
++	old = mt7915_main_test_msta(sta);
++	mt7915_main_test_roam(test, hw, ap1, sta, true);
++	mt7915_main_test_add_twt(dev, old);
++
++	mt7915_main_test_roam(test, hw2, ap2, sta2, false);
++	KUNIT_EXPECT_EQ(test, dev->twt.n_agrt, 1);
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, sta2, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTHORIZED), 0);
++	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 0);
++	KUNIT_EXPECT_EQ(test, old->twt.flowid_mask, 0);
++	KUNIT_EXPECT_EQ(test, dev->twt.n_agrt, 0);
++	KUNIT_EXPECT_EQ(test, dev->twt.table_mask, 0);
++	KUNIT_EXPECT_TRUE(test, list_empty(&dev->twt_list));
++	msg = mt76_test_find_msg(fake, MCU_EXT_CMD(TWT_AGRT_UPDATE));
++	KUNIT_ASSERT_NOT_NULL(test, msg);
++	KUNIT_EXPECT_EQ(test, msg->data[0], 3);
++	KUNIT_EXPECT_EQ(test, msg->data[1], MCU_TWT_AGRT_DELETE);
++
++	/* nothing is left to end when hostapd removes the old entry */
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta,
++					     IEEE80211_STA_AUTHORIZED,
++					     IEEE80211_STA_ASSOC), 0);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTH), 0);
++	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
++			MCU_EXT_CMD(TWT_AGRT_UPDATE)), 0);
++	KUNIT_EXPECT_EQ(test, dev->twt.n_agrt, 0);
++}
++
+ /* The access point that the client has left lets it on late: its handshake was
+  * over just before the client went to another one. The new one stays the one
+  * that is heard, before it lets the client on and after that.
+@@ -7618,6 +7674,7 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_rx_off_non_ap),
+ 	KUNIT_CASE(mt7915_main_test_rx_off_restart),
+ 	KUNIT_CASE(mt7915_main_test_rx_off_late),
++	KUNIT_CASE(mt7915_main_test_left_twt),
+ #ifdef MT7915_MAIN_TEST_SDATA
+ 	KUNIT_CASE(mt7915_main_test_rx_off_authorize),
+ 	KUNIT_CASE(mt7915_main_test_rx_misrouted_pn),

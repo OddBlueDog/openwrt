@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:54:52 +0000
+Subject: [PATCH] wifi: mt76: mt7915: tests: don't wait for iw to see the end
+ of a scan
+
+"iw scan" asks for a scan and only then starts to listen for its end. The
+scan in mt7915_recovery_test_loop is on one channel and takes 30 ms, so on
+a busy machine it can be over before iw listens. iw then waits for ever,
+and the test run with it. That happened once, on the debug kernel.
+
+The test now starts the scan with "iw scan trigger" and looks for its end
+itself, as the test in random order did already. They share the code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/tests/random-test.c   | 20 ++++----------------
+ mt7915/tests/recovery-test.c | 30 ++++++++++++++++++++++++++++--
+ 2 files changed, 32 insertions(+), 18 deletions(-)
+
+diff --git a/mt7915/tests/random-test.c b/mt7915/tests/random-test.c
+index b2464acb..66122b72 100644
+--- a/mt7915/tests/random-test.c
++++ b/mt7915/tests/random-test.c
+@@ -536,17 +536,6 @@ static int mt7915_random_test_stop(struct mt7915_random *r,
+ 	return mt7915_recovery_test_iw(stop);
+ }
+ 
+-static bool mt7915_random_test_scans(struct mt7915_random *r, int i)
+-{
+-	struct wiphy *wiphy = r->ndev[i]->ieee80211_ptr->wiphy;
+-	bool ret;
+-
+-	wiphy_lock(wiphy);
+-	ret = wiphy_to_rdev(wiphy)->scan_req || wiphy_to_rdev(wiphy)->scan_msg;
+-	wiphy_unlock(wiphy);
+-	return ret;
+-}
+-
+ /* The next step finds it going on, or not. (In the world domain, which the test
+  * device is in, a radio may not leave a channel that radars use.)
+  */
+@@ -558,15 +547,14 @@ static int mt7915_random_test_scan(struct mt7915_random *r,
+ 	char *scan[] = { "/usr/sbin/iw", "dev", mt7915_random_names[s->i],
+ 			 "scan", "trigger", "freq", first ? "2462" : "5240",
+ 			 first ? "2427" : "5220", "ap-force", NULL };
+-	int n, ret;
++	int ret;
+ 
+-	if (mt7915_random_test_scans(r, s->i) ||
++	if (mt7915_recovery_test_scans(r->ndev[s->i]) ||
+ 	    (!first && mt7915_random_test_radar(IEEE80211_DEV_TO_SUB_IF(ap))))
+ 		return 0;
+ 	ret = mt7915_recovery_test_iw(scan);
+-	for (n = 0; !ret && s->arg & 1 && n < 250 &&
+-		    mt7915_random_test_scans(r, s->i); n++)
+-		msleep(20);
++	if (!ret && s->arg & 1)
++		mt7915_recovery_test_scanned(r->ndev[s->i]);
+ 	return ret;
+ }
+ 
+diff --git a/mt7915/tests/recovery-test.c b/mt7915/tests/recovery-test.c
+index 0574a4da..16d0fdcf 100644
+--- a/mt7915/tests/recovery-test.c
++++ b/mt7915/tests/recovery-test.c
+@@ -241,6 +241,31 @@ static int mt7915_recovery_test_iw(char **argv)
+ 	return call_usermodehelper(argv[0], argv, envp, UMH_WAIT_PROC);
+ }
+ 
++/* A scan goes on. The tests start one with "iw scan trigger" and look here for
++ * its end: "iw scan" listens for that only after it has asked for the scan, and
++ * waits for ever if a short one is over by then.
++ */
++static bool mt7915_recovery_test_scans(struct net_device *ndev)
++{
++	struct wiphy *wiphy = ndev->ieee80211_ptr->wiphy;
++	bool ret;
++
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->scan_req || wiphy_to_rdev(wiphy)->scan_msg;
++	wiphy_unlock(wiphy);
++	return ret;
++}
++
++/* false if it still goes on after 5 s */
++static bool mt7915_recovery_test_scanned(struct net_device *ndev)
++{
++	int n;
++
++	for (n = 0; n < 250 && mt7915_recovery_test_scans(ndev); n++)
++		msleep(20);
++	return n < 250;
++}
++
+ static int mt7915_recovery_test_open(struct net_device *ndev)
+ {
+ 	int ret;
+@@ -813,8 +838,8 @@ static void mt7915_recovery_test_crash_in_restart(struct kunit *test)
+ static void mt7915_recovery_test_loop(struct kunit *test)
+ {
+ 	static char *scan[] = {
+-		"/usr/sbin/iw", "dev", "krec0", "scan", "freq", "2437",
+-		"ap-force", NULL
++		"/usr/sbin/iw", "dev", "krec0", "scan", "trigger", "freq",
++		"2437", "ap-force", NULL
+ 	};
+ 	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
+ 	struct mt7915_recovery_ifaces i = mt7915_recovery_test_ifaces(test, dev);
+@@ -835,6 +860,7 @@ static void mt7915_recovery_test_loop(struct kunit *test)
+ 	n = fake->n_msgs;
+ 	mt7915_ops.config(dev->mt76.hw, -1, IEEE80211_CONF_CHANGE_POWER);
+ 	KUNIT_EXPECT_EQ(test, mt7915_recovery_test_iw(scan), 0);
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_scanned(i.ap));
+ 	KUNIT_EXPECT_TRUE(test, dev->recovery.held);
+ 	mt7915_recovery_test_crash(dev);
+ 	KUNIT_EXPECT_FALSE(test, mt7915_recovery_test_settle(test));

@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:46:17 +0000
+Subject: [PATCH] wifi: mt76: a channel set doesn't stop the other radio
+
+Setting a channel parked the tx worker, which sends for both radios, until
+the firmware was done with it. So during a scan or a radar check of one
+radio, the other one's clients got nothing for the time of each set.
+
+Only the radio that changes its channel stops now, by the bit the worker
+looks at already. The worker is parked just while the bit changes.
+
+The wait for the radio's queued frames could also take its full 200 ms with
+nothing to wait for. A ring without entries counts the frames the hardware
+has fetched as queued until it is cleaned, which the next tx-free event
+does. None comes while the firmware keeps the last of them for a dozing
+station. The ring is cleaned before each look now.
+
+KUnit: the worker runs while the firmware sets the other radio's channel,
+and a frame that has been fetched isn't waited for.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mac80211.c        |  43 ++++++++++++++--
+ tests/core-test.c | 129 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 169 insertions(+), 3 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index bb73b9f3..e5a96d2e 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1218,18 +1218,52 @@ void mt76_phy_chandef_set(struct mt76_phy *phy,
+ }
+ EXPORT_SYMBOL_GPL(mt76_phy_chandef_set);
+ 
++/*
++ * Has the hardware taken all of the radio's frames? A ring without entries
++ * counts those it has fetched as queued until the ring is cleaned, which the
++ * next tx-free event does. None comes while the firmware keeps the last of
++ * them for a dozing station, so clean it here.
++ */
++static bool mt76_tx_drained(struct mt76_phy *phy)
++{
++	struct mt76_dev *dev = phy->dev;
++	struct mt76_queue *last = NULL;
++	int i;
++
++	for (i = 0; i < __MT_TXQ_MAX; i++) {
++		struct mt76_queue *q = phy->q_tx[i];
++
++		/* the access categories share one */
++		if (!q || q == last || !q->queued ||
++		    !mt76_queue_is_tx_no_entry(q))
++			continue;
++		dev->queue_ops->tx_cleanup(dev, q, false);
++		last = q;
++	}
++
++	return !mt76_has_tx_pending(phy);
++}
++
+ int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 		       bool offchannel)
+ {
+ 	struct mt76_dev *dev = phy->dev;
+-	int timeout = HZ / 5;
++	unsigned long end = jiffies + HZ / 5;
+ 	int ret;
+ 
+ 	mt76_worker_disable(&dev->tx_worker);
+ 	mt76_txq_schedule_pending(phy);
+ 
++	/*
++	 * From here on this radio sends nothing, and only this one: the wait
++	 * and the firmware can take 200 ms each, for which the other radio's
++	 * clients would get nothing either if the worker stayed parked.
++	 */
+ 	set_bit(MT76_RESET, &phy->state);
+-	wait_event_timeout(dev->tx_wait, !mt76_has_tx_pending(phy), timeout);
++	mt76_worker_enable(&dev->tx_worker);
++	while (!mt76_tx_drained(phy) && time_before(jiffies, end))
++		wait_event_timeout(dev->tx_wait, !mt76_has_tx_pending(phy),
++				   msecs_to_jiffies(10));
+ 	mt76_update_survey(phy);
+ 
+ 	if (phy->chandef.chan->center_freq != chandef->chan->center_freq ||
+@@ -1249,9 +1283,12 @@ int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 
+ 	ret = dev->drv->set_channel(phy);
+ 
++	/* The worker is parked for this, so that its next round sees the new
++	 * channel, and begins now.
++	 */
++	mt76_worker_disable(&dev->tx_worker);
+ 	clear_bit(MT76_RESET, &phy->state);
+ 	mt76_worker_enable(&dev->tx_worker);
+-	mt76_worker_schedule(&dev->tx_worker);
+ 
+ 	return ret;
+ }
+diff --git a/tests/core-test.c b/tests/core-test.c
+index 56460faf..760c64ae 100644
+--- a/tests/core-test.c
++++ b/tests/core-test.c
+@@ -2036,10 +2036,139 @@ static void mt76_test_get_survey(struct kunit *test)
+ 	dev->phys[MT_BAND2] = NULL;
+ }
+ 
++/* on channel 1, for a switch to channel 6 */
++static void mt76_test_chan_setup(struct kunit *test, struct mt76_phy *phy,
++				 struct cfg80211_chan_def *ch6)
++{
++	struct ieee80211_channel *chans;
++
++	mt76_test_sbands(test, phy);
++	chans = phy->sband_2g.sband.channels;
++	cfg80211_chandef_create(&phy->chandef, &chans[0], NL80211_CHAN_HT20);
++	cfg80211_chandef_create(ch6, &chans[5], NL80211_CHAN_HT20);
++	phy->main_chandef = phy->chandef;
++	phy->chan_state = &phy->sband_2g.chan[0];
++	phy->survey_time = ktime_get_boottime();
++}
++
++static struct {
++	struct completion ran;
++	bool sent;	/* the worker ran while the firmware set the channel */
++	int cleanups;
++} mt76_test_chan;
++
++static void mt76_test_chan_worker(struct mt76_worker *w)
++{
++	complete(&mt76_test_chan.ran);
++}
++
++/* the firmware takes its time, and the other radio has a frame to send */
++static int mt76_test_chan_set(struct mt76_phy *phy)
++{
++	reinit_completion(&mt76_test_chan.ran);
++	mt76_worker_schedule(&phy->dev->tx_worker);
++	mt76_test_chan.sent = wait_for_completion_timeout(&mt76_test_chan.ran,
++							  HZ);
++	return test_bit(MT76_RESET, &phy->state) ? 0 : -EINVAL;
++}
++
++/* While one radio changes its channel, the tx worker goes on for the other:
++ * only the radio that is changing sends nothing.
++ */
++static void mt76_test_set_channel_other_radio(struct kunit *test)
++{
++	static struct mt76_driver_ops drv;
++	struct cfg80211_chan_def ch6;
++	struct mt76_dev *dev;
++
++	drv = mt76_test_drv_ops;
++	drv.set_channel = mt76_test_chan_set;
++	dev = mt76_hwt_dev(test, &drv);
++	mt76_test_chan_setup(test, &dev->phy, &ch6);
++	init_completion(&mt76_test_chan.ran);
++	mt76_test_chan.sent = false;
++
++	KUNIT_ASSERT_EQ(test, mt76_worker_setup(dev->hw, &dev->tx_worker,
++						mt76_test_chan_worker, "chan"),
++			0);
++	KUNIT_EXPECT_EQ(test, mt76_set_channel(&dev->phy, &ch6, true), 0);
++	KUNIT_EXPECT_TRUE(test, mt76_test_chan.sent);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT76_RESET, &dev->phy.state));
++
++	/* and this radio's frames get their turn after it */
++	reinit_completion(&mt76_test_chan.ran);
++	KUNIT_EXPECT_EQ(test, mt76_set_channel(&dev->phy, &ch6, true), 0);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&mt76_test_chan.ran,
++							  HZ), 0);
++	mt76_worker_teardown(&dev->tx_worker);
++}
++
++/* the hardware has fetched all of the ring's frames */
++static void mt76_test_chan_cleanup(struct mt76_dev *dev, struct mt76_queue *q,
++				   bool flush)
++{
++	mt76_test_chan.cleanups++;
++	q->queued = 0;
++}
++
++/* it hasn't fetched the frame yet */
++static void mt76_test_chan_cleanup_none(struct mt76_dev *dev,
++					struct mt76_queue *q, bool flush)
++{
++}
++
++/* A frame the hardware has fetched, which the firmware keeps for a dozing
++ * station: no tx-free event comes to clean the ring, and the switch doesn't
++ * wait 200 ms for one. It does for a frame still in the ring.
++ */
++static void mt76_test_set_channel_fetched(struct kunit *test)
++{
++	static const struct mt76_queue_ops fetched = {
++		.tx_cleanup = mt76_test_chan_cleanup,
++	};
++	static const struct mt76_queue_ops waiting = {
++		.tx_cleanup = mt76_test_chan_cleanup_none,
++	};
++	struct mt76_dev *dev = mt76_hwt_dev(test, &mt76_test_drv_ops);
++	const struct mt76_queue_ops *old = dev->queue_ops;
++	struct mt76_queue q = {
++		.ndesc = 2048,
++		.flags = MT_QFLAG_TX_NO_ENTRY,
++	};
++	struct mt76_phy *phy = &dev->phy;
++	struct cfg80211_chan_def ch6;
++	unsigned long start;
++	int i;
++
++	mt76_test_chan_setup(test, phy, &ch6);
++	mt76_test_chan.cleanups = 0;
++	for (i = 0; i <= MT_TXQ_BK; i++)
++		phy->q_tx[i] = &q;
++
++	q.queued = 1;
++	dev->queue_ops = &fetched;
++	start = jiffies;
++	KUNIT_EXPECT_EQ(test, mt76_set_channel(phy, &ch6, true), 0);
++	KUNIT_EXPECT_TRUE(test, time_before(jiffies, start + HZ / 10));
++	KUNIT_EXPECT_EQ(test, mt76_test_chan.cleanups, 1);
++
++	q.queued = 1;
++	dev->queue_ops = &waiting;
++	start = jiffies;
++	KUNIT_EXPECT_EQ(test, mt76_set_channel(phy, &ch6, true), 0);
++	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, start + HZ / 5));
++
++	for (i = 0; i <= MT_TXQ_BK; i++)
++		phy->q_tx[i] = NULL;
++	dev->queue_ops = old;
++}
++
+ static struct kunit_case mt76_core_chan_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_channel_state),
+ 	KUNIT_CASE(mt76_test_survey_update),
+ 	KUNIT_CASE(mt76_test_set_channel_switch),
++	KUNIT_CASE(mt76_test_set_channel_other_radio),
++	KUNIT_CASE_SLOW(mt76_test_set_channel_fetched),
+ 	KUNIT_CASE(mt76_test_update_channel),
+ 	KUNIT_CASE(mt76_test_has_tx_pending),
+ 	KUNIT_CASE(mt76_test_get_survey),

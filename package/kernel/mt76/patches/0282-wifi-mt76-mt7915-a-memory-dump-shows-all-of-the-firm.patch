@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:49:55 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a memory dump shows all of the firmware's
+ memory
+
+With coredump_memdump, a firmware crash saves the firmware's memory. Most
+of it is only seen through a window of 64 KB (4 KB on an MT7915), but each
+region was copied in one go, so what came after the first part was whatever
+the chip has behind the window. The window moves along with the copy now.
+
+KUnit: every byte of every region is the one at its address.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/mmio.c                | 27 ++++++++-----
+ mt7915/tests/coredump-test.c | 77 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 95 insertions(+), 9 deletions(-)
+
+diff --git a/mt7915/mmio.c b/mt7915/mmio.c
+index 1c9c2fec..d4b69308 100644
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -570,17 +570,26 @@ static u32 __mt7915_reg_remap_addr(struct mt7915_dev *dev, u32 addr)
+ void mt7915_memcpy_fromio(struct mt7915_dev *dev, void *buf, u32 offset,
+ 			  size_t len)
+ {
+-	u32 addr = __mt7915_reg_addr(dev, offset);
++	/* The windows into the chip's memory are 64 KB, or 4 KB on an MT7915.
++	 * What is behind them is something else.
++	 */
++	while (len) {
++		size_t n = min_t(size_t, len, SZ_4K - offset % SZ_4K);
++		u32 addr = __mt7915_reg_addr(dev, offset);
++
++		if (addr) {
++			memcpy_fromio(buf, dev->mt76.mmio.regs + addr, n);
++		} else {
++			spin_lock_bh(&dev->reg_lock);
++			addr = __mt7915_reg_remap_addr(dev, offset);
++			memcpy_fromio(buf, dev->mt76.mmio.regs + addr, n);
++			spin_unlock_bh(&dev->reg_lock);
++		}
+ 
+-	if (addr) {
+-		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
+-		return;
++		offset += n;
++		buf += n;
++		len -= n;
+ 	}
+-
+-	spin_lock_bh(&dev->reg_lock);
+-	memcpy_fromio(buf, dev->mt76.mmio.regs +
+-			   __mt7915_reg_remap_addr(dev, offset), len);
+-	spin_unlock_bh(&dev->reg_lock);
+ }
+ 
+ static u32 mt7915_rr(struct mt76_dev *mdev, u32 offset)
+diff --git a/mt7915/tests/coredump-test.c b/mt7915/tests/coredump-test.c
+index 6b3b0851..a9d68902 100644
+--- a/mt7915/tests/coredump-test.c
++++ b/mt7915/tests/coredump-test.c
+@@ -89,8 +89,85 @@ static void mt7915_coredump_test_state(struct kunit *test)
+ 	}
+ }
+ 
++/* what the chip has at @addr in its memory: no two 64 KB alike */
++static u8 mt7915_coredump_test_byte(u32 addr)
++{
++	return addr ^ addr >> 8 ^ addr >> 16 ^ addr >> 24;
++}
++
++static void mt7915_coredump_test_fill(u8 *regs, u32 maps, u32 addr, u32 len)
++{
++	u32 i;
++
++	for (i = 0; i < len; i++)
++		regs[maps + i] = mt7915_coredump_test_byte(addr + i);
++}
++
++/* the 64 KB window shows the part of the memory it is set to */
++static void mt7915_coredump_test_window(struct mt76_test_fake *fake, u32 addr,
++					u32 val)
++{
++	static u32 shown;
++
++	if (addr != MT_HIF_REMAP_L2_MT7916 + 0x400000)
++		return;
++
++	val &= MT_HIF_REMAP_L2_MASK_MT7916;
++	if (val == shown)
++		return;
++	shown = val;
++	mt7915_coredump_test_fill(fake->priv,
++				  MT_HIF_REMAP_BASE_L2_MT7916 + 0x400000, val,
++				  SZ_64K);
++}
++
++/* With coredump_memdump, the dump work saves the firmware's memory: all of
++ * every region, though most of it is only seen through a window.
++ */
++static void mt7915_coredump_test_memory(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_coredump_test_dev(test, true);
++	const struct mt7915_mem_region *region;
++	struct mt76_test_fake *fake = mt76_test_fake;
++	u8 *buf = dev->coredump.crash_data->memdump_buf;
++	u8 *end = buf + dev->coredump.crash_data->memdump_buf_len;
++	u32 num, i, j;
++
++	region = mt7915_coredump_get_mem_layout(dev, &num);
++	KUNIT_ASSERT_NOT_NULL(test, region);
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++
++	fake->priv = (__force u8 *)dev->mt76.mmio.regs;
++	fake->wr_hook = mt7915_coredump_test_window;
++	/* the firmware's SRAM needs no window */
++	mt7915_coredump_test_fill(fake->priv, 0x480000, 0x400000, 2 * SZ_64K);
++
++	mt7915_mac_dump_work(&dev->dump_work);
++	/* it queued the reset, for which there is no reason here */
++	flush_work(&dev->reset_work);
++
++	for (i = 0; i < num; i++, region++) {
++		struct mt7915_mem_hdr hdr;
++		u32 wrong = 0;
++
++		KUNIT_ASSERT_TRUE(test, buf + sizeof(hdr) + region->len <= end);
++		memcpy(&hdr, buf, sizeof(hdr));
++		KUNIT_EXPECT_EQ(test, hdr.start, region->start);
++		KUNIT_EXPECT_EQ(test, hdr.len, region->len);
++		buf += sizeof(hdr);
++		for (j = 0; j < region->len; j++)
++			wrong += buf[j] !=
++				 mt7915_coredump_test_byte(region->start + j);
++		KUNIT_EXPECT_EQ_MSG(test, wrong, 0, "%s", region->name);
++		buf += region->len;
++	}
++
++	fake->wr_hook = NULL;
++}
++
+ static struct kunit_case mt7915_coredump_test_cases[] = {
+ 	KUNIT_CASE(mt7915_coredump_test_state),
++	KUNIT_CASE(mt7915_coredump_test_memory),
+ 	{}
+ };
+ 

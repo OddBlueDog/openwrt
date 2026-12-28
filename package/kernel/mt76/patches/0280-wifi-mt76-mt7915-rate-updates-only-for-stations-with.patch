@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:47:31 +0000
+Subject: [PATCH] wifi: mt76: mt7915: rate updates only for stations with rates
+
+A new bitrate mask and a channel switch give every station of the radio to
+the rate control work, also one that isn't associated yet, and one that a
+full reset has taken out of the chip and mac80211 hasn't added again. The
+firmware has no rates to update for either.
+
+Adding a station also starts its entry of the work's list afresh. If the
+entry was on the list then, the list no longer led back to its start, and
+the work went round it for ever with the driver's mutex held.
+
+mt7915_sta_rc_update() left such stations out already. The check is under
+the list's lock now and covers all callers. Such a station gets its current
+rates when it is associated.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/main.c            | 14 +++++++++++---
+ mt7915/tests/main-test.c | 12 +++++++++++-
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/mt7915/main.c b/mt7915/main.c
+index e0c3bbd4..4bad7500 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1742,10 +1742,18 @@ static void mt7915_sta_rc_work(void *data, struct ieee80211_sta *sta)
+ 	struct mt7915_dev *dev = msta->vif->phy->dev;
+ 	u32 *changed = data;
+ 
++	/*
++	 * Not for a station the firmware has no rates for: it isn't associated,
++	 * or a full reset is done and mac80211 hasn't added it again. It gets
++	 * them all when it is, and mt7915_mac_sta_add() starts its list entry
++	 * afresh, which must not be on the list then.
++	 */
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	msta->changed |= *changed;
+-	if (list_empty(&msta->rc_list))
+-		list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	if (msta->wcid.sta) {
++		msta->changed |= *changed;
++		if (list_empty(&msta->rc_list))
++			list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	}
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index ecff3743..2f179304 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -5982,7 +5982,8 @@ static void mt7915_main_test_post_channel_switch(struct kunit *test)
+ 
+ /* What the switch queues for each station (mac80211 iterates them; here
+  * the one is queued by hand): the rate control work sends its rate record
+- * again, which carries the new channel.
++ * again, which carries the new channel. A station the firmware has no rates
++ * for isn't queued.
+  */
+ static void mt7915_main_test_post_channel_switch_sta(struct kunit *test)
+ {
+@@ -5994,14 +5995,23 @@ static void mt7915_main_test_post_channel_switch_sta(struct kunit *test)
+ 	u32 changed = IEEE80211_RC_BW_CHANGED;
+ 	struct ieee80211_vif *vif;
+ 	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
+ 	struct sta_rec_ra *ra;
+ 
+ 	vif = mt7915_main_test_ap(test, hw, 1);
+ 	sta = mt7915_main_test_add_sta(test, hw, vif, 1);
++	msta = mt7915_main_test_msta(sta);
+ 	sta->deflink.bandwidth = IEEE80211_STA_RX_BW_80;
+ 	mt7915_main_test_clear(fake);
+ 	mt7915_main_test_chan44_160(test, phy2);
+ 
++	/* not associated, or not added again yet after a full reset */
++	KUNIT_ASSERT_FALSE(test, msta->wcid.sta);
++	mt7915_sta_rc_work(&changed, sta);
++	KUNIT_EXPECT_TRUE(test, list_empty(&msta->rc_list));
++	KUNIT_EXPECT_EQ(test, msta->changed, 0);
++
++	msta->wcid.sta = 1;
+ 	mt7915_sta_rc_work(&changed, sta);
+ 	ieee80211_queue_work(hw, &dev->rc_work);
+ 	flush_work(&dev->rc_work);

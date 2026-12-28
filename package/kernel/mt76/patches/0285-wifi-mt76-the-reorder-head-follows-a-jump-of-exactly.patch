@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:53:38 +0000
+Subject: [PATCH] wifi: mt76: the reorder head follows a jump of exactly 2048
+
+A frame beyond the reorder window moves the head on, until the frame is the
+last one inside. With a window of one, the head moves as far as the frame
+does. If that is exactly 2048 places, half of the sequence numbers, it
+didn't move at all: neither of two numbers that far apart is less than the
+other. The frame was passed on with the head left behind it, and a repeat
+of it or of one of the next frames would have been passed on again. (On an
+encrypted network the packet number check still drops it.)
+
+Set the head to where it belongs. That changes nothing in any other case.
+
+KUnit: mt76_test_aggr_every_jump goes through every jump a frame and a
+block ack request can make, 0 to 4095, for 14 windows with the sequence
+numbers wrapping inside and not, with nothing, everything and some of it
+waiting, and through timeouts of frames that came at different times. It
+checks what is passed on and in which order, what is dropped, and that the
+rest waits in its own place with a timeout to come: 1.2 million cases in
+1.3 s. Without the fix it fails for the window of one alone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ agg-rx.c            |   4 +
+ tests/agg-rx-test.c | 332 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 336 insertions(+)
+
+diff --git a/agg-rx.c b/agg-rx.c
+index 9ee65498..05092519 100644
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -285,6 +285,10 @@ __mt76_rx_aggr_reorder_tid(struct mt76_rx_tid *tid, struct sk_buff *skb,
+ 	if (!ieee80211_sn_less(seqno, head + tid->win)) {
+ 		head = ieee80211_sn_inc(ieee80211_sn_sub(seqno, tid->win));
+ 		mt76_rx_aggr_release_frames(tid, frames, head);
++		/* Not there yet if the head moves half way round (a window of
++		 * one, and 2048 frames on): neither is less than the other.
++		 */
++		tid->head = head;
+ 	}
+ 
+ 	idx = seqno % size;
+diff --git a/tests/agg-rx-test.c b/tests/agg-rx-test.c
+index f2511eec..19f51c21 100644
+--- a/tests/agg-rx-test.c
++++ b/tests/agg-rx-test.c
+@@ -1017,6 +1017,337 @@ static void mt76_test_reorder_property_fuzz(struct kunit *test)
+ 	cancel_delayed_work_sync(&tid->reorder_work);
+ }
+ 
++/* --- every jump -------------------------------------------------------------- */
++
++#define MT76_TEST_SWEEP_WIN	256	/* the largest window */
++
++/* A session with frames waiting, and one more frame, a block ack request or a
++ * timeout. The frames serve every case: the test holds a second reference to
++ * each, so one that was dropped has one left.
++ */
++struct mt76_test_sweep {
++	struct mt76_test_aggr *a;
++	struct mt76_rx_tid *tid;
++	struct sk_buff *skb, *bar;
++	struct sk_buff *old[MT76_TEST_SWEEP_WIN];	/* the one @i places on */
++	DECLARE_BITMAP(waits, MT76_TEST_SWEEP_WIN);	/* which of them wait */
++	u32 age[MT76_TEST_SWEEP_WIN];			/* for how long */
++	u16 head;		/* the next frame in order */
++	int win;		/* the window agreed */
++	int dist;		/* how many places on the new frame is */
++};
++
++enum mt76_test_sweep_fill {
++	SWEEP_NEW,		/* no frame of the session yet */
++	SWEEP_NONE,
++	SWEEP_ALL,
++	SWEEP_EVEN,
++	SWEEP_SOME,
++	SWEEP_FILLS
++};
++
++static const char * const mt76_test_sweep_fills[] = {
++	[SWEEP_NEW] = "a new session",
++	[SWEEP_NONE] = "nothing waiting",
++	[SWEEP_ALL] = "all but the next waiting",
++	[SWEEP_EVEN] = "every other one waiting",
++	[SWEEP_SOME] = "some waiting",
++};
++
++static u16 mt76_test_sweep_sn(struct mt76_test_sweep *s, int i)
++{
++	return (s->head + i) & IEEE80211_SN_MASK;
++}
++
++/* the session as it was before the case; false if two places share a slot */
++static bool mt76_test_sweep_reset(struct mt76_test_sweep *s, bool started)
++{
++	struct mt76_rx_tid *tid = s->tid;
++	int i;
++
++	__skb_queue_head_init(&s->a->frames);
++	refcount_set(&s->skb->users, 2);
++	memset(tid->reorder_buf, 0, tid->size * sizeof(tid->reorder_buf[0]));
++	tid->nframes = 0;
++	tid->head = s->head;
++	tid->started = started;
++
++	for_each_set_bit(i, s->waits, s->win) {
++		u16 sn = mt76_test_sweep_sn(s, i);
++		struct sk_buff **slot = &tid->reorder_buf[sn % tid->size];
++
++		if (*slot)
++			return false;
++		*slot = s->old[i];
++		refcount_set(&s->old[i]->users, 2);
++		mt76_test_aggr_status(s->old[i])->seqno = sn;
++		tid->nframes++;
++	}
++	return true;
++}
++
++/* the frame that belongs @i places on from the old head, if there is one */
++static struct sk_buff *mt76_test_sweep_at(struct mt76_test_sweep *s, int i,
++					  struct sk_buff *skb)
++{
++	if (i < s->win && test_bit(i, s->waits))
++		return s->old[i];
++	return i == s->dist ? skb : NULL;
++}
++
++/* What a receiver does when its window moves on to @start (0: it stays) and
++ * takes @skb in, if any: every frame before the window is passed on in order,
++ * then those that follow without a hole. The others wait, each in a slot of its
++ * own, with a timeout to come. Returns what was done otherwise, or NULL.
++ */
++static const char *mt76_test_sweep_moved(struct mt76_test_sweep *s, int start,
++					 struct sk_buff *skb)
++{
++	struct sk_buff_head *out = &s->a->frames;
++	struct mt76_rx_tid *tid = s->tid;
++	struct sk_buff *next = skb_peek(out), *want;
++	int i, j, n = 0, slots = 0;
++
++	for (i = 0; ; i++) {
++		/* nothing but the new frame is beyond the old window */
++		if (i == s->win && i < start)
++			i = start;
++		want = mt76_test_sweep_at(s, i, skb);
++		if (!want && i < start)
++			continue;
++		if (!want)
++			break;
++		if (next != want)
++			return "passed on wrongly";
++		next = skb_peek_next(next, out);
++	}
++	if (next)
++		return "passed on too early";
++	if (tid->head != mt76_test_sweep_sn(s, i))
++		return "the head is wrong";
++
++	for (j = i + 1; j < i + s->win; j++) {
++		want = mt76_test_sweep_at(s, j, skb);
++		if (tid->reorder_buf[mt76_test_sweep_sn(s, j) % tid->size] !=
++		    want)
++			return "not waiting in its slot";
++		n += !!want;
++	}
++	for (j = 0; j < tid->size; j++)
++		slots += !!tid->reorder_buf[j];
++	if (slots != n || tid->nframes != n)
++		return "a wrong number waiting";
++	if (n && !delayed_work_pending(&tid->reorder_work))
++		return "waiting for good";
++
++	for_each_set_bit(j, s->waits, s->win)
++		if (refcount_read(&s->old[j]->users) != 2)
++			return "a waiting frame dropped";
++	return NULL;
++}
++
++/* A frame @dist places on. One from before the head was passed on or given up
++ * already, and one that waits already is a duplicate. (Half way round, 2048
++ * places, counts as ahead, as in mac80211; in the standard it is behind.)
++ */
++static const char *mt76_test_sweep_frame(struct mt76_test_sweep *s, int dist,
++					 bool started)
++{
++	bool behind = dist > IEEE80211_SN_MODULO / 2;
++	bool drop = dist < s->win ? test_bit(dist, s->waits) : behind;
++	const char *err;
++
++	s->dist = dist;
++	mt76_test_aggr_status(s->skb)->seqno = mt76_test_sweep_sn(s, dist);
++	mt76_test_aggr_rx(s->a, s->skb);
++
++	/* from before the session, which hasn't begun */
++	if (behind && !started) {
++		if (skb_peek(&s->a->frames) != s->skb)
++			return "not passed on";
++		__skb_unlink(s->skb, &s->a->frames);
++		return mt76_test_sweep_moved(s, 0, NULL);
++	}
++
++	err = mt76_test_sweep_moved(s, !drop && dist >= s->win ?
++				    dist - s->win + 1 : 0,
++				    drop ? NULL : s->skb);
++	if (!err && refcount_read(&s->skb->users) != (drop ? 1 : 2))
++		err = drop ? "not dropped" : "dropped";
++	return err;
++}
++
++/* a block ack request: nothing before the frame @dist places on comes any more */
++static const char *mt76_test_sweep_bar(struct mt76_test_sweep *s, int dist)
++{
++	struct ieee80211_bar *bar = (void *)s->bar->data;
++
++	s->dist = -1;
++	bar->start_seq_num =
++		cpu_to_le16(IEEE80211_SN_TO_SEQ(mt76_test_sweep_sn(s, dist)));
++	mt76_test_aggr_rx(s->a, s->bar);
++	__skb_unlink(s->bar, &s->a->frames);
++
++	return mt76_test_sweep_moved(s, dist < IEEE80211_SN_MODULO / 2 ?
++				     dist : 0, NULL);
++}
++
++/* The timeout work looks, and the waiting frames came at times of their own: up
++ * to the last one that has waited long enough, all are passed on, and it looks
++ * again no later than the next one has.
++ */
++static const char *mt76_test_sweep_timeout(struct mt76_test_sweep *s, u32 *seed)
++{
++	u32 timeo = mt76_aggr_tid_to_timeo(0), left = 0, next;
++	u32 now = mt76_test_aggr_prng(seed), most = timeo + now % 3;
++	struct mt76_rx_tid *tid = s->tid;
++	int i, start = 0;
++	const char *err;
++
++	s->dist = -1;
++	for_each_set_bit(i, s->waits, s->win) {
++		s->age[i] = mt76_test_aggr_prng(seed) % most;
++		mt76_test_aggr_status(s->old[i])->reorder_time = now - s->age[i];
++		if (s->age[i] >= timeo)
++			start = i + 1;
++	}
++	next = mt76_rx_aggr_check_release(tid, &s->a->frames, now);
++	err = mt76_test_sweep_moved(s, start, NULL);
++	if (err)
++		return err;
++
++	for (i = (tid->head - s->head) & IEEE80211_SN_MASK; i < s->win; i++)
++		if (test_bit(i, s->waits) && (!left || timeo - s->age[i] < left))
++			left = timeo - s->age[i];
++	return !next != !left || next > left ? "the next look is wrong" : NULL;
++}
++
++/* one case from the start, softirqs (and so the timeout it starts) kept off */
++static const char *
++mt76_test_sweep_case(struct mt76_test_sweep *s, enum mt76_test_sweep_fill fill,
++		     int dist, bool bar, u32 *seed)
++{
++	struct delayed_work *work = &s->tid->reorder_work;
++	bool waiting = !bitmap_empty(s->waits, s->win);
++	const char *err = "two places share a slot";
++
++	local_bh_disable();
++	/* frames that wait have their timeout queued already */
++	if (waiting)
++		set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(&work->work));
++	if (!mt76_test_sweep_reset(s, fill != SWEEP_NEW))
++		goto out;
++	if (dist < 0)
++		err = mt76_test_sweep_timeout(s, seed);
++	else if (bar)
++		err = mt76_test_sweep_bar(s, dist);
++	else
++		err = mt76_test_sweep_frame(s, dist, fill != SWEEP_NEW);
++out:
++	if (waiting)
++		clear_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(&work->work));
++	else
++		cancel_delayed_work(work);
++	local_bh_enable();
++	return err;
++}
++
++/* a session of @win frames from @head: every jump, with all kinds of holes */
++static bool mt76_test_sweep_session(struct kunit *test,
++				    struct mt76_test_sweep *s, int win,
++				    u16 head, u32 *seed)
++{
++	struct mt76_test_aggr *a = s->a;
++	enum mt76_test_sweep_fill fill;
++	const char *err;
++	int i, dist;
++
++	mutex_lock(&a->dev->mutex);
++	KUNIT_ASSERT_EQ(test, mt76_rx_aggr_start(a->dev, a->wcid, 0, head, win),
++			0);
++	mutex_unlock(&a->dev->mutex);
++	s->tid = mt76_test_aggr_tid(a, 0);
++	s->head = head;
++	s->win = win;
++
++	for (fill = 0; fill < SWEEP_FILLS; fill++) {
++		bitmap_zero(s->waits, MT76_TEST_SWEEP_WIN);
++		for (i = 1; i < win; i++)
++			if (fill == SWEEP_ALL ||
++			    (fill == SWEEP_EVEN && !(i % 2)) ||
++			    (fill == SWEEP_SOME &&
++			     !(mt76_test_aggr_prng(seed) % 3)))
++				__set_bit(i, s->waits);
++
++		for (dist = -100; dist < 2 * IEEE80211_SN_MODULO; dist++) {
++			int d = dist % IEEE80211_SN_MODULO;
++			bool bar = dist >= IEEE80211_SN_MODULO;
++
++			err = mt76_test_sweep_case(s, fill, dist < 0 ? -1 : d,
++						   bar, seed);
++			if (err) {
++				KUNIT_FAIL(test, "window %d from %u, %s, %s %d on: %s",
++					   win, head,
++					   mt76_test_sweep_fills[fill],
++					   dist < 0 ? "timeout" : bar ?
++					   "a request" : "a frame", d, err);
++				return false;
++			}
++		}
++		cond_resched();
++	}
++	return true;
++}
++
++static void mt76_test_sweep_put(void *data)
++{
++	struct sk_buff *skb = data;
++
++	refcount_set(&skb->users, 1);
++	kfree_skb(skb);
++}
++
++/* Every jump a frame or a block ack request can make, 0 to 4095, for windows
++ * small, large, odd and a power of two, with the sequence numbers wrapping
++ * inside the window or not, whatever waits in it.
++ */
++static void mt76_test_aggr_every_jump(struct kunit *test)
++{
++	static const u16 wins[] = {
++		1, 2, 3, 5, 7, 8, 31, 32, 33, 63, 64, 100, 255, 256
++	};
++	struct mt76_test_sweep *s;
++	u32 seed = 0x76a99e11;
++	int i;
++
++	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, s);
++	s->a = mt76_test_aggr(test, false, 0, 1);
++	s->skb = mt76_test_aggr_skb(test, s->a->wcid, 0);
++	s->bar = mt76_test_aggr_bar(test, s->a->wcid, 0, 0);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt76_test_sweep_put, s->skb), 0);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt76_test_sweep_put, s->bar), 0);
++	for (i = 0; i < MT76_TEST_SWEEP_WIN; i++) {
++		s->old[i] = mt76_test_aggr_skb(test, s->a->wcid, 0);
++		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++				mt76_test_sweep_put, s->old[i]), 0);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(wins); i++)
++		if (mt76_test_sweep_session(test, s, wins[i],
++					    IEEE80211_SN_MODULO - 1 -
++					    wins[i] / 2, &seed))
++			mt76_test_sweep_session(test, s, wins[i], 777, &seed);
++
++	/* the frames are the test's, not the session's */
++	memset(s->tid->reorder_buf, 0,
++	       s->tid->size * sizeof(s->tid->reorder_buf[0]));
++	s->tid->nframes = 0;
++	__skb_queue_head_init(&s->a->frames);
++}
++
+ /* Batched reorder holds tid->lock across consecutive same-TID frames,
+  * switches cleanly to a second TID, and drops the lock before a BAR.
+  */
+@@ -1139,6 +1470,7 @@ static struct kunit_case mt76_agg_rx_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_aggr_timeout_by_tid),
+ 	KUNIT_CASE(mt76_test_aggr_timeout_busy),
+ 	KUNIT_CASE(mt76_test_reorder_property_fuzz),
++	KUNIT_CASE(mt76_test_aggr_every_jump),
+ 	KUNIT_CASE(mt76_test_aggr_reorder_list),
+ 	{}
+ };

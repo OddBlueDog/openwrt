@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:40 +0000
+Subject: [PATCH] wifi: mt76: a station that has left isn't held for its
+ silence
+
+A station that stops answering is held: its frames wait until it is heard
+again, and a probe goes out now and then to see if it is there. If it had gone
+to another of the router's access points, the driver takes its old entry out of
+use, and then nothing could end the hold: no probe is sent for an entry that
+isn't in use, and nothing is heard for it. Its frames stayed in the queues, and
+the driver came to look every second, until hostapd removed the entry, minutes
+later.
+
+End the hold when the entry isn't in use any more. Its frames go to the
+hardware, which gives them back.
+
+KUnit: mt76_psim_test_silent_left, which failed without the fix. The driver's
+calls in random order (mt7915-random) found it.
+
+Fixes: f5b1a6383b0c ("wifi: mt76: hold a station that stops answering while awake to the firmware")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt76.h              | 15 +++++++++++----
+ tests/ps-sim-test.c | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ tx.c                | 12 +++++++-----
+ 3 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/mt76.h b/mt76.h
+index 70fc0222..dbf23e91 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1714,20 +1714,27 @@ mt76_wcid_primary(struct mt76_wcid *wcid)
+ 	return wcid->def_wcid ? wcid->def_wcid : wcid;
+ }
+ 
++/* of a station's wcid, in use (wcid->sta) or not */
+ static inline struct ieee80211_sta *
+-wcid_to_sta(struct mt76_wcid *wcid)
++__wcid_to_sta(struct mt76_wcid *wcid)
+ {
+ 	void *ptr = wcid;
+ 
+-	if (!wcid || !wcid->sta)
+-		return NULL;
+-
+ 	if (wcid->def_wcid)
+ 		ptr = wcid->def_wcid;
+ 
+ 	return container_of(ptr, struct ieee80211_sta, drv_priv);
+ }
+ 
++static inline struct ieee80211_sta *
++wcid_to_sta(struct mt76_wcid *wcid)
++{
++	if (!wcid || !wcid->sta)
++		return NULL;
++
++	return __wcid_to_sta(wcid);
++}
++
+ static inline struct mt76_tx_cb *mt76_tx_skb_cb(struct sk_buff *skb)
+ {
+ 	BUILD_BUG_ON(sizeof(struct mt76_tx_cb) >
+diff --git a/tests/ps-sim-test.c b/tests/ps-sim-test.c
+index 8bbbe255..f760b147 100644
+--- a/tests/ps-sim-test.c
++++ b/tests/ps-sim-test.c
+@@ -2622,6 +2622,49 @@ static void mt76_psim_test_silent_rehold(struct kunit *test)
+ 	skb_queue_purge(&psim_skbs);
+ }
+ 
++/* The station that stopped answering has gone to another access point of the
++ * device, whose driver takes this entry out of use (mt7915_drop_left_entries()).
++ * Nothing will be heard from it here: the hold ends, what waited goes out, and
++ * nobody looks after it any more.
++ */
++static void mt76_psim_test_silent_left(struct kunit *test)
++{
++	static const struct psim_cfg cfg = {
++		.seed = 37, .ps_sync = true, .silent = true,
++		.kinds = { PSIM_PHONE }, .n_sta = 1,
++	};
++	struct psim_sta *phone;
++	struct mt76_wcid *wcid;
++	struct mt76_dev *dev;
++	unsigned long probes;
++	struct psim *s;
++
++	skb_queue_head_init(&psim_skbs);
++	s = psim_init(test, &cfg);
++	dev = s->dev;
++	phone = &s->sta[0];
++	wcid = psim_wcid(phone);
++
++	psim_mute(s, phone);
++	psim_silent_ticks(s, 40);
++	psim_silent_send(s, phone, 1);
++	psim_silent_tick(s);
++	KUNIT_ASSERT_TRUE(test, test_bit(MT_WCID_FLAG_SILENT, &wcid->flags));
++	psim_silent_send(s, phone, 3);
++	KUNIT_ASSERT_EQ(test, psim_queued(phone), 3);
++
++	wcid->sta = 0;
++	probes = wcid->silent_probes;
++	psim_silent_ticks(s, 2);
++	KUNIT_EXPECT_FALSE(test, test_bit(MT_WCID_FLAG_SILENT, &wcid->flags));
++	KUNIT_EXPECT_EQ(test, psim_queued(phone), 0);
++	KUNIT_EXPECT_EQ(test, wcid->silent_probes, probes);
++	KUNIT_EXPECT_TRUE(test, bitmap_empty(dev->silent_wait, MT76_N_WCIDS));
++	KUNIT_EXPECT_EQ(test, mt76_tx_silent_poll(dev), 0);
++	wcid->sta = 1;
++	skb_queue_purge(&psim_skbs);
++}
++
+ static struct mt76_wcid *psim_silent_new_wcid;
+ 
+ /* mt76_tx_silent_unlisted() stand-in: a new station is added at the slot
+@@ -3163,6 +3206,7 @@ static struct kunit_case mt76_psim_test_cases[] = {
+ 	KUNIT_CASE(mt76_psim_test_silent),
+ 	KUNIT_CASE(mt76_psim_test_silent_rehold),
+ 	KUNIT_CASE(mt76_psim_test_silent_rehold_reuse),
++	KUNIT_CASE(mt76_psim_test_silent_left),
+ 	KUNIT_CASE(mt76_psim_test_silent_off),
+ 	KUNIT_CASE(mt76_psim_test_silent_on),
+ 	KUNIT_CASE(mt76_psim_test_release),
+diff --git a/tx.c b/tx.c
+index bf9eef51..33f24190 100644
+--- a/tx.c
++++ b/tx.c
+@@ -878,10 +878,8 @@ void mt76_tx_silent_release(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ 	wcid->silent_ms += jiffies_to_msecs(mt76_tx_silent_now() -
+ 					    wcid->silent_since);
+ 
+-	sta = wcid_to_sta(wcid);
+-	if (!sta)
+-		return;
+-
++	/* (only a station is held, though it can have left since) */
++	sta = __wcid_to_sta(wcid);
+ 	hw = mt76_phy_hw(dev, wcid->phy_idx);
+ 	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
+ 		if (sta->txq[i])
+@@ -1058,7 +1056,11 @@ static unsigned long mt76_tx_silent_poll(struct mt76_dev *dev)
+ 		/* the hold's fields as mt76_tx_result() set them */
+ 		smp_rmb();
+ 
+-		if (!READ_ONCE(silent_hold)) {
++		/* switched off, or the station has gone to another access
++		 * point: there is nobody to probe, and what waits for it goes
++		 * to the hardware, which gives it back
++		 */
++		if (!READ_ONCE(silent_hold) || !wcid->sta) {
+ 			/* off the list first: a hold started after the
+ 			 * release lists itself again
+ 			 */

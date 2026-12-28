@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:45:31 +0000
+Subject: [PATCH] wifi: mt76: reorder timeouts don't wait for the driver's
+ other work
+
+Frames received behind a missing one go up when that one comes, or at their
+timeout, 40 to 100 ms later. The work for the timeout ran on the queue
+mac80211 has for the radio, one work at a time with the watchdog and the
+rate control work. Those wait for the driver's mutex, which a channel
+switch holds for a few hundred ms and a command the firmware doesn't answer
+for seconds, and the received frames waited with them.
+
+It runs on a system queue now. It has its own locks and never needed the
+order of the other one.
+
+KUnit: a work that waits is on the radio's queue, and the frame still goes
+up at its timeout.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ agg-rx.c            | 18 +++++++++++++----
+ tests/agg-rx-test.c | 47 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/agg-rx.c b/agg-rx.c
+index 66047170..9ee65498 100644
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -110,6 +110,18 @@ mt76_rx_aggr_check_release(struct mt76_rx_tid *tid, struct sk_buff_head *frames,
+ 	return next ?: timeo;
+ }
+ 
++/*
++ * Not on the hw's queue (ieee80211_queue_delayed_work()), which runs one work
++ * at a time: the watchdog and the rate control work wait there for the driver
++ * mutex, which a channel switch or a firmware that doesn't answer can hold for
++ * seconds, and the frames behind a hole would wait with them.
++ */
++static void mt76_rx_aggr_queue_work(struct mt76_rx_tid *tid,
++				    unsigned long delay)
++{
++	queue_delayed_work(system_highpri_wq, &tid->reorder_work, delay);
++}
++
+ static void
+ mt76_rx_aggr_reorder_work(struct work_struct *work)
+ {
+@@ -137,8 +149,7 @@ mt76_rx_aggr_reorder_work(struct work_struct *work)
+ 	 */
+ 	next = mt76_rx_aggr_check_release(tid, &frames, jiffies);
+ 	if (next)
+-		ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+-					     next);
++		mt76_rx_aggr_queue_work(tid, next);
+ 	spin_unlock(&tid->lock);
+ 
+ 	mt76_rx_complete(dev, &frames, NULL);
+@@ -295,8 +306,7 @@ __mt76_rx_aggr_reorder_tid(struct mt76_rx_tid *tid, struct sk_buff *skb,
+ 	 * lock. Queuing a full timeout here would beat its shorter delay.
+ 	 */
+ 	if (first && tid->nframes)
+-		ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+-					     mt76_aggr_tid_to_timeo(tid->num));
++		mt76_rx_aggr_queue_work(tid, mt76_aggr_tid_to_timeo(tid->num));
+ }
+ 
+ void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames)
+diff --git a/tests/agg-rx-test.c b/tests/agg-rx-test.c
+index db151f85..f2511eec 100644
+--- a/tests/agg-rx-test.c
++++ b/tests/agg-rx-test.c
+@@ -1066,6 +1066,52 @@ static void mt76_test_aggr_reorder_list(struct kunit *test)
+ 	cancel_delayed_work_sync(&tid6->reorder_work);
+ }
+ 
++struct mt76_test_busy_work {
++	struct work_struct work;
++	struct completion go;
++};
++
++static void mt76_test_busy_work_fn(struct work_struct *work)
++{
++	struct mt76_test_busy_work *w;
++
++	w = container_of(work, struct mt76_test_busy_work, work);
++	wait_for_completion(&w->go);
++}
++
++/* A frame behind a hole is given up to mac80211 at its timeout, whatever the
++ * works on the hw's queue wait for (here one waits like the watchdog does for
++ * the driver mutex).
++ */
++static void mt76_test_aggr_timeout_busy(struct kunit *test)
++{
++	struct mt76_test_aggr *a = mt76_test_aggr(test, true, 100, 8);
++	struct mt76_rx_tid *tid = mt76_test_aggr_tid(a, 0);
++	unsigned long end = jiffies + HZ;
++	struct mt76_test_busy_work w;
++
++	/* mac80211's queue takes work for a hw that is on */
++	mt76_hwt_iface(a->hwt, "monitor");
++	INIT_WORK_ONSTACK(&w.work, mt76_test_busy_work_fn);
++	init_completion(&w.go);
++	ieee80211_queue_work(a->dev->hw, &w.work);
++
++	mt76_test_aggr_rx(a, mt76_test_aggr_skb(test, a->wcid, tid->head + 2));
++	KUNIT_EXPECT_EQ(test, tid->nframes, 1);
++	/* the frame isn't for a station of mac80211's */
++	a->wcid->sta = 0;
++	while (READ_ONCE(tid->nframes) && time_before(jiffies, end))
++		msleep(10);
++	KUNIT_EXPECT_EQ(test, READ_ONCE(tid->nframes), 0);
++	KUNIT_EXPECT_TRUE(test, work_busy(&w.work));
++
++	complete(&w.go);
++	flush_work(&w.work);
++	destroy_work_on_stack(&w.work);
++	flush_delayed_work(&tid->reorder_work);
++	a->wcid->sta = 1;
++}
++
+ static struct kunit_case mt76_agg_rx_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_reorder_release_at_timeout),
+ 	KUNIT_CASE(mt76_test_reorder_hold_before_timeout),
+@@ -1091,6 +1137,7 @@ static struct kunit_case mt76_agg_rx_test_cases[] = {
+ 	KUNIT_CASE(mt76_test_aggr_work_rearms_remaining),
+ 	KUNIT_CASE(mt76_test_aggr_work_releases),
+ 	KUNIT_CASE(mt76_test_aggr_timeout_by_tid),
++	KUNIT_CASE(mt76_test_aggr_timeout_busy),
+ 	KUNIT_CASE(mt76_test_reorder_property_fuzz),
+ 	KUNIT_CASE(mt76_test_aggr_reorder_list),
+ 	{}

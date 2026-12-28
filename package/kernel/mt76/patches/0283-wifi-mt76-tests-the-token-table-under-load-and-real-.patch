@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:51:35 +0000
+Subject: [PATCH] wifi: mt76: tests: the token table under load, and real
+ tx-free events
+
+mt76_tx_test_indexed_random has the worker and two completion polls at work
+at once: bursts of any length, IDs given back out of order, twice, or made
+up, a ring that fills up and runs empty, and 25 resets. Each of 500,000
+frames completes once, no ID is out twice, and the worker is always woken.
+
+mt7915_test_tx_free_v4_fuzz sends 2000 random tx-free events through the
+parser in the format the firmware uses, for frames that have their IDs from
+the real table, and compares every frame, counter and ID with a simple
+model. The fuzz test there was uses a format the parser takes for another.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/tests/mac-test.c | 257 ++++++++++++++++++++++++++++++++++++++++
+ tests/tx-test.c         | 252 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 509 insertions(+)
+
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index dd002538..aed0b3d9 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -7700,6 +7700,262 @@ static void mt7915_test_tx_free_property_fuzz(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dev->mt76.token_count, 0);
+ }
+ 
++/*
++ * The tx-free events in the format the firmware sends (version 4: two IDs in a
++ * word, and words with a frame's retries), for frames from the driver's token
++ * table: random events, some cut short, some with a count that is wrong, with
++ * IDs that were named before or don't exist, against a model that reads them
++ * word by word. IDs come from the ring, so they are used over and over, and
++ * every eighth is one of the reserve.
++ */
++#define MT7915_TEST_V4_FRAMES	200
++#define MT7915_TEST_V4_EVENTS	2000
++
++struct mt7915_test_v4_frame {
++	struct sk_buff *skb;
++	u16 id;
++	u8 sta;
++	bool done;
++};
++
++struct mt7915_test_v4 {
++	struct mt7915_sta *msta[2];
++	struct mt76_token_table *table;
++	struct mt7915_test_v4_frame frame[MT7915_TEST_V4_FRAMES];
++	u32 info[200];
++	__le32 event[202];
++	u32 seed, retries[2], failed[2], refused;
++	int in_use;
++};
++
++/* frames for some of the free places */
++static void mt7915_test_v4_send(struct kunit *test, struct mt7915_dev *dev,
++				struct mt7915_test_v4 *v)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(v->frame); i++) {
++		struct mt7915_test_v4_frame *f = &v->frame[i];
++		u32 r = mt7915_test_prng(&v->seed);
++		struct mt76_token_meta *m;
++		int id;
++
++		if (f->skb || !(r & 3))
++			continue;
++		if ((r >> 4) % 8 == 0) {
++			id = mt76_token_alloc_rsv(&dev->mphy, r & BIT(8) ?
++						  MT_TXQ_PSD : MT_TXQ_BE);
++			if (id < 0)
++				continue;
++		} else {
++			u16 ids[3];
++
++			/* it peeks at up to three, and one frame is sent */
++			KUNIT_ASSERT_GT(test, mt76_token_alloc_worker(mdev, ids,
++					1 + (r >> 9) % 3), 0);
++			mt76_token_commit_worker(mdev, 1);
++			id = ids[0];
++		}
++
++		m = &v->table->meta[id];
++		KUNIT_ASSERT_NULL(test, m->skb);
++		f->skb = mt7915_test_tx_skb(test, mt7915_test_eth,
++					    sizeof(mt7915_test_eth));
++		f->id = id;
++		f->sta = (r >> 12) & 1;
++		f->done = false;
++		m->buf0_dma = dma_map_single(mdev->dma_dev, f->skb->data,
++					     f->skb->len, DMA_TO_DEVICE);
++		m->buf0_len = f->skb->len;
++		m->wcid_idx = v->msta[f->sta]->wcid.idx;
++		m->qid = MT_TXQ_BE;
++		skb_get(f->skb);
++		mt76_token_publish(m, f->skb);
++		v->in_use++;
++	}
++}
++
++/* @nwords random words. Returns how many IDs are in them. */
++static int mt7915_test_v4_words(struct mt7915_test_v4 *v, int nwords)
++{
++	int i, h, ids = 0;
++
++	for (i = 0; i < nwords; i++) {
++		u32 r = mt7915_test_prng(&v->seed);
++
++		v->info[i] = 0;
++		if (r % 10 == 0) {	/* the station of what follows */
++			u32 idx = (r >> 8) % 5 ?
++				  v->msta[(r >> 12) & 1]->wcid.idx : 200;
++
++			v->info[i] = MT_TX_FREE_PAIR |
++				     FIELD_PREP(MT_TX_FREE_WLAN_ID, idx);
++			continue;
++		}
++		if (r % 10 < 3) {	/* the transmissions of a frame */
++			v->info[i] = MT_TX_FREE_MPDU_HEADER_V3 |
++				     FIELD_PREP(MT_TX_FREE_COUNT_V3,
++						(r >> 8) & 15) |
++				     FIELD_PREP(MT_TX_FREE_STAT_V3,
++						!((r >> 12) % 4));
++			continue;
++		}
++		for (h = 0; h < 2; h++) {
++			u32 q = mt7915_test_prng(&v->seed);
++			u32 id = MT_TX_FREE_MSDU_ID_V3;	/* none */
++
++			if (q % 16 < 11)
++				id = v->frame[(q >> 8) % ARRAY_SIZE(v->frame)].id;
++			else if (q % 16 == 11)
++				id = (q >> 8) % MT76_INDEXED_TOKENS;
++			else if (q % 16 == 12)
++				id = MT76_INDEXED_TOKENS + (q >> 8) % 20000;
++			v->info[i] |= id << (15 * h);
++			ids += id != MT_TX_FREE_MSDU_ID_V3;
++		}
++	}
++
++	return ids;
++}
++
++/* what an event of @nwords words and @total IDs does */
++static void mt7915_test_v4_model(struct mt7915_test_v4 *v, int nwords,
++				 int total)
++{
++	int i, h, j, sta = -1;
++
++	for (i = 0; i < nwords && total > 0; i++) {
++		u32 info = v->info[i];
++
++		if (info & MT_TX_FREE_PAIR) {
++			u32 idx = FIELD_GET(MT_TX_FREE_WLAN_ID, info);
++
++			for (sta = 1; sta >= 0; sta--)
++				if (v->msta[sta]->wcid.idx == idx)
++					break;
++			continue;
++		}
++		if (info & MT_TX_FREE_MPDU_HEADER_V3) {
++			u32 count = FIELD_GET(MT_TX_FREE_COUNT_V3, info);
++
++			if (sta < 0)
++				continue;
++			v->retries[sta] += count ? count - 1 : 0;
++			v->failed[sta] += !!FIELD_GET(MT_TX_FREE_STAT_V3, info);
++			continue;
++		}
++		for (h = 0; h < 2 && total > 0; h++) {
++			u32 id = info >> (15 * h) & MT_TX_FREE_MSDU_ID_V3;
++
++			if (id == MT_TX_FREE_MSDU_ID_V3)
++				continue;
++			total--;
++			for (j = 0; j < ARRAY_SIZE(v->frame); j++)
++				if (v->frame[j].skb && !v->frame[j].done &&
++				    v->frame[j].id == id)
++					break;
++			if (j < ARRAY_SIZE(v->frame))
++				v->frame[j].done = true;
++			else
++				v->refused++;
++		}
++	}
++}
++
++/* Returns how much is different from the model after an event. */
++static int mt7915_test_v4_compare(struct mt7915_test_v4 *v)
++{
++	struct mt76_token_table *t = v->table;
++	int i, wrong = 0;
++
++	for (i = 0; i < ARRAY_SIZE(v->frame); i++) {
++		struct mt7915_test_v4_frame *f = &v->frame[i];
++
++		if (!f->skb)
++			continue;
++		wrong += mt7915_test_skb_freed(f->skb) != f->done;
++		wrong += !t->meta[f->id].skb != f->done;
++		if (!f->done)
++			continue;
++		kfree_skb(f->skb);
++		f->skb = NULL;
++		v->in_use--;
++	}
++	for (i = 0; i < ARRAY_SIZE(v->msta); i++) {
++		wrong += v->msta[i]->wcid.stats.tx_retries != v->retries[i];
++		wrong += v->msta[i]->wcid.stats.tx_failed != v->failed[i];
++	}
++	wrong += t->cons.bad_free != v->refused;
++	wrong += t->prod.head + t->prod.issued - t->cons.tail +
++		 t->rsv.in_use != v->in_use;
++
++	return wrong;
++}
++
++static void mt7915_test_tx_free_v4_fuzz(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_test_env(test)->dev;
++	struct mt7915_vif *mvif = mt7915_test_vif(test, dev, 1);
++	struct mt7915_test_v4 *v;
++	int i, step, wrong = 0;
++
++	v = kunit_kzalloc(test, sizeof(*v), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, v);
++	v->seed = 0x7915f004;
++	v->table = mt7915_test_table(test, &dev->mt76);
++	v->msta[0] = mt7915_test_sta(test, dev, 9, mvif);
++	v->msta[1] = mt7915_test_sta(test, dev, 10, mvif);
++
++	for (step = 0; step < MT7915_TEST_V4_EVENTS && !wrong; step++) {
++		int nwords, total, len;
++		u32 r;
++		u8 *buf;
++
++		mt7915_test_v4_send(test, dev, v);
++
++		r = mt7915_test_prng(&v->seed);
++		nwords = 1 + r % (step % 7 ? 24 : 190);
++		total = mt7915_test_v4_words(v, nwords);
++		len = nwords * 4;
++		r = mt7915_test_prng(&v->seed);
++		if (r % 8 == 0 && total)	/* it counts too few */
++			total = (r >> 8) % total;
++		else if (r % 8 == 1)		/* or too many */
++			total += 1 + (r >> 8) % 9;
++		if ((r >> 4) % 8 == 0)		/* it is cut short */
++			len -= (r >> 8) % (len + 1);
++		mt7915_test_v4_model(v, len / 4, total);
++
++		v->event[0] = cpu_to_le32(FIELD_PREP(MT_RXD0_PKT_TYPE,
++						     PKT_TYPE_TXRX_NOTIFY) |
++					  total << 16);
++		v->event[1] = cpu_to_le32(FIELD_PREP(MT_TX_FREE_VER, 4));
++		for (i = 0; i < nwords; i++)
++			v->event[2 + i] = cpu_to_le32(v->info[i]);
++		/* its own memory: KASAN sees a read past the end */
++		buf = kmemdup(v->event, 8 + len, GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(test, buf);
++		KUNIT_EXPECT_FALSE(test, mt7915_test_rx_check(dev, buf,
++							      8 + len));
++		kfree(buf);
++
++		wrong = mt7915_test_v4_compare(v);
++		KUNIT_EXPECT_EQ_MSG(test, wrong, 0,
++				    "event %d: %d words, %d IDs, %d bytes",
++				    step, nwords, total, len);
++	}
++
++	mt7915_mac_reset_tokens(dev);
++	for (i = 0; i < ARRAY_SIZE(v->frame); i++) {
++		if (!v->frame[i].skb)
++			continue;
++		KUNIT_EXPECT_TRUE(test, mt7915_test_skb_freed(v->frame[i].skb));
++		kfree_skb(v->frame[i].skb);
++	}
++	KUNIT_EXPECT_EQ(test, atomic_read(&dev->mphy.mgmt_tx_pending), 0);
++}
++
+ /* Seeded property fuzzer over TWT setup, replacement, teardown and reset
+  * across multiple stations and both bands. Checks table_mask, n_agrt,
+  * dev->twt_list length and per-station flowid_mask invariants on every step.
+@@ -8495,6 +8751,7 @@ static struct kunit_case mt7915_mac_tx_test_cases[] = {
+ 	KUNIT_CASE(mt7915_test_sta_poll_group_once),
+ 	KUNIT_CASE(mt7915_test_sta_poll_groups),
+ 	KUNIT_CASE(mt7915_test_tx_free_property_fuzz),
++	KUNIT_CASE_SLOW(mt7915_test_tx_free_v4_fuzz),
+ 	{}
+ };
+ 
+diff --git a/tests/tx-test.c b/tests/tx-test.c
+index 8b158fc3..9fd720e6 100644
+--- a/tests/tx-test.c
++++ b/tests/tx-test.c
+@@ -3899,6 +3899,252 @@ static void mt76_tx_test_indexed_burst(struct kunit *test)
+ 	skb_queue_purge(&ctx->queued);
+ }
+ 
++/*
++ * The token ring as the driver uses it, with every side at work at once: the
++ * worker issues bursts of any length, some shorter than what it peeked at, and
++ * two completion polls give the IDs back in batches, out of order, naming some
++ * twice and some that don't exist. The ring fills up and runs empty over and
++ * over. Every frame completes once, no ID is out twice, and the worker is
++ * always woken again. (It can't show that every memory barrier is there: the
++ * test VM's CPUs don't need them all.)
++ */
++#define MT76_TX_TEST_RANDOM_ROUNDS	25
++#define MT76_TX_TEST_RANDOM_FRAMES	20000U	/* in each round */
++#define MT76_TX_TEST_RANDOM_FIFO	16384U
++
++struct mt76_tx_test_random;
++
++struct mt76_tx_test_random_poll {
++	struct mt76_tx_test_random *s;
++	struct task_struct *task;
++	u32 seed;
++	/* the IDs on their way to this poll */
++	u16 *fifo;
++	u32 head ____cacheline_aligned_in_smp;	/* the worker's */
++	u32 tail ____cacheline_aligned_in_smp;	/* the poll's */
++};
++
++struct mt76_tx_test_random {
++	struct mt76_dev *dev;
++	wait_queue_head_t wait;
++	atomic_t wrong, refused;
++	u32 sent, target, seed;
++	struct mt76_tx_test_random_poll poll[2];
++};
++
++static struct mt76_tx_test_random *mt76_tx_test_random;
++
++static u32 mt76_tx_test_random_rnd(u32 *seed)
++{
++	u32 x = *seed;
++
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	return *seed = x;
++}
++
++/* the worker: sends the round's frames as far as there are IDs */
++static void mt76_tx_test_random_worker(struct mt76_worker *w)
++{
++	struct mt76_tx_test_random *s = mt76_tx_test_random;
++	struct mt76_dev *dev = s->dev;
++	struct mt76_token_table *t = dev->tx_tokens;
++	u32 left;
++
++	while ((left = READ_ONCE(s->target) - s->sent) &&
++	       !READ_ONCE(dev->phy.q_tx[0]->blocked)) {
++		u32 x = mt76_tx_test_random_rnd(&s->seed);
++		struct mt76_tx_test_random_poll *p = &s->poll[x & 1];
++		u32 head = p->head;
++		unsigned int i, n;
++		u16 ids[16];
++
++		n = mt76_token_alloc_worker(dev, ids,
++					    min(1 + (x >> 1) % 16, left));
++		if (!n)
++			break;	/* a completion wakes the worker */
++		/* some frames fail to be mapped */
++		if ((x >> 8) % 8 == 0)
++			n = (x >> 11) % n;
++		if (!n)
++			continue;
++		if (head + n - smp_load_acquire(&p->tail) >
++		    MT76_TX_TEST_RANDOM_FIFO) {
++			atomic_inc(&s->wrong);	/* more than there are IDs */
++			break;
++		}
++
++		mt76_token_commit_worker(dev, n);
++		for (i = 0; i < n; i++) {
++			struct mt76_token_meta *m = &t->meta[ids[i]];
++
++			if (ids[i] >= MT76_WORKER_TOKENS || READ_ONCE(m->skb))
++				atomic_inc(&s->wrong);
++			m->wcid_idx = ids[i] ^ 0x5a5a;
++			mt76_token_publish(m, mt76_tx_test_cookie(t, ids[i]));
++			p->fifo[(head + i) % MT76_TX_TEST_RANDOM_FIFO] = ids[i];
++		}
++		smp_store_release(&p->head, head + n);
++		s->sent += n;
++		wake_up_all(&s->wait);
++		cond_resched();
++	}
++}
++
++static int mt76_tx_test_random_complete(void *arg)
++{
++	struct mt76_tx_test_random_poll *p = arg;
++	struct mt76_tx_test_random *s = p->s;
++	struct mt76_dev *dev = s->dev;
++	struct mt76_token_table *t = dev->tx_tokens;
++
++	while (!kthread_should_stop()) {
++		struct mt76_claimed_meta out[MT76_TOKEN_CHUNK];
++		struct mt76_token_batch batch = {};
++		u32 x = mt76_tx_test_random_rnd(&p->seed);
++		u32 tail = p->tail, avail;
++		unsigned int i, n, all;
++		u16 ids[MT76_TOKEN_CHUNK];
++
++		wait_event_timeout(s->wait, smp_load_acquire(&p->head) != tail ||
++				   kthread_should_stop(), HZ / 10);
++		avail = smp_load_acquire(&p->head) - tail;
++		if (!avail)
++			continue;
++
++		/* now and then nothing completes for a while */
++		if (x % 64 == 0)
++			usleep_range(200, 3000);
++
++		n = min(avail, 1 + (x >> 8) % (MT76_TOKEN_CHUNK - 2));
++		for (i = 0; i < n; i++)
++			ids[i] = p->fifo[(tail + i) % MT76_TX_TEST_RANDOM_FIFO];
++		for (i = 0; i + 1 < n; i += 2)
++			if (mt76_tx_test_random_rnd(&p->seed) & 1)
++				swap(ids[i], ids[i + 1]);
++		all = n;
++		if (x & BIT(20))	/* one that is named twice */
++			ids[all++] = ids[(x >> 21) % n];
++		if (x & BIT(19))	/* and one that doesn't exist */
++			ids[all++] = MT76_INDEXED_TOKENS + (x >> 21) % 1000;
++		if (x & BIT(18))
++			ids[0] |= MT76_TOKEN_BOUNDARY;
++
++		local_bh_disable();
++		mt76_token_claim_ids(dev, ids, all, out, &batch);
++		for (i = 0; i < all; i++) {
++			u16 id = ids[i] & ~MT76_TOKEN_BOUNDARY;
++
++			if (i >= n ? !!out[i].skb :
++			    out[i].skb != mt76_tx_test_cookie(t, id) ||
++			    out[i].wcid_idx != (id ^ 0x5a5a))
++				atomic_inc(&s->wrong);
++		}
++		atomic_add(all - n, &s->refused);
++		/* management frames take their IDs from the reserve */
++		if (x % 5 == 0) {
++			int id = mt76_token_alloc_rsv(&dev->phy, MT_TXQ_PSD);
++
++			if (id < 0)
++				atomic_inc(&s->wrong);
++			else
++				mt76_token_cancel_rsv(dev, id);
++		}
++		mt76_token_finish(dev, &batch);
++		local_bh_enable();
++
++		smp_store_release(&p->tail, tail + n);
++		cond_resched();
++	}
++
++	return 0;
++}
++
++static u32 mt76_tx_test_random_done(struct mt76_tx_test_random *s)
++{
++	return smp_load_acquire(&s->poll[0].tail) +
++	       smp_load_acquire(&s->poll[1].tail);
++}
++
++static void mt76_tx_test_indexed_random(struct kunit *test)
++{
++	struct mt76_dev *dev = mt76_tx_test_init(test, NULL)->dev;
++	struct mt76_token_table *t = mt76_tx_test_ring(test, dev);
++	struct mt76_tx_test_random *s;
++	bool stuck = false;
++	int i, round;
++
++	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, s);
++	s->dev = dev;
++	s->seed = 0x1234567;
++	init_waitqueue_head(&s->wait);
++	mt76_tx_test_random = s;
++	for (i = 0; i < ARRAY_SIZE(s->poll); i++) {
++		struct mt76_tx_test_random_poll *p = &s->poll[i];
++
++		p->s = s;
++		p->seed = 0xabcdef01 + i * 77;
++		p->fifo = kunit_kcalloc(test, MT76_TX_TEST_RANDOM_FIFO,
++					sizeof(*p->fifo), GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(test, p->fifo);
++	}
++	for (i = 0; i < ARRAY_SIZE(s->poll); i++) {
++		s->poll[i].task = kthread_run(mt76_tx_test_random_complete,
++					      &s->poll[i], "mt76-random-%d", i);
++		if (IS_ERR(s->poll[i].task)) {
++			KUNIT_FAIL(test, "no thread for poll %d", i);
++			s->poll[i].task = NULL;
++			stuck = true;
++		}
++	}
++	dev->tx_worker.fn = mt76_tx_test_random_worker;
++	mt76_worker_enable(&dev->tx_worker);
++
++	/* Every round begins with a new table, as after a firmware recovery:
++	 * only until each ID has been out once are new ones handed out next to
++	 * those that came back.
++	 */
++	for (round = 1; round <= MT76_TX_TEST_RANDOM_ROUNDS && !stuck; round++) {
++		unsigned long end = jiffies + 30 * HZ;
++
++		WRITE_ONCE(s->target, round * MT76_TX_TEST_RANDOM_FRAMES);
++		mt76_worker_schedule(&dev->tx_worker);
++		while (mt76_tx_test_random_done(s) != s->target && !stuck) {
++			msleep(1);
++			stuck = time_after(jiffies, end);
++		}
++		KUNIT_EXPECT_FALSE_MSG(test, stuck, "%u of %u frames done",
++				       mt76_tx_test_random_done(s), s->target);
++
++		mt76_worker_disable(&dev->tx_worker);
++		if (stuck)
++			break;
++		KUNIT_EXPECT_EQ(test, t->cons.tail - t->prod.head,
++				t->prod.issued);
++		KUNIT_EXPECT_EQ(test, t->rsv.in_use, 0);
++		KUNIT_EXPECT_FALSE(test, t->bp.blocked);
++		KUNIT_EXPECT_FALSE(test, dev->phy.q_tx[0]->blocked);
++		for (i = 0; i < MT76_INDEXED_TOKENS; i++)
++			if (t->meta[i].skb)
++				atomic_inc(&s->wrong);
++		mt76_token_reset(t);
++		mt76_worker_enable(&dev->tx_worker);
++	}
++
++	mt76_worker_disable(&dev->tx_worker);
++	for (i = 0; i < ARRAY_SIZE(s->poll); i++)
++		if (s->poll[i].task)
++			kthread_stop(s->poll[i].task);
++	dev->tx_worker.fn = NULL;
++	mt76_tx_test_random = NULL;
++
++	KUNIT_EXPECT_EQ(test, atomic_read(&s->wrong), 0);
++	KUNIT_EXPECT_GT(test, t->bp.block_events, 0);
++	KUNIT_EXPECT_EQ(test, t->cons.bad_free, atomic_read(&s->refused));
++}
++
+ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_tx_pending),
+ 	KUNIT_CASE(mt76_tx_test_tx_offchannel),
+@@ -3965,6 +4211,7 @@ static struct kunit_case mt76_tx_test_cases[] = {
+ 	KUNIT_CASE(mt76_tx_test_indexed_wrap),
+ 	KUNIT_CASE(mt76_tx_test_indexed_pressure),
+ 	KUNIT_CASE(mt76_tx_test_indexed_concurrent),
++	KUNIT_CASE_SLOW(mt76_tx_test_indexed_random),
+ 	KUNIT_CASE(mt76_tx_test_indexed_ps_release),
+ 	KUNIT_CASE(mt76_tx_test_indexed_burst),
+ 	KUNIT_CASE(mt76_tx_test_indexed_pending),
+@@ -3979,3 +4226,8 @@ static struct kunit_suite mt76_tx_test_suite = {
+ };
+ 
+ kunit_test_suites(&mt76_tx_test_suite);
++
++/* for the tests of a chip's driver that send with IDs from the real table */
++EXPORT_SYMBOL_GPL(mt76_token_alloc_worker);
++EXPORT_SYMBOL_GPL(mt76_token_commit_worker);
++EXPORT_SYMBOL_GPL(mt76_token_alloc_rsv);

@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:40 +0000
+Subject: [PATCH] wifi: mt76: mt7915: the periodic work ends before its radio
+ is freed
+
+A reset starts the periodic work of every radio that is in use. If a radio is
+closed at that moment, mt7915_stop() has cancelled the work already and waits
+for the mutex, which the reset has. That does no harm by itself: the work finds
+the radio closed and ends. But if the driver is unloaded in the 100 ms before
+that, the radio is freed with the work's timer still running, and the kernel
+crashes. The small recovery (L1) starts it for closed radios too.
+
+Cancel it with the driver's other works before the device goes. They are in one
+place now, for the unload and for a start that failed.
+
+KUnit: mt7915_init_test_unregister_device has the work of both radios scheduled.
+Without the fix the kernel crashes there. The driver's calls in random order
+(mt7915-random) found it, on the debug kernel.
+
+Fixes: 1ad31c3f76f4 ("wifi: mt76: mt7915: enable full system reset support")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/init.c            | 47 +++++++++++++++++++++++-----------------
+ mt7915/tests/init-test.c | 18 ++++++++++++---
+ 2 files changed, 42 insertions(+), 23 deletions(-)
+
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 181b05d4..86ada1d4 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1364,6 +1364,30 @@ static void mt7915_unregister_ext_phy(struct mt7915_dev *dev)
+ 	ieee80211_free_hw(mphy->hw);
+ }
+ 
++/*
++ * No more resets or dumps before the device goes: the irq tasklet, and firmware
++ * commands timing out (likely while a hung firmware is torn down), would queue
++ * them again, to run on a stopped device (napi_disable() twice never returns).
++ */
++static void mt7915_cancel_works(struct mt7915_dev *dev)
++{
++	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
++
++	set_bit(MT76_REMOVED, &dev->mphy.state);
++	cancel_work_sync(&dev->dump_work);
++	cancel_work_sync(&dev->reset_work);
++	cancel_delayed_work_sync(&dev->hold_work);
++	cancel_work_sync(&dev->rc_work);
++	/*
++	 * A reset that runs while a radio is closed schedules this one again,
++	 * after mt7915_stop() has cancelled it. It would end by itself, but the
++	 * radio can be freed before that.
++	 */
++	cancel_delayed_work_sync(&dev->mphy.mac_work);
++	if (ext_phy)
++		cancel_delayed_work_sync(&ext_phy->mac_work);
++}
++
+ int mt7915_register_device(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy2;
+@@ -1444,15 +1468,8 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	return 0;
+ 
+ unreg_ext_phy:
+-	/* up by now: as mt7915_unregister_hw(), no reset or dump to run
+-	 * on the device once it is torn down (the device's workqueue runs
+-	 * what's queued when the device is freed)
+-	 */
+-	set_bit(MT76_REMOVED, &dev->mphy.state);
+-	cancel_work_sync(&dev->dump_work);
+-	cancel_work_sync(&dev->reset_work);
+-	cancel_delayed_work_sync(&dev->hold_work);
+-	cancel_work_sync(&dev->rc_work);
++	/* up by now, as in mt7915_unregister_hw() */
++	mt7915_cancel_works(dev);
+ 	if (phy2) {
+ 		mt7915_unregister_ext_phy(dev);
+ 		phy2 = NULL;
+@@ -1476,17 +1493,7 @@ void mt7915_unregister_hw(struct mt7915_dev *dev)
+ {
+ 	KUNIT_STATIC_STUB_REDIRECT(mt7915_unregister_hw, dev);
+ 
+-	/*
+-	 * No more resets or dumps: the irq tasklet, and firmware commands
+-	 * timing out (likely while a hung firmware is torn down), would
+-	 * queue them again after the cancels below, to run on a stopped
+-	 * device (napi_disable() twice never returns).
+-	 */
+-	set_bit(MT76_REMOVED, &dev->mphy.state);
+-	cancel_work_sync(&dev->dump_work);
+-	cancel_work_sync(&dev->reset_work);
+-	cancel_delayed_work_sync(&dev->hold_work);
+-	cancel_work_sync(&dev->rc_work);
++	mt7915_cancel_works(dev);
+ 	mt7915_debugfs_fwlog_close(dev);
+ 	mt7915_unregister_ext_phy(dev);
+ 	mt7915_coredump_unregister(dev);
+diff --git a/mt7915/tests/init-test.c b/mt7915/tests/init-test.c
+index 4ea28384..89ff761f 100644
+--- a/mt7915/tests/init-test.c
++++ b/mt7915/tests/init-test.c
+@@ -1828,7 +1828,9 @@ static void mt7915_init_test_wfsys_reset(struct kunit *test)
+ 
+ /* Unregistering the device (module unload): both wiphys go away, the
+  * firmware is restarted and given back (FW own), DMA is torn down and the
+- * WMAC disabled, and the device freed, without leaving anything behind.
++ * WMAC disabled, and the device freed, without leaving anything behind: not
++ * even the periodic work of two closed radios, which a reset has scheduled just
++ * before. (For the second one, freed first, it is the debug kernel that tells.)
+  */
+ static void mt7915_init_test_unregister_device(struct kunit *test)
+ {
+@@ -1837,6 +1839,7 @@ static void mt7915_init_test_unregister_device(struct kunit *test)
+ 	struct mt76_test_fake *fake = mt76_test_fake;
+ 	struct mt76_test_msg *msg;
+ 	u32 lpcr, slp;
++	int i;
+ 
+ 	mt7915_init_test_soc(test, dev);
+ 	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev->mt76.dma_dev,
+@@ -1856,13 +1859,22 @@ static void mt7915_init_test_unregister_device(struct kunit *test)
+ 	lpcr = mt7915_init_test_addr(dev, MT_TOP_LPCR_HOST_BAND(0));
+ 	slp = mt7915_init_test_addr(dev, MT_CONN_INFRA_WF_SLP_PROT);
+ 	mt7915_init_test_clear(fake);
++	for (i = 0; i < 2; i++)
++		ieee80211_queue_delayed_work(dev->mt76.phys[i]->hw,
++					     &dev->mt76.phys[i]->mac_work,
++					     MT7915_WATCHDOG_TIME);
+ 
+-	/* mt7915_unregister_device() frees the device: no teardown after */
++	/* as mt7915_unregister_device(), which frees the device: no teardown
++	 * after it
++	 */
+ 	kunit_remove_action(test, mt7915_init_test_unregister_ext, dev);
+ 	kunit_remove_action(test, mt7915_init_test_unregister, dev);
+ 	kunit_remove_action(test, mt76_test_free_device, &dev->mt76);
+ 	kunit_remove_action(test, mt76_test_fake_free, fake);
+-	mt7915_unregister_device(dev);
++	mt7915_unregister_hw(dev);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dev->mphy.mac_work));
++	cancel_delayed_work_sync(&dev->mphy.mac_work);
++	mt76_free_device(&dev->mt76);
+ 
+ 	msg = mt76_test_msg(fake, 0);
+ 	KUNIT_EXPECT_NOT_NULL(test, msg);

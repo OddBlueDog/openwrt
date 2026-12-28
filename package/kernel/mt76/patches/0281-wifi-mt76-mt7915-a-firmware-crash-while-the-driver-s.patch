@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:21:04 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a firmware crash while the driver starts
+
+The watchdog and the crash interrupt are served as soon as the hardware is
+up, but the memory for the crash dump came a few steps later. A crash in
+between ran the dump work without it: a NULL pointer, and a kernel crash
+instead of a reset. It goes on to the reset without a dump now, and the
+memory is only handed over once it is complete.
+
+The first radio can be in use before that, as soon as mac80211 has it. A
+crash then was noted, but no reset followed: commands were refused from
+then on, so none could time out and ask for one. The reset comes as soon as
+the hardware counts as up.
+
+KUnit: the crash dump is built for the tests now, as it is for the router
+(the test VM's kernel has no device core dumps, so it wasn't), with a crash
+before there is memory for it, and what a dump says about the firmware. And
+mt7915-recovery has the firmware crash between the two radios.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/Makefile              |   8 +++
+ mt7915/coredump.c            |  21 +++++---
+ mt7915/coredump.h            |   3 +-
+ mt7915/init.c                |  10 ++++
+ mt7915/mt7915.h              |   2 +-
+ mt7915/tests/coredump-test.c | 102 +++++++++++++++++++++++++++++++++++
+ mt7915/tests/mac-test.c      |   5 +-
+ mt7915/tests/recovery-test.c |  30 +++++++++++
+ 8 files changed, 172 insertions(+), 9 deletions(-)
+ create mode 100644 mt7915/tests/coredump-test.c
+
+diff --git a/mt7915/Makefile b/mt7915/Makefile
+index d6a1ea1d..40e1def5 100644
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -20,3 +20,11 @@ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+ mt7915e-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ mt7915e-$(CONFIG_MT798X_WMAC) += soc.o
+ mt7915e-$(CONFIG_DEV_COREDUMP) += coredump.o
++
++# The test VM's kernel has no device core dumps, the router's has: the KUnit
++# tests get the code all the same, and dev_coredumpv() just frees the dump.
++ifneq ($(findstring -DCONFIG_MT76_KUNIT_TEST,$(NOSTDINC_FLAGS)),)
++ifeq ($(CONFIG_DEV_COREDUMP),)
++mt7915e-y += coredump.o
++endif
++endif
+diff --git a/mt7915/coredump.c b/mt7915/coredump.c
+index db079b27..7ac56708 100644
+--- a/mt7915/coredump.c
++++ b/mt7915/coredump.c
+@@ -134,6 +134,10 @@ struct mt7915_crash_data *mt7915_coredump_new(struct mt7915_dev *dev)
+ 
+ 	lockdep_assert_held(&dev->dump_mutex);
+ 
++	/* a crash before mt7915_coredump_register(): the reset does without */
++	if (!crash_data)
++		return NULL;
++
+ 	guid_gen(&crash_data->guid);
+ 	ktime_get_real_ts64(&crash_data->timestamp);
+ 
+@@ -380,14 +384,11 @@ int mt7915_coredump_register(struct mt7915_dev *dev)
+ 	if (!crash_data)
+ 		return -ENOMEM;
+ 
+-	dev->coredump.crash_data = crash_data;
+-
+-	if (coredump_memdump) {
++	/* 0: no memory content */
++	if (coredump_memdump)
+ 		crash_data->memdump_buf_len = mt7915_coredump_get_mem_size(dev);
+-		if (!crash_data->memdump_buf_len)
+-			/* no memory content */
+-			return 0;
+ 
++	if (crash_data->memdump_buf_len) {
+ 		crash_data->memdump_buf = vzalloc(crash_data->memdump_buf_len);
+ 		if (!crash_data->memdump_buf) {
+ 			vfree(crash_data);
+@@ -395,6 +396,11 @@ int mt7915_coredump_register(struct mt7915_dev *dev)
+ 		}
+ 	}
+ 
++	/* the device is up: the dump work can run already */
++	mutex_lock(&dev->dump_mutex);
++	dev->coredump.crash_data = crash_data;
++	mutex_unlock(&dev->dump_mutex);
++
+ 	return 0;
+ }
+ 
+@@ -410,3 +416,6 @@ void mt7915_coredump_unregister(struct mt7915_dev *dev)
+ 	dev->coredump.crash_data = NULL;
+ }
+ 
++#if IS_ENABLED(CONFIG_MT76_KUNIT_TEST)
++#include "tests/coredump-test.c"
++#endif
+diff --git a/mt7915/coredump.h b/mt7915/coredump.h
+index eb3991ed..a7e4832f 100644
+--- a/mt7915/coredump.h
++++ b/mt7915/coredump.h
+@@ -95,7 +95,8 @@ struct mt7915_mem_region {
+ 	const char *name;
+ };
+ 
+-#ifdef CONFIG_DEV_COREDUMP
++/* the KUnit builds have it always (Makefile) */
++#if defined(CONFIG_DEV_COREDUMP) || IS_ENABLED(CONFIG_MT76_KUNIT_TEST)
+ 
+ const struct mt7915_mem_region *
+ mt7915_coredump_get_mem_layout(struct mt7915_dev *dev, u32 *num);
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 83ab06f2..181b05d4 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1422,6 +1422,16 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	ieee80211_queue_work(mt76_hw(dev), &dev->init_work);
+ 
+ 	dev->recovery.hw_init_done = true;
++	/* The first radio can be in use already. If the firmware crashed on it
++	 * before this, nobody has asked for a reset, and no command that could
++	 * time out is sent any more. The barrier: either this sees the bit, or
++	 * mt7915_mcu_parse_response() sees that the hardware is up.
++	 */
++	smp_mb();
++	if (test_bit(MT76_MCU_RESET, &dev->mphy.state)) {
++		dev->recovery.restart = true;
++		queue_work(dev->mt76.wq, &dev->reset_work);
++	}
+ 
+ 	ret = mt7915_init_debugfs(&dev->phy);
+ 	if (ret)
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 32b2bec6..8a0dfdfd 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -468,7 +468,7 @@ struct mt7915_dev {
+ 
+ 	/* protects coredump data */
+ 	struct mutex dump_mutex;
+-#ifdef CONFIG_DEV_COREDUMP
++#if defined(CONFIG_DEV_COREDUMP) || IS_ENABLED(CONFIG_MT76_KUNIT_TEST)
+ 	struct {
+ 		struct mt7915_crash_data *crash_data;
+ 	} coredump;
+diff --git a/mt7915/tests/coredump-test.c b/mt7915/tests/coredump-test.c
+new file mode 100644
+index 00000000..6b3b0851
+--- /dev/null
++++ b/mt7915/tests/coredump-test.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * KUnit tests for the firmware crash dump (mt7915/coredump.c): every firmware
++ * crash goes through it before the reset. Included at the end of
++ * mt7915/coredump.c when CONFIG_MT76_KUNIT_TEST is defined (milkflint's QEMU
++ * test build only). mac-test.c has the crash before there is a dump buffer.
++ */
++#include <kunit/test.h>
++#include "../mcu.h"
++#include "fake.h"
++
++static void mt7915_coredump_test_unregister(void *data)
++{
++	mt7915_coredump_unregister(data);
++	coredump_memdump = false;
++}
++
++static struct mt7915_dev *
++mt7915_coredump_test_dev(struct kunit *test, bool memdump)
++{
++	struct mt7915_dev *dev = mt7915_test_dev(test);
++
++	coredump_memdump = memdump;
++	KUNIT_ASSERT_EQ(test, mt7915_coredump_register(dev), 0);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_coredump_test_unregister, dev), 0);
++
++	return dev;
++}
++
++static struct mt7915_coredump *
++mt7915_coredump_test_build(struct mt7915_dev *dev)
++{
++	mutex_lock(&dev->dump_mutex);
++	mt7915_coredump_new(dev);
++	mutex_unlock(&dev->dump_mutex);
++
++	return mt7915_coredump_build(dev);
++}
++
++/* What the dump says about the firmware: whether it runs, asserted or hit an
++ * exception, and the last calls it made, the oldest first.
++ */
++static void mt7915_coredump_test_state(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_coredump_test_dev(test, false);
++	static const struct {
++		u32 count, state, type;
++		const char *name;
++	} t[] = {
++		{ 0, 0, 0, "normal" },
++		{ 1, 2, 5, "assert" },
++		{ 1, 2, 3, "exception" },
++		{ 2, 0, 0, "exception" },
++	};
++	struct mt7915_coredump *dump;
++	int i, j;
++
++	strscpy(dev->mt76.hw->wiphy->fw_version, "test-1",
++		sizeof(dev->mt76.hw->wiphy->fw_version));
++	/* 32 link registers, the last one written is number 5 */
++	mt76_wr(dev, 0x89050200, 5 << 16);
++	for (i = 0; i < 32; i++)
++		mt76_wr(dev, 0x89050204 + i * 4, 0x1000 + i);
++	/* longer traces than the dump has room for */
++	mt76_wr(dev, MT_FW_SCHED_INFO, 3 << 8 | 0xff);
++	mt76_wr(dev, MT_FW_EINT_INFO + 8, 7 << 16 | 0xff);
++
++	for (i = 0; i < ARRAY_SIZE(t); i++) {
++		mt76_wr(dev, MT_FW_EXCEPT_COUNT, t[i].count);
++		mt76_wr(dev, MT_FW_ASSERT_STAT, t[i].state);
++		mt76_wr(dev, MT_FW_EXCEPT_TYPE, t[i].type);
++
++		dump = mt7915_coredump_test_build(dev);
++		KUNIT_ASSERT_NOT_NULL(test, dump);
++		KUNIT_EXPECT_STREQ(test, dump->magic, "mt76-crash-dump");
++		KUNIT_EXPECT_STREQ(test, dump->fw_ver, "test-1");
++		KUNIT_EXPECT_EQ(test, dump->len, sizeof(*dump));
++		KUNIT_EXPECT_EQ(test, dump->device_id, 0x7986);
++		KUNIT_EXPECT_STREQ(test, dump->fw_state, t[i].name);
++		KUNIT_EXPECT_STREQ(test, dump->trace_sched, t[i].count ?
++				   "(sched_info) id, time" : "");
++		KUNIT_EXPECT_EQ(test, dump->sched_info_idx, 3);
++		KUNIT_EXPECT_EQ(test, dump->irq_info_idx, 7);
++		for (j = 0; j < ARRAY_SIZE(dump->call_stack); j++)
++			KUNIT_EXPECT_EQ(test, dump->call_stack[j],
++					0x1000 + (5 + 2 + 2 * j + 1) % 32);
++		vfree(dump);
++	}
++}
++
++static struct kunit_case mt7915_coredump_test_cases[] = {
++	KUNIT_CASE(mt7915_coredump_test_state),
++	{}
++};
++
++static struct kunit_suite mt7915_coredump_test_suite = {
++	.name = "mt7915-coredump",
++	.test_cases = mt7915_coredump_test_cases,
++};
++
++kunit_test_suites(&mt7915_coredump_test_suite);
+diff --git a/mt7915/tests/mac-test.c b/mt7915/tests/mac-test.c
+index f1d38433..dd002538 100644
+--- a/mt7915/tests/mac-test.c
++++ b/mt7915/tests/mac-test.c
+@@ -6219,7 +6219,10 @@ static void mt7915_test_reset_removed(struct kunit *test)
+ 	dev->recovery.restart = false;
+ }
+ 
+-/* The dump work (no coredump support built in) goes on to the reset. */
++/* The firmware can crash as soon as the device is up, before there is memory
++ * for the dump (mt7915_coredump_register()): the dump work goes on to the
++ * reset.
++ */
+ static void mt7915_test_dump_work(struct kunit *test)
+ {
+ 	struct mt7915_test_env *env = mt7915_test_env(test);
+diff --git a/mt7915/tests/recovery-test.c b/mt7915/tests/recovery-test.c
+index f3803bfd..66091d2e 100644
+--- a/mt7915/tests/recovery-test.c
++++ b/mt7915/tests/recovery-test.c
+@@ -959,6 +959,35 @@ static void mt7915_recovery_test_radar_check(struct kunit *test)
+ 	KUNIT_EXPECT_NE(test, next->dfs_state, NL80211_DFS_UNAVAILABLE);
+ }
+ 
++/* the first command on the first radio, which mac80211 has already, hangs */
++static int mt7915_recovery_test_early_crash(struct mt7915_phy *phy)
++{
++	kunit_deactivate_static_stub(kunit_get_current_test(),
++				     mt7915_thermal_init);
++	KUNIT_EXPECT_FALSE(kunit_get_current_test(),
++			   phy->dev->recovery.hw_init_done);
++	WRITE_ONCE(mt7915_recovery.hung, true);
++	set_bit(MT76_MCU_RESET, &phy->mt76->state);
++	return mt7915_thermal_init(phy);
++}
++
++/* The first radio is in use as soon as it is registered, while the second isn't
++ * yet. If the firmware crashes then, the reset waits until both are.
++ */
++static void mt7915_recovery_test_crash_in_probe(struct kunit *test)
++{
++	struct mt7915_recovery_ifaces i;
++	struct mt7915_dev *dev;
++
++	kunit_activate_static_stub(test, mt7915_thermal_init,
++				   mt7915_recovery_test_early_crash);
++	dev = mt7915_recovery_test_dev(test);
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_settle(test));
++	KUNIT_EXPECT_EQ(test, dev->recovery.wm_reset_count, 1);
++	i = mt7915_recovery_test_ifaces(test, dev);
++	mt7915_recovery_test_expect_up(test, dev, &i);
++}
++
+ /* the driver is unloaded while Wi-Fi stays off */
+ static void mt7915_recovery_test_unload(struct kunit *test)
+ {
+@@ -983,6 +1012,7 @@ static struct kunit_case mt7915_recovery_test_cases[] = {
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_ap_ends_wait),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_dead),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_radar_check),
++	KUNIT_CASE_SLOW(mt7915_recovery_test_crash_in_probe),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_unload),
+ 	{}
+ };

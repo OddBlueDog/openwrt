@@ -1,0 +1,2235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:40 +0000
+Subject: [PATCH] wifi: mt76: mt7915: tests: what happens on a busy router, in
+ random order
+
+The recovery tests go through one course of events each. Most of what they
+found needed two things to happen together, and there are too many of those
+to write down.
+
+mt7915-random picks them at random, on the same simulated chip with mac80211
+and cfg80211 on top. Four interfaces on both radios are opened, closed and
+made again, and access points start and stop on another channel. Four clients
+join, move from one to another, doze, agree on block-ack and TWT sessions, get
+new keys and leave. Frames are sent, answered or not, and there are scans. In
+four of ten steps the firmware dies at one of the commands, with its watchdog
+firing or without a word, sometimes once more while everything is restored, or
+so often that Wi-Fi stays off for a while.
+
+After each step it compares mac80211's interfaces, stations, keys, sessions,
+beacons and channels with the driver's tables, masks, lists and counters, and
+both with what the chip has been told since its firmware was loaded. Nothing
+may be missing and nothing left over. In the end every frame has to get out,
+with no airtime or status left to wait for.
+
+It found the bugs that the last five commits fix, and two in mac80211: an
+access point that is on without a channel, and a key that is counted twice.
+mt7915_recovery_test_crash_on_channel and mt7915_recovery_test_roamed are those
+two on their own. They fail without the changes there.
+
+Of 16 bugs planted in the reset and around it, one at a time, it notices nine
+within 150 seeds. Five do no harm, because other code does the same, and two
+are rarer than that.
+
+A run takes four seeds. The module parameter random_seed is the next one: the
+suite goes on from there when it is run again, and repeats one that failed.
+More than 1,200 seeds pass, 240 of them on the debug kernel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/init.c                |    1 +
+ mt7915/tests/random-test.c   | 1993 ++++++++++++++++++++++++++++++++++
+ mt7915/tests/recovery-test.c |  127 ++-
+ 3 files changed, 2118 insertions(+), 3 deletions(-)
+ create mode 100644 mt7915/tests/random-test.c
+
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 86ada1d4..609d4951 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1512,4 +1512,5 @@ void mt7915_unregister_device(struct mt7915_dev *dev)
+ #include "tests/init-test.c"
+ #include "tests/replay-test.c"
+ #include "tests/recovery-test.c"
++#include "tests/random-test.c"
+ #endif
+diff --git a/mt7915/tests/random-test.c b/mt7915/tests/random-test.c
+new file mode 100644
+index 00000000..df6d6959
+--- /dev/null
++++ b/mt7915/tests/random-test.c
+@@ -0,0 +1,1993 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * KUnit test of what hostapd, clients and the firmware do in random order. It
++ * runs on the device of tests/recovery-test.c, with mac80211 and cfg80211 on
++ * top. Each step is one thing that happens on a busy router: interfaces are
++ * opened, closed, deleted and made again, access points start and stop on
++ * another channel, clients join, roam, get new keys, agree on block-ack and TWT
++ * sessions, doze, stop answering and leave, frames are sent, and there are
++ * scans. In four of ten steps the firmware dies at one of the commands, with its
++ * watchdog firing or without a word, and sometimes once more while everything
++ * is being restored, or so often in a row that Wi-Fi stays off for a while.
++ *
++ * After each step, once the recovery is over, three have to agree:
++ *  - mac80211: its interfaces, stations, keys, sessions, beacons and channels;
++ *  - the driver: its tables, masks, counters and lists have those and nothing
++ *    else, so nothing leads to what is gone;
++ *  - the chip: a model of it has been told of all of them since its firmware
++ *    was loaded.
++ * A step without a fault has to succeed, and one that failed because of a fault
++ * has to succeed when it is tried again. In the end every frame that still waits
++ * somewhere has to get out, with no counter of frames in flight left over.
++ *
++ * The seed decides all of it, up to what timers do. The log has each step.
++ * To repeat seed 1014 and the next three, set the module parameter
++ * random_seed to 1014 and run the
++ * suite again (debugfs kunit/mt7915-random/run), with netifd and hostapd stopped.
++ * They would take the test's interfaces for the router's.
++ *
++ * Included at the end of mt7915/init.c, after tests/recovery-test.c, when
++ * CONFIG_MT76_KUNIT_TEST is defined (milkflint's QEMU test build only).
++ */
++#include <linux/prandom.h>
++
++#define MT7915_RANDOM_SEEDS	4
++#define MT7915_RANDOM_STEPS	25
++#define MT7915_RANDOM_CLIENTS	4
++
++static uint random_seed = 1;
++module_param(random_seed, uint, 0644);
++MODULE_PARM_DESC(random_seed, "The next seed of the mt7915-random tests");
++
++/* --- the chip ------------------------------------------------------------- */
++
++/* an entry of its station table */
++struct mt7915_random_rec {
++	bool used;
++	bool rx;			/* received frames are matched to it */
++	u8 state;			/* CONN_STATE_* */
++	u8 bss;
++	u8 addr[ETH_ALEN];
++	u8 tx_ba, rx_ba;		/* a bit per TID */
++	bool dozes;
++	struct sec_key key[2];		/* the second for management frames */
++};
++
++/* what it was told since its firmware was loaded */
++struct mt7915_random_chip {
++	struct {
++		bool active;
++		u8 addr[ETH_ALEN];
++	} dev[2][64];
++	struct {
++		bool active;
++		bool beacon;
++	} bss[64];
++	struct mt7915_random_rec rec[MT7916_WTBL_SIZE];
++	struct {
++		bool used;
++		u16 wcid;
++		u8 flow;
++	} twt[MT7915_MAX_TWT_AGRT];
++	u8 chan[2];
++};
++
++static struct mt7915_random {
++	struct kunit *test;
++	struct mt7915_dev *dev;
++	struct rnd_state rnd;
++	u32 seed;
++	int step;
++	int bad;
++
++	struct net_device *ndev[4];
++	/* the clients' latest associations, and the latest ones let on */
++	u64 assoc[MT7915_RANDOM_CLIENTS], let_on[MT7915_RANDOM_CLIENTS];
++	u16 seq;				/* of the clients' frames */
++	u8 key;					/* the last key made */
++
++	/* The firmware dies after @fuse more commands (< 0: it doesn't), its
++	 * watchdog firing (@wdt) or not, and the next @again times that it is
++	 * loaded, @later commands after that.
++	 */
++	int fuse, again, later;
++	bool wdt;
++	bool hung;
++	int died;
++	int lost;	/* commands for what the chip doesn't have */
++
++	/* what there was when the firmware was loaded again, in all: how much
++	 * of it a reset had to put in order
++	 */
++	int resets, clients, sessions, dozing, agreements;
++
++	struct mt7915_random_chip chip;
++	struct mt76_wcid *live[MT7916_WTBL_SIZE];
++} mt7915_random;
++
++/* they are on the first radio, and the others on the second */
++#define MT7915_RANDOM_FIRST	2
++
++static char *mt7915_random_names[] = { "krnd0", "krnd1", "krnd2", "krnd3" };
++static char *mt7915_random_types[] = { "__ap", "__ap", "__ap", "managed" };
++
++/* without HT, two with HT, one with HE */
++static const u8 mt7915_random_clients[MT7915_RANDOM_CLIENTS][ETH_ALEN] = {
++	{ 0x02, 0x0c, 0x43, 0x26, 0x63, 0x01 },
++	{ 0x02, 0x0c, 0x43, 0x26, 0x63, 0x02 },
++	{ 0x02, 0x0c, 0x43, 0x26, 0x63, 0x03 },
++	{ 0x02, 0x0c, 0x43, 0x26, 0x63, 0x04 },
++};
++
++#define MT7915_RANDOM_EXPECT(_r, _cond, _fmt, ...) do {			\
++	if (!(_cond)) {							\
++		(_r)->bad++;						\
++		KUNIT_FAIL((_r)->test, "seed %u, step %d: " _fmt,	\
++			   (_r)->seed, (_r)->step, ##__VA_ARGS__);	\
++	}								\
++} while (0)
++
++static u32 mt7915_random_test_rnd(struct mt7915_random *r, u32 n)
++{
++	return prandom_u32_state(&r->rnd) % n;
++}
++
++#define mt7915_random_for_each_tlv(_tlv, _data, _end)			\
++	for (_tlv = (const void *)(_data);				\
++	     (const void *)(_tlv + 1) <= (const void *)(_end) &&	\
++	     le16_to_cpu(_tlv->len);					\
++	     _tlv = (const void *)_tlv + le16_to_cpu(_tlv->len))
++
++static void mt7915_random_test_wtbl(struct mt7915_random_rec *rec,
++				    const struct wtbl_req_hdr *hdr,
++				    const void *end)
++{
++	const struct tlv *tlv;
++
++	mt7915_random_for_each_tlv(tlv, hdr + 1, end)
++		if (le16_to_cpu(tlv->tag) == WTBL_RX)
++			rec->rx = ((const struct wtbl_rx *)tlv)->rv;
++}
++
++static void mt7915_random_test_sta_rec(struct mt7915_random *r,
++				       const struct mt76_test_msg *msg)
++{
++	const struct sta_req_hdr *hdr = (const void *)msg->data;
++	const void *end = msg->data + msg->len;
++	int idx = hdr->wlan_idx_hi << 8 | hdr->wlan_idx_lo;
++	struct mt7915_random_rec *rec = &r->chip.rec[idx];
++	const struct tlv *tlv;
++
++	if (idx >= ARRAY_SIZE(r->chip.rec)) {
++		r->lost++;
++		return;
++	}
++	mt7915_random_for_each_tlv(tlv, hdr + 1, end) {
++		const struct sta_rec_basic *basic = (const void *)tlv;
++		const struct sta_rec_sec *sec = (const void *)tlv;
++		const struct sta_rec_ba *ba = (const void *)tlv;
++		const struct sec_key *key = &sec->key[0];
++		u16 tag = le16_to_cpu(tlv->tag);
++		u8 *map;
++
++		if (tag == STA_REC_BASIC) {
++			if (basic->extra_info & cpu_to_le16(EXTRA_INFO_NEW))
++				memset(rec, 0, sizeof(*rec));
++			rec->used = true;
++			rec->state = basic->conn_state;
++			rec->bss = hdr->bss_idx;
++			memcpy(rec->addr, basic->peer_addr, ETH_ALEN);
++		} else if (!rec->used) {
++			r->lost++;
++		} else if (tag == STA_REC_WTBL) {
++			mt7915_random_test_wtbl(rec, (const void *)(tlv + 1),
++						end);
++		} else if (tag == STA_REC_KEY_V2 && sec->add == SET_KEY) {
++			rec->key[key->cipher_id == MCU_CIPHER_BIP_CMAC_128] =
++				*key;
++		} else if (tag == STA_REC_BA) {
++			map = ba->ba_type == MT_BA_TYPE_ORIGINATOR ?
++			      &rec->tx_ba : &rec->rx_ba;
++			*map = (*map & ~BIT(ba->tid)) | ba->ba_en;
++		}
++	}
++}
++
++static void mt7915_random_test_bss_info(struct mt7915_random *r,
++					const struct mt76_test_msg *msg)
++{
++	const struct sta_req_hdr *hdr = (const void *)msg->data;
++	const struct tlv *tlv;
++
++	if (hdr->bss_idx >= ARRAY_SIZE(r->chip.bss)) {
++		r->lost++;
++		return;
++	}
++	mt7915_random_for_each_tlv(tlv, hdr + 1, msg->data + msg->len) {
++		const struct bss_info_basic *basic = (const void *)tlv;
++		const struct bss_info_bcn *bcn = (const void *)tlv;
++		u16 tag = le16_to_cpu(tlv->tag);
++
++		if (tag == BSS_INFO_BASIC) {
++			r->chip.bss[hdr->bss_idx].active = basic->active;
++			if (!basic->active)
++				r->chip.bss[hdr->bss_idx].beacon = false;
++		} else if (tag == BSS_INFO_OFFLOAD) {
++			r->chip.bss[hdr->bss_idx].beacon = bcn->enable;
++			if (bcn->enable && !r->chip.bss[hdr->bss_idx].active)
++				r->lost++;
++		}
++	}
++}
++
++/* the firmware is loaded: it knows nothing */
++static void mt7915_random_test_loaded(struct mt7915_random *r)
++{
++	const struct mt7915_random_chip *chip = &r->chip;
++	int i;
++
++	r->resets += r->hung;
++	for (i = 0; i < ARRAY_SIZE(chip->rec); i++) {
++		r->clients += chip->rec[i].state == CONN_STATE_PORT_SECURE;
++		r->sessions += hweight8(chip->rec[i].tx_ba) +
++			       hweight8(chip->rec[i].rx_ba);
++		r->dozing += chip->rec[i].dozes;
++	}
++	for (i = 0; i < ARRAY_SIZE(chip->twt); i++)
++		r->agreements += chip->twt[i].used;
++	memset(&r->chip, 0, sizeof(r->chip));
++	WRITE_ONCE(r->hung, false);
++}
++
++/* a command that the firmware carries out */
++static void mt7915_random_test_told(struct mt7915_random *r,
++				    const struct mt76_test_msg *msg)
++{
++	const u8 *data = msg->data;
++	const struct wtbl_req_hdr *wtbl = (const void *)data;
++	int idx;
++
++	if (msg->cmd == MCU_EXT_CMD(DEV_INFO_UPDATE)) {
++		/* omac_idx, band_idx; the TLV has the address in the end */
++		r->chip.dev[data[1] & 1][data[0] & 63].active = data[12];
++		memcpy(r->chip.dev[data[1] & 1][data[0] & 63].addr, data + 14,
++		       ETH_ALEN);
++	} else if (msg->cmd == MCU_EXT_CMD(BSS_INFO_UPDATE)) {
++		mt7915_random_test_bss_info(r, msg);
++	} else if (msg->cmd == MCU_EXT_CMD(STA_REC_UPDATE)) {
++		mt7915_random_test_sta_rec(r, msg);
++	} else if (msg->cmd == MCU_EXT_CMD(WTBL_UPDATE)) {
++		idx = wtbl->wlan_idx_hi << 8 | wtbl->wlan_idx_lo;
++		if (idx >= ARRAY_SIZE(r->chip.rec) ||
++		    wtbl->operation == WTBL_RESET_ALL)
++			return;
++		if (!r->chip.rec[idx].used)
++			r->lost++;
++		mt7915_random_test_wtbl(&r->chip.rec[idx], wtbl,
++					data + msg->len);
++	} else if (msg->cmd == MCU_EXT_CMD(CHANNEL_SWITCH)) {
++		r->chip.chan[data[6] & 1] = data[0];
++	} else if (msg->cmd == MCU_EXT_CMD(TWT_AGRT_UPDATE)) {
++		/* tbl_idx, cmd, own_mac_idx, flowid, peer_id */
++		if (data[0] >= ARRAY_SIZE(r->chip.twt)) {
++			r->lost++;
++			return;
++		}
++		r->chip.twt[data[0]].used = data[1] == MCU_TWT_AGRT_ADD;
++		r->chip.twt[data[0]].flow = data[3];
++		r->chip.twt[data[0]].wcid = get_unaligned_le16(data + 4);
++	}
++}
++
++/* the firmware's watchdog fires: the end of mt7915_irq_tasklet() */
++static void mt7915_random_test_wdt(struct mt7915_dev *dev)
++{
++	local_bh_disable();
++	dev->recovery.state = MT_MCU_CMD_WM_WDT;
++	mt7915_reset(dev);
++	local_bh_enable();
++}
++
++static void mt7915_random_test_die(struct mt7915_random *r, bool wdt)
++{
++	WRITE_ONCE(r->fuse, -1);
++	WRITE_ONCE(r->hung, true);
++	r->died++;
++	if (wdt)
++		mt7915_random_test_wdt(r->dev);
++}
++
++static int mt7915_random_test_mcu(struct mt76_test_fake *fake,
++				  const struct mt76_test_msg *msg)
++{
++	struct mt7915_random *r = &mt7915_random;
++	struct mt7915_replay_model *m = fake->priv;
++
++	/* the first command after a reset of the chip */
++	if (msg->cmd == MCU_CMD(PATCH_SEM_CONTROL))
++		mt7915_random_test_loaded(r);
++	if (READ_ONCE(r->hung))
++		return 1;
++	/* (the driver asks for the counters all the time, whatever happens) */
++	if (msg->cmd != MCU_EXT_CMD(GET_MIB_INFO)) {
++		int fuse = READ_ONCE(r->fuse);
++
++		if (!fuse) {
++			mt7915_random_test_die(r, r->wdt);
++			return 1;
++		}
++		if (fuse > 0)
++			WRITE_ONCE(r->fuse, fuse - 1);
++	}
++	mt7915_random_test_told(r, msg);
++	mt7915_replay_test_model_mcu(fake, msg);
++	if (msg->cmd == MCU_CMD(FW_START_REQ) && m->starts == 2 && r->again) {
++		r->again--;
++		WRITE_ONCE(r->fuse, r->later);
++	}
++	return 0;
++}
++
++/* --- what mac80211 has ---------------------------------------------------- */
++
++static struct sta_info *mt7915_random_test_sta(struct net_device *ndev, int c)
++{
++	return mt7915_recovery_test_sta(ndev, mt7915_random_clients[c]);
++}
++
++/* how far a client is with an access point, and whether it has gone to another
++ * one since
++ */
++static int mt7915_random_test_state(struct mt7915_random *r, int i, int c,
++				    bool *latest)
++{
++	struct wiphy *wiphy = r->ndev[i]->ieee80211_ptr->wiphy;
++	int state = IEEE80211_STA_NOTEXIST;
++	struct sta_info *sta;
++
++	wiphy_lock(wiphy);
++	sta = mt7915_random_test_sta(r->ndev[i], c);
++	if (sta) {
++		state = sta->sta_state;
++		*latest = sta->assoc_at == r->assoc[c];
++	}
++	wiphy_unlock(wiphy);
++	return state;
++}
++
++/* remember the clients' associations */
++static void mt7915_random_test_note(struct mt7915_random *r)
++{
++	struct sta_info *sta;
++	struct wiphy *wiphy;
++	int i, c;
++
++	for (i = 0; i < ARRAY_SIZE(r->ndev); i++) {
++		wiphy = r->ndev[i]->ieee80211_ptr->wiphy;
++		wiphy_lock(wiphy);
++		for (c = 0; c < MT7915_RANDOM_CLIENTS; c++) {
++			sta = mt7915_random_test_sta(r->ndev[i], c);
++			if (!sta || sta->sta_state < IEEE80211_STA_ASSOC)
++				continue;
++			r->assoc[c] = max(r->assoc[c], sta->assoc_at);
++			if (sta->sta_state == IEEE80211_STA_AUTHORIZED)
++				r->let_on[c] = max(r->let_on[c], sta->assoc_at);
++		}
++		wiphy_unlock(wiphy);
++	}
++}
++
++/* --- the steps ------------------------------------------------------------ */
++
++struct mt7915_random_step;
++
++struct mt7915_random_op {
++	const char *name;
++	int (*run)(struct mt7915_random *r, struct mt7915_random_step *s);
++	u8 weight;
++	u16 need;
++	u8 min, max;		/* mac80211's state of the client */
++};
++
++struct mt7915_random_step {
++	const struct mt7915_random_op *op;
++	int i, c;		/* the interface and the client */
++	u32 arg;
++};
++
++/* what an operation needs */
++#define NEED_AP		BIT(0)
++#define NEED_DOWN	BIT(1)
++#define NEED_UP		BIT(2)
++#define NEED_OFF	BIT(3)		/* an access point without beacons */
++#define NEED_ON		BIT(4)		/* or with them */
++#define NEED_CLIENT	BIT(5)		/* one as far as @min to @max */
++#define NEED_LATEST	BIT(6)		/* not gone to another one since */
++#define NEED_HT		BIT(7)
++#define NEED_HE		BIT(8)
++#define NEED_CHIP	BIT(9)		/* the chip hands something over */
++
++#define AP_OFF		(NEED_AP | NEED_UP | NEED_OFF)
++#define AP_ON		(NEED_AP | NEED_UP | NEED_ON)
++#define CLIENT		(AP_ON | NEED_CLIENT)
++/* a frame of the client, or what the chip knows of it */
++#define FROM_CLIENT	(CLIENT | NEED_LATEST | NEED_CHIP)
++
++static struct ieee80211_hw *mt7915_random_test_hw(struct mt7915_random *r,
++						  int i)
++{
++	return i < MT7915_RANDOM_FIRST ? r->dev->mt76.hw :
++					 mt7915_ext_phy(r->dev)->mt76->hw;
++}
++
++static int mt7915_random_test_open(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	return mt7915_recovery_test_open(r->ndev[s->i]);
++}
++
++static int mt7915_random_test_close(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	mt7915_recovery_test_close(r->ndev[s->i]);
++	return 0;
++}
++
++static void mt7915_random_test_make(struct mt7915_random *r, int i)
++{
++	r->ndev[i] = mt7915_recovery_test_iface(r->test,
++						mt7915_random_test_hw(r, i),
++						mt7915_random_names[i],
++						mt7915_random_types[i]);
++}
++
++static int mt7915_random_test_renew(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	char *del[] = { "/usr/sbin/iw", "dev", mt7915_random_names[s->i], "del",
++			NULL };
++	int ret;
++
++	ret = mt7915_recovery_test_iw(del);
++	if (!ret)
++		mt7915_random_test_make(r, s->i);
++	return ret;
++}
++
++/* it is an access point that has been started (a scan pauses its beacons) */
++static bool mt7915_random_test_is_on(struct ieee80211_sub_if_data *sdata)
++{
++	return sdata->vif.type == NL80211_IFTYPE_AP &&
++	       rcu_access_pointer(sdata->deflink.u.ap.beacon);
++}
++
++/* on the channel of the radio's other access point, if that one is on */
++static int mt7915_random_test_start(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	static char *freqs[2][2] = { { "2412", "2437" }, { "5180", "5200" } };
++	static const u8 basic[2][2] = { { 0x82, 0x84 }, { 0x8c, 0x98 } };
++	bool second = s->i >= MT7915_RANDOM_FIRST;
++	struct net_device *ndev = r->ndev[s->i];
++	struct wiphy *wiphy = ndev->ieee80211_ptr->wiphy;
++	struct ieee80211_sub_if_data *sdata;
++	struct bss_parameters params = {
++		.link_id = -1,
++		.use_cts_prot = -1,
++		.use_short_preamble = -1,
++		.use_short_slot_time = -1,
++		.basic_rates = basic[second],
++		.basic_rates_len = sizeof(basic[second]),
++		.ap_isolate = -1,
++		.ht_opmode = -1,
++		.p2p_ctwindow = -1,
++		.p2p_opp_ps = -1,
++	};
++	int ret, other = s->arg & 1;
++
++	sdata = IEEE80211_DEV_TO_SUB_IF(r->ndev[second ? s->i : !s->i]);
++	if (mt7915_random_test_is_on(sdata))
++		other = sdata->vif.bss_conf.chanreq.oper.chan->center_freq !=
++			2412;
++	ret = mt7915_recovery_test_iw_ap(mt7915_random_names[s->i],
++					 freqs[second][other]);
++	if (ret)
++		return ret;
++	/* what iw can't tell it, and hostapd does */
++	rtnl_lock();
++	wiphy_lock(wiphy);
++	IEEE80211_DEV_TO_SUB_IF(ndev)->vif.bss_conf.twt_responder = true;
++	ret = wiphy_to_rdev(wiphy)->ops->change_bss(wiphy, ndev, &params);
++	wiphy_unlock(wiphy);
++	rtnl_unlock();
++	return ret;
++}
++
++static int mt7915_random_test_stop(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	char *stop[] = { "/usr/sbin/iw", "dev", mt7915_random_names[s->i], "ap",
++			 "stop", NULL };
++
++	return mt7915_recovery_test_iw(stop);
++}
++
++static bool mt7915_random_test_scans(struct mt7915_random *r, int i)
++{
++	struct wiphy *wiphy = r->ndev[i]->ieee80211_ptr->wiphy;
++	bool ret;
++
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->scan_req || wiphy_to_rdev(wiphy)->scan_msg;
++	wiphy_unlock(wiphy);
++	return ret;
++}
++
++/* the next step finds it going on, or not */
++static int mt7915_random_test_scan(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	bool first = s->i < MT7915_RANDOM_FIRST;
++	char *scan[] = { "/usr/sbin/iw", "dev", mt7915_random_names[s->i],
++			 "scan", "trigger", "freq", first ? "2462" : "5240",
++			 first ? "2427" : "5220", "ap-force", NULL };
++	int n, ret;
++
++	if (mt7915_random_test_scans(r, s->i))
++		return 0;
++	ret = mt7915_recovery_test_iw(scan);
++	for (n = 0; !ret && s->arg & 1 && n < 250 &&
++		    mt7915_random_test_scans(r, s->i); n++)
++		msleep(20);
++	return ret;
++}
++
++static int mt7915_random_test_rates(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct net_device *ndev = r->ndev[s->i];
++	struct wiphy *wiphy = ndev->ieee80211_ptr->wiphy;
++	struct cfg80211_bitrate_mask *mask;
++	int i, ret;
++
++	mask = kzalloc(sizeof(*mask), GFP_KERNEL);
++	if (!mask)
++		return -ENOMEM;
++	memset(mask, 0xff, sizeof(*mask));
++	for (i = 0; i < ARRAY_SIZE(mask->control); i++) {
++		mask->control[i].gi = NL80211_TXRATE_DEFAULT_GI;
++		if (s->arg & 1)
++			mask->control[i].ht_mcs[0] = BIT((s->arg >> 1) & 7);
++	}
++	rtnl_lock();
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->ops->set_bitrate_mask(wiphy, ndev, 0, NULL,
++							  mask);
++	wiphy_unlock(wiphy);
++	rtnl_unlock();
++	kfree(mask);
++	return ret;
++}
++
++static int mt7915_random_test_set_client(struct net_device *ap, int c, bool add,
++					 u32 mask, u32 set)
++{
++	static const u8 rates[2][8] = {
++		{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 },
++		{ 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c },
++	};
++	static const struct ieee80211_ht_cap ht = {
++		.cap_info = cpu_to_le16(IEEE80211_HT_CAP_SGI_20 |
++					IEEE80211_HT_CAP_SM_PS),
++		.ampdu_params_info = 0x1b,
++		.mcs.rx_mask = { 0xff, 0xff },
++	};
++	/* TWT, and two streams with every rate */
++	static const u8 he[] = {
++		0x03, 0, 0, 0, 0, 0,
++		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++		0xfa, 0xff, 0xfa, 0xff,
++	};
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(ap);
++	struct wiphy *wiphy = ap->ieee80211_ptr->wiphy;
++	const struct cfg80211_ops *ops = wiphy_to_rdev(wiphy)->ops;
++	struct station_parameters params = {
++		.sta_flags_mask = mask,
++		.sta_flags_set = set,
++		.listen_interval = -1,
++		.support_p2p_ps = -1,
++		.link_sta_params.link_id = -1,
++	};
++	struct ieee80211_channel *chan;
++	int ret;
++
++	rtnl_lock();
++	wiphy_lock(wiphy);
++	if (set & BIT(NL80211_STA_FLAG_ASSOCIATED)) {
++		chan = sdata->vif.bss_conf.chanreq.oper.chan;
++		params.sta_flags_mask |= BIT(NL80211_STA_FLAG_WME);
++		if (c)
++			params.sta_flags_set |= BIT(NL80211_STA_FLAG_WME);
++		params.aid = c + 1;
++		params.listen_interval = 10;
++		params.link_sta_params.supported_rates =
++			rates[chan && chan->band == NL80211_BAND_5GHZ];
++		params.link_sta_params.supported_rates_len = sizeof(rates[0]);
++		params.link_sta_params.ht_capa = c ? &ht : NULL;
++		if (c == MT7915_RANDOM_CLIENTS - 1) {
++			params.link_sta_params.he_capa = (const void *)he;
++			params.link_sta_params.he_capa_len = sizeof(he);
++		}
++	}
++	ret = (add ? ops->add_station : ops->change_station)
++		(wiphy, ap, mt7915_random_clients[c], &params);
++	wiphy_unlock(wiphy);
++	rtnl_unlock();
++	return ret;
++}
++
++static int mt7915_random_test_auth(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	return mt7915_random_test_set_client(r->ndev[s->i], s->c, true,
++			BIT(NL80211_STA_FLAG_AUTHENTICATED) |
++			BIT(NL80211_STA_FLAG_ASSOCIATED),
++			BIT(NL80211_STA_FLAG_AUTHENTICATED));
++}
++
++static int mt7915_random_test_assoc(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	return mt7915_random_test_set_client(r->ndev[s->i], s->c, false,
++			BIT(NL80211_STA_FLAG_ASSOCIATED),
++			BIT(NL80211_STA_FLAG_ASSOCIATED));
++}
++
++static int mt7915_random_test_ptk(struct mt7915_random *r,
++				  struct mt7915_random_step *s)
++{
++	return mt7915_recovery_test_key(r->ndev[s->i],
++					mt7915_random_clients[s->c], 0,
++					WLAN_CIPHER_SUITE_CCMP, ++r->key);
++}
++
++/* the end of its handshake */
++static int mt7915_random_test_let_on(struct mt7915_random *r,
++				     struct mt7915_random_step *s)
++{
++	int ret = mt7915_random_test_ptk(r, s);
++
++	return ret ?: mt7915_random_test_set_client(r->ndev[s->i], s->c, false,
++				BIT(NL80211_STA_FLAG_AUTHORIZED),
++				BIT(NL80211_STA_FLAG_AUTHORIZED));
++}
++
++static int mt7915_random_test_join(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	return mt7915_random_test_auth(r, s) ?:
++	       mt7915_random_test_assoc(r, s) ?:
++	       mt7915_random_test_let_on(r, s);
++}
++
++static int mt7915_random_test_shut_out(struct mt7915_random *r,
++				       struct mt7915_random_step *s)
++{
++	return mt7915_random_test_set_client(r->ndev[s->i], s->c, false,
++			BIT(NL80211_STA_FLAG_AUTHORIZED), 0);
++}
++
++static int mt7915_random_test_leave(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct net_device *ap = r->ndev[s->i];
++	struct wiphy *wiphy = ap->ieee80211_ptr->wiphy;
++	struct station_del_parameters params = {
++		.mac = mt7915_random_clients[s->c],
++		.subtype = IEEE80211_STYPE_DEAUTH >> 4,
++		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
++		.link_id = -1,
++	};
++	int ret;
++
++	rtnl_lock();
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->ops->del_station(wiphy, ap, &params);
++	wiphy_unlock(wiphy);
++	rtnl_unlock();
++	return ret;
++}
++
++static int mt7915_random_test_gtk(struct mt7915_random *r,
++				  struct mt7915_random_step *s)
++{
++	return mt7915_recovery_test_key(r->ndev[s->i], NULL, 1 + (s->arg & 1),
++					WLAN_CIPHER_SUITE_CCMP, ++r->key);
++}
++
++static int mt7915_random_test_igtk(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	return mt7915_recovery_test_key(r->ndev[s->i], NULL, 4 + (s->arg & 1),
++					WLAN_CIPHER_SUITE_AES_CMAC, ++r->key);
++}
++
++static int mt7915_random_test_poll(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	struct net_device *ap = r->ndev[s->i];
++	struct wiphy *wiphy = ap->ieee80211_ptr->wiphy;
++	u64 cookie;
++	int ret;
++
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->ops->probe_client(wiphy, ap,
++				mt7915_random_clients[s->c], &cookie);
++	wiphy_unlock(wiphy);
++	return ret;
++}
++
++/* an action frame of the client, and what mac80211 does about it */
++static int mt7915_random_test_action(struct mt7915_random *r,
++				     struct mt7915_random_step *s,
++				     const void *body, int len)
++{
++	struct net_device *ap = r->ndev[s->i];
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(ap);
++	struct wiphy *wiphy = ap->ieee80211_ptr->wiphy;
++	struct ieee80211_channel *chan;
++	struct ieee80211_rx_status *status;
++	struct ieee80211_mgmt *mgmt;
++	struct sk_buff *skb;
++
++	skb = dev_alloc_skb(sizeof(*mgmt) + len);
++	if (!skb)
++		return -ENOMEM;
++	mgmt = skb_put_zero(skb, offsetof(struct ieee80211_mgmt, u));
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  IEEE80211_STYPE_ACTION);
++	memcpy(mgmt->da, ap->dev_addr, ETH_ALEN);
++	memcpy(mgmt->sa, mt7915_random_clients[s->c], ETH_ALEN);
++	memcpy(mgmt->bssid, ap->dev_addr, ETH_ALEN);
++	mgmt->seq_ctrl = cpu_to_le16(IEEE80211_SN_TO_SEQ(++r->seq));
++	skb_put_data(skb, body, len);
++
++	wiphy_lock(wiphy);
++	chan = sdata->vif.bss_conf.chanreq.oper.chan;
++	status = IEEE80211_SKB_RXCB(skb);
++	memset(status, 0, sizeof(*status));
++	status->band = chan->band;
++	status->freq = chan->center_freq;
++	local_bh_disable();
++	ieee80211_rx_napi(mt7915_random_test_hw(r, s->i), NULL, skb, NULL);
++	local_bh_enable();
++	wiphy_work_flush(wiphy, NULL);
++	wiphy_unlock(wiphy);
++	return 0;
++}
++
++/* the client asks for a session to send, or begins the one it has again */
++static int mt7915_random_test_rx_ba(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	static const u8 sizes[] = { 64, 32, 7, 1 };
++	struct {
++		u8 category, action, token;
++		__le16 capab, timeout, ssn;
++	} __packed req = {
++		.category = WLAN_CATEGORY_BACK,
++		.action = WLAN_ACTION_ADDBA_REQ,
++		.token = r->seq + 1,
++		.capab = cpu_to_le16(IEEE80211_ADDBA_PARAM_POLICY_MASK |
++				     (s->arg & 7) << 2 |
++				     sizes[(s->arg >> 3) & 3] << 6),
++		.ssn = cpu_to_le16((s->arg >> 8 & 0xfff) << 4),
++	};
++
++	return mt7915_random_test_action(r, s, &req, sizeof(req));
++}
++
++/* the client ends its own session or ours */
++static int mt7915_random_test_delba(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct {
++		u8 category, action;
++		__le16 params, reason;
++	} __packed req = {
++		.category = WLAN_CATEGORY_BACK,
++		.action = WLAN_ACTION_DELBA,
++		.params = cpu_to_le16((s->arg & 7) << 12 |
++				      (s->arg >> 3 & 1) << 11),
++		.reason = cpu_to_le16(WLAN_REASON_QSTA_LEAVE_QBSS),
++	};
++
++	return mt7915_random_test_action(r, s, &req, sizeof(req));
++}
++
++/* We ask the client for a session, and three of four say yes. (The others
++ * don't answer.)
++ */
++static int mt7915_random_test_tx_ba(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct wiphy *wiphy = r->ndev[s->i]->ieee80211_ptr->wiphy;
++	struct {
++		u8 category, action, token;
++		__le16 status, capab, timeout;
++	} __packed resp = {
++		.category = WLAN_CATEGORY_BACK,
++		.action = WLAN_ACTION_ADDBA_RESP,
++		.capab = cpu_to_le16(IEEE80211_ADDBA_PARAM_POLICY_MASK |
++				     (s->arg & 7) << 2 | 64 << 6),
++	};
++	struct tid_ampdu_tx *tid_tx = NULL;
++	struct sta_info *sta;
++
++	wiphy_lock(wiphy);
++	sta = mt7915_random_test_sta(r->ndev[s->i], s->c);
++	/* not if there is one, or none came of the last ones */
++	if (sta && !ieee80211_start_tx_ba_session(&sta->sta, s->arg & 7, 0)) {
++		wiphy_work_flush(wiphy, &sta->ampdu_mlme.work);
++		tid_tx = rcu_dereference_protected_tid_tx(sta, s->arg & 7);
++		if (tid_tx)
++			resp.token = tid_tx->dialog_token;
++	}
++	wiphy_unlock(wiphy);
++	if (!tid_tx || !(s->arg >> 3 & 3))
++		return 0;
++	return mt7915_random_test_action(r, s, &resp, sizeof(resp));
++}
++
++/* we end it */
++static int mt7915_random_test_stop_tx_ba(struct mt7915_random *r,
++					 struct mt7915_random_step *s)
++{
++	struct wiphy *wiphy = r->ndev[s->i]->ieee80211_ptr->wiphy;
++	struct sta_info *sta;
++
++	wiphy_lock(wiphy);
++	sta = mt7915_random_test_sta(r->ndev[s->i], s->c);
++	if (sta)
++		ieee80211_stop_tx_ba_session(&sta->sta, s->arg & 7);
++	wiphy_work_flush(wiphy, NULL);
++	wiphy_unlock(wiphy);
++	return 0;
++}
++
++static int mt7915_random_test_twt(struct mt7915_random *r,
++				  struct mt7915_random_step *s)
++{
++	struct {
++		u8 category, action;
++		struct ieee80211_twt_setup twt;
++		struct ieee80211_twt_params params;
++	} __packed req = {
++		.category = WLAN_CATEGORY_S1G,
++		.action = WLAN_S1G_TWT_SETUP,
++		.twt = {
++			.dialog_token = r->seq + 1,
++			.element_id = WLAN_EID_S1G_TWT,
++			.length = 1 + sizeof(struct ieee80211_twt_params),
++		},
++		.params = {
++			.req_type = cpu_to_le16(IEEE80211_TWT_REQTYPE_REQUEST |
++						IEEE80211_TWT_REQTYPE_IMPLICIT |
++				FIELD_PREP(IEEE80211_TWT_REQTYPE_FLOWID,
++					   s->arg & 3) |
++				FIELD_PREP(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP,
++					   10)),
++			.min_twt_dur = 64 + (s->arg >> 4 & 15),
++			.mantissa = cpu_to_le16(512),
++		},
++	};
++
++	return mt7915_random_test_action(r, s, &req, sizeof(req));
++}
++
++static int mt7915_random_test_end_twt(struct mt7915_random *r,
++				      struct mt7915_random_step *s)
++{
++	u8 req[] = { WLAN_CATEGORY_S1G, WLAN_S1G_TWT_TEARDOWN, s->arg & 3 };
++
++	return mt7915_random_test_action(r, s, req, sizeof(req));
++}
++
++/* it listens with one antenna, or with both again */
++static int mt7915_random_test_smps(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	u8 req[] = { WLAN_CATEGORY_HT, WLAN_HT_ACTION_SMPS,
++		     s->arg & 1 ? WLAN_HT_SMPS_CONTROL_STATIC :
++				  WLAN_HT_SMPS_CONTROL_DISABLED };
++
++	return mt7915_random_test_action(r, s, req, sizeof(req));
++}
++
++/* what the firmware says about a client's sleep */
++static void mt7915_random_test_ps(struct mt7915_random *r, u16 idx, bool doze)
++{
++	struct mt7915_mcu_ps_notify_v2 *ev;
++	struct sk_buff *skb;
++
++	skb = alloc_skb(sizeof(*ev), GFP_KERNEL);
++	if (!skb)
++		return;
++	ev = skb_put_zero(skb, sizeof(*ev));
++	ev->rxd.eid = MCU_EVENT_EXT;
++	ev->rxd.ext_eid = MCU_EXT_EVENT_PS_SYNC;
++	ev->wtbl_lower = idx;
++	ev->wtbl_higher = idx >> 8;
++	ev->ps_bit = doze;
++	r->chip.rec[idx].dozes = doze;
++	local_bh_disable();
++	rcu_read_lock();
++	mt7915_mcu_rx_event(r->dev, skb);
++	rcu_read_unlock();
++	local_bh_enable();
++}
++
++static int mt7915_random_test_doze(struct mt7915_random *r,
++				   struct mt7915_random_step *s)
++{
++	struct wiphy *wiphy = r->ndev[s->i]->ieee80211_ptr->wiphy;
++	struct mt7915_sta *msta;
++	struct sta_info *sta;
++
++	wiphy_lock(wiphy);
++	sta = mt7915_random_test_sta(r->ndev[s->i], s->c);
++	if (sta) {
++		msta = (struct mt7915_sta *)sta->sta.drv_priv;
++		mt7915_random_test_ps(r, msta->wcid.idx, !msta->ps.dozing);
++	}
++	wiphy_unlock(wiphy);
++	return 0;
++}
++
++/* frames from the network, for the client or for all of them (@c < 0) */
++static int mt7915_random_test_xmit(struct net_device *ap, int c, u32 arg)
++{
++	int len = 60 + (arg >> 8 & 0x3ff), n = 1 + (arg >> 3 & 15);
++	struct ethhdr *eth;
++	struct sk_buff *skb;
++
++	while (n--) {
++		skb = alloc_skb(LL_RESERVED_SPACE(ap) + len, GFP_KERNEL);
++		if (!skb)
++			return -ENOMEM;
++		skb_reserve(skb, LL_RESERVED_SPACE(ap));
++		skb_reset_mac_header(skb);
++		eth = skb_put_zero(skb, len);
++		if (c < 0)
++			eth_broadcast_addr(eth->h_dest);
++		else
++			memcpy(eth->h_dest, mt7915_random_clients[c], ETH_ALEN);
++		memcpy(eth->h_source, ap->dev_addr, ETH_ALEN);
++		eth->h_proto = htons(ETH_P_802_EX1);
++		skb->protocol = eth->h_proto;
++		skb->dev = ap;
++		/* its TID (cfg80211_classify8021d()) */
++		skb->priority = 256 + (arg & 7);
++		dev_queue_xmit(skb);
++	}
++	return 0;
++}
++
++static int mt7915_random_test_frames(struct mt7915_random *r,
++				     struct mt7915_random_step *s)
++{
++	return mt7915_random_test_xmit(r->ndev[s->i], s->c, s->arg);
++}
++
++/* as hostapd sends it, which wants to know what has become of it */
++static int mt7915_random_test_eapol(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct net_device *ndev = r->ndev[s->i];
++	struct wiphy *wiphy = ndev->ieee80211_ptr->wiphy;
++	u8 buf[99] = { 2, 3 };
++	u64 cookie;
++	int ret;
++
++	wiphy_lock(wiphy);
++	ret = wiphy_to_rdev(wiphy)->ops->tx_control_port(wiphy, ndev, buf,
++				sizeof(buf), mt7915_random_clients[s->c],
++				cpu_to_be16(ETH_P_PAE), false, -1, &cookie);
++	wiphy_unlock(wiphy);
++	return ret;
++}
++
++static int mt7915_random_test_broadcast(struct mt7915_random *r,
++					struct mt7915_random_step *s)
++{
++	return mt7915_random_test_xmit(r->ndev[s->i], -1, s->arg);
++}
++
++#define ANY(_from, _to)	IEEE80211_STA_##_from, IEEE80211_STA_##_to
++#define ONLY(_state)	ANY(_state, _state)
++
++static const struct mt7915_random_op mt7915_random_ops[] = {
++	{ "opens", mt7915_random_test_open, 20, NEED_DOWN },
++	{ "closes", mt7915_random_test_close, 4, NEED_UP },
++	{ "is made again", mt7915_random_test_renew, 2 },
++	{ "starts to beacon", mt7915_random_test_start, 20, AP_OFF },
++	{ "stops its beacons", mt7915_random_test_stop, 5, AP_ON },
++	{ "scans", mt7915_random_test_scan, 5, NEED_UP },
++	{ "gets other rates", mt7915_random_test_rates, 4, AP_ON },
++	{ "has a new group key", mt7915_random_test_gtk, 6, AP_ON },
++	{ "has a new management group key", mt7915_random_test_igtk, 3, AP_ON },
++	{ "sends to all", mt7915_random_test_broadcast, 5, AP_ON },
++
++	{ "authenticates", mt7915_random_test_auth, 10, CLIENT, ONLY(NOTEXIST) },
++	{ "joins", mt7915_random_test_join, 25, CLIENT, ONLY(NOTEXIST) },
++	{ "associates", mt7915_random_test_assoc, 20, CLIENT, ONLY(AUTH) },
++	/* (if it has gone to another one since, its last frame was in time) */
++	{ "is let on", mt7915_random_test_let_on, 20, CLIENT, ONLY(ASSOC) },
++	{ "is shut out", mt7915_random_test_shut_out, 2, CLIENT | NEED_LATEST,
++	  ONLY(AUTHORIZED) },
++	{ "leaves", mt7915_random_test_leave, 10, CLIENT,
++	  ANY(NONE, AUTHORIZED) },
++	{ "has a new key", mt7915_random_test_ptk, 6, CLIENT,
++	  ANY(AUTH, AUTHORIZED) },
++	{ "is polled", mt7915_random_test_poll, 3, CLIENT, ONLY(AUTHORIZED) },
++	{ "is sent a handshake frame", mt7915_random_test_eapol, 8, CLIENT,
++	  ANY(ASSOC, AUTHORIZED) },
++	{ "is sent frames", mt7915_random_test_frames, 15, CLIENT,
++	  ONLY(AUTHORIZED) },
++	{ "is told that a session ends", mt7915_random_test_stop_tx_ba, 4,
++	  CLIENT | NEED_HT, ONLY(AUTHORIZED) },
++	{ "is asked for a session", mt7915_random_test_tx_ba, 10,
++	  FROM_CLIENT | NEED_HT, ONLY(AUTHORIZED) },
++	{ "wants a session", mt7915_random_test_rx_ba, 10,
++	  FROM_CLIENT | NEED_HT, ANY(ASSOC, AUTHORIZED) },
++	{ "ends a session", mt7915_random_test_delba, 4,
++	  FROM_CLIENT | NEED_HT, ANY(ASSOC, AUTHORIZED) },
++	{ "wants a TWT agreement", mt7915_random_test_twt, 8,
++	  FROM_CLIENT | NEED_HE, ONLY(AUTHORIZED) },
++	{ "ends a TWT agreement", mt7915_random_test_end_twt, 3,
++	  FROM_CLIENT | NEED_HE, ONLY(AUTHORIZED) },
++	{ "switches an antenna", mt7915_random_test_smps, 4,
++	  FROM_CLIENT | NEED_HT, ONLY(AUTHORIZED) },
++	{ "dozes or wakes", mt7915_random_test_doze, 8, FROM_CLIENT,
++	  ONLY(AUTHORIZED) },
++};
++
++/* whether it can happen now */
++static bool mt7915_random_test_can(struct mt7915_random *r,
++				   const struct mt7915_random_step *s)
++{
++	struct net_device *ndev = r->ndev[s->i];
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(ndev);
++	bool up = netif_running(ndev), latest = false;
++	bool on = up && mt7915_random_test_is_on(sdata);
++	u16 need = s->op->need;
++	int state;
++
++	if ((need & NEED_AP && sdata->vif.type != NL80211_IFTYPE_AP) ||
++	    (need & NEED_DOWN && up) || (need & NEED_UP && !up) ||
++	    (need & NEED_OFF && on) || (need & NEED_ON && !on) ||
++	    (need & NEED_HT && !s->c) ||
++	    (need & NEED_HE && s->c != MT7915_RANDOM_CLIENTS - 1) ||
++	    (need & NEED_CHIP && r->dev->recovery.held))
++		return false;
++	if (!(need & NEED_CLIENT))
++		return true;
++	state = mt7915_random_test_state(r, s->i, s->c, &latest);
++	return state >= s->op->min && state <= s->op->max &&
++	       (latest || !(need & NEED_LATEST));
++}
++
++/* one that can happen somewhere, by its weight, and where */
++static void mt7915_random_test_pick(struct mt7915_random *r,
++				    struct mt7915_random_step *s)
++{
++	struct mt7915_random_step can[ARRAY_SIZE(mt7915_random_ops)] = {};
++	int n, sum = 0;
++
++	for (n = 0; n < ARRAY_SIZE(can); n++) {
++		int places = 0;
++
++		s->op = &mt7915_random_ops[n];
++		for (s->i = 0; s->i < ARRAY_SIZE(r->ndev); s->i++)
++			for (s->c = 0; s->c < MT7915_RANDOM_CLIENTS; s->c++)
++				if (mt7915_random_test_can(r, s) &&
++				    !mt7915_random_test_rnd(r, ++places))
++					can[n] = *s;
++		if (places)
++			sum += s->op->weight;
++	}
++
++	sum = mt7915_random_test_rnd(r, sum);
++	for (n = 0; !can[n].op || sum >= can[n].op->weight; n++)
++		if (can[n].op)
++			sum -= can[n].op->weight;
++	*s = can[n];
++	s->arg = prandom_u32_state(&r->rnd);
++}
++
++/* --- frames --------------------------------------------------------------- */
++
++static void mt7915_random_test_report(struct mt7915_random *r, __le32 *ev, int len)
++{
++	local_bh_disable();
++	rcu_read_lock();
++	mt7915_rx_check(&r->dev->mt76, ev, len * 4);
++	rcu_read_unlock();
++	local_bh_enable();
++}
++
++/* a frame's status, for one that asks for it */
++static void mt7915_random_test_status(struct mt7915_random *r, u16 wcid, u8 pid,
++				      bool acked)
++{
++	__le32 ev[2 + 8] = {
++		cpu_to_le32(FIELD_PREP(MT_RXD0_PKT_TYPE, PKT_TYPE_TXS)),
++	}, *txs = ev + 2;
++
++	txs[0] = cpu_to_le32(MT_TXS0_FIXED_RATE |
++			     (acked ? 0 : MT_TXS0_ACK_TIMEOUT) |
++			     FIELD_PREP(MT_TXS0_TX_RATE,
++					FIELD_PREP(MT_TX_RATE_MODE,
++						   MT_PHY_TYPE_OFDM) |
++					FIELD_PREP(MT_TX_RATE_IDX, 11)));
++	txs[2] = cpu_to_le32(FIELD_PREP(MT_TXS2_WCID, wcid));
++	txs[3] = cpu_to_le32(FIELD_PREP(MT_TXS3_PID, pid));
++	mt7915_random_test_report(r, ev, ARRAY_SIZE(ev));
++}
++
++/* The chip has read its rings, and is done with the frames in them, each with a
++ * chance of @chance in 8: they were acked, or it has given up on them. The
++ * status of one comes before or after that, or not at all.
++ */
++static void mt7915_random_test_sent(struct mt7915_random *r, int chance,
++				    bool acked)
++{
++	struct mt76_dev *mdev = &r->dev->mt76;
++	int i, id;
++
++	/* no frame is on its way into them meanwhile */
++	mutex_lock(&mdev->mutex);
++	mt76_worker_disable(&mdev->tx_worker);
++	for (i = 0; i < 2 * (MT_TXQ_PSD + 1); i++) {
++		struct mt76_phy *phy = mdev->phys[i / (MT_TXQ_PSD + 1)];
++		struct mt76_queue *q = phy->q_tx[i % (MT_TXQ_PSD + 1)];
++
++		writel(readl(&q->regs->cpu_idx), &q->regs->dma_idx);
++	}
++	for (id = 0; id < MT76_INDEXED_TOKENS; id++) {
++		struct mt76_token_meta *m = &mdev->tx_tokens->meta[id];
++		struct sk_buff *skb = READ_ONCE(m->skb);
++		__le32 ev[] = {
++			cpu_to_le32(FIELD_PREP(MT_RXD0_PKT_TYPE,
++					       PKT_TYPE_TXRX_NOTIFY) | 1 << 16),
++			cpu_to_le32(FIELD_PREP(MT_TX_FREE_VER, 4)),
++			cpu_to_le32(MT_TX_FREE_PAIR |
++				    FIELD_PREP(MT_TX_FREE_WLAN_ID, m->wcid_idx)),
++			cpu_to_le32(MT_TX_FREE_MPDU_HEADER_V3 |
++				    FIELD_PREP(MT_TX_FREE_COUNT_V3,
++					       acked ? 1 : 15) |
++				    FIELD_PREP(MT_TX_FREE_STAT_V3, !acked)),
++			cpu_to_le32(id | MT_TX_FREE_MSDU_ID_V3 << 15),
++		};
++		int status = mt7915_random_test_rnd(r, 8);
++		u16 wcid;
++		u8 pid;
++
++		if (!skb || mt7915_random_test_rnd(r, 8) >= chance)
++			continue;
++		wcid = mt76_tx_skb_cb(skb)->wcid;
++		pid = mt76_tx_skb_cb(skb)->pktid;
++		if (pid >= MT_PACKET_ID_FIRST && status < 4)
++			mt7915_random_test_status(r, wcid, pid, acked);
++		mt7915_random_test_report(r, ev, ARRAY_SIZE(ev));
++		if (pid >= MT_PACKET_ID_FIRST && status > 3 && status < 7)
++			mt7915_random_test_status(r, wcid, pid, acked);
++	}
++	mt76_worker_enable(&mdev->tx_worker);
++	mutex_unlock(&mdev->mutex);
++}
++
++/* the worker has put into the rings what it could */
++static void mt7915_random_test_worker(struct mt7915_random *r)
++{
++	struct mt76_worker *w = &r->dev->mt76.tx_worker;
++	int n;
++
++	for (n = 0; n < 2000 && READ_ONCE(w->state); n++)
++		usleep_range(50, 100);
++}
++
++/* --- the checks ----------------------------------------------------------- */
++
++static bool mt7915_random_test_alive(struct mt7915_random *r, const void *wcid)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(r->live); i++)
++		if (wcid && r->live[i] == wcid)
++			return true;
++	return false;
++}
++
++/* a list of stations has only those that are there (@off: of its entry in a
++ * station, which begins with its wcid)
++ */
++static void mt7915_random_test_check_list(struct mt7915_random *r,
++					  const char *name,
++					  struct list_head *head,
++					  spinlock_t *lock, size_t off)
++{
++	struct list_head *pos;
++	bool ok = true;
++	int n = 0;
++
++	spin_lock_bh(lock);
++	list_for_each(pos, head) {
++		ok = mt7915_random_test_alive(r, (void *)pos - off) &&
++		     ++n < 1000;
++		if (!ok)
++			break;
++	}
++	spin_unlock_bh(lock);
++	MT7915_RANDOM_EXPECT(r, ok, "%s leads to what is gone", name);
++}
++
++/* the driver has it in its table, once */
++static struct mt7915_random_rec *
++mt7915_random_test_check_wcid(struct mt7915_random *r, struct mt76_wcid *wcid,
++			      const u8 *addr)
++{
++	struct mt76_dev *mdev = &r->dev->mt76;
++	int idx = wcid->idx;
++
++	MT7915_RANDOM_EXPECT(r, rcu_access_pointer(mdev->wcid[idx]) == wcid,
++			     "%pM isn't in the table (%d)", addr, idx);
++	MT7915_RANDOM_EXPECT(r, !r->live[idx], "%pM: %d belongs to two", addr,
++			     idx);
++	MT7915_RANDOM_EXPECT(r, !test_bit(MT_WCID_FLAG_RESET, &wcid->flags),
++			     "%pM hasn't come back from a reset", addr);
++	MT7915_RANDOM_EXPECT(r, r->chip.rec[idx].used,
++			     "the chip doesn't know %pM (%d)", addr, idx);
++	r->live[idx] = wcid;
++	return &r->chip.rec[idx];
++}
++
++static void mt7915_random_test_check_key(struct mt7915_random *r,
++					 const struct ieee80211_key *key,
++					 const struct mt7915_random_rec *rec)
++{
++	const struct sec_key *has;
++
++	if (!key)
++		return;
++	has = &rec->key[key->conf.cipher == WLAN_CIPHER_SUITE_AES_CMAC];
++	MT7915_RANDOM_EXPECT(r, has->key_id == key->conf.keyidx &&
++			     !memcmp(has->key, key->conf.key, key->conf.keylen),
++			     "%s: the chip has key %d (%02x) for %d (%02x) of %pM",
++			     key->sdata->name, has->key_id, has->key[0],
++			     key->conf.keyidx, key->conf.key[0],
++			     key->sta ? key->sta->addr : NULL);
++}
++
++/* The chip has one key for sending to a client, and one for all of them: the
++ * latest. (It keeps the ones for management frames apart.)
++ */
++static void mt7915_random_test_check_keys(struct mt7915_random *r,
++					  struct ieee80211_sub_if_data *sdata)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)sdata->vif.drv_priv;
++	const struct ieee80211_key *group[2] = {};
++	struct ieee80211_key *key;
++
++	list_for_each_entry(key, &sdata->key_list, list) {
++		struct mt76_wcid *wcid = key->sta ? (void *)key->sta->sta.drv_priv :
++						    &mvif->sta.wcid;
++		bool in = key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE;
++
++		/* a client's not before it is associated (wcid->sta) */
++		MT7915_RANDOM_EXPECT(r, in || (key->sta && !wcid->sta),
++				     "%s: key %d of %pM isn't in the chip",
++				     sdata->name, key->conf.keyidx,
++				     key->sta ? key->sta->addr : NULL);
++		if (!in)
++			continue;
++		if (key->sta)
++			mt7915_random_test_check_key(r, key,
++						     &r->chip.rec[wcid->idx]);
++		else
++			group[key->conf.cipher == WLAN_CIPHER_SUITE_AES_CMAC] =
++				key;
++	}
++	mt7915_random_test_check_key(r, group[0],
++				     &r->chip.rec[mvif->sta.wcid.idx]);
++	mt7915_random_test_check_key(r, group[1],
++				     &r->chip.rec[mvif->sta.wcid.idx]);
++}
++
++static void mt7915_random_test_check_iface(struct mt7915_random *r,
++					   struct ieee80211_sub_if_data *sdata,
++					   u64 *vifs, u64 *omacs)
++{
++	struct mt76_phy *mphy = sdata->local->hw.priv;
++	struct mt7915_vif *mvif = (struct mt7915_vif *)sdata->vif.drv_priv;
++	struct ieee80211_channel *chan = sdata->vif.bss_conf.chanreq.oper.chan;
++	bool up = ieee80211_sdata_running(sdata);
++	bool on = mt7915_random_test_is_on(sdata);
++	int omac = mvif->mt76.omac_idx, bss = mvif->mt76.idx;
++	struct mt7915_random_rec *rec;
++	const char *name = sdata->name;
++
++	MT7915_RANDOM_EXPECT(r, up == !!(sdata->flags & IEEE80211_SDATA_IN_DRIVER),
++			     "%s: open %d, but not in the driver", name, up);
++	if (!up)
++		return;
++
++	rec = mt7915_random_test_check_wcid(r, &mvif->sta.wcid, sdata->vif.addr);
++	MT7915_RANDOM_EXPECT(r, !(*vifs & BIT_ULL(bss)),
++			     "%s: BSS %d belongs to two", name, bss);
++	MT7915_RANDOM_EXPECT(r, !(*omacs & BIT_ULL(omac)),
++			     "%s: MAC %d belongs to two", name, omac);
++	*vifs |= BIT_ULL(bss);
++	*omacs |= BIT_ULL(omac);
++	MT7915_RANDOM_EXPECT(r, mvif->phy == mphy->priv, "%s: other radio", name);
++	if (sdata->vif.txq) {
++		struct mt76_txq *mtxq = (void *)sdata->vif.txq->drv_priv;
++
++		MT7915_RANDOM_EXPECT(r, mtxq->wcid == mvif->sta.wcid.idx,
++				     "%s: its queue is for %d", name, mtxq->wcid);
++	}
++
++	MT7915_RANDOM_EXPECT(r, r->chip.dev[mphy->band_idx][omac].active &&
++			     ether_addr_equal(r->chip.dev[mphy->band_idx][omac].addr,
++					      sdata->vif.addr),
++			     "%s: the chip hasn't its address", name);
++	/* (a client's BSS is off while it isn't associated) */
++	MT7915_RANDOM_EXPECT(r, rec->bss == bss && (r->chip.bss[bss].active ||
++			     sdata->vif.type != NL80211_IFTYPE_AP),
++			     "%s: the chip hasn't its BSS", name);
++	MT7915_RANDOM_EXPECT(r, r->chip.bss[bss].beacon ==
++			     sdata->vif.bss_conf.enable_beacon,
++			     "%s: beacons %d in the chip, %d here", name,
++			     r->chip.bss[bss].beacon,
++			     sdata->vif.bss_conf.enable_beacon);
++	if (!on)
++		return;
++	MT7915_RANDOM_EXPECT(r, sdata->vif.bss_conf.enable_beacon ||
++			     sdata->local->scanning, "%s: no beacons", name);
++	MT7915_RANDOM_EXPECT(r, rec->state == CONN_STATE_PORT_SECURE,
++			     "%s: its entry in the chip is off", name);
++	if (!sdata->local->scanning)
++		MT7915_RANDOM_EXPECT(r, mphy->chandef.chan == chan &&
++				     !mphy->offchannel &&
++				     r->chip.chan[mphy->band_idx] == chan->hw_value,
++				     "%s: channel %d in the chip, %d (%d) in the driver for %d",
++				     name, r->chip.chan[mphy->band_idx],
++				     mphy->chandef.chan->hw_value,
++				     mphy->offchannel, chan->hw_value);
++	mt7915_random_test_check_keys(r, sdata);
++}
++
++static void mt7915_random_test_check_sessions(struct mt7915_random *r,
++					      struct sta_info *sta,
++					      struct mt7915_random_rec *rec)
++{
++	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->sta.drv_priv;
++	struct tid_ampdu_tx *tid_tx;
++	struct mt76_txq *mtxq;
++	bool on;
++	int tid;
++
++	for (tid = 0; tid < 8; tid++) {
++		on = test_bit(tid, sta->ampdu_mlme.agg_session_valid);
++		MT7915_RANDOM_EXPECT(r, on == !!rcu_access_pointer(wcid->aggr[tid]),
++				     "%pM: its session %d: %d in mac80211",
++				     sta->addr, tid, on);
++		MT7915_RANDOM_EXPECT(r, !wcid->sta || on == !!(rec->rx_ba & BIT(tid)),
++				     "%pM: its session %d: %d, the chip %02x",
++				     sta->addr, tid, on, rec->rx_ba);
++
++		mtxq = (struct mt76_txq *)sta->sta.txq[tid]->drv_priv;
++		MT7915_RANDOM_EXPECT(r, mtxq->wcid == wcid->idx,
++				     "%pM: its queue %d is for %d", sta->addr,
++				     tid, mtxq->wcid);
++		tid_tx = rcu_dereference_protected_tid_tx(sta, tid);
++		on = tid_tx && test_bit(HT_AGG_STATE_OPERATIONAL, &tid_tx->state);
++		if (tid_tx && (!on ||
++			       test_bit(HT_AGG_STATE_STOPPING, &tid_tx->state) ||
++			       test_bit(HT_AGG_STATE_WANT_STOP, &tid_tx->state)))
++			continue;
++		MT7915_RANDOM_EXPECT(r, on == mtxq->aggr,
++				     "%pM: our session %d: %d in mac80211",
++				     sta->addr, tid, on);
++		MT7915_RANDOM_EXPECT(r, !wcid->sta || on == !!(rec->tx_ba & BIT(tid)),
++				     "%pM: our session %d: %d, the chip %02x",
++				     sta->addr, tid, on, rec->tx_ba);
++	}
++}
++
++/* the agreements of one station; returns how many it has */
++static int mt7915_random_test_check_twt(struct mt7915_random *r,
++					struct mt7915_sta *msta, const u8 *addr)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++) {
++		int id = msta->twt.flow[i].table_id;
++
++		if (!(msta->twt.flowid_mask & BIT(i)))
++			continue;
++		MT7915_RANDOM_EXPECT(r, r->dev->twt.table_mask & BIT(id),
++				     "%pM: its TWT entry %d is free", addr, id);
++		MT7915_RANDOM_EXPECT(r, r->chip.twt[id].used &&
++				     r->chip.twt[id].wcid == msta->wcid.idx &&
++				     r->chip.twt[id].flow == i,
++				     "%pM: the chip hasn't its TWT agreement %d",
++				     addr, i);
++	}
++	return hweight8(msta->twt.flowid_mask);
++}
++
++static int mt7915_random_test_check_sta(struct mt7915_random *r,
++					struct sta_info *sta)
++{
++	struct mt76_phy *mphy = sta->local->hw.priv;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->sta.drv_priv;
++	struct mt7915_random_rec *rec;
++	const char *name = sta->sdata->name;
++
++	MT7915_RANDOM_EXPECT(r, sta->uploaded, "%s: %pM isn't in the driver",
++			     name, sta->addr);
++	if (!sta->uploaded)
++		return 0;
++
++	rec = mt7915_random_test_check_wcid(r, &msta->wcid, sta->addr);
++	MT7915_RANDOM_EXPECT(r, msta->wcid.phy_idx == mphy->band_idx,
++			     "%s: %pM: radio %d", name, sta->addr,
++			     msta->wcid.phy_idx);
++	MT7915_RANDOM_EXPECT(r, msta->vif == (void *)sta->sdata->vif.drv_priv,
++			     "%s: %pM is somebody else's", name, sta->addr);
++	MT7915_RANDOM_EXPECT(r, ether_addr_equal(rec->addr, sta->addr) &&
++			     rec->bss == msta->vif->mt76.idx,
++			     "%s: %pM is %pM of BSS %d in the chip", name,
++			     sta->addr, rec->addr, rec->bss);
++	/* (Not taken back when it is shut out again. One that has gone to
++	 * another access point has no wcid.sta any more.)
++	 */
++	MT7915_RANDOM_EXPECT(r, sta->sta_state < IEEE80211_STA_ASSOC ||
++			     !msta->wcid.sta ?
++			     rec->state == CONN_STATE_DISCONNECT :
++			     rec->state == CONN_STATE_PORT_SECURE ||
++			     (rec->state == CONN_STATE_CONNECT &&
++			      sta->sta_state == IEEE80211_STA_ASSOC),
++			     "%s: %pM is in state %d (%d), the chip in %d", name,
++			     sta->addr, sta->sta_state, msta->wcid.sta,
++			     rec->state);
++	/* (the frames of one with a TWT agreement aren't held back) */
++	MT7915_RANDOM_EXPECT(r, !msta->wcid.sta ||
++			     (msta->ps.dozing == rec->dozes &&
++			      test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags) ==
++			      (rec->dozes && !msta->twt.flowid_mask)),
++			     "%s: %pM dozes: %d (flags %lx), in the chip %d",
++			     name, sta->addr, msta->ps.dozing, msta->wcid.flags,
++			     rec->dozes);
++	if (sta->sta.txq[0])
++		mt7915_random_test_check_sessions(r, sta, rec);
++	return mt7915_random_test_check_twt(r, msta, sta->addr);
++}
++
++/* The chip takes what a client sends for the entry with the lowest index that
++ * has its address, so this has to be the one of its latest association. When
++ * that one has gone, it is the one before it, unless that had to go already
++ * because the client was let on at the later one.
++ */
++static void mt7915_random_test_check_roam(struct mt7915_random *r, int c)
++{
++	const struct mt7915_random_rec *rec = r->chip.rec;
++	struct sta_info *sta, *latest = NULL, *let_on = NULL;
++	struct mt76_wcid *wcid;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(r->ndev); i++) {
++		sta = mt7915_random_test_sta(r->ndev[i], c);
++		if (!sta || sta->sta_state < IEEE80211_STA_ASSOC)
++			continue;
++		if (!latest || sta->assoc_at > latest->assoc_at)
++			latest = sta;
++		if (sta->sta_state == IEEE80211_STA_AUTHORIZED &&
++		    (!let_on || sta->assoc_at > let_on->assoc_at))
++			let_on = sta;
++	}
++	for (i = 0; i < ARRAY_SIZE(r->ndev) && let_on; i++) {
++		sta = mt7915_random_test_sta(r->ndev[i], c);
++		if (!sta || sta->assoc_at >= let_on->assoc_at)
++			continue;
++		wcid = (struct mt76_wcid *)sta->sta.drv_priv;
++		MT7915_RANDOM_EXPECT(r, !wcid->sta,
++				     "%s: %pM has gone to %s, but is still in use",
++				     sta->sdata->name, sta->addr,
++				     let_on->sdata->name);
++	}
++	if (!latest || latest->assoc_at < r->let_on[c])
++		return;
++	wcid = (struct mt76_wcid *)latest->sta.drv_priv;
++	MT7915_RANDOM_EXPECT(r, wcid->sta && rec[wcid->idx].rx,
++			     "%s: %pM is there, but isn't heard (%d, %d)",
++			     latest->sdata->name, latest->addr, wcid->sta,
++			     rec[wcid->idx].rx);
++	for (i = 0; i < wcid->idx; i++)
++		MT7915_RANDOM_EXPECT(r, !rec[i].used || !rec[i].rx ||
++				     rec[i].state == CONN_STATE_DISCONNECT ||
++				     !ether_addr_equal(rec[i].addr, latest->addr),
++				     "%s: %pM is heard as %d, not %d",
++				     latest->sdata->name, latest->addr, i,
++				     wcid->idx);
++}
++
++static void mt7915_random_test_check_radio(struct mt7915_random *r,
++					   struct ieee80211_hw *hw, int num_sta)
++{
++	struct ieee80211_local *local = hw_to_local(hw);
++	struct mt76_phy *mphy = hw->priv;
++	int i;
++
++	MT7915_RANDOM_EXPECT(r, mphy->num_sta == num_sta,
++			     "radio %d: %d stations of %d", mphy->band_idx,
++			     mphy->num_sta, num_sta);
++	MT7915_RANDOM_EXPECT(r, test_bit(MT76_STATE_RUNNING, &mphy->state) ==
++			     !!local->open_count, "radio %d: %d open, state %lx",
++			     mphy->band_idx, local->open_count, mphy->state);
++	MT7915_RANDOM_EXPECT(r, !test_bit(MT76_RESET, &mphy->state) &&
++			     !test_bit(MT76_MCU_RESET, &mphy->state),
++			     "radio %d: still in a reset: %lx", mphy->band_idx,
++			     mphy->state);
++	if (local->scanning)
++		return;
++	MT7915_RANDOM_EXPECT(r, !test_bit(MT76_SCANNING, &mphy->state),
++			     "radio %d: still scans: %lx", mphy->band_idx,
++			     mphy->state);
++	for (i = 0; i < hw->queues; i++)
++		MT7915_RANDOM_EXPECT(r, !ieee80211_queue_stopped(hw, i),
++				     "radio %d: queue %d is stopped",
++				     mphy->band_idx, i);
++}
++
++/* what is left in the tables, once everything there is has been found */
++static void mt7915_random_test_check_tables(struct mt7915_random *r, u64 vifs,
++					    int twt)
++{
++	struct mt7915_dev *dev = r->dev;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7915_twt_flow *flow;
++	int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(r->live); i++) {
++		struct mt76_wcid *wcid = rcu_access_pointer(mdev->wcid[i]);
++		struct mt7915_random_rec *rec = &r->chip.rec[i];
++
++		MT7915_RANDOM_EXPECT(r, wcid == r->live[i],
++				     "entry %d of the table: %s", i,
++				     r->live[i] ? "another" : "left over");
++		MT7915_RANDOM_EXPECT(r, !!r->live[i] ==
++				     !!(mdev->wcid_mask[i / 32] & BIT(i % 32)),
++				     "index %d is %s", i,
++				     r->live[i] ? "free" : "taken");
++		MT7915_RANDOM_EXPECT(r, r->live[i] || !rec->used ||
++				     rec->state == CONN_STATE_DISCONNECT,
++				     "the chip still has %pM (%d)", rec->addr, i);
++	}
++	MT7915_RANDOM_EXPECT(r, mdev->vif_mask == vifs, "BSSes %llx for %llx",
++			     mdev->vif_mask, vifs);
++	for (i = 0; i < ARRAY_SIZE(r->chip.bss); i++)
++		MT7915_RANDOM_EXPECT(r, !r->chip.bss[i].active || vifs & BIT_ULL(i),
++				     "the chip still has BSS %d", i);
++
++	mt7915_random_test_check_list(r, "sta_poll_list", &mdev->sta_poll_list,
++				      &mdev->sta_poll_lock,
++				      offsetof(struct mt76_wcid, poll_list));
++	mt7915_random_test_check_list(r, "sta_rc_list", &dev->sta_rc_list,
++				      &mdev->sta_poll_lock,
++				      offsetof(struct mt7915_sta, rc_list));
++	mt7915_random_test_check_list(r, "wcid_list", &mdev->wcid_list,
++				      &mdev->status_lock,
++				      offsetof(struct mt76_wcid, list));
++	for (i = 0; i < 2; i++)
++		mt7915_random_test_check_list(r, "tx_list",
++					      &mdev->phys[i]->tx_list,
++					      &mdev->phys[i]->tx_lock,
++					      offsetof(struct mt76_wcid, tx_list));
++
++	list_for_each_entry(flow, &dev->twt_list, list) {
++		struct mt7915_sta *msta = NULL;
++
++		for (i = 0; i < ARRAY_SIZE(r->live); i++) {
++			msta = (struct mt7915_sta *)r->live[i];
++			if (msta && msta->wcid.sta && flow >= msta->twt.flow &&
++			    flow < msta->twt.flow + ARRAY_SIZE(msta->twt.flow))
++				break;
++		}
++		MT7915_RANDOM_EXPECT(r, i < ARRAY_SIZE(r->live),
++				     "a TWT agreement of one that is gone");
++		if (i == ARRAY_SIZE(r->live) || ++n > ARRAY_SIZE(r->chip.twt))
++			break;
++	}
++	MT7915_RANDOM_EXPECT(r, n == twt && dev->twt.n_agrt == twt &&
++			     hweight32(dev->twt.table_mask) == twt,
++			     "%d TWT agreements: %d listed, %d counted, table %x",
++			     twt, n, dev->twt.n_agrt, dev->twt.table_mask);
++	for (n = 0, i = 0; i < ARRAY_SIZE(r->chip.twt); i++)
++		n += r->chip.twt[i].used;
++	MT7915_RANDOM_EXPECT(r, n == twt, "%d TWT agreements, %d in the chip",
++			     twt, n);
++}
++
++/* mac80211, the driver and the chip agree. While Wi-Fi stays off (!@up), the
++ * last two have nothing.
++ */
++static void mt7915_random_test_check(struct mt7915_random *r, bool up)
++{
++	struct mt7915_dev *dev = r->dev;
++	struct ieee80211_hw *hw[] = { dev->mt76.hw, mt7915_ext_phy(dev)->mt76->hw };
++	struct ieee80211_sub_if_data *sdata;
++	struct ieee80211_local *local;
++	struct sta_info *sta;
++	u64 vifs = 0;
++	int i, n, twt = 0;
++
++	mt7915_recovery_test_expect_users(r->test, hw[0]);
++	mt7915_recovery_test_expect_users(r->test, hw[1]);
++
++	memset(r->live, 0, sizeof(r->live));
++	wiphy_lock(hw[0]->wiphy);
++	mutex_lock_nested(&hw[1]->wiphy->mtx, SINGLE_DEPTH_NESTING);
++	mutex_lock(&dev->mt76.mutex);
++	r->live[dev->mt76.global_wcid.idx] = &dev->mt76.global_wcid;
++	for (i = 0; i < ARRAY_SIZE(hw) && up; i++) {
++		struct mt7915_phy *phy = mt7915_hw_phy(hw[i]);
++		u64 omacs = 0;
++
++		local = hw_to_local(hw[i]);
++		list_for_each_entry(sdata, &local->interfaces, list)
++			mt7915_random_test_check_iface(r, sdata, &vifs, &omacs);
++		MT7915_RANDOM_EXPECT(r, phy->omac_mask == omacs,
++				     "radio %d: MACs %llx for %llx", i,
++				     (u64)phy->omac_mask, omacs);
++		n = 0;
++		list_for_each_entry(sta, &local->sta_list, list) {
++			twt += mt7915_random_test_check_sta(r, sta);
++			n++;
++		}
++		mt7915_random_test_check_radio(r, hw[i], n);
++	}
++	mt7915_random_test_check_tables(r, vifs, twt);
++	for (i = 0; i < MT7915_RANDOM_CLIENTS && up; i++)
++		mt7915_random_test_check_roam(r, i);
++	MT7915_RANDOM_EXPECT(r, !r->lost, "%d commands for what isn't there",
++			     r->lost);
++	mutex_unlock(&dev->mt76.mutex);
++	mutex_unlock(&hw[1]->wiphy->mtx);
++	wiphy_unlock(hw[0]->wiphy);
++}
++
++/* --- the run -------------------------------------------------------------- */
++
++/* Nothing goes on any more but a scan and mac80211's timers. False if Wi-Fi
++ * stays off.
++ */
++static bool mt7915_random_test_quiet(struct mt7915_random *r)
++{
++	struct mt7915_dev *dev = r->dev;
++	int i, n;
++
++	/* what the works still had to do can bring the next reset */
++	for (n = 0; n < 3; n++) {
++		mt7915_recovery_test_settle(r->test);
++		if (n == 1) {
++			WRITE_ONCE(r->again, 0);
++			WRITE_ONCE(r->fuse, -1);
++		}
++		/* nobody waited for an answer */
++		if (READ_ONCE(r->hung) && !dev->recovery.held)
++			mt7915_random_test_wdt(dev);
++		for (i = 0; i < 2; i++) {
++			struct wiphy *wiphy = dev->mt76.phys[i]->hw->wiphy;
++
++			wiphy_lock(wiphy);
++			wiphy_work_flush(wiphy, NULL);
++			wiphy_unlock(wiphy);
++		}
++		flush_work(&dev->rc_work);
++		mt7915_random_test_worker(r);
++	}
++	return mt7915_recovery_test_settle(r->test);
++}
++
++/* The wait after so many resets is over. */
++static bool mt7915_random_test_unhold(struct mt7915_random *r)
++{
++	bool up;
++
++	mt7915_recovery_test_wait_over(r->dev);
++	up = mt7915_random_test_quiet(r);
++	mt7915_random_test_note(r);
++	MT7915_RANDOM_EXPECT(r, up, "Wi-Fi doesn't come back");
++	return up;
++}
++
++static void mt7915_random_test_step(struct mt7915_random *r)
++{
++	struct mt7915_dev *dev = r->dev;
++	bool up, held = dev->recovery.held, fault;
++	struct mt7915_random_step s;
++	char with[16] = "";
++	int ret, fuse = -1;
++
++	mt7915_random_test_pick(r, &s);
++	fault = !held && mt7915_random_test_rnd(r, 10) < 4;
++	r->died = 0;
++	r->wdt = mt7915_random_test_rnd(r, 2);
++	r->later = mt7915_random_test_rnd(r, 120);
++	r->again = 0;
++	if (fault) {
++		fuse = mt7915_random_test_rnd(r, 12);
++		switch (mt7915_random_test_rnd(r, 12)) {
++		case 0:	/* until Wi-Fi stays off */
++			r->again = 4;
++			break;
++		case 1 ... 4:
++			r->again = 1;
++			break;
++		}
++		/* long after the last one, for the most part */
++		if (mt7915_random_test_rnd(r, 4))
++			dev->recovery.restarted -= 61 * HZ;
++	}
++	if (s.op->need & NEED_CLIENT)
++		snprintf(with, sizeof(with), " client %d", s.c);
++	kunit_info(r->test, "seed %u, step %d: %s%s %s (%08x)%s; dies after %d (%d), %d times after %d\n",
++		   r->seed, r->step, mt7915_random_names[s.i], with, s.op->name,
++		   s.arg, held ? " while Wi-Fi is off" : "", fuse, r->wdt,
++		   r->again, r->later);
++	WRITE_ONCE(r->fuse, fuse);
++
++	ret = s.op->run(r, &s);
++	/* it needed fewer commands than that */
++	if (fault && !r->died)
++		mt7915_random_test_die(r, true);
++	up = mt7915_random_test_quiet(r);
++	mt7915_random_test_note(r);
++	MT7915_RANDOM_EXPECT(r, !ret || fault || held, "failed: %d", ret);
++	if (ret && up && mt7915_random_test_can(r, &s)) {
++		kunit_info(r->test, "it failed (%d): again\n", ret);
++		ret = s.op->run(r, &s);
++		MT7915_RANDOM_EXPECT(r, !ret, "failed again: %d", ret);
++		up = mt7915_random_test_quiet(r);
++		mt7915_random_test_note(r);
++	}
++	if (up && mt7915_random_test_rnd(r, 2)) {
++		mt7915_random_test_sent(r, 1 + mt7915_random_test_rnd(r, 8),
++					mt7915_random_test_rnd(r, 4));
++		mt7915_random_test_worker(r);
++	}
++	mt7915_random_test_check(r, up);
++	if (!up && !mt7915_random_test_rnd(r, 3))
++		mt7915_random_test_check(r, mt7915_random_test_unhold(r));
++}
++
++/* The client has associated with another access point since. When it is let on
++ * there, the frames that the chip still has for this one are completed without
++ * it, and their airtime stays with it.
++ */
++static bool mt7915_random_test_left(struct mt7915_random *r,
++				    struct sta_info *sta)
++{
++	int c;
++
++	for (c = 0; c < MT7915_RANDOM_CLIENTS; c++)
++		if (ether_addr_equal(sta->addr, mt7915_random_clients[c]))
++			return sta->assoc_at < r->assoc[c];
++	return false;
++}
++
++/* what still waits for a station or an interface */
++static bool mt7915_random_test_waits(struct mt7915_random *r, const char *name,
++				     const u8 *addr, struct mt76_wcid *wcid,
++				     struct ieee80211_txq *txq, bool tell)
++{
++	struct txq_info *txqi = txq ? to_txq_info(txq) : NULL;
++	unsigned long frames = 0, bytes;
++	bool pktid;
++
++	if (txq)
++		ieee80211_txq_get_depth(txq, &frames, &bytes);
++	spin_lock_bh(&r->dev->mt76.status_lock);
++	pktid = !idr_is_empty(&wcid->pktid);
++	spin_unlock_bh(&r->dev->mt76.status_lock);
++	if (!frames && !pktid && !atomic_read(&wcid->non_aql_packets) &&
++	    !atomic_read(&wcid->tx_inflight) &&
++	    skb_queue_empty_lockless(&wcid->tx_pending) &&
++	    skb_queue_empty_lockless(&wcid->tx_offchannel))
++		return false;
++	if (tell)
++		MT7915_RANDOM_EXPECT(r, false,
++				     "%s: %pM (%d, flags %lx): %lu frames wait (listed %d, flags %lx), %d + %d are in flight, %d for a status, %u + %u pending",
++				     name, addr, txq ? txq->tid : -1, wcid->flags,
++				     frames, txqi && !list_empty(&txqi->schedule_order),
++				     txqi ? txqi->flags : 0,
++				     atomic_read(&wcid->non_aql_packets),
++				     atomic_read(&wcid->tx_inflight), pktid,
++				     skb_queue_len_lockless(&wcid->tx_pending),
++				     skb_queue_len_lockless(&wcid->tx_offchannel));
++	return true;
++}
++
++static bool mt7915_random_test_all_sent(struct mt7915_random *r, bool tell)
++{
++	struct mt76_dev *mdev = &r->dev->mt76;
++	struct ieee80211_sub_if_data *sdata;
++	struct ieee80211_local *local;
++	struct mt7915_vif *mvif;
++	struct sta_info *sta;
++	int i, n, tokens = 0, airtime, mcast;
++	bool waits = false;
++
++	for (i = 0; i < MT76_INDEXED_TOKENS; i++)
++		tokens += !!READ_ONCE(mdev->tx_tokens->meta[i].skb);
++	if (tell)
++		MT7915_RANDOM_EXPECT(r, !tokens, "%d frames in the chip", tokens);
++
++	for (i = 0; i < 2; i++) {
++		local = hw_to_local(mdev->phys[i]->hw);
++		wiphy_lock(local->hw.wiphy);
++		list_for_each_entry(sdata, &local->interfaces, list) {
++			mvif = (struct mt7915_vif *)sdata->vif.drv_priv;
++			if (ieee80211_sdata_running(sdata))
++				waits |= mt7915_random_test_waits(r, sdata->name,
++						sdata->vif.addr, &mvif->sta.wcid,
++						sdata->vif.txq, tell);
++		}
++		airtime = atomic_read(&local->aql_total_pending_airtime);
++		mcast = atomic_read(&local->aql_mc_pending_airtime);
++		waits |= airtime || mcast;
++		if (tell)
++			MT7915_RANDOM_EXPECT(r, !airtime && !mcast,
++					     "radio %d: %d us of airtime in flight, %d of multicast",
++					     i, airtime, mcast);
++		list_for_each_entry(sta, &local->sta_list, list) {
++			for (n = 0; n < ARRAY_SIZE(sta->sta.txq); n++)
++				waits |= mt7915_random_test_waits(r,
++						sta->sdata->name, sta->addr,
++						(void *)sta->sta.drv_priv,
++						sta->sta.txq[n], tell);
++			if (mt7915_random_test_left(r, sta))
++				continue;
++			for (n = 0; n < IEEE80211_NUM_ACS; n++) {
++				airtime = atomic_read(&sta->airtime[n].aql_tx_pending);
++				waits |= airtime;
++				if (tell)
++					MT7915_RANDOM_EXPECT(r, !airtime,
++						"%s: %pM has %d us of airtime in flight in %d",
++						sta->sdata->name, sta->addr,
++						airtime, n);
++			}
++		}
++		wiphy_unlock(local->hw.wiphy);
++	}
++	return !tokens && !waits;
++}
++
++/* The clients are awake and answer, and every frame gets out. Then all
++ * interfaces are closed.
++ */
++static void mt7915_random_test_end(struct mt7915_random *r)
++{
++	struct mt7915_dev *dev = r->dev;
++	struct sta_info *sta;
++	int i, n;
++
++	if (dev->recovery.held)
++		mt7915_random_test_unhold(r);
++	for (i = 0; i < 2; i++) {
++		struct ieee80211_hw *hw = dev->mt76.phys[i]->hw;
++
++		wiphy_lock(hw->wiphy);
++		list_for_each_entry(sta, &hw_to_local(hw)->sta_list, list) {
++			struct mt7915_sta *msta = (void *)sta->sta.drv_priv;
++
++			if (msta->ps.dozing)
++				mt7915_random_test_ps(r, msta->wcid.idx, false);
++		}
++		wiphy_unlock(hw->wiphy);
++	}
++	/* (the kernel's IPv6 can have another one to send at any time) */
++	for (n = 0; !mt7915_random_test_all_sent(r, n == 200) && n < 200; n++) {
++		mt7915_random_test_sent(r, 8, true);
++		mt7915_random_test_worker(r);
++		msleep(20);
++	}
++	mt7915_random_test_check(r, true);
++
++	for (i = 0; i < ARRAY_SIZE(r->ndev); i++)
++		mt7915_recovery_test_close(r->ndev[i]);
++	mt7915_random_test_check(r, mt7915_random_test_quiet(r));
++	kunit_info(r->test, "seed %u: %d resets, with %d clients, %d sessions, %d dozing, %d TWT agreements\n",
++		   r->seed, r->resets, r->clients, r->sessions, r->dozing,
++		   r->agreements);
++}
++
++static void mt7915_random_test_done(void *data)
++{
++	struct mt7915_random *r = data;
++
++	WRITE_ONCE(r->again, 0);
++	WRITE_ONCE(r->fuse, -1);
++	if (!mt7915_recovery_test_settle(NULL))
++		mt7915_recovery_test_wait_over(r->dev);
++}
++
++/* In the world domain, which the test device is in, 5 GHz is for those that
++ * have heard an access point there.
++ */
++static void mt7915_random_test_allow_5ghz(struct ieee80211_hw *hw)
++{
++	struct ieee80211_supported_band *sband =
++		hw->wiphy->bands[NL80211_BAND_5GHZ];
++	int i;
++
++	rtnl_lock();
++	wiphy_lock(hw->wiphy);
++	for (i = 0; i < sband->n_channels; i++)
++		sband->channels[i].flags &= ~IEEE80211_CHAN_NO_IR;
++	wiphy_unlock(hw->wiphy);
++	rtnl_unlock();
++}
++
++static void mt7915_random_test(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
++	struct mt7915_random *r = &mt7915_random;
++	int i;
++
++	memset(r, 0, sizeof(*r));
++	r->test = test;
++	r->dev = dev;
++	r->seed = *(const u32 *)test->param_value;
++	r->fuse = -1;
++	prandom_seed_state(&r->rnd, r->seed);
++	mt76_test_fake->mcu_hook = mt7915_random_test_mcu;
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++			mt7915_random_test_done, r), 0);
++	mt7915_random_test_allow_5ghz(mt7915_ext_phy(dev)->mt76->hw);
++	for (i = 0; i < ARRAY_SIZE(r->ndev); i++)
++		mt7915_random_test_make(r, i);
++
++	/* what follows the first mistake says little */
++	for (; r->step < MT7915_RANDOM_STEPS && !r->bad; r->step++)
++		mt7915_random_test_step(r);
++	if (!r->bad)
++		mt7915_random_test_end(r);
++}
++
++static const void *mt7915_random_test_seed(const void *prev, char *desc)
++{
++	static u32 seed;
++	static int n;
++
++	n = prev ? n + 1 : 0;
++	if (n == MT7915_RANDOM_SEEDS)
++		return NULL;
++	seed = random_seed++;
++	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "seed %u", seed);
++	return &seed;
++}
++
++static struct kunit_case mt7915_random_test_cases[] = {
++	KUNIT_CASE_PARAM(mt7915_random_test, mt7915_random_test_seed),
++	{}
++};
++
++static struct kunit_suite mt7915_random_test_suite = {
++	.name = "mt7915-random",
++	.test_cases = mt7915_random_test_cases,
++};
++
++kunit_test_suites(&mt7915_random_test_suite);
+diff --git a/mt7915/tests/recovery-test.c b/mt7915/tests/recovery-test.c
+index 97fc11da..d38a3a4a 100644
+--- a/mt7915/tests/recovery-test.c
++++ b/mt7915/tests/recovery-test.c
+@@ -46,6 +46,7 @@ enum mt7915_recovery_hang {
+ 	HANG_QUEUES,		/* an interface's queue parameters */
+ 	HANG_STATION,		/* a new station */
+ 	HANG_IFACE,		/* a new interface of the first radio */
++	HANG_CHANNEL,		/* a channel */
+ };
+ 
+ static struct {
+@@ -80,6 +81,9 @@ static bool mt7915_recovery_test_hangs(const struct mt76_test_msg *msg)
+ 	if (mt7915_recovery.hang_on == HANG_IFACE &&
+ 	    (msg->cmd != MCU_EXT_CMD(DEV_INFO_UPDATE) || msg->data[1]))
+ 		return false;
++	if (mt7915_recovery.hang_on == HANG_CHANNEL &&
++	    msg->cmd != MCU_EXT_CMD(CHANNEL_SWITCH))
++		return false;
+ 	if (hang > 0)
+ 		WRITE_ONCE(mt7915_recovery.hang, hang - 1);
+ 	return true;
+@@ -325,6 +329,48 @@ static void mt7915_recovery_test_add_client(struct kunit *test,
+ 	KUNIT_ASSERT_EQ(test, ret, 0);
+ }
+ 
++/* mac80211's entry of a client of an access point */
++static struct sta_info *mt7915_recovery_test_sta(struct net_device *ap,
++						 const u8 *addr)
++{
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(ap);
++	struct sta_info *sta;
++
++	lockdep_assert_held(&sdata->local->hw.wiphy->mtx);
++
++	list_for_each_entry(sta, &sdata->local->sta_list, list)
++		if (sta->sdata == sdata && ether_addr_equal(sta->addr, addr))
++			return sta;
++	return NULL;
++}
++
++/* a new key made of @byte, for a client or for all of them (no @addr) */
++static int mt7915_recovery_test_key(struct net_device *ap, const u8 *addr,
++				    int idx, u32 cipher, u8 byte)
++{
++	struct wiphy *wiphy = ap->ieee80211_ptr->wiphy;
++	const struct cfg80211_ops *ops = wiphy_to_rdev(wiphy)->ops;
++	u8 tk[WLAN_KEY_LEN_CCMP];
++	struct key_params key = {
++		.key = tk,
++		.key_len = sizeof(tk),
++		.cipher = cipher,
++	};
++	int ret;
++
++	memset(tk, byte, sizeof(tk));
++	rtnl_lock();
++	wiphy_lock(wiphy);
++	ret = ops->add_key(wiphy, ap, -1, idx, !!addr, addr, &key);
++	if (!ret && !addr)
++		ret = cipher == WLAN_CIPHER_SUITE_AES_CMAC ?
++		      ops->set_default_mgmt_key(wiphy, ap, -1, idx) :
++		      ops->set_default_key(wiphy, ap, -1, idx, false, true);
++	wiphy_unlock(wiphy);
++	rtnl_unlock();
++	return ret;
++}
++
+ /* mac80211's restart of the first radio stops here, behind the interfaces,
+  * until the test completes the gate
+  */
+@@ -365,8 +411,7 @@ static void mt7915_recovery_test_add_gate(struct kunit *test,
+ }
+ 
+ /* an access point's beacon, on a channel of 2.4 GHz */
+-static void mt7915_recovery_test_start_ap(struct kunit *test, char *name,
+-					  char *freq)
++static int mt7915_recovery_test_iw_ap(char *name, char *freq)
+ {
+ 	/* the head: SSID "test" */
+ 	char *argv[] = { "/usr/sbin/iw", "dev", name, "ap", "start",
+@@ -375,7 +420,13 @@ static void mt7915_recovery_test_start_ap(struct kunit *test, char *name,
+ 		"00000000000000006400010000047465737401088284"
+ 		"8b960c121824", NULL };
+ 
+-	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_iw(argv), 0);
++	return mt7915_recovery_test_iw(argv);
++}
++
++static void mt7915_recovery_test_start_ap(struct kunit *test, char *name,
++					  char *freq)
++{
++	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_iw_ap(name, freq), 0);
+ }
+ 
+ static void mt7915_recovery_test_stop_ap(struct kunit *test, char *name)
+@@ -1095,6 +1146,74 @@ static void mt7915_recovery_test_crash_in_probe(struct kunit *test)
+ 	mt7915_recovery_test_expect_up(test, dev, &i);
+ }
+ 
++/* The firmware hangs on the channel as an access point is started. hostapd is
++ * told so, and starts it again after the reset: now the radio gets its channel.
++ */
++static void mt7915_recovery_test_crash_on_channel(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
++	struct net_device *ap;
++
++	ap = mt7915_recovery_test_iface(test, dev->mt76.hw, "krec0", "__ap");
++	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_open(ap), 0);
++	mt7915_recovery.hang_on = HANG_CHANNEL;
++	WRITE_ONCE(mt7915_recovery.hang, 1);
++	KUNIT_EXPECT_NE(test, mt7915_recovery_test_iw_ap("krec0", "2437"), 0);
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_settle(test));
++	KUNIT_EXPECT_EQ(test, dev->recovery.wm_reset_count, 1);
++
++	mt7915_recovery_test_start_ap(test, "krec0", "2437");
++	KUNIT_EXPECT_EQ(test, dev->mphy.chandef.chan->hw_value, 6);
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_channel_set(&dev->mphy));
++}
++
++/* A client has gone from one access point to another one, and the first still
++ * has it when the firmware crashes. After the restart it is again the second
++ * one that has the client in the chip, with its key. mac80211 knows that the
++ * first one's key isn't in there, and has counted right what that takes.
++ */
++static void mt7915_recovery_test_roamed(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_recovery_test_dev(test);
++	struct mt7915_recovery_ifaces i = mt7915_recovery_test_ifaces(test, dev);
++	const u8 *addr = mt7915_recovery_test_client;
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(i.ap);
++	struct wiphy *wiphy = dev->mt76.hw->wiphy;
++	struct ieee80211_key *key[2];
++	struct sta_info *sta[2];
++	struct net_device *ndev;
++
++	ndev = mt7915_recovery_test_iface(test, dev->mt76.hw, "krec2", "__ap");
++	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_open(ndev), 0);
++	mt7915_recovery_test_start_ap(test, "krec2", "2412");
++	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_key(i.ap, addr, 0,
++			WLAN_CIPHER_SUITE_CCMP, 1), 0);
++	mt7915_recovery_test_add_client(test, ndev);
++	KUNIT_ASSERT_EQ(test, mt7915_recovery_test_key(ndev, addr, 0,
++			WLAN_CIPHER_SUITE_CCMP, 2), 0);
++
++	mt7915_recovery_test_crash(dev);
++	KUNIT_EXPECT_TRUE(test, mt7915_recovery_test_settle(test));
++	KUNIT_EXPECT_EQ(test, dev->recovery.wm_reset_count, 1);
++
++	wiphy_lock(wiphy);
++	sta[0] = mt7915_recovery_test_sta(i.ap, addr);
++	key[0] = sta[0] ? wiphy_dereference(wiphy, sta[0]->ptk[0]) : NULL;
++	sta[1] = mt7915_recovery_test_sta(ndev, addr);
++	key[1] = sta[1] ? wiphy_dereference(wiphy, sta[1]->ptk[0]) : NULL;
++	wiphy_unlock(wiphy);
++	KUNIT_ASSERT_NOT_NULL(test, key[0]);
++	KUNIT_ASSERT_NOT_NULL(test, key[1]);
++	KUNIT_EXPECT_FALSE(test, ((struct mt76_wcid *)sta[0]->sta.drv_priv)->sta);
++	KUNIT_EXPECT_TRUE(test, ((struct mt76_wcid *)sta[1]->sta.drv_priv)->sta);
++	KUNIT_EXPECT_FALSE(test, key[0]->flags & KEY_FLAG_UPLOADED_TO_HARDWARE);
++	KUNIT_EXPECT_TRUE(test, key[1]->flags & KEY_FLAG_UPLOADED_TO_HARDWARE);
++
++	mt7915_recovery_test_del_client(test, i.ap);
++	KUNIT_EXPECT_EQ(test, sdata->crypto_tx_tailroom_needed_cnt -
++			      sdata->crypto_tx_tailroom_pending_dec, 0);
++}
++
+ /* the driver is unloaded while Wi-Fi stays off */
+ static void mt7915_recovery_test_unload(struct kunit *test)
+ {
+@@ -1126,6 +1245,8 @@ static struct kunit_case mt7915_recovery_test_cases[] = {
+ 	KUNIT_CASE(mt7915_recovery_test_hostapd_first),
+ 	KUNIT_CASE_SLOW(mt7915_recovery_test_radar_check),
+ 	KUNIT_CASE(mt7915_recovery_test_crash_in_probe),
++	KUNIT_CASE(mt7915_recovery_test_crash_on_channel),
++	KUNIT_CASE(mt7915_recovery_test_roamed),
+ 	KUNIT_CASE(mt7915_recovery_test_unload),
+ 	{}
+ };

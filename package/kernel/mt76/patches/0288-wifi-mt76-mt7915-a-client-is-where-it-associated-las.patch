@@ -1,0 +1,824 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:40 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a client is where it associated last,
+ after a reset too
+
+A client that moves between the router's access points has an entry on each of
+them until the old one is removed. The chip gives its frames to the entry with
+the lowest index, so the driver takes the others out of the search when the
+client associates, and drops them when it is let on.
+
+Which one was the latest went by the order of the calls. After a full reset
+mac80211 restores each radio on its own, in either order. When the radio with
+the old entry came last, that one counted as the client's new association: the
+one it used was taken out of the chip, and the client was cut off, though still
+associated, until it joined again. An access point that finished the client's
+handshake after it had moved on did the same without any reset.
+
+Number the associations, and keep the numbers through a restart. The rules are
+the same, but go by the number, whatever the order: the latest association is
+heard, and those before the latest one that was let on are dropped.
+
+All entries are in dev->wcid[], so one loop over it with the driver's mutex
+held replaces the walk over both radios' interfaces, and stations no longer
+point to each other.
+
+KUnit: a client that moved to the other radio and a reset, with each radio
+restored first, from either one to the other, let on or not
+(mt7915_main_test_rx_off_restart), and a late handshake
+(mt7915_main_test_rx_off_late). Both failed before. The driver's calls in
+random order (mt7915-random) found it.
+
+Fixes: 062c8acf9d65 ("wifi: mt76: mt7915: take other entries of a station out of the RX search")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ mt7915/main.c            | 228 ++++++++++++++-------------------
+ mt7915/mt7915.h          |  12 +-
+ mt7915/tests/main-test.c | 267 ++++++++++++++++++++++++++++-----------
+ 3 files changed, 298 insertions(+), 209 deletions(-)
+
+diff --git a/mt7915/main.c b/mt7915/main.c
+index e9e65b23..5a08a1c0 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1035,7 +1035,8 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	INIT_LIST_HEAD(&msta->rc_list);
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+ 	msta->vif = mvif;
+-	msta->rx_off_owner = NULL;
++	msta->authorized = false;
++	msta->rx_off = false;
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+@@ -1072,148 +1073,95 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	return 0;
+ }
+ 
+-struct drop_sta_iter {
+-	struct mt7915_dev *dev;
+-	struct ieee80211_hw *hw;
+-	struct ieee80211_vif *vif;
+-	u8 sta_addr[ETH_ALEN];
+-};
+-
+-static void
+-__mt7915_drop_sta(void *ptr, u8 *mac, struct ieee80211_vif *vif)
++/*
++ * A client has an entry on each access point it has associated with, until
++ * that one removes it. The next of them from @i on that is associated. (Not one
++ * that hasn't been re-added since a full reset: its WTBL slot may be someone
++ * else's now.)
++ */
++static struct mt7915_sta *
++mt7915_next_entry(struct mt7915_dev *dev, const u8 *addr, int *i)
+ {
+-	struct drop_sta_iter *data = ptr;
+-	struct mt7915_dev *dev = data->dev;
+-	struct ieee80211_sta *sta;
+-	struct mt7915_sta *msta;
+-	u16 idx;
++	lockdep_assert_held(&dev->mt76.mutex);
+ 
+-	if (vif == data->vif || vif->type != NL80211_IFTYPE_AP)
+-		return;
++	while (*i < ARRAY_SIZE(dev->mt76.wcid)) {
++		struct mt76_wcid *wcid;
++		struct ieee80211_sta *sta;
++		struct ieee80211_vif *vif;
++		struct mt7915_sta *msta;
+ 
+-	rcu_read_lock();
+-	sta = ieee80211_find_sta_by_ifaddr(data->hw, data->sta_addr, mac);
+-	if (!sta) {
+-		rcu_read_unlock();
+-		return;
+-	}
+-	msta = (struct mt7915_sta *)sta->drv_priv;
+-	idx = msta->wcid.idx;
+-	rcu_read_unlock();
++		wcid = rcu_dereference_protected(dev->mt76.wcid[(*i)++],
++						 lockdep_is_held(&dev->mt76.mutex));
++		sta = wcid_to_sta(wcid);
++		if (!sta || !ether_addr_equal(sta->addr, addr))
++			continue;
+ 
+-	/*
+-	 * The station can belong to the other band's wiphy, whose lock is
+-	 * not held here. mt76_sta_pre_rcu_remove() unpublishes the wcid under
+-	 * dev->mt76.mutex, so a station whose wcid is still published cannot
+-	 * be freed until the mutex is released.
+-	 */
+-	mutex_lock(&dev->mt76.mutex);
+-	if (rcu_access_pointer(dev->mt76.wcid[idx]) == &msta->wcid) {
+-		mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, false);
+-		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+-		msta->wcid.sta_disabled = 1;
+-		msta->wcid.sta = 0;
+-		msta->rx_off_owner = NULL;
++		msta = (struct mt7915_sta *)sta->drv_priv;
++		vif = container_of((void *)msta->vif, struct ieee80211_vif,
++				   drv_priv);
++		if (vif->type == NL80211_IFTYPE_AP &&
++		    !test_bit(MT_WCID_FLAG_RESET, &msta->wcid.flags))
++			return msta;
+ 	}
+-	mutex_unlock(&dev->mt76.mutex);
+-}
+-
+-static void
+-mt7915_drop_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+-		      struct ieee80211_sta *sta)
+-{
+-	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
+-	struct drop_sta_iter data = {
+-		.dev = dev,
+-		.hw = dev->mphy.hw,
+-		.vif = vif,
+-	};
+-
+-	if (vif->type != NL80211_IFTYPE_AP)
+-		return;
+ 
+-	memcpy(data.sta_addr, sta->addr, ETH_ALEN);
+-	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
+-
+-	if (!ext_phy)
+-		return;
+-
+-	data.hw = ext_phy->hw;
+-	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
++	return NULL;
+ }
+ 
+-static struct ieee80211_sta *
+-mt7915_rx_sta_get(struct mt7915_dev *dev, int idx)
++/* of these entries the one of the latest association, NULL if there is none */
++static struct mt7915_sta *
++mt7915_latest_entry(struct mt7915_dev *dev, const u8 *addr, bool authorized)
+ {
+-	struct mt76_wcid *wcid;
++	struct mt7915_sta *msta, *latest = NULL;
++	int i = 0;
++
++	while ((msta = mt7915_next_entry(dev, addr, &i)))
++		if ((msta->authorized || !authorized) &&
++		    (!latest || (s32)(msta->assoc_nr - latest->assoc_nr) > 0))
++			latest = msta;
+ 
+-	wcid = rcu_dereference_protected(dev->mt76.wcid[idx],
+-					 lockdep_is_held(&dev->mt76.mutex));
+-	return wcid_to_sta(wcid);
++	return latest;
+ }
+ 
+-/* The RX search of the hardware takes the lower wlan index of two entries
+- * with one address, so a new entry gets its frames only after the others
+- * left the search. An entry not re-added since a full reset is left
+- * alone: its WTBL slot may be someone else's now.
++/*
++ * The RX search of the hardware takes the lower wlan index of two entries
++ * with one address, so the client's latest association gets its frames only if
++ * the others are out of the search.
+  */
+-static void
+-mt7915_rx_off_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+-			struct ieee80211_sta *sta)
++static void mt7915_rx_search_update(struct mt7915_dev *dev, const u8 *addr)
+ {
+-	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+-	int i;
+-
+-	lockdep_assert_held(&dev->mt76.mutex);
+-
+-	if (vif->type != NL80211_IFTYPE_AP)
+-		return;
+-
+-	msta->rx_off_owner = NULL;
+-	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+-		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
+-		struct ieee80211_vif *other_vif;
+-		struct mt7915_sta *other_msta;
+-
+-		if (!other || other == sta ||
+-		    !ether_addr_equal(other->addr, sta->addr))
+-			continue;
+-
+-		other_msta = (struct mt7915_sta *)other->drv_priv;
+-		if (test_bit(MT_WCID_FLAG_RESET, &other_msta->wcid.flags))
+-			continue;
++	struct mt7915_sta *latest = mt7915_latest_entry(dev, addr, false);
++	struct mt7915_sta *msta;
++	int i = 0;
+ 
+-		other_vif = container_of((void *)other_msta->vif,
+-					 struct ieee80211_vif, drv_priv);
+-		if (other_vif->type != NL80211_IFTYPE_AP)
+-			continue;
++	while ((msta = mt7915_next_entry(dev, addr, &i)))
++		if (msta != latest && !msta->rx_off &&
++		    !mt7915_mcu_set_wtbl_rx(dev, &msta->wcid, false))
++			msta->rx_off = true;
+ 
+-		if (!mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, false))
+-			other_msta->rx_off_owner = msta;
+-	}
++	if (latest && latest->rx_off &&
++	    !mt7915_mcu_set_wtbl_rx(dev, &latest->wcid, true))
++		latest->rx_off = false;
+ }
+ 
+-static void
+-mt7915_rx_restore_other_sta(struct mt7915_dev *dev, struct mt7915_sta *msta)
++/* Once an access point has let the client on, it has left those before it. */
++static void mt7915_drop_left_entries(struct mt7915_dev *dev, const u8 *addr)
+ {
+-	int i;
+-
+-	lockdep_assert_held(&dev->mt76.mutex);
+-
+-	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+-		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
+-		struct mt7915_sta *other_msta;
+-
+-		if (!other)
+-			continue;
++	struct mt7915_sta *latest = mt7915_latest_entry(dev, addr, true);
++	struct mt7915_sta *msta;
++	int i = 0;
+ 
+-		other_msta = (struct mt7915_sta *)other->drv_priv;
+-		if (other_msta->rx_off_owner != msta)
++	while (latest && (msta = mt7915_next_entry(dev, addr, &i))) {
++		if ((s32)(latest->assoc_nr - msta->assoc_nr) <= 0)
+ 			continue;
+ 
+-		other_msta->rx_off_owner = NULL;
+-		if (!test_bit(MT_WCID_FLAG_RESET, &other_msta->wcid.flags))
+-			mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, true);
++		mt7915_mcu_add_sta(dev, container_of((void *)msta->vif,
++						     struct ieee80211_vif,
++						     drv_priv),
++				   wcid_to_sta(&msta->wcid),
++				   CONN_STATE_DISCONNECT, false);
++		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
++		msta->wcid.sta_disabled = 1;
++		msta->wcid.sta = 0;
+ 	}
+ }
+ 
+@@ -1227,6 +1175,11 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
++	/* not a new one if mac80211's restart brings it back */
++	if (ev == MT76_STA_EVENT_ASSOC &&
++	    (!msta->assoc_nr || !msta->vif->phy->restarting))
++		msta->assoc_nr = ++dev->assoc_nr;
++
+ 	/* Associated or authorized after a full reset, before mac80211's
+ 	 * restart has come to it.
+ 	 */
+@@ -1252,12 +1205,27 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta = 1;
+ 		msta->wcid.sta_disabled = 0;
+-		mt7915_rx_off_other_sta(dev, vif, sta);
++		msta->authorized = false;
++		msta->rx_off = false;
++		/* a restart can bring back the one it has left as the last */
++		mt7915_drop_left_entries(dev, sta->addr);
++		mt7915_rx_search_update(dev, sta->addr);
+ 
+ 		return 0;
+ 
+ 	case MT76_STA_EVENT_AUTHORIZE:
+-		return mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
++		msta->authorized = true;
++		mt7915_drop_left_entries(dev, sta->addr);
++		/* a later access point has let it on */
++		if (!msta->wcid.sta)
++			return 0;
++
++		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
++		/* that puts it back into the RX search */
++		msta->rx_off = false;
++		mt7915_rx_search_update(dev, sta->addr);
++
++		return ret;
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
+ 		/*
+@@ -1271,11 +1239,11 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			mt7915_mcu_add_sta(dev, vif, sta,
+ 					   CONN_STATE_DISCONNECT, false);
+ 		}
+-		/* left before it was authorized: the others stay in place */
+-		mt7915_rx_restore_other_sta(dev, msta);
+ 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta_disabled = 1;
+ 		msta->wcid.sta = 0;
++		/* it left before it was let on: the one before it goes on */
++		mt7915_rx_search_update(dev, sta->addr);
+ 		return 0;
+ 	}
+ 
+@@ -1286,7 +1254,7 @@ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+  * mac80211 calls this under the band's own wiphy lock, and the MT7986's
+  * two bands are two wiphys: the station's firmware entry, its WTBL and
+  * its wcid flags are also written by the other band's roaming check
+- * (__mt7915_drop_sta()) and by a reset, both under the driver mutex.
++ * (mt7915_drop_left_entries()) and by a reset, both under the driver mutex.
+  */
+ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
+@@ -1294,10 +1262,6 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	int ret;
+ 
+-	/* takes the mutex itself */
+-	if (ev == MT76_STA_EVENT_AUTHORIZE)
+-		mt7915_drop_other_sta(dev, vif, sta);
+-
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = __mt7915_mac_sta_event(dev, vif, sta, ev);
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1316,8 +1280,8 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 		mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+ 				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 
+-	/* none left pointing at it (the disassociation gave them back) */
+-	mt7915_rx_restore_other_sta(dev, msta);
++	/* (its disassociation has done it already) */
++	mt7915_rx_search_update(dev, sta->addr);
+ 
+ 	spin_lock_bh(&mdev->sta_poll_lock);
+ 	if (!list_empty(&msta->wcid.poll_list))
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index b2492b32..d035735b 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -200,8 +200,13 @@ struct mt7915_sta {
+ 	unsigned long changed;
+ 	unsigned long jiffies;
+ 
+-	/* entry whose association took this one out of the RX search */
+-	struct mt7915_sta *rx_off_owner;
++	/* A client that roams has an entry on each access point until the old
++	 * one is removed. Its associations count up, on all of them together
++	 * and through mac80211's restarts, which restore them in any order.
++	 */
++	u32 assoc_nr;
++	bool authorized;
++	bool rx_off;		/* taken out of the RX search for a later one */
+ 
+ 	struct {
+ 		u8 flowid_mask;
+@@ -447,6 +452,9 @@ struct mt7915_dev {
+ 	struct delayed_work hold_work;
+ 	wait_queue_head_t reset_wait;
+ 
++	/* clients' associations so far; under mt76.mutex */
++	u32 assoc_nr;
++
+ 	struct {
+ 		u32 state;
+ 		u32 wa_reset_count;
+diff --git a/mt7915/tests/main-test.c b/mt7915/tests/main-test.c
+index 57af49a0..23194a81 100644
+--- a/mt7915/tests/main-test.c
++++ b/mt7915/tests/main-test.c
+@@ -3561,7 +3561,7 @@ static void mt7915_main_test_drop_other_sta_real(struct kunit *test)
+ 	struct ieee80211_hw *hw = dev->mt76.hw;
+ 	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
+ 	struct ieee80211_vif *vif, *vif2;
+-	struct mt7915_sta *msta;
++	struct mt7915_sta *msta, *msta2;
+ 	struct sta_info *si, *si2;
+ 	struct mt76_test_msg *msg;
+ 	struct sta_rec_basic *basic;
+@@ -3575,9 +3575,18 @@ static void mt7915_main_test_drop_other_sta_real(struct kunit *test)
+ 	msta = (struct mt7915_sta *)si->sta.drv_priv;
+ 	msta->wcid.sta = 1;
+ 	msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
++	msta2 = (struct mt7915_sta *)si2->sta.drv_priv;
++	msta2->wcid.sta = 1;
++	msta2->assoc_nr = 1;
+ 	mt7915_main_test_clear(fake);
+ 
+-	mt7915_drop_other_sta(dev, vif2, &si2->sta);
++	mutex_lock(&dev->mt76.mutex);
++	/* not before it is let on */
++	mt7915_drop_left_entries(dev, addr);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++	msta2->authorized = true;
++	mt7915_drop_left_entries(dev, addr);
++	mutex_unlock(&dev->mt76.mutex);
+ 	msg = mt76_test_find_msg(fake, MCU_EXT_CMD(STA_REC_UPDATE));
+ 	KUNIT_ASSERT_NOT_NULL(test, msg);
+ 	KUNIT_EXPECT_EQ(test, msg->data[1], (u8)msta->wcid.idx);
+@@ -3591,10 +3600,15 @@ static void mt7915_main_test_drop_other_sta_real(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(STA_REC_UPDATE)), 1);
+ 
++	KUNIT_EXPECT_EQ(test, (int)msta2->wcid.sta, 1);
++
+ 	/* unpublished meanwhile: nothing sent */
+ 	mt7915_main_test_clear(fake);
++	msta->wcid.sta = 1;
+ 	rcu_assign_pointer(dev->mt76.wcid[msta->wcid.idx], NULL);
+-	mt7915_drop_other_sta(dev, vif2, &si2->sta);
++	mutex_lock(&dev->mt76.mutex);
++	mt7915_drop_left_entries(dev, addr);
++	mutex_unlock(&dev->mt76.mutex);
+ 	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
+ 	rcu_assign_pointer(dev->mt76.wcid[msta->wcid.idx], &msta->wcid);
+ 	synchronize_rcu();
+@@ -4287,10 +4301,9 @@ static void mt7915_main_test_sta_assoc(struct kunit *test)
+ 	mt7915_main_test_clear(fake);
+ }
+ 
+-/* Authorizing a station on an AP opens its port in the firmware. Another
+- * interface's entry for the same address (a station that roamed between
+- * our APs) would be dropped first, but mac80211 has none here, so nothing
+- * else is sent. On other interface types no such search happens.
++/* Authorizing a station opens its port in the firmware. An access point's
++ * earlier entry for the same address (a station that roamed between our APs)
++ * would be dropped first, but there is none here, so nothing else is sent.
+  */
+ static void mt7915_main_test_sta_authorize(struct kunit *test)
+ {
+@@ -4306,6 +4319,8 @@ static void mt7915_main_test_sta_authorize(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, mt7915_add_interface(hw, mesh), 0);
+ 	sta = mt7915_main_test_add_sta(test, hw, vif, 1);
+ 	peer = mt7915_main_test_add_sta(test, hw, mesh, 2);
++	mt7915_main_test_msta(sta)->wcid.sta = 1;
++	mt7915_main_test_msta(peer)->wcid.sta = 1;
+ 	mt7915_main_test_clear(fake);
+ 
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_ASSOC,
+@@ -4378,30 +4393,6 @@ static void mt7915_main_test_sta_event_locked(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&dev->mt76.mutex));
+ }
+ 
+-/* The roaming check itself: only other AP interfaces are searched. */
+-static void mt7915_main_test_drop_other_sta(struct kunit *test)
+-{
+-	struct mt7915_dev *dev = mt7915_main_test_dev(test);
+-	struct mt76_test_fake *fake = mt76_test_fake;
+-	struct ieee80211_hw *hw = dev->mt76.hw;
+-	struct ieee80211_vif *ap, *ap2, *mesh;
+-	struct drop_sta_iter data = { .dev = dev, .hw = hw };
+-
+-	ap = mt7915_main_test_ap(test, hw, 1);
+-	ap2 = mt7915_main_test_ap(test, hw, 2);
+-	mesh = mt7915_main_test_vif(test, NL80211_IFTYPE_MESH_POINT, 3);
+-	mt7915_main_test_clear(fake);
+-	data.vif = ap;
+-	data.sta_addr[0] = 0x02;
+-
+-	/* not the interface the station authorizes on, not a mesh */
+-	__mt7915_drop_sta(&data, ap->addr, ap);
+-	__mt7915_drop_sta(&data, mesh->addr, mesh);
+-	/* another AP mac80211 knows no such station on */
+-	__mt7915_drop_sta(&data, ap2->addr, ap2);
+-	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
+-}
+-
+ /* Disassociation tears down the station's TWT agreements, disconnects it
+  * in the firmware and stops tx to it.
+  */
+@@ -6754,8 +6745,8 @@ static void mt7915_main_test_check_wtbl_rx(struct kunit *test,
+ 	KUNIT_EXPECT_TRUE(test, msg->locked);
+ }
+ 
+-/* a station added on @hw and taken as associated earlier (its own
+- * association would take the others out of the RX search)
++/* a station added on @hw and taken as associated now (its own association
++ * would take the others out of the RX search)
+  */
+ static struct mt7915_sta *
+ mt7915_main_test_assoc_sta(struct kunit *test, struct ieee80211_hw *hw,
+@@ -6768,6 +6759,7 @@ mt7915_main_test_assoc_sta(struct kunit *test, struct ieee80211_hw *hw,
+ 	msta->wcid.sta = 1;
+ 	msta->wcid.sta_disabled = 0;
+ 	msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
++	msta->assoc_nr = ++mt7915_hw_dev(hw)->assoc_nr;
+ 	return msta;
+ }
+ 
+@@ -6776,10 +6768,10 @@ mt7915_main_test_assoc_sta(struct kunit *test, struct ieee80211_hw *hw,
+  * search takes the lower wlan index: its EAPOL 2/4 could reach the old
+  * interface. The new entry's association takes each other associated AP
+  * entry of its address out of the search (WTBL_RX, RV off), on either
+- * band, and is recorded as what took it out. Another client's entry, a
+- * mesh peer's, one not associated, one not re-added since a full reset
+- * are left alone. Leaving before its authorization, it puts exactly those
+- * back; its removal after that sends nothing.
++ * band. Another client's entry, a mesh peer's, one not associated, one not
++ * re-added since a full reset are left alone. If it leaves before its
++ * authorization, the one the client was on last goes back; its removal after
++ * that sends nothing.
+  */
+ static void mt7915_main_test_rx_off_other_sta(struct kunit *test)
+ {
+@@ -6831,26 +6823,24 @@ static void mt7915_main_test_rx_off_other_sta(struct kunit *test)
+ 				       fake->n_msgs - 2), old0->wcid.idx, false);
+ 	mt7915_main_test_check_wtbl_rx(test, mt76_test_msg(fake,
+ 				       fake->n_msgs - 1), old1->wcid.idx, false);
+-	KUNIT_EXPECT_PTR_EQ(test, old0->rx_off_owner, msta);
+-	KUNIT_EXPECT_PTR_EQ(test, old1->rx_off_owner, msta);
+-	KUNIT_EXPECT_NULL(test, stranger->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, peer->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, unassoc->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, reset->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, msta->rx_off_owner);
++	KUNIT_EXPECT_TRUE(test, old0->rx_off);
++	KUNIT_EXPECT_TRUE(test, old1->rx_off);
++	KUNIT_EXPECT_FALSE(test, stranger->rx_off);
++	KUNIT_EXPECT_FALSE(test, peer->rx_off);
++	KUNIT_EXPECT_FALSE(test, unassoc->rx_off);
++	KUNIT_EXPECT_FALSE(test, reset->rx_off);
++	KUNIT_EXPECT_FALSE(test, msta->rx_off);
+ 
+-	/* it leaves before it is authorized: the two go back */
++	/* it leaves before it is authorized: the later of the two goes back */
+ 	mt7915_main_test_clear(fake);
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_ASSOC,
+ 					     IEEE80211_STA_AUTH), 0);
+ 	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
+-			MCU_EXT_CMD(WTBL_UPDATE)), 2);
+-	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
+-			MCU_EXT_CMD(WTBL_UPDATE), 0), old0->wcid.idx, true);
++			MCU_EXT_CMD(WTBL_UPDATE)), 1);
+ 	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
+-			MCU_EXT_CMD(WTBL_UPDATE), 1), old1->wcid.idx, true);
+-	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, old1->rx_off_owner);
++			MCU_EXT_CMD(WTBL_UPDATE), 0), old1->wcid.idx, true);
++	KUNIT_EXPECT_TRUE(test, old0->rx_off);
++	KUNIT_EXPECT_FALSE(test, old1->rx_off);
+ 
+ 	/* and goes: nothing left to give back */
+ 	mt7915_main_test_clear(fake);
+@@ -6892,8 +6882,10 @@ static void mt7915_main_test_rx_off_two_clients(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, x_sta,
+ 					     IEEE80211_STA_AUTH,
+ 					     IEEE80211_STA_ASSOC), 0);
+-	KUNIT_EXPECT_PTR_EQ(test, x_old->rx_off_owner, x_new);
+-	KUNIT_EXPECT_PTR_EQ(test, y_old->rx_off_owner, y_new);
++	KUNIT_EXPECT_TRUE(test, x_old->rx_off);
++	KUNIT_EXPECT_TRUE(test, y_old->rx_off);
++	KUNIT_EXPECT_FALSE(test, x_new->rx_off);
++	KUNIT_EXPECT_FALSE(test, y_new->rx_off);
+ 
+ 	mt7915_main_test_clear(fake);
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, x_sta,
+@@ -6903,8 +6895,8 @@ static void mt7915_main_test_rx_off_two_clients(struct kunit *test)
+ 			MCU_EXT_CMD(WTBL_UPDATE)), 1);
+ 	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
+ 			MCU_EXT_CMD(WTBL_UPDATE), 0), x_old->wcid.idx, true);
+-	KUNIT_EXPECT_NULL(test, x_old->rx_off_owner);
+-	KUNIT_EXPECT_PTR_EQ(test, y_old->rx_off_owner, y_new);
++	KUNIT_EXPECT_FALSE(test, x_old->rx_off);
++	KUNIT_EXPECT_TRUE(test, y_old->rx_off);
+ }
+ 
+ static u16 mt7915_main_test_refused_idx;
+@@ -6924,8 +6916,8 @@ static int mt7915_main_test_refuse_wtbl(struct mt76_test_fake *fake,
+ }
+ 
+ /* An entry whose WTBL_UPDATE the firmware refused is not recorded as taken
+- * out, so nothing puts it back later; the association goes on. The new
+- * entry's removal gives back whatever it still took out (here it goes
++ * out, and is tried again with the client's next step; the association goes
++ * on. The new entry's removal puts the one before it back (here it goes
+  * without a disassociation first), but sends no command for an entry not
+  * re-added since a full reset, whose WTBL slot may be someone else's.
+  */
+@@ -6957,9 +6949,9 @@ static void mt7915_main_test_rx_off_refused_remove(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, (int)msta->wcid.sta, 1);
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(WTBL_UPDATE)), 3);
+-	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
+-	KUNIT_EXPECT_PTR_EQ(test, old1->rx_off_owner, msta);
+-	KUNIT_EXPECT_PTR_EQ(test, old2->rx_off_owner, msta);
++	KUNIT_EXPECT_FALSE(test, old0->rx_off);
++	KUNIT_EXPECT_TRUE(test, old1->rx_off);
++	KUNIT_EXPECT_TRUE(test, old2->rx_off);
+ 
+ 	/* a full reset since, old2 not added again yet */
+ 	set_bit(MT_WCID_FLAG_RESET, &old2->wcid.flags);
+@@ -6969,19 +6961,20 @@ static void mt7915_main_test_rx_off_refused_remove(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap3, sta, IEEE80211_STA_NONE,
+ 					     IEEE80211_STA_NOTEXIST), 0);
+ 	KUNIT_ASSERT_EQ(test, mt76_test_count_msgs(fake,
+-			MCU_EXT_CMD(WTBL_UPDATE)), 1);
++			MCU_EXT_CMD(WTBL_UPDATE)), 2);
+ 	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
+-			MCU_EXT_CMD(WTBL_UPDATE), 0), old1->wcid.idx, true);
+-	KUNIT_EXPECT_NULL(test, old0->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, old1->rx_off_owner);
+-	KUNIT_EXPECT_NULL(test, old2->rx_off_owner);
++			MCU_EXT_CMD(WTBL_UPDATE), 0), old0->wcid.idx, false);
++	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
++			MCU_EXT_CMD(WTBL_UPDATE), 1), old1->wcid.idx, true);
++	KUNIT_EXPECT_TRUE(test, old0->rx_off);
++	KUNIT_EXPECT_FALSE(test, old1->rx_off);
+ 	clear_bit(MT_WCID_FLAG_RESET, &old2->wcid.flags);
+ }
+ 
+ /* A mesh peer's association takes nothing out of the RX search, not even an
+- * entry of its address on an AP interface. A station added, or added again
+- * after a full reset with its driver state as it was, has taken nothing
+- * out.
++ * entry of its address on an AP interface. A station added again after a full
++ * reset, with its driver state as it was, is in the search, and not let on yet;
++ * the place of its association is kept.
+  */
+ static void mt7915_main_test_rx_off_non_ap(struct kunit *test)
+ {
+@@ -7003,20 +6996,143 @@ static void mt7915_main_test_rx_off_non_ap(struct kunit *test)
+ 					     IEEE80211_STA_ASSOC), 0);
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(WTBL_UPDATE)), 0);
+-	KUNIT_EXPECT_NULL(test, old->rx_off_owner);
++	KUNIT_EXPECT_FALSE(test, old->rx_off);
+ 
+ 	sta = mt7915_main_test_sta(test, ap1, 9);
+ 	msta = mt7915_main_test_msta(sta);
+-	msta->rx_off_owner = old;
++	msta->rx_off = true;
++	msta->authorized = true;
++	msta->assoc_nr = 5;
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta,
+ 					     IEEE80211_STA_NOTEXIST,
+ 					     IEEE80211_STA_NONE), 0);
+-	KUNIT_EXPECT_NULL(test, msta->rx_off_owner);
++	KUNIT_EXPECT_FALSE(test, msta->rx_off);
++	KUNIT_EXPECT_FALSE(test, msta->authorized);
++	KUNIT_EXPECT_EQ(test, msta->assoc_nr, 5);
++}
++
++static void mt7915_main_test_roam(struct kunit *test, struct ieee80211_hw *hw,
++				  struct ieee80211_vif *vif,
++				  struct ieee80211_sta *sta, bool authorize)
++{
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta, IEEE80211_STA_AUTH,
++					     IEEE80211_STA_ASSOC), 0);
++	if (authorize)
++		KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, vif, sta,
++						     IEEE80211_STA_ASSOC,
++						     IEEE80211_STA_AUTHORIZED),
++				0);
++}
++
++/* A client went from one radio to the other, and the first still has its entry
++ * when the chip is reset. mac80211 restores each radio on its own, in either
++ * order, and both entries are associated and authorized once more. It is the
++ * later one that is heard, and the earlier one goes if that was let on: as it
++ * was before the reset.
++ */
++static void mt7915_main_test_rx_off_restart(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *ap1, *ap2;
++	struct ieee80211_sta *sta, *sta2;
++	struct mt7915_sta *old, *new;
++	int i;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	for (i = 0; i < 16; i++) {
++		bool back = i & 1, let_on = i & 2, first = i & 4;
++		bool was_on = i & 8;
++
++		sta = mt7915_main_test_add_sta(test, hw, ap1, 7 + i);
++		sta2 = mt7915_main_test_add_sta(test, hw2, ap2, 7 + i);
++		/* or from the second one to the first */
++		if (back) {
++			swap(hw, hw2);
++			swap(ap1, ap2);
++			swap(sta, sta2);
++		}
++		old = mt7915_main_test_msta(sta);
++		new = mt7915_main_test_msta(sta2);
++		mt7915_main_test_roam(test, hw, ap1, sta, was_on);
++		mt7915_main_test_roam(test, hw2, ap2, sta2, let_on);
++
++		/* mt7915_mac_sta_add() */
++		old->wcid.sta = new->wcid.sta = 0;
++		old->authorized = new->authorized = false;
++		old->rx_off = new->rx_off = false;
++		mt7915_hw_phy(hw)->restarting = true;
++		mt7915_hw_phy(hw2)->restarting = true;
++		if (first)
++			mt7915_main_test_roam(test, hw, ap1, sta, was_on);
++		mt7915_main_test_roam(test, hw2, ap2, sta2, let_on);
++		if (!first)
++			mt7915_main_test_roam(test, hw, ap1, sta, was_on);
++		mt7915_hw_phy(hw)->restarting = false;
++		mt7915_hw_phy(hw2)->restarting = false;
++
++		KUNIT_EXPECT_EQ_MSG(test, (int)new->wcid.sta, 1, "%d", i);
++		KUNIT_EXPECT_FALSE_MSG(test, new->rx_off, "%d", i);
++		KUNIT_EXPECT_EQ_MSG(test, (int)old->wcid.sta, !let_on, "%d", i);
++		KUNIT_EXPECT_TRUE_MSG(test, let_on || old->rx_off, "%d", i);
++		if (back) {
++			swap(hw, hw2);
++			swap(ap1, ap2);
++		}
++	}
++}
++
++/* The access point that the client has left lets it on late: its handshake was
++ * over just before the client went to another one. The new one stays the one
++ * that is heard, before it lets the client on and after that.
++ */
++static void mt7915_main_test_rx_off_late(struct kunit *test)
++{
++	struct mt7915_dev *dev = mt7915_main_test_dev(test);
++	struct mt76_test_fake *fake = mt76_test_fake;
++	struct ieee80211_hw *hw = dev->mt76.hw;
++	struct ieee80211_hw *hw2 = mt7915_main_test_hw2(dev);
++	struct ieee80211_vif *ap1, *ap2;
++	struct ieee80211_sta *sta, *sta2;
++	struct mt7915_sta *old, *new;
++
++	ap1 = mt7915_main_test_ap(test, hw, 1);
++	ap2 = mt7915_main_test_ap(test, hw2, 2);
++	sta = mt7915_main_test_add_sta(test, hw, ap1, 7);
++	sta2 = mt7915_main_test_add_sta(test, hw2, ap2, 7);
++	old = mt7915_main_test_msta(sta);
++	new = mt7915_main_test_msta(sta2);
++	mt7915_main_test_roam(test, hw, ap1, sta, false);
++	mt7915_main_test_roam(test, hw2, ap2, sta2, false);
++	mt7915_main_test_clear(fake);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTHORIZED), 0);
++	KUNIT_EXPECT_EQ(test, (int)new->wcid.sta, 1);
++	KUNIT_EXPECT_FALSE(test, new->rx_off);
++	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 1);
++	/* the authorization writes its entry again, with the RX bit */
++	KUNIT_EXPECT_TRUE(test, old->rx_off);
++	mt7915_main_test_check_wtbl_rx(test, mt76_test_msg(fake,
++				       fake->n_msgs - 1), old->wcid.idx, false);
++
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, ap2, sta2, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTHORIZED), 0);
++	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 0);
++	mt7915_main_test_clear(fake);
++	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw, ap1, sta, IEEE80211_STA_ASSOC,
++					     IEEE80211_STA_AUTHORIZED), 0);
++	KUNIT_EXPECT_EQ(test, fake->n_msgs, 0);
++	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 0);
++	KUNIT_EXPECT_EQ(test, (int)new->wcid.sta, 1);
++	KUNIT_EXPECT_FALSE(test, new->rx_off);
+ }
+ 
+ #ifdef MT7915_MAIN_TEST_SDATA
+ /* The new entry's authorization drops the one the client left
+- * (mt7915_drop_other_sta()), which is then no one's to give back: the
++ * (mt7915_drop_left_entries()), which doesn't go back into the RX search: the
+  * client leaving the new interface too sends nothing for it.
+  */
+ static void mt7915_main_test_rx_off_authorize(struct kunit *test)
+@@ -7052,7 +7168,8 @@ static void mt7915_main_test_rx_off_authorize(struct kunit *test)
+ 			MCU_EXT_CMD(WTBL_UPDATE)), 1);
+ 	mt7915_main_test_check_wtbl_rx(test, mt7915_main_test_nth(
+ 			MCU_EXT_CMD(WTBL_UPDATE), 0), old->wcid.idx, false);
+-	KUNIT_EXPECT_PTR_EQ(test, old->rx_off_owner, msta);
++	KUNIT_EXPECT_TRUE(test, old->rx_off);
++	KUNIT_EXPECT_FALSE(test, msta->rx_off);
+ 
+ 	mt7915_main_test_clear(fake);
+ 	KUNIT_ASSERT_EQ(test, mt76_sta_state(hw2, vif2, &si2->sta,
+@@ -7065,7 +7182,6 @@ static void mt7915_main_test_rx_off_authorize(struct kunit *test)
+ 	KUNIT_ASSERT_NOT_NULL(test, basic);
+ 	KUNIT_EXPECT_EQ(test, basic->conn_state, CONN_STATE_DISCONNECT);
+ 	KUNIT_EXPECT_EQ(test, (int)old->wcid.sta, 0);
+-	KUNIT_EXPECT_NULL(test, old->rx_off_owner);
+ 	KUNIT_EXPECT_EQ(test, mt76_test_count_msgs(fake,
+ 			MCU_EXT_CMD(WTBL_UPDATE)), 0);
+ 
+@@ -7455,7 +7571,6 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_sta_add_restart_pending),
+ 	KUNIT_CASE(mt7915_main_test_sta_assoc),
+ 	KUNIT_CASE(mt7915_main_test_sta_authorize),
+-	KUNIT_CASE(mt7915_main_test_drop_other_sta),
+ 	KUNIT_CASE(mt7915_main_test_sta_event_locked),
+ 	KUNIT_CASE(mt7915_main_test_sta_disassoc),
+ 	KUNIT_CASE(mt7915_main_test_sta_remove),
+@@ -7501,6 +7616,8 @@ static struct kunit_case mt7915_main_test_cases[] = {
+ 	KUNIT_CASE(mt7915_main_test_rx_off_two_clients),
+ 	KUNIT_CASE(mt7915_main_test_rx_off_refused_remove),
+ 	KUNIT_CASE(mt7915_main_test_rx_off_non_ap),
++	KUNIT_CASE(mt7915_main_test_rx_off_restart),
++	KUNIT_CASE(mt7915_main_test_rx_off_late),
+ #ifdef MT7915_MAIN_TEST_SDATA
+ 	KUNIT_CASE(mt7915_main_test_rx_off_authorize),
+ 	KUNIT_CASE(mt7915_main_test_rx_misrouted_pn),
