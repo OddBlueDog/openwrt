@@ -128,6 +128,7 @@ images on the Releases page.
 | `package/milkflint/` | Newer versions of dnsproxy, miniupnpd, nlbwmon and sqm-scripts; they replace the feeds' copies |
 | `package/milkflint/mwan3/` | mwan3 (GPL-2.0) from OpenWrt's packages feed, for the Multi-WAN page: off until it's set up, with a patch that keeps other routing rules in place |
 | `package/milkflint/adguardhome/` | AdGuard Home (GPL-3.0), packaging AdGuard's official Linux arm64 release with MilkFlint's init and jail; off until its page turns it on (see [AdGuard Home](#adguard-home)) |
+| `package/milkflint/kmod-amneziawg/`, `package/milkflint/amneziawg-tools/` | [AmneziaWG](https://github.com/amnezia-vpn)'s kernel module and tools (GPL-2.0), with a netifd protocol for it. WireGuard keeps its own; AmneziaWG's driver is loaded only once a tunnel uses it |
 | `package/milkflint/gawk/` | GNU awk (GPL-3.0) from OpenWrt's packages feed, installed as `gawk` only (not as the system's `awk`) and without readline, for banIP |
 | `milkflint/ui/` | The web interface's source (React, TypeScript) |
 | `milkflint/rust/` | The router-side Rust workspace (`milkflintd`), and in `dns/` the DNS filter's own workspace (`milkflint-dns`) |
@@ -215,6 +216,11 @@ replaces it and offline `apk` commands keep working without a cached index.
 The page installs the newest from `@milkflint`, or goes back to one of the
 earlier versions the feed keeps. AdGuard Home's own updater is off
 (`--no-check-update`).
+
+## Logo
+
+The MilkFlint logo is not covered by any licence in this repository. See
+[milkflint/TRADEMARKS.md](milkflint/TRADEMARKS.md).
 
 ---
 
