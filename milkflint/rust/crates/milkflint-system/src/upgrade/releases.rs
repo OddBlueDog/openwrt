@@ -39,7 +39,9 @@ pub(super) fn version(text: &str) -> Option<Version> {
     };
     let parts: Vec<&str> = digits.split('.').collect();
     let numbers = match parts.as_slice() {
-        ["0", fraction] if fraction.len() <= 6 => [0, number(&format!("{fraction:0<6}"))?, 0],
+        ["0", fraction] if (1..=6).contains(&fraction.len()) => {
+            [0, number(&format!("{fraction:0<6}"))?, 0]
+        }
         [major, minor] => [number(major)?, number(minor)?, 0],
         [major, minor, patch] => [number(major)?, number(minor)?, number(patch)?],
         _ => return None,
@@ -65,21 +67,20 @@ pub(super) fn version(text: &str) -> Option<Version> {
 
 /// The number of commits a build has (`r33513-2781973f34`).
 fn commits(revision: &str) -> Option<u64> {
-    revision
-        .strip_prefix('r')?
-        .split(['-', '+'])
-        .next()?
-        .parse()
-        .ok()
+    let build = revision.strip_prefix('r')?;
+    let end = build.find(['-', '+']).unwrap_or(build.len());
+    build.get(..end)?.parse().ok()
 }
 
 /// Which of two firmwares is the later one: by version, then, for builds of
 /// one version, by how many commits they have.
 pub(super) fn direction(now: &Firmware, next: &Firmware) -> Direction {
-    let order = |o| match o {
-        Ordering::Less => Direction::Newer,
-        Ordering::Equal => Direction::Same,
-        Ordering::Greater => Direction::Older,
+    let order = |o: Ordering| {
+        if o.is_lt() {
+            Direction::Newer
+        } else {
+            Direction::Older
+        }
     };
     if now.distribution != next.distribution {
         return Direction::Unknown;
@@ -291,6 +292,8 @@ mod tests {
             "1.0.0b1x",
             "v1.0.0",
             "1..0",
+            "0.",
+            "0.a",
             "25.12-SNAPSHOT",
             "1.0.0b-1",
             "1.0.0.0",
@@ -317,7 +320,14 @@ mod tests {
             ..milkflint("25.12.7", "r33513-2781973f34")
         };
         assert_eq!(direction(&now, &openwrt), Direction::Unknown);
-        assert_eq!(direction(&now, &Firmware::default()), Direction::Unknown);
+        let unnamed = |version: Option<&str>| Firmware {
+            version: version.map(str::to_owned),
+            revision: None,
+            ..now.clone()
+        };
+        for next in [Firmware::default(), unnamed(None), unnamed(Some("1.0.0b9"))] {
+            assert_eq!(direction(&now, &next), Direction::Unknown, "{next:?}");
+        }
     }
 
     const BOARD: &str = "glinet,gl-mt6000";

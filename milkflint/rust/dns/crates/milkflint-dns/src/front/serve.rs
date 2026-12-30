@@ -15,6 +15,10 @@
 //! passed on under one index is answered under the next, and neither a
 //! new index nor new settings lose the statistics.
 //!
+//! Who is filtered how (the policy file) is read with them at a start,
+//! and again on its own when the router's side says it has changed: a
+//! device's new address costs no more than that.
+//!
 //! An index is loaded when the update tool names its checksum. It is
 //! mapped, then validated, so what is validated is what is used, and it
 //! takes the old one's place only if it is whole and is the one named;
@@ -46,11 +50,12 @@ use std::path::{Path, PathBuf};
 use mfdns_ctl::{Refusal, Request, Response};
 use mfdns_front::Front;
 use mfdns_index::{Exact, Index, Validated};
-use mfdns_policy::Policy;
+use mfdns_policy::{Apps, Policy, Profiles};
 use mfdns_sys::clock::Clock;
 use mfdns_sys::mapped::Mapped;
 use mfdns_sys::signals::Signals;
 
+use super::bound::Bound;
 use super::shell::{Next, Shell};
 use super::{Settings, Unusable, read_rules};
 use crate::args::FrontFiles;
@@ -208,12 +213,28 @@ fn reload(
     }
 }
 
-/// What [`serve_under`] may change between events: the settings and the
-/// user's rules (read again when asked), and the control connection
-/// waiting to hear that a new index is in use (answered first).
+/// Reads the policy file again for [`Request::ReloadPolicies`].
+fn rebind(files: &FrontFiles, bound: &mut Bound) -> Response {
+    match Bound::read(&files.policies) {
+        Ok(read) => {
+            *bound = read;
+            Response::Done
+        }
+        Err(failure) => {
+            log(format_args!("policies not read again: {failure}"));
+            Response::Refused(Refusal::BadPolicies)
+        }
+    }
+}
+
+/// What [`serve_under`] may change between events: the settings, the
+/// user's rules and the policies (each read again when asked), and the
+/// control connection waiting to hear that a new index is in use
+/// (answered first).
 type Serving<'s> = (
     &'s mut Settings,
     &'s mut mfdns_build::OwnRules,
+    &'s mut Bound,
     &'s mut Option<usize>,
 );
 
@@ -224,17 +245,26 @@ fn serve_under(
     shell: &mut Shell,
     front: &mut Front,
     files: &FrontFiles,
-    (settings, rules, loaded_for): Serving<'_>,
+    (settings, rules, bound, loaded_for): Serving<'_>,
     index: Option<Index<'_>>,
 ) -> Result<Option<(u64, usize)>, Failure> {
     loop {
         let protected = settings.protected();
         let own = Exact::validate(&rules.table, 0)
             .map_err(|error| Failure::Front(Unusable::Rules(error)))?;
+        let clock = shell.clock();
+        let profiles = bound.profiles(index, |seconds| clock.of_monotonic(seconds));
+        let apps = bound.apps();
         let policy = Policy {
             settings: settings.policy(&protected),
             own,
             index,
+            profiles: Profiles {
+                list: &profiles,
+                clients: bound.clients(),
+                subnets: bound.subnets(),
+            },
+            apps: Apps(&apps),
         };
         if let Some(asker) = loaded_for.take()
             && let Some(status) = front.control(shell.now(), &Request::Ping, &policy)
@@ -244,6 +274,10 @@ fn serve_under(
         match shell.serve(front, &policy)? {
             Next::Reload { asker } => {
                 let response = reload(files, settings, rules, front);
+                shell.answer_asker(asker, &response);
+            }
+            Next::ReloadPolicies { asker } => {
+                let response = rebind(files, bound);
                 shell.answer_asker(asker, &response);
             }
             Next::Load { checksum, asker } => return Ok(Some((checksum, asker))),
@@ -259,6 +293,12 @@ pub(crate) fn run(files: &FrontFiles) -> Result<(), Failure> {
     let clock = Clock::start();
     let mut settings = Settings::read(&files.settings)?;
     let mut rules = read_rules(&files.rules)?;
+    // without them everyone is filtered alike, which beats not at all: the
+    // router's side finds the file is not what it wrote, and writes it again
+    let mut bound = Bound::read(&files.policies).unwrap_or_else(|failure| {
+        log(format_args!("started without policies: {failure}"));
+        Bound::default()
+    });
     let mut front = Front::new(settings.levels(), mfdns_sys::random_u64()?);
     let mut shell = Shell::open(clock, signals, settings.listeners(), &files.control)?;
     let ports: Vec<u16> = settings.listeners().iter().map(|port| port.port).collect();
@@ -295,7 +335,7 @@ pub(crate) fn run(files: &FrontFiles) -> Result<(), Failure> {
         }
         // served until a new index is mapped, or the front is to stop
         let (new, checksum, asker) = loop {
-            let state = (&mut settings, &mut rules, &mut loaded_for);
+            let state = (&mut settings, &mut rules, &mut bound, &mut loaded_for);
             let next = serve_under(&mut shell, &mut front, files, state, index)?;
             let Some((checksum, asker)) = next else {
                 // stopped, not failed: the index in use was not to blame

@@ -1,11 +1,15 @@
 //! The only clock is the caller's monotonic clock, in milliseconds.
 //! No packet capture. Keep at most 16 two-second samples per live tuple.
+use std::cell::LazyCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 use serde::Serialize;
 
 use super::policy::{Mode, Policy};
+
+// Two polls plus a little jitter. Beyond this the counters start afresh.
+const MAX_GAP_MS: u64 = 4500;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, PartialOrd, Ord)]
 pub(super) struct Flow {
@@ -77,7 +81,7 @@ impl Track {
         let old = self.points.back().copied();
         let gap = old.map_or(0, |old| raw.ms.saturating_sub(old.ms));
         let (s, delta) = match old {
-            Some(old) if (1..=4500).contains(&gap) => {
+            Some(old) if (1..=MAX_GAP_MS).contains(&gap) => {
                 // An accounting collector reads the counters and zeroes them
                 // (nlbwmon, every 30 seconds as shipped). It zeroes both of
                 // a connection's together, so what they show now moved since
@@ -229,10 +233,7 @@ impl Track {
             .rev()
             .skip(1)
             .take(usize::from(self.download_intervals));
-        let Some(&last) = history.next() else {
-            return evidence;
-        };
-        let Some(&before) = history.next() else {
+        let (Some(&last), Some(&before)) = (history.next(), history.next()) else {
             return evidence;
         };
         let prev = last.difference(before);
@@ -243,7 +244,7 @@ impl Track {
             self.clear_download();
             return evidence;
         }
-        if !delta.one_way() || delta.down == 0 {
+        if !delta.one_way() {
             return evidence;
         }
 
@@ -554,7 +555,12 @@ impl Detector {
 
     /// Forgets the connections that have closed. Returns those only missing
     /// from this sample, taken at `ms`.
-    fn sweep(&mut self, ms: u64, samples: &HashMap<Flow, Sample>) -> Vec<Flow> {
+    fn sweep(
+        &mut self,
+        ms: u64,
+        samples: &mut HashMap<Flow, Sample>,
+        read_again: impl FnOnce() -> HashMap<Flow, Sample>,
+    ) -> Vec<Flow> {
         // The kernel's table is read in pages, and a connection opening or
         // closing between two of them can hide another from this pass or
         // show it twice (the reader then leaves it out). One missed sample
@@ -563,16 +569,28 @@ impl Detector {
         // within that sample would take them over; a client does not reuse
         // a port that soon, and a new TCP connection's SYN passes the mark
         // anyway.
+        // The same live download can be absent twice. Before dropping a
+        // classification, check once more while the gap can still be
+        // bridged. One extra pass serves all missing tuples and never
+        // replaces a reading we already have. A failed retry adds none.
+        let again = LazyCell::new(read_again);
         let mut missed = Vec::new();
         self.tracks.retain(|f, t| {
             if samples.contains_key(f) {
                 return true;
             }
-            let recent = t.seen_within(ms, 2500);
-            if recent {
+            if t.seen_within(ms, 2500) {
                 missed.push(*f);
+                return true;
             }
-            recent
+            if (t.large || t.peer_until > ms)
+                && t.seen_within(ms, MAX_GAP_MS)
+                && let Some(counter) = again.get(f)
+            {
+                let _new = samples.insert(*f, *counter);
+                return true;
+            }
+            false
         });
         missed
     }
@@ -582,7 +600,7 @@ impl Detector {
     #[cfg(test)]
     pub(super) fn update(&mut self, policy: &Policy, samples: HashMap<Flow, Sample>) -> Vec<Hit> {
         let ms = samples.values().next().map_or(u64::MAX, |s| s.ms);
-        self.sample(policy, ms, samples)
+        self.sample(policy, ms, samples, HashMap::new)
     }
 
     /// The connections' counters read at `now`.
@@ -590,10 +608,11 @@ impl Detector {
         &mut self,
         policy: &Policy,
         now: u64,
-        samples: HashMap<Flow, Sample>,
+        mut samples: HashMap<Flow, Sample>,
+        read_again: impl FnOnce() -> HashMap<Flow, Sample>,
     ) -> Vec<Hit> {
         self.movement = false;
-        let missed = self.sweep(now, &samples);
+        let missed = self.sweep(now, &mut samples, read_again);
         let mut peers = HashMap::<_, Swarm>::new();
         let mut downloads = HashMap::<_, Download>::new();
         let line = policy.kbit.saturating_mul(1000);
@@ -656,9 +675,7 @@ impl Detector {
             file,
         } in active
         {
-            let Some(track) = self.tracks.get_mut(&flow) else {
-                continue;
-            };
+            let track = self.tracks.entry(flow).or_default();
             // Only a fresh group decision renews the swarm lease. A lone
             // remaining socket cannot keep itself marked indefinitely.
             if peer.any()

@@ -34,10 +34,11 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Instant;
 
 use mfdns_ctl::{BlockedWith, Config, Flag, Listener, Mode, Refusal, Request, Response, frame_len};
+use mfdns_ctl::{Client, Policies, Profile, Restrict, Whom};
 use simple_dns::rdata::{A, CNAME, OPT, RData};
 use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord};
 // the package's own dependencies, which this test has no use for
@@ -250,7 +251,7 @@ fn respond(query: &[u8], over_tcp: bool) -> Option<Vec<u8>> {
     reply.build_bytes_vec_compressed().ok()
 }
 
-/// A running front, killed and its files removed when dropped.
+/// A running front, stopped and its files removed when dropped.
 struct Front {
     child: Child,
     dir: PathBuf,
@@ -265,6 +266,7 @@ impl Front {
         let child = Command::new(program())
             .arg("front")
             .args(["--settings", &dir.join("settings").display().to_string()])
+            .args(["--policies", &dir.join("policies").display().to_string()])
             .args(["--rules", &dir.join("rules").display().to_string()])
             .args(["--index", &dir.join("index").display().to_string()])
             .args(["--control", &dir.join("control").display().to_string()])
@@ -334,7 +336,7 @@ impl Front {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        stream.write_all(&request.encode()).unwrap();
+        stream.write_all(&request.encode()).ok()?;
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).ok()?;
         let mut body = vec![0; frame_len(prefix).unwrap()];
@@ -349,12 +351,35 @@ impl Front {
     fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// Tells it to stop, as the router's service manager does, and gives
+    /// it five seconds to: how it ended, if it did.
+    fn stop(&mut self) -> Option<ExitStatus> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            // (again, in case it came before the front listened for it)
+            let _: ExitStatus = signal(self.pid(), "-TERM");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+}
+
+fn signal(pid: u32, which: &str) -> ExitStatus {
+    let mut kill = Command::new("kill");
+    kill.args([which, &pid.to_string()]).status().unwrap()
 }
 
 impl Drop for Front {
     fn drop(&mut self) {
-        drop(self.child.kill());
-        drop(self.child.wait());
+        // cleanly, for what it ran to be counted
+        if self.stop().is_none() {
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
         drop(std::fs::remove_dir_all(&self.dir));
     }
 }
@@ -693,6 +718,7 @@ fn the_control_socket_loads_reloads_pauses_and_explains() {
     let explained = front.control(&Request::Explain {
         name: b"x.Tracker.net".to_vec(),
         kind: TYPE_A,
+        whom: Whom::Everyone,
     });
     let Some(Response::Explained(explained)) = explained else {
         panic!("{explained:?}")
@@ -712,6 +738,15 @@ fn the_control_socket_loads_reloads_pauses_and_explains() {
     damaged[70] ^= 1;
     std::fs::write(dir.join("damaged"), &damaged).unwrap();
     std::fs::rename(dir.join("damaged"), dir.join("index")).unwrap();
+    assert_eq!(
+        front.control(&Request::Load { checksum: second }),
+        Some(Response::Refused(Refusal::NotAnIndex))
+    );
+    // longer than any index (a file of nothing)
+    std::fs::File::create(dir.join("index"))
+        .unwrap()
+        .set_len(1 << 30)
+        .unwrap();
     assert_eq!(
         front.control(&Request::Load { checksum: second }),
         Some(Response::Refused(Refusal::NotAnIndex))
@@ -941,12 +976,7 @@ fn an_index_is_marked_while_new_and_the_mark_goes_with_a_clean_stop() {
     ));
     assert_eq!(marker(&dir.join("index.loading")), Some(second));
     // stopped, not failed: no mark left to set a good index aside
-    let killed = Command::new("kill")
-        .args(["-TERM", &front.pid().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    assert_eq!(front.child.wait().unwrap().code(), Some(0));
+    assert_eq!(front.stop().unwrap().code(), Some(0));
     assert!(!dir.join("index.loading").exists(), "{}", front.log());
 }
 
@@ -966,12 +996,8 @@ fn a_trusted_index_survives_a_front_that_ends_soon_after_its_start() {
     ));
     assert!(!dir.join("index.loading").exists(), "{}", front.log());
     // killed within its first seconds, for a reason not its index's
-    let killed = Command::new("kill")
-        .args(["-KILL", &front.pid().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    let _: std::process::ExitStatus = front.child.wait().unwrap();
+    assert!(signal(front.pid(), "-KILL").success());
+    let _: ExitStatus = front.child.wait().unwrap();
     let front = Front::start(dir.clone(), 15_369);
     let Some(Response::Status(status)) = front.control(&Request::Ping) else {
         panic!("{}", front.log())
@@ -1044,24 +1070,8 @@ fn with_no_index_and_no_resolver_it_still_answers_what_it_can() {
 fn it_stops_when_told_and_will_not_start_on_settings_it_cannot_use() {
     let upstream = resolver();
     let mut front = Front::with("stop", &config(15_370, upstream), "", Some(ADS));
-    let killed = Command::new("kill")
-        .args(["-TERM", &front.pid().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = front.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{}",
-            front.log()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(0), "{}", front.log());
+    let status = front.stop();
+    assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", front.log());
     assert!(
         front.log().ends_with("front: stopping\n"),
         "{}",
@@ -1075,6 +1085,7 @@ fn it_stops_when_told_and_will_not_start_on_settings_it_cannot_use() {
     let output = Command::new(program())
         .arg("front")
         .args(["--settings", &dir.join("settings").display().to_string()])
+        .args(["--policies", &dir.join("policies").display().to_string()])
         .args(["--rules", &dir.join("rules").display().to_string()])
         .args(["--index", &dir.join("index").display().to_string()])
         .args(["--control", &dir.join("control").display().to_string()])
@@ -1232,4 +1243,160 @@ fn loopback_latency() {
         "{report}"
     );
     assert!(added <= Duration::from_micros(80), "{report}");
+}
+
+#[test]
+fn profiles_are_read_at_a_start_and_again_when_asked() {
+    let upstream = resolver();
+    let dir = directory("profiles");
+    std::fs::write(dir.join("settings"), config(15_395, upstream).encode()).unwrap();
+    let _: u64 = build(&dir.join("index"), ADS);
+    // 127.0.0.1 without the list, with safe results
+    let profile = |tag, skip, safe_search| Profile {
+        tag,
+        own_filtering: Flag::On,
+        skip,
+        blocking: Flag::On,
+        safe_search,
+        youtube: Restrict::Off,
+        apps: 0,
+        allowed: 0,
+        soon: 0,
+        soon_at: 0,
+    };
+    let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
+    let mut policies = Policies {
+        lists: vec![b"ads".to_vec()],
+        profiles: vec![profile(0, 0, Flag::Off), profile(5, 1, Flag::On)],
+        clients: vec![Client {
+            address: loopback,
+            profile: 1,
+        }],
+        subnets: Vec::new(),
+        apps: Vec::new(),
+    };
+    std::fs::write(dir.join("policies"), policies.encode()).unwrap();
+    let front = Front::start(dir.clone(), 15_395);
+
+    assert!(
+        front
+            .ask(1, "ads.example.com", TYPE_A, false)
+            .contains("192.0.2.7")
+    );
+    let safe = "2 NoError, www.google.com CNAME forcesafesearch.google.com, \
+                forcesafesearch.google.com A 192.0.2.7 10";
+    assert_eq!(front.ask(2, "www.google.com", TYPE_A, false), safe);
+    // and over TCP
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, 15_395)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(&framed(&query(2, "www.google.com", TYPE_A, false)))
+        .unwrap();
+    assert_eq!(read_framed(&mut stream), safe);
+
+    // the binding taken away: read when asked, not before
+    policies.clients.clear();
+    std::fs::write(dir.join("policies"), policies.encode()).unwrap();
+    assert_eq!(front.ask(2, "www.google.com", TYPE_A, false), safe);
+    assert_eq!(
+        front.control(&Request::ReloadPolicies),
+        Some(Response::Done)
+    );
+    assert!(
+        front
+            .ask(3, "ads.example.com", TYPE_A, false)
+            .contains("0.0.0.0")
+    );
+    assert_eq!(
+        front.ask(4, "www.google.com", TYPE_A, false),
+        "4 NoError, www.google.com A 192.0.2.7 60"
+    );
+    // a file that is not one: refused, and the ones in use stay
+    std::fs::write(dir.join("policies"), b"not policies").unwrap();
+    assert_eq!(
+        front.control(&Request::ReloadPolicies),
+        Some(Response::Refused(Refusal::BadPolicies))
+    );
+    assert!(
+        front
+            .ask(5, "ads.example.com", TYPE_A, false)
+            .contains("0.0.0.0")
+    );
+}
+
+#[test]
+fn a_damaged_policy_file_does_not_stop_the_front() {
+    let upstream = resolver();
+    let dir = directory("damaged-policies");
+    std::fs::write(dir.join("settings"), config(15_396, upstream).encode()).unwrap();
+    let _: u64 = build(&dir.join("index"), ADS);
+    std::fs::write(dir.join("policies"), b"not policies").unwrap();
+    let front = Front::start(dir.clone(), 15_396);
+    // everyone is filtered alike
+    let blocked = |id| {
+        front
+            .ask(id, "ads.example.com", TYPE_A, false)
+            .contains("0.0.0.0")
+    };
+    assert!(blocked(1));
+    // until the router's side has written it again
+    std::fs::write(dir.join("policies"), Policies::default().encode()).unwrap();
+    assert_eq!(
+        front.control(&Request::ReloadPolicies),
+        Some(Response::Done)
+    );
+    assert!(blocked(2));
+}
+
+/// With no marker to be had, the front serves all the same and says so.
+#[test]
+fn a_marker_that_cannot_be_written_stops_nothing() {
+    let upstream = resolver();
+    let dir = directory("no-marker");
+    std::fs::write(dir.join("settings"), config(15_384, upstream).encode()).unwrap();
+    // a folder in its place
+    std::fs::create_dir_all(dir.join("index.loading").join("in-the-way")).unwrap();
+    let mut front = Front::start(dir.clone(), 15_384);
+    let checksum = build(&dir.join("index"), ADS);
+    assert!(matches!(
+        front.control(&Request::Load { checksum }),
+        Some(Response::Status(status)) if status.index == Some(checksum)
+    ));
+    assert_eq!(front.stop().unwrap().code(), Some(0));
+    let log = front.log();
+    for said in [
+        "the index's marker could not be written: ",
+        "the index's marker could not be removed: ",
+    ] {
+        assert!(log.contains(said), "{log}");
+    }
+}
+
+/// More clients of the control socket than it has places for: those past
+/// them are let go at once, and the front goes on.
+#[test]
+fn control_connections_are_capped() {
+    let upstream = resolver();
+    let front = Front::with("askers", &config(15_385, upstream), "", None);
+    let connect = || {
+        let stream = UnixStream::connect(front.dir.join("control")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        stream
+    };
+    let held: Vec<UnixStream> = (0..4).map(|_| connect()).collect();
+    assert_eq!(connect().read(&mut [0; 1]).unwrap(), 0);
+    drop(held);
+    // their places are free once the front has seen them go
+    let started = Instant::now();
+    while front.control(&Request::Ping).is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{}",
+            front.log()
+        );
+    }
 }

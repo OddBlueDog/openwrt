@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use mfdns_ctl as ctl;
-use mfdns_policy::{Action, Cause, Policy, Screen, Verdict};
+use mfdns_policy::{
+    Action, Cause, KEY_TEXT_MAX, Policy, Profile, Rewrite, Screen, Verdict, key_text,
+};
 use mfdns_stats::{Outcome, Top};
 use mfdns_wire::{Name, RecordType};
 
@@ -22,13 +24,15 @@ const fn outcome(outcome: Outcome) -> ctl::Outcome {
         Outcome::Forwarded => ctl::Outcome::Forwarded,
         Outcome::Paused => ctl::Outcome::Paused,
         Outcome::Failed => ctl::Outcome::Failed,
+        Outcome::Rewritten => ctl::Outcome::Rewritten,
+        Outcome::App => ctl::Outcome::App,
     }
 }
 
 impl Front {
-    /// Answers a request from the router's side. `None` for the two that
+    /// Answers a request from the router's side. `None` for the ones that
     /// are not the front's to answer: loading an index and reading the
-    /// settings again are done by whoever holds the files.
+    /// settings or the policies again are done by whoever holds the files.
     pub fn control(
         &mut self,
         now: Duration,
@@ -36,7 +40,9 @@ impl Front {
         policy: &Policy<'_>,
     ) -> Option<ctl::Response> {
         Some(match request {
-            ctl::Request::Load { .. } | ctl::Request::Reload => return None,
+            ctl::Request::Load { .. } | ctl::Request::Reload | ctl::Request::ReloadPolicies => {
+                return None;
+            }
             ctl::Request::Ping => ctl::Response::Status(self.status(now, policy)),
             ctl::Request::Pause { seconds } => {
                 let until = now.saturating_add(Duration::from_secs(u64::from(*seconds)));
@@ -92,12 +98,17 @@ impl Front {
                 self.stats.clear();
                 ctl::Response::Done
             }
-            ctl::Request::Explain { name, kind } => {
+            ctl::Request::Explain { name, kind, whom } => {
                 let Ok(name) = Name::from_text(name) else {
                     return Some(ctl::Response::Refused(ctl::Refusal::BadName));
                 };
                 let policy = self.in_force(now, policy);
-                ctl::Response::Explained(explain(&policy, &name, RecordType(*kind)))
+                let profile = match *whom {
+                    ctl::Whom::Everyone => policy.profiles.tagged(0),
+                    ctl::Whom::Profile(tag) => policy.profiles.tagged(tag),
+                    ctl::Whom::Address(address) => policy.profiles.of(&address, 0),
+                };
+                ctl::Response::Explained(explain(&policy, &name, RecordType(*kind), &profile))
             }
         })
     }
@@ -155,13 +166,20 @@ fn row(row: mfdns_stats::Row<'_>) -> ctl::Row {
         outcome: outcome(row.outcome),
         lists: row.lists,
         took_micros: u32::try_from(row.took.as_micros()).unwrap_or(u32::MAX),
+        profile: row.profile,
     }
 }
 
 /// What would be done with a lookup of `name`, in the words of the
 /// protocol: "Check a name".
-fn explain(policy: &Policy<'_>, name: &Name, kind: RecordType) -> ctl::Explained {
-    let decision = policy.examine(name, kind);
+fn explain(
+    policy: &Policy<'_>,
+    name: &Name,
+    kind: RecordType,
+    profile: &Profile,
+) -> ctl::Explained {
+    let decision = policy.examine(name, kind, profile);
+    let mut instead = Vec::new();
     let (verdict, found) = match decision.verdict {
         Verdict::Special(_) => (ctl::Verdict::Special, None),
         Verdict::Blocked(found) => (ctl::Verdict::Blocked, Some(found)),
@@ -169,10 +187,19 @@ fn explain(policy: &Policy<'_>, name: &Name, kind: RecordType) -> ctl::Explained
         Verdict::Allowed(found) => (ctl::Verdict::Allowed, Some(found)),
         Verdict::Unlisted => (ctl::Verdict::Unlisted, None),
         Verdict::Paused => (ctl::Verdict::Paused, None),
+        Verdict::Rewritten(rewrite) => {
+            instead = target_text(rewrite);
+            (ctl::Verdict::Rewritten, None)
+        }
     };
+    let mut apps = 0;
     let (cause, lists) = match found.map(|found| found.cause) {
         None => (ctl::Cause::None, Vec::new()),
         Some(Cause::OwnRule) => (ctl::Cause::OwnRule, Vec::new()),
+        Some(Cause::Apps(theirs)) => {
+            apps = theirs;
+            (ctl::Cause::App, Vec::new())
+        }
         Some(Cause::Lists(lists)) => {
             let names = lists
                 .iter()
@@ -184,8 +211,8 @@ fn explain(policy: &Policy<'_>, name: &Name, kind: RecordType) -> ctl::Explained
     };
     let action = match decision.action {
         Action::Answer(_) => ctl::Action::Answer,
-        Action::Forward(Screen::Aliases) => ctl::Action::ForwardAndScreen,
-        Action::Forward(Screen::Nothing) => ctl::Action::Forward,
+        Action::Forward(Screen::Aliases | Screen::Apps) => ctl::Action::ForwardAndScreen,
+        Action::Forward(Screen::Nothing) | Action::Rewrite(_) => ctl::Action::Forward,
     };
     ctl::Explained {
         verdict,
@@ -193,5 +220,42 @@ fn explain(policy: &Policy<'_>, name: &Name, kind: RecordType) -> ctl::Explained
         lists,
         labels: found.map_or(0, |found| found.labels),
         action,
+        instead,
+        apps,
+    }
+}
+
+/// The name a rewrite asks for, as text.
+fn target_text(rewrite: Rewrite) -> Vec<u8> {
+    let mut buffer = [0_u8; KEY_TEXT_MAX];
+    Name::read(rewrite.target(), 0)
+        .ok()
+        .and_then(|(name, _)| key_text(&name, &mut buffer).map(<[u8]>::to_vec))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The router's side has a word of its own for each outcome.
+    #[test]
+    fn every_outcome_keeps_its_name() {
+        for said in [
+            Outcome::Special,
+            Outcome::Blocked,
+            Outcome::Observed,
+            Outcome::Allowed,
+            Outcome::Forwarded,
+            Outcome::Paused,
+            Outcome::Failed,
+            Outcome::Rewritten,
+            Outcome::App,
+        ] {
+            assert_eq!(
+                alloc::format!("{said:?}"),
+                alloc::format!("{:?}", outcome(said))
+            );
+        }
     }
 }

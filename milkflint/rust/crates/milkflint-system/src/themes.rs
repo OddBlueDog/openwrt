@@ -176,28 +176,23 @@ fn set(root: &Root, args: &SetArgs) -> Value {
 }
 
 /// `milkflint.themes`.
-pub fn objects_at(root: Root) -> Vec<Object> {
+pub fn objects_with(root: Root) -> Vec<Object> {
     let root = Arc::new(root);
-    let reading = Arc::clone(&root);
     vec![
         Object::new("milkflint.themes")
-            .method("get", NO_ARGS, move |_: Call, (): ()| {
-                let files = Arc::clone(&reading);
-                async move {
-                    let text = files.read(FILE).ok().flatten();
-                    Ok::<_, HandlerError>(stored(text.as_deref()))
-                }
+            .method_on(&root, "get", NO_ARGS, |root, _: Call, (): ()| async move {
+                let text = root.read(FILE).ok().flatten();
+                Ok::<_, HandlerError>(stored(text.as_deref()))
             })
-            .method("set", SET, move |_: Call, a: SetArgs| {
-                let root = Arc::clone(&root);
-                async move { Ok::<_, HandlerError>(set(&root, &a)) }
+            .method_on(&root, "set", SET, |root, _: Call, a: SetArgs| async move {
+                Ok::<_, HandlerError>(set(&root, &a))
             }),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_at(Root::system())
+    objects_with(Root::system())
 }
 
 #[cfg(test)]
@@ -209,6 +204,8 @@ pub fn objects() -> Vec<Object> {
     reason = "tests"
 )]
 mod tests {
+    use milkflint_ubus::testing::Served;
+
     use super::*;
 
     fn s(v: &str) -> Value {
@@ -289,6 +286,17 @@ mod tests {
             .map(|i| json!({ "id": format!("custom-{i}"), "name": "x", "base": "moss" }))
             .collect();
         assert_eq!(file_text(&theme("", Value::Array(too_many))), Err("custom"));
+        // each within its limits, too much together
+        let colors: Map<String, Value> = (0..80)
+            .map(|i| (format!("a-long-role-name-{i}"), s("#abcdef")))
+            .collect();
+        let large: Vec<Value> = (0..24)
+            .map(|i| {
+                json!({ "id": format!("custom-{i}"), "name": "x", "base": "moss",
+                        "colors": { "light": colors, "dark": colors } })
+            })
+            .collect();
+        assert_eq!(file_text(&theme("", Value::Array(large))), Err("size"));
         assert_eq!(
             file_text(&SetArgs::default()).unwrap(),
             r#"{ "theme": null, "custom": [ ] }"#
@@ -329,5 +337,26 @@ mod tests {
         );
         let missing = Root::at(dir.path().join("nowhere"));
         assert_eq!(set(&missing, &a), json!({"error": "write"}));
+    }
+
+    #[tokio::test]
+    async fn what_a_device_sets_every_device_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        root.mkdir_all("/etc");
+        let served = Served::new(objects_with(root)).await.unwrap();
+        let get = || served.call("milkflint.themes", "get", json!({}));
+        assert_eq!(get().await, Ok(json!({ "theme": null, "custom": [] })));
+        let set = |args| served.call("milkflint.themes", "set", args);
+        assert_eq!(
+            set(json!({ "theme": "moss" })).await,
+            Ok(json!({ "saved": true }))
+        );
+        assert_eq!(
+            set(json!({ "theme": "No Such" })).await,
+            Ok(json!({ "error": "theme" }))
+        );
+        assert_eq!(get().await, Ok(json!({ "theme": "moss", "custom": [] })));
+        assert_eq!(objects().len(), 1);
     }
 }

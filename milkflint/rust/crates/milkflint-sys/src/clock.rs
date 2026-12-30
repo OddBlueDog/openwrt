@@ -1,15 +1,16 @@
 //! Time, so state machines with timeouts and hysteresis test without
 //! waiting.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Wall time (for what people read) and monotonic time (for intervals).
 pub trait Clock: Send + Sync + std::fmt::Debug {
     /// Microseconds since 1970.
     fn unix_micros(&self) -> u64;
-    /// Time since an arbitrary start that never goes back.
+    /// Time since the router started, the same in every process; it never
+    /// goes back.
     fn monotonic(&self) -> Duration;
 
     /// Seconds since 1970.
@@ -17,23 +18,15 @@ pub trait Clock: Send + Sync + std::fmt::Debug {
         self.unix_micros() / 1_000_000
     }
 
+    /// Seconds since 1970, as ucode's `time()` gives them.
+    fn unix(&self) -> i64 {
+        i64::try_from(self.unix_secs()).unwrap_or(i64::MAX)
+    }
+
     /// Milliseconds since 1970.
     fn unix_millis(&self) -> u64 {
         self.unix_micros() / 1_000
     }
-}
-
-/// System `CLOCK_MONOTONIC` as `(seconds, nanoseconds)` — shared across
-/// processes on the same host (unlike `std::time::Instant`).
-pub fn system_monotonic() -> (i64, i64) {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    (t.tv_sec, t.tv_nsec)
-}
-
-/// System `CLOCK_REALTIME` as `(seconds, nanoseconds)`.
-pub fn system_realtime() -> (i64, i64) {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
-    (t.tv_sec, t.tv_nsec)
 }
 
 /// The system's clocks.
@@ -48,8 +41,8 @@ impl Clock for SystemClock {
     }
 
     fn monotonic(&self) -> Duration {
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        Duration::new(t.tv_sec.unsigned_abs(), t.tv_nsec.try_into().unwrap_or(0))
     }
 }
 
@@ -115,6 +108,15 @@ mod tests {
         c.set_wall(5);
         assert_eq!(c.unix_secs(), 5);
         assert_eq!(c.monotonic(), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn the_kernels_clocks() {
+        // not this process's own: what one process notes, another can use
+        let kernel = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic).tv_sec;
+        let steady = i64::try_from(SystemClock.monotonic().as_secs());
+        assert!(steady.is_ok_and(|s| (kernel..=kernel + 1).contains(&s)));
+        assert_eq!(FakeClock::new(7).unix(), 7);
     }
 
     #[test]

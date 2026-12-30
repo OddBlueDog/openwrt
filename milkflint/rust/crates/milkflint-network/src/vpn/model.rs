@@ -27,6 +27,7 @@
 //! Same rules, names and texts as the ucode.
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use milkflint_core::uc::{self, Num, plus};
 pub use milkflint_core::uc::{loose_false, num_truthy};
@@ -43,8 +44,8 @@ pub const NO_RX: i64 = 15;
 pub const HS_MAX: i64 = 180;
 /// No handshake this long after the interface came up is suspect.
 pub const NO_HS: i64 = 30;
-/// A probe's wait, in seconds.
-pub const PROBE_TIMEOUT: u64 = 2;
+/// A probe's wait.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Failed probes in a row that go down.
 pub const FAILS: i64 = 3;
 /// Answered probes in a row that go up again.
@@ -101,6 +102,11 @@ pub fn is_key(s: &str) -> bool {
         && b.get(43) == Some(&b'=')
 }
 
+// AmneziaWG tools v3.1 add 25 fields (including another secret) before the
+// fwmark in the interface line. Peer lines are identical to WireGuard's.
+const AWG_FIELDS: usize = 29;
+const AWG_ALL_FIELDS: usize = AWG_FIELDS + 1;
+
 /// `wg show all dump`'s interfaces and their peers, as the page shows them
 /// (no private or preshared keys).
 pub fn interfaces(dump: &str) -> Vec<Value> {
@@ -110,7 +116,8 @@ pub fn interfaces(dump: &str) -> Vec<Value> {
     for line in dump.split('\n') {
         let f: Vec<&str> = line.split('\t').collect();
         let at = |i: usize| f.get(i).copied().unwrap_or_default();
-        if f.len() == 5 {
+        if matches!(f.len(), 5 | AWG_ALL_FIELDS) {
+            let mark = f.last().copied().unwrap_or_default();
             let port = uc::to_number(at(3));
             let mut i = Map::new();
             for (k, v) in [
@@ -126,15 +133,18 @@ pub fn interfaces(dump: &str) -> Vec<Value> {
                 ),
                 (
                     "fwmark",
-                    if at(4) == "off" {
+                    if mark == "off" {
                         Value::Null
                     } else {
-                        Value::String(at(4).to_owned())
+                        Value::String(mark.to_owned())
                     },
                 ),
                 ("peers", Value::Array(Vec::new())),
             ] {
                 drop(i.insert(k.to_owned(), v));
+            }
+            if f.len() == AWG_ALL_FIELDS {
+                drop(i.insert("amneziawg".to_owned(), Value::Bool(true)));
             }
             drop(by_name.insert(at(0).to_owned(), i));
             order.push(at(0).to_owned());
@@ -316,16 +326,16 @@ pub fn sample(name: &str, dump: Option<&str>, iface_up: bool, now: i64) -> Sampl
     for line in dump.unwrap_or_default().split('\n') {
         let all: Vec<&str> = line.split('\t').collect();
         let f: &[&str] = match all.len() {
-            5 | 9 => {
+            5 | 9 | AWG_ALL_FIELDS => {
                 if all.first() != Some(&name) {
                     continue;
                 }
                 all.get(1..).unwrap_or_default()
             }
-            4 | 8 => &all,
+            4 | 8 | AWG_FIELDS => &all,
             _ => continue,
         };
-        if f.len() == 4 {
+        if matches!(f.len(), 4 | AWG_FIELDS) {
             found = true;
             continue;
         }
@@ -376,36 +386,29 @@ pub const fn sample_dev(counters: Option<(i64, i64)>, iface_up: bool, now: i64) 
 /// `no-answer`.
 ///
 /// `hist` holds the recent samples, newest last; it's kept
-/// bounded in place: samples older than [`HISTORY`] go, and so does
+/// bounded in place: samples older than [`HISTORY`] go (and those from
+/// before the clock was set back), and so does
 /// everything before a counter reset (netifd made `wg_out` again), so the
 /// new interface's empty counters are judged on their own.
 pub fn judge(hist: &mut Vec<Sample>, now: i64) -> Option<&'static str> {
-    let n = hist.len();
-    if n == 0 {
-        return None;
-    }
-    for i in (1..n).rev() {
-        let (Some(a), Some(b)) = (hist.get(i.wrapping_sub(1)), hist.get(i)) else {
-            continue;
-        };
-        if b.rx < a.rx || b.tx < a.tx {
-            drop(hist.drain(..i));
-            break;
-        }
+    let reset = hist
+        .windows(2)
+        .rposition(|w| matches!(w, [a, b] if b.rx < a.rx || b.tx < a.tx));
+    if let Some(i) = reset {
+        drop(hist.drain(..=i));
     }
     let mut old = 0_usize;
     while old.saturating_add(1) < hist.len()
         && hist
             .get(old)
-            .is_some_and(|s| s.at < now.saturating_sub(HISTORY))
+            .is_some_and(|s| s.at < now.saturating_sub(HISTORY) || s.at > now)
     {
         old = old.saturating_add(1);
     }
     if old > 0 {
         drop(hist.drain(..old));
     }
-    let len = hist.len();
-    let last = len.saturating_sub(1);
+    let last = hist.len().saturating_sub(1);
     let cur = hist.get(last)?.clone();
     if !cur.up_if {
         return Some("interface");
@@ -431,16 +434,13 @@ pub fn judge(hist: &mut Vec<Sample>, now: i64) -> Option<&'static str> {
     {
         j = j.saturating_sub(1);
     }
-    for i in j.saturating_add(1)..len {
-        let (Some(a), Some(b)) = (hist.get(i.saturating_sub(1)), hist.get(i)) else {
-            continue;
-        };
-        if b.tx.saturating_sub(a.tx) > KEEPALIVE_BYTES {
-            if now.saturating_sub(a.at) >= NO_RX {
-                return Some("no-answer");
-            }
-            break;
-        }
+    let since = hist.get(j..).unwrap_or_default();
+    let sent = since.windows(2).find_map(|w| match w {
+        [a, b] if b.tx.saturating_sub(a.tx) > KEEPALIVE_BYTES => Some(a.at),
+        _ => None,
+    });
+    if sent.is_some_and(|at| now.saturating_sub(at) >= NO_RX) {
+        return Some("no-answer");
     }
 
     if cur.keepalive.is_some() && cur.hs > 0 && now.saturating_sub(cur.hs) > HS_MAX {
@@ -695,12 +695,10 @@ pub fn probe_query(id: u16) -> Vec<u8> {
     q
 }
 
-/// Whether `d` is a reply to the probe `id`, whatever its rcode: any
+/// Whether `d` is a reply to `query` (its id), whatever its rcode: any
 /// answer is the server answering.
-pub fn probe_reply(d: &[u8], id: u16) -> bool {
-    d.len() >= 12
-        && d.get(..2) == Some(&id.to_be_bytes()[..])
-        && d.get(2).is_some_and(|f| f & 0x80 != 0)
+pub fn probe_reply(d: &[u8], query: &[u8]) -> bool {
+    d.len() >= 12 && d.get(..2) == query.get(..2) && d.get(2).is_some_and(|f| f & 0x80 != 0)
 }
 
 /// The `n`-th probe's server: the VPN's DNS servers in turn, else

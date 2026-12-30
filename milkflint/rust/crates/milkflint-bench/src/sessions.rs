@@ -27,8 +27,12 @@ pub fn sids(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
-/// Ends each of `sids` (`session destroy`); a failed call is passed over.
+/// Ends each of `sids` (`session destroy`) once `bus` is there; a failed
+/// call is passed over.
 pub async fn end(bus: &Bus, sids: &[String]) {
+    if sids.is_empty() || bus.connected(CONNECT).await.is_err() {
+        return;
+    }
     for sid in sids {
         let done: Result<Value, _> = bus
             .call("session", "destroy", &json!({ "ubus_rpc_session": sid }))
@@ -40,11 +44,9 @@ pub async fn end(bus: &Bus, sids: &[String]) {
 /// `bench-sessions`.
 pub fn main(args: &[OsString]) -> u8 {
     let list = sids(args);
-    crate::os::block_on(async move {
+    milkflint_sys::block_on(async move {
         let bus = Bus::start(Vec::new());
-        if bus.connected(CONNECT).await.is_ok() {
-            end(&bus, &list).await;
-        }
+        end(&bus, &list).await;
         bus.stop();
         0
     })
@@ -87,6 +89,8 @@ mod tests {
                 "fedcba9876543210fedcba9876543210"
             ]
         );
+        // none to end: nothing to wait for
+        assert_eq!(main(&["; reboot".into()]), 0);
     }
 
     #[tokio::test]
@@ -106,7 +110,6 @@ mod tests {
         let server = Bus::start_at(broker.path(), vec![session]);
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(broker.path(), Vec::new());
-        client.connected(Duration::from_secs(5)).await.unwrap();
         end(&client, &["a".repeat(32), "b".repeat(32)]).await;
         assert_eq!(*seen.lock().unwrap(), vec!["a".repeat(32), "b".repeat(32)]);
         client.stop();

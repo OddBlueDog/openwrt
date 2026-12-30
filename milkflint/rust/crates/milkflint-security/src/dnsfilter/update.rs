@@ -12,20 +12,23 @@
 //! front that refuses it gets the old one back. The builder never talks
 //! to the front, and nothing of a list's address reaches a log.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::time::Duration;
 
 use mfdns_ctl::{Request, Response};
 use milkflint_core::fs::FileLock;
-use milkflint_sys::Runner;
 use milkflint_sys::memory::{self, Admission};
+use milkflint_sys::uci::Package;
+use milkflint_sys::{Root, Runner};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::env::Env;
 use super::model::{
     self, BUILD_DIR, BUILD_USER, BUILT, CATALOG, FRONT_USER, History, INDEX, INDEX_PREVIOUS, JOB,
-    JOB_DIR, PROGRAM, RESERVE, Round, UPDATE_LOCK, UPDATE_STATE, Why,
+    JOB_DIR, ListHistory, PROGRAM, RESERVE, Round, UPDATE_LOCK, UPDATE_STATE, Why,
 };
-use super::service::Env;
 
 /// How long the front may take to validate and map a new index.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
@@ -81,19 +84,52 @@ impl Ended {
     }
 }
 
-/// The updates' state as the last round left it.
-fn read_history<R: Runner>(env: &Env<R>) -> History {
-    env.root
-        .read_json(UPDATE_STATE)
-        .and_then(|state| state.get("history").cloned())
-        .and_then(|h| serde_json::from_value(h).ok())
+/// The lists' history in the state a round left.
+fn history_in(state: Option<&Value>) -> History {
+    state
+        .and_then(|s| serde_json::from_value(s.get("history")?.clone()).ok())
         .unwrap_or_default()
 }
 
 fn write_state<R: Runner>(env: &Env<R>, state: &State) {
-    env.mkdir("/var/run/milkflint");
+    env.root.mkdir_all("/var/run/milkflint");
     let text = serde_json::to_string(state).unwrap_or_default();
     drop(env.root.write_atomic(UPDATE_STATE, text.as_bytes(), 0o644));
+}
+
+/// The lists turned on.
+fn wanted(root: &Root, milkflint: Option<&Package>) -> Vec<model::Wanted> {
+    model::wanted(milkflint, &model::catalog(&root.read_or_empty(CATALOG)))
+}
+
+/// What lists are made of, by name.
+///
+/// How each is read and its addresses, or its text: a digest, as the state
+/// file is for everyone to read and an address can hold a key.
+pub(super) type Sources = BTreeMap<String, String>;
+
+fn sources(root: &Root, lists: &[model::Wanted]) -> Sources {
+    let digest = |list: &model::Wanted| {
+        let mut hasher = DefaultHasher::new();
+        list.hash(&mut hasher);
+        if let model::Source::File(file) = &list.source {
+            root.read_bytes(file).ok().flatten().hash(&mut hasher);
+        }
+        format!("{:016x}", hasher.finish())
+    };
+    lists.iter().map(|l| (l.name.clone(), digest(l))).collect()
+}
+
+/// What a round would be given now; none while the filter is off.
+pub(super) fn chosen(root: &Root, milkflint: Option<&Package>) -> Option<Sources> {
+    model::enabled(milkflint).then(|| sources(root, &wanted(root, milkflint)))
+}
+
+/// What the round that left the state `state` was given.
+pub(super) fn given(state: Option<&Value>) -> Sources {
+    state
+        .and_then(|s| serde_json::from_value(s.get("sources")?.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// The builder's command: in its jail, as its own user, with only its own
@@ -186,10 +222,17 @@ async fn swap<R: Runner>(env: &Env<R>, checksum: u64) -> Ended {
     if had && std::fs::rename(root.path(INDEX), root.path(INDEX_PREVIOUS)).is_err() {
         return Ended::Failed("the index in use could not be kept".to_owned());
     }
-    if std::fs::rename(root.path(BUILT), root.path(INDEX)).is_err() {
+    // what was there before, back: with nothing, nothing is left, as the
+    // front would trust it at its next start
+    let undo = || {
         if had {
             drop(std::fs::rename(root.path(INDEX_PREVIOUS), root.path(INDEX)));
+        } else {
+            root.remove(INDEX);
         }
+    };
+    if std::fs::rename(root.path(BUILT), root.path(INDEX)).is_err() {
+        undo();
         return Ended::Failed("the new index could not be put in place".to_owned());
     }
     let _: bool = env
@@ -202,9 +245,7 @@ async fn swap<R: Runner>(env: &Env<R>, checksum: u64) -> Ended {
         // no front to tell: it maps the new one when it starts
         None => Ended::Swapped(checksum),
         Some(other) => {
-            if had {
-                drop(std::fs::rename(root.path(INDEX_PREVIOUS), root.path(INDEX)));
-            }
+            undo();
             Ended::NotTaken(format!("{other:?}"))
         }
     }
@@ -224,6 +265,9 @@ struct State {
     at: i64,
     why: &'static str,
     lists: usize,
+    /// What its lists were made of, whatever came of them. The monitor
+    /// starts a round once the settings say otherwise.
+    sources: Sources,
     memory: Option<Memory>,
     result: &'static str,
     reason: Option<String>,
@@ -403,12 +447,12 @@ const LOCK_POLL: Duration = Duration::from_secs(1);
 /// Another round of updates is under way: its progress file names a
 /// process that is still the update tool, and not this one (a round
 /// killed long ago may have left its file, and its pid be ours now).
-fn round_under_way<R: Runner>(env: &Env<R>) -> bool {
-    let progress = env.root.read_json(model::UPDATE_PROGRESS);
+pub(super) fn round_under_way(root: &Root) -> bool {
+    let progress = root.read_json(model::UPDATE_PROGRESS);
     let Some(pid) = model::progress_pid(progress.as_ref()) else {
         return false;
     };
-    let cmdline = env.root.read_or_empty(format!("/proc/{pid}/cmdline"));
+    let cmdline = root.read_or_empty(format!("/proc/{pid}/cmdline"));
     pid != std::process::id() && !model::updating(progress.as_ref(), &cmdline).is_null()
 }
 
@@ -428,7 +472,7 @@ async fn round_lock<R: Runner>(env: &Env<R>) -> Option<FileLock> {
         if let Some(lock) = FileLock::try_acquire(&path).ok()? {
             return Some(lock);
         }
-        if waited >= LOCK_WAIT || round_under_way(env) {
+        if waited >= LOCK_WAIT || round_under_way(&env.root) {
             return None;
         }
         tokio::time::sleep(LOCK_POLL).await;
@@ -438,21 +482,32 @@ async fn round_lock<R: Runner>(env: &Env<R>) -> Option<FileLock> {
 
 /// One round of updates, started for `why`.
 pub async fn round<R: Runner>(env: &Env<R>, why: Why) -> Ended {
+    env.root.mkdir_all("/var/run/milkflint");
+    let Some(_lock) = round_lock(env).await else {
+        return Ended::Skipped;
+    };
+    // read once it is this round's turn: they may have changed meanwhile
     let milkflint = env.uci("milkflint");
     if !model::enabled(milkflint.as_ref()) {
         return Ended::Skipped;
     }
-    env.mkdir("/var/run/milkflint");
-    let Some(_lock) = round_lock(env).await else {
-        return Ended::Skipped;
-    };
     let now = env.now();
-    let catalog = model::catalog(&env.root.read_or_empty(CATALOG));
-    let lists = model::wanted(milkflint.as_ref(), &catalog);
+    let lists = wanted(&env.root, milkflint.as_ref());
     // after the lock, so it goes before the lock is let go, and after the
     // state is written: when the page sees it gone, the state is the new one
     let progress = Progress::start(env, why, lists.len());
-    let history = read_history(env);
+    // what the last round left, which this one may keep
+    let before = env.root.read_json(UPDATE_STATE);
+    let sources = sources(&env.root, &lists);
+    let mut history = history_in(before.as_ref());
+    // made of something else under the name it had: another list, that is
+    // not to be measured by the one before it
+    for (name, was) in given(before.as_ref()) {
+        if sources.get(&name).is_some_and(|is| *is != was) {
+            let _: Option<ListHistory> = history.lists.remove(&name);
+        }
+    }
+    let before = before.unwrap_or(Value::Null);
     let needed_kb = model::needed_kb(&lists, &history);
     let admission = memory::admit(
         &env.root.read_or_empty("/proc/meminfo"),
@@ -460,12 +515,11 @@ pub async fn round<R: Runner>(env: &Env<R>, why: Why) -> Ended {
         0,
         RESERVE,
     );
-    // what the last round left, which this one may keep
-    let before = env.root.read_json(UPDATE_STATE).unwrap_or(Value::Null);
     let mut state = State {
         at: now,
         why: why_word(why),
         lists: lists.len(),
+        sources,
         memory: Some(Memory {
             needed_kb,
             admission,
@@ -492,7 +546,13 @@ pub async fn round<R: Runner>(env: &Env<R>, why: Why) -> Ended {
                 state.history = decided.history;
                 if decided.swap {
                     progress.loading();
-                    swap(env, checksum).await
+                    let ended = swap(env, checksum).await;
+                    if !matches!(ended, Ended::Swapped(_)) {
+                        // not in use: how its lists were is no one's normal
+                        state.history = history.clone();
+                        model::learn(&mut state.history, &report);
+                    }
+                    ended
                 } else {
                     Ended::Kept
                 }
@@ -542,13 +602,12 @@ impl State {
                 self.index = Some(format!("{checksum:016x}"));
                 self.index_lists = lists.iter().map(|l| l.name.clone()).collect();
             }
-            Ended::NotTaken(reason) => self.reason = Some(reason.clone()),
             // the index in use is the one the last swap put in place, and
             // the lists' last results those of the last round made: the
             // page says "not fetched yet" for none of them, and the result
             // says why this one did not run
-            Ended::Failed(_) | Ended::Kept | Ended::Refused { .. } => {
-                if let Ended::Failed(reason) = ended {
+            Ended::Failed(_) | Ended::NotTaken(_) | Ended::Kept | Ended::Refused { .. } => {
+                if let Ended::Failed(reason) | Ended::NotTaken(reason) = ended {
                     self.reason = Some(reason.clone());
                 }
                 self.index = before
@@ -563,7 +622,10 @@ impl State {
         }
         // one that could not be made is tried again as one that kept the
         // index would be: the router may just have come up offline
-        if matches!(ended, Ended::Failed(_) | Ended::Refused { .. }) {
+        if matches!(
+            ended,
+            Ended::Failed(_) | Ended::NotTaken(_) | Ended::Refused { .. }
+        ) {
             self.next_retry =
                 model::retry(&mut self.history, why).map(|after| self.at.saturating_add(after));
         }
@@ -580,7 +642,7 @@ pub async fn trial<R: Runner>(
     env: &Env<R>,
     list: &model::Wanted,
 ) -> Result<model::Report, &'static str> {
-    env.mkdir("/var/run/milkflint");
+    env.root.mkdir_all("/var/run/milkflint");
     let Ok(Some(_lock)) = FileLock::try_acquire(&env.root.path(UPDATE_LOCK)) else {
         return Err("busy");
     };
@@ -613,40 +675,21 @@ pub async fn trial<R: Runner>(
     clippy::shadow_unrelated,
     reason = "tests"
 )]
-mod tests {
-    use std::sync::Arc;
-
-    use mfdns_ctl::{Dropped, Refusal, Status};
-    use milkflint_sys::{FakeRunner, Root, SystemClock};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+pub(super) mod tests {
+    use mfdns_ctl::Refusal;
+    use milkflint_sys::{Cmd, FakeRunner, Host, Root, SystemClock};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::UnixListener;
 
+    use super::super::service::tests::{request, status};
     use super::*;
-
-    fn status(index: u64) -> Response {
-        Response::Status(Status {
-            uptime_secs: 1,
-            index: Some(index),
-            entries: 1,
-            lists: 1,
-            asked: 0,
-            blocked: 0,
-            paused_secs: 0,
-            in_flight: 0,
-            quarantined: None,
-            dropped: Dropped::default(),
-        })
-    }
+    use crate::tests::{Doing, full_flash};
 
     /// A front that answers one control request with `answer`, after
     /// checking it was asked to load `checksum`.
     async fn front(listener: UnixListener, checksum: u64, answer: Response) {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut prefix = [0_u8; mfdns_ctl::PREFIX_LEN];
-        let _: usize = stream.read_exact(&mut prefix).await.unwrap();
-        let mut body = vec![0_u8; mfdns_ctl::frame_len(prefix).unwrap()];
-        let _: usize = stream.read_exact(&mut body).await.unwrap();
-        assert_eq!(Request::decode(&body).unwrap(), Request::Load { checksum });
+        assert_eq!(request(&mut stream).await, Request::Load { checksum });
         stream.write_all(&answer.encode()).await.unwrap();
     }
 
@@ -654,13 +697,13 @@ mod tests {
     /// and a front answering `answer` if any.
     async fn swapped(answer: Option<Response>) -> (Ended, String, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let env = Env {
-            root: Root::at(dir.path()),
-            runner: Arc::new(FakeRunner::new()),
-            clock: Arc::new(SystemClock),
-        };
-        env.mkdir(model::FRONT_DIR);
-        env.mkdir(BUILD_DIR);
+        let env = Env(Host::new(
+            Root::at(dir.path()),
+            FakeRunner::new(),
+            SystemClock,
+        ));
+        env.root.mkdir_all(model::FRONT_DIR);
+        env.root.mkdir_all(BUILD_DIR);
         env.root.write_atomic(INDEX, b"old", 0o600).unwrap();
         env.root.write_atomic(BUILT, b"new", 0o600).unwrap();
         let task = answer.map(|answer| {
@@ -732,26 +775,22 @@ mod tests {
 
     /// A pretend router with the filter on, `lists` lists of the user's own
     /// turned on, `available_kb` of memory, and `runner` for its programs.
-    fn router(
+    pub(in crate::dnsfilter) fn router(
         dir: &tempfile::TempDir,
         lists: usize,
         available_kb: u64,
         runner: FakeRunner,
     ) -> Env<FakeRunner> {
-        let env = Env {
-            root: Root::at(dir.path()),
-            runner: Arc::new(runner),
-            clock: Arc::new(SystemClock),
-        };
+        let env = Env(Host::new(Root::at(dir.path()), runner, SystemClock));
         let mut config = String::from("config dnsfilter 'dnsfilter'\n\toption enabled '1'\n");
         config.extend((0..lists).map(|n| {
             format!("config dnsfilter_list 'l{n}'\n\toption enabled '1'\n\tlist url 'https://l.example/{n}'\n")
         }));
-        env.mkdir("/etc/config");
+        env.root.mkdir_all("/etc/config");
         env.root
             .write_atomic("/etc/config/milkflint", config.as_bytes(), 0o644)
             .unwrap();
-        env.mkdir("/proc");
+        env.root.mkdir_all("/proc");
         let meminfo = format!("MemTotal: 1000000 kB\nMemAvailable: {available_kb} kB\n");
         env.root
             .write_atomic("/proc/meminfo", meminfo.as_bytes(), 0o644)
@@ -768,7 +807,7 @@ mod tests {
     async fn a_rounds_progress_goes_through_its_stages_and_with_the_round() {
         let dir = tempfile::tempdir().unwrap();
         let env = router(&dir, 2, 900_000, FakeRunner::new());
-        env.mkdir("/var/run/milkflint");
+        env.root.mkdir_all("/var/run/milkflint");
         let progress = Progress::start(&env, Why::Retry, 2);
         let read = || progress_of(&env).unwrap();
         let started = read();
@@ -831,7 +870,7 @@ mod tests {
                 FakeRunner::new().stream("/bin/sh", output),
             );
             let wanted = model::wanted(env.uci("milkflint").as_ref(), &[]);
-            env.mkdir(BUILD_DIR);
+            env.root.mkdir_all(BUILD_DIR);
             env.root.write_atomic(BUILT, b"untouched", 0o600).unwrap();
             let report = trial(&env, &wanted[0]).await;
             assert_eq!(report.is_ok(), complete, "{output:?}");
@@ -866,7 +905,7 @@ mod tests {
             900_000,
             FakeRunner::new().stream("/bin/sh", &lines),
         );
-        env.mkdir("/var/run/milkflint");
+        env.root.mkdir_all("/var/run/milkflint");
         let wanted = model::wanted(env.uci("milkflint").as_ref(), &[]);
         let progress = Progress::start(&env, Why::Now, 2);
         let (report, built) = build(&env, &wanted, 1000, BuildMode::Publish, Some(&progress)).await;
@@ -930,13 +969,127 @@ mod tests {
         );
     }
 
+    /// The builder's report and its index belong together: one without the
+    /// other is no index, and the one in use stays.
+    #[tokio::test]
+    async fn a_report_without_an_index_or_an_index_without_a_report_changes_nothing() {
+        let lines = [
+            "list name=l0 source=1 lines=9 rules=9 exceptions=0 disabled=0 protected=0 over-limit=0 not-taken=0",
+            "index file=/var/run/mfdns-build/index.new bytes=10 lists=1 rules=9 entries=9 peak=1 checksum=0000000000000007",
+        ];
+        for (said, writes) in [(&lines[..], false), (&lines[..1], true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = router(&dir, 1, 900_000, FakeRunner::new());
+            env.root.mkdir_all("/var/run/milkflint");
+            env.root.mkdir_all(model::FRONT_DIR);
+            env.root.write_atomic(INDEX, b"old", 0o600).unwrap();
+            let built = env.root.path(BUILT);
+            let builder = move |_: &Cmd| {
+                if writes {
+                    std::fs::write(&built, "new").unwrap();
+                }
+            };
+            let env = Env(Host::new(
+                env.root.clone(),
+                Doing::new(FakeRunner::new().stream("/bin/sh", said)).on("/bin/sh", builder),
+                SystemClock,
+            ));
+            assert_eq!(
+                round(&env, Why::Now).await,
+                Ended::Failed("the builder wrote no index".to_owned()),
+                "writes: {writes}"
+            );
+            assert_eq!(env.root.read_or_empty(INDEX), "old");
+            assert!(!env.root.exists(BUILT) && !env.root.exists(INDEX_PREVIOUS));
+        }
+    }
+
+    /// What the page's text on a refused update is made of.
+    #[tokio::test]
+    async fn the_state_says_what_a_round_needed_and_what_there_was() {
+        for (available, ok) in [(1000, false), (900_000, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = router(&dir, 2, available, FakeRunner::new());
+            let ended = round(&env, Why::Now).await;
+            let memory = env.root.read_json(UPDATE_STATE).unwrap()["memory"].clone();
+            let kb = |key: &str| memory[key].as_i64().unwrap();
+            assert_eq!(memory["ok"], ok);
+            assert_eq!(kb("available_kb"), i64::try_from(available).unwrap());
+            assert_eq!(kb("reserve_kb"), 100_000);
+            assert!(kb("needed_kb") > 0);
+            assert_eq!(kb("left_kb"), kb("available_kb") - kb("needed_kb"));
+            if !ok {
+                let (needed_kb, left_kb) = (kb("needed_kb"), kb("left_kb"));
+                assert_eq!(ended, Ended::Refused { needed_kb, left_kb });
+            }
+        }
+    }
+
     /// The retry the last round asked for, in seconds after it.
-    fn retry_after(env: &Env<FakeRunner>) -> Option<i64> {
+    fn retry_after<R>(env: &Env<R>) -> Option<i64> {
         let state = env.root.read_json(UPDATE_STATE)?;
         let at = state["at"].as_i64()?;
         state["next_retry"]
             .as_i64()
             .map(|due| due.saturating_sub(at))
+    }
+
+    /// The front refuses the new index (a write cut short, too little
+    /// memory for two): the old one is still in use, so the state says so,
+    /// it is tried again, and the new counts are no list's normal.
+    #[tokio::test]
+    async fn a_round_whose_index_the_front_refuses_leaves_the_state_of_the_one_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            "list name=l0 source=1 lines=9 rules=9 exceptions=0 disabled=0 protected=0 over-limit=0 not-taken=0",
+            "index file=/var/run/mfdns-build/index.new bytes=10 lists=1 rules=9 entries=9 peak=1 checksum=0000000000000007",
+        ];
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        env.root.mkdir_all("/var/run/milkflint");
+        env.root.mkdir_all(model::FRONT_DIR);
+        env.root.write_atomic(INDEX, b"old", 0o600).unwrap();
+        let mut history = History {
+            built: true,
+            ..History::default()
+        };
+        history.lists.entry("l0".to_owned()).or_default().last_good = Some(100);
+        history
+            .lists
+            .entry("l0".to_owned())
+            .or_default()
+            .failed_rounds = 2;
+        let before = json!({
+            "index": "00000000000000aa", "index_lists": ["l0"], "history": history,
+        });
+        env.root
+            .write_atomic(UPDATE_STATE, before.to_string().as_bytes(), 0o644)
+            .unwrap();
+        let built = env.root.path(BUILT);
+        let builder = move |_: &Cmd| std::fs::write(&built, "new").unwrap();
+        let env = Env(Host::new(
+            env.root.clone(),
+            Doing::new(FakeRunner::new().stream("/bin/sh", &lines)).on("/bin/sh", builder),
+            SystemClock,
+        ));
+        let listener = UnixListener::bind(env.root.path(model::CONTROL)).unwrap();
+        let refused = Response::Refused(Refusal::NotAnIndex);
+        let front = tokio::spawn(front(listener, 7, refused));
+        let ended = round(&env, Why::Scheduled).await;
+        assert!(matches!(ended, Ended::NotTaken(_)), "{ended:?}");
+        front.await.unwrap();
+
+        assert_eq!(env.root.read_or_empty(INDEX), "old");
+        let state = env.root.read_json(UPDATE_STATE).unwrap();
+        assert_eq!(state["result"], "not-taken");
+        assert_eq!(state["reason"], "Refused(NotAnIndex)");
+        assert_eq!(state["index"], "00000000000000aa");
+        assert_eq!(state["index_lists"], json!(["l0"]));
+        assert_eq!(retry_after(&env), Some(15 * 60));
+        let kept = &state["history"]["lists"]["l0"];
+        assert_eq!(
+            (&kept["last_good"], &kept["seen"]),
+            (&json!(100), &json!(9))
+        );
     }
 
     #[tokio::test]
@@ -968,7 +1121,7 @@ mod tests {
     async fn a_round_refused_or_failed_keeps_the_last_rounds_account_and_index() {
         let dir = tempfile::tempdir().unwrap();
         let env = router(&dir, 2, 1000, FakeRunner::new());
-        env.mkdir("/var/run/milkflint");
+        env.root.mkdir_all("/var/run/milkflint");
         let last = json!({ "at": 100, "lists": [
             { "name": "l0", "verdict": "good", "reason": null, "rules": 5, "not_understood": 0 },
         ], "left_out": [], "accepted": [] });
@@ -1001,12 +1154,27 @@ mod tests {
         assert_eq!(s["index"], "00000000000000ab");
     }
 
+    /// Another process's round of updates is under way.
+    pub(in crate::dnsfilter) fn another_round(root: &Root) {
+        let tool = b"/usr/libexec/milkflint/dnsfilter\0update\0now\0";
+        let progress = json!({ "pid": 4242, "since": 1, "why": "now", "stage": "fetching", "fetched": 0, "lists": 2 });
+        root.mkdir_all("/proc/4242");
+        root.write_atomic("/proc/4242/cmdline", tool, 0o644)
+            .unwrap();
+        root.write_atomic(
+            model::UPDATE_PROGRESS,
+            progress.to_string().as_bytes(),
+            0o644,
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_round_waits_for_a_list_on_trial_but_not_for_another_round() {
         // refused for memory: quick, and it writes its state
         let dir = tempfile::tempdir().unwrap();
         let env = router(&dir, 2, 1000, FakeRunner::new());
-        env.mkdir("/var/run/milkflint");
+        env.root.mkdir_all("/var/run/milkflint");
         let lock = env.root.path(UPDATE_LOCK);
         // a list on trial holds the lock (no round's progress): waited for
         let held = FileLock::try_acquire(&lock).unwrap().unwrap();
@@ -1024,27 +1192,52 @@ mod tests {
         // skipped at once, its state left alone
         std::fs::remove_file(env.root.path(UPDATE_STATE)).unwrap();
         let held = FileLock::try_acquire(&lock).unwrap().unwrap();
-        env.mkdir("/proc/4242");
-        env.root
-            .write_atomic(
-                "/proc/4242/cmdline",
-                b"/usr/libexec/milkflint/dnsfilter\0update\0now\0",
-                0o644,
-            )
-            .unwrap();
-        let progress = json!({ "pid": 4242, "since": 1, "why": "now", "stage": "fetching", "fetched": 0, "lists": 2 });
-        env.root
-            .write_atomic(
-                model::UPDATE_PROGRESS,
-                progress.to_string().as_bytes(),
-                0o644,
-            )
-            .unwrap();
+        another_round(&env.root);
         let started = std::time::Instant::now();
         assert_eq!(round(&env, Why::Scheduled).await, Ended::Skipped);
         assert!(started.elapsed() < LOCK_POLL);
         assert!(!env.root.exists(UPDATE_STATE));
         drop(held);
+    }
+
+    /// It may wait minutes for a list on trial, and the lists be chosen
+    /// anew meanwhile.
+    #[tokio::test]
+    async fn a_round_takes_the_lists_chosen_when_its_turn_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        env.root.mkdir_all("/var/run/milkflint");
+        let held = FileLock::try_acquire(&env.root.path(UPDATE_LOCK));
+        let held = held.unwrap().unwrap();
+        let chosen = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _: Env<FakeRunner> = router(&dir, 2, 900_000, FakeRunner::new());
+            drop(held);
+        };
+        let env = with_builder(&env, &[built(&[Some(9), Some(9)])]);
+        let (ended, ()) = tokio::join!(round(&env, Why::Now), chosen);
+        assert_eq!(ended, Ended::Swapped(7));
+        assert_eq!(state_of(&env)["index_lists"], json!(["l0", "l1"]));
+    }
+
+    /// Under a name there was before, but much shorter: that is no list
+    /// that shrank, and the one before it is not kept for it.
+    #[tokio::test]
+    async fn a_list_with_another_address_is_judged_as_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        let rounds = [1000, 10, 10].map(|rules| built(&[Some(rules)]));
+        let tool = with_builder(&env, &rounds);
+        assert_eq!(round(&tool, Why::Now).await, Ended::Swapped(7));
+        // the same address, and far fewer rules: held back
+        assert_eq!(round(&tool, Why::Now).await, Ended::Kept);
+        let other = env.root.read_or_empty("/etc/config/milkflint");
+        let other = other.replace("l.example/0", "l.example/short");
+        env.root
+            .write_atomic("/etc/config/milkflint", other.as_bytes(), 0o644)
+            .unwrap();
+        assert_eq!(round(&tool, Why::Now).await, Ended::Swapped(7));
+        assert_eq!(state_of(&tool)["round"]["lists"][0]["verdict"], "good");
     }
 
     #[tokio::test]
@@ -1066,7 +1259,7 @@ mod tests {
             &History::default(),
         );
         assert!(matches!(round(&env, Why::Now).await, Ended::Failed(_)));
-        let history = read_history(&env);
+        let history = history_in(env.root.read_json(UPDATE_STATE).as_ref());
         assert_eq!(history.lists["l0"].seen, Some(3_000_000));
         assert_eq!(history.lists["l0"].last_good, None);
         // the next round reckons with it
@@ -1078,9 +1271,9 @@ mod tests {
     async fn the_progress_says_loading_through_the_swap_and_goes_with_the_round() {
         let dir = tempfile::tempdir().unwrap();
         let env = router(&dir, 1, 900_000, FakeRunner::new());
-        env.mkdir("/var/run/milkflint");
-        env.mkdir(model::FRONT_DIR);
-        env.mkdir(BUILD_DIR);
+        env.root.mkdir_all("/var/run/milkflint");
+        env.root.mkdir_all(model::FRONT_DIR);
+        env.root.mkdir_all(BUILD_DIR);
         env.root.write_atomic(INDEX, b"old", 0o600).unwrap();
         env.root.write_atomic(BUILT, b"new", 0o600).unwrap();
         let progress = Progress::start(&env, Why::Now, 1);
@@ -1090,5 +1283,184 @@ mod tests {
         assert_eq!(progress_of(&env).unwrap()["stage"], "loading");
         drop(progress);
         assert_eq!(progress_of(&env), None);
+    }
+
+    /// The builder's lines for the lists `l0`, `l1`…, each with so many
+    /// rules or not come, and its index's.
+    pub(in crate::dnsfilter) fn built(rules: &[Option<u32>]) -> Vec<String> {
+        let list = |(n, rules): (usize, &Option<u32>)| {
+            rules.map_or_else(
+                || format!("list name=l{n} failed=network"),
+                |r| {
+                    format!(
+                        "list name=l{n} source=1 lines={r} rules={r} exceptions=0 \
+                         disabled=0 protected=0 over-limit=0 not-taken=0"
+                    )
+                },
+            )
+        };
+        let mut lines: Vec<String> = rules.iter().enumerate().map(list).collect();
+        lines.push(
+            "index file=/var/run/mfdns-build/index.new bytes=3 lists=1 rules=9 entries=9 peak=1 \
+             checksum=0000000000000007"
+                .to_owned(),
+        );
+        lines
+    }
+
+    /// The router of `env` with a builder that gives `lines` and an index
+    /// for each of `rounds`.
+    pub(in crate::dnsfilter) fn with_builder(
+        env: &Env<FakeRunner>,
+        rounds: &[Vec<String>],
+    ) -> Env<Doing> {
+        let runner = rounds.iter().fold(FakeRunner::new(), |r, lines| {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            r.stream("/bin/sh", &lines)
+        });
+        let at = env.root.path(BUILT);
+        let builder = move |_: &Cmd| std::fs::write(&at, "new").unwrap();
+        Env(Host::new(
+            env.root.clone(),
+            Doing::new(runner).on("/bin/sh", builder),
+            SystemClock,
+        ))
+    }
+
+    fn state_of<R>(env: &Env<R>) -> Value {
+        env.root.read_json(UPDATE_STATE).unwrap()
+    }
+
+    /// The first index waits for the front's start; one with a list missing
+    /// is kept from it for two rounds, and is used without the list at the
+    /// third.
+    #[tokio::test]
+    async fn a_list_that_stays_away_is_left_out_at_the_third_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 2, 900_000, FakeRunner::new());
+        env.root.mkdir_all(model::FRONT_DIR);
+        let missing = || built(&[Some(9), None]);
+        let env = with_builder(
+            &env,
+            &[built(&[Some(9), Some(5)]), missing(), missing(), missing()],
+        );
+        assert_eq!(round(&env, Why::Now).await, Ended::Swapped(7));
+        let first = state_of(&env);
+        assert_eq!(
+            (&first["result"], &first["index"], &first["index_lists"]),
+            (
+                &json!("swapped"),
+                &json!("0000000000000007"),
+                &json!(["l0", "l1"])
+            )
+        );
+        assert_eq!(first["next_retry"], Value::Null);
+        assert_eq!(env.root.read_or_empty(INDEX), "new");
+        assert!(!env.root.exists(BUILT), "it was moved, not copied");
+
+        env.root.write_atomic(INDEX, b"in use", 0o600).unwrap();
+        for _ in 0..2 {
+            assert_eq!(round(&env, Why::Scheduled).await, Ended::Kept);
+            let kept = state_of(&env);
+            assert_eq!(
+                (&kept["result"], &kept["index"]),
+                (&json!("kept"), &json!("0000000000000007"))
+            );
+            assert_eq!(retry_after(&env), Some(15 * 60));
+            assert_eq!(env.root.read_or_empty(INDEX), "in use");
+            assert!(!env.root.exists(BUILT));
+        }
+        assert_eq!(round(&env, Why::Scheduled).await, Ended::Swapped(7));
+        assert_eq!(state_of(&env)["round"]["left_out"], json!(["l1"]));
+        assert_eq!(env.root.read_or_empty(INDEX), "new");
+        let logged: Vec<String> = env.runner.fake.seen().iter().map(Cmd::display).collect();
+        let of = |what: &str| logged.iter().filter(|l| l.contains(what)).count();
+        assert_eq!(of("a list is left out of the index after three rounds"), 1);
+        assert_eq!(of("update (scheduled): 2 lists"), 3);
+    }
+
+    /// Nothing in the index's place can be moved away, or put there.
+    #[tokio::test]
+    async fn an_index_that_cannot_be_moved_leaves_the_one_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        env.root.mkdir_all(model::FRONT_DIR);
+        env.root.write_atomic(INDEX, b"in use", 0o600).unwrap();
+        // no new index there: the old one is put back
+        let no_new = "the new index could not be put in place";
+        assert_eq!(swap(&env, 7).await, Ended::Failed(no_new.to_owned()));
+        assert_eq!(env.root.read_or_empty(INDEX), "in use");
+        // the same with none in use
+        std::fs::remove_file(env.root.path(INDEX)).unwrap();
+        assert_eq!(swap(&env, 7).await, Ended::Failed(no_new.to_owned()));
+        assert!(!env.root.exists(INDEX));
+        // a folder where the one before would go
+        env.root.write_atomic(INDEX, b"in use", 0o600).unwrap();
+        env.root
+            .mkdir_all(format!("{INDEX_PREVIOUS}/in-the-way").as_str());
+        assert_eq!(
+            swap(&env, 7).await,
+            Ended::Failed("the index in use could not be kept".to_owned())
+        );
+        assert_eq!(env.root.read_or_empty(INDEX), "in use");
+    }
+
+    /// The front refuses the first index ever, as one it set aside: it isn't
+    /// left in place, where the front would trust it at its next start.
+    #[tokio::test]
+    async fn a_first_index_the_front_refuses_is_not_left_for_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        env.root.mkdir_all(model::FRONT_DIR);
+        env.root.mkdir_all(BUILD_DIR);
+        env.root.write_atomic(BUILT, b"new", 0o600).unwrap();
+        let listener = UnixListener::bind(env.root.path(model::CONTROL)).unwrap();
+        let refused = Response::Refused(Refusal::Quarantined);
+        let front = tokio::spawn(front(listener, 7, refused));
+        assert!(matches!(swap(&env, 7).await, Ended::NotTaken(_)));
+        front.await.unwrap();
+        assert!(!env.root.exists(INDEX));
+    }
+
+    #[tokio::test]
+    async fn a_list_is_not_tried_while_a_round_runs_or_without_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 1000, FakeRunner::new());
+        let list = &model::wanted(env.uci("milkflint").as_ref(), &[])[0];
+        assert_eq!(trial(&env, list).await, Err("memory"));
+        let held = FileLock::try_acquire(&env.root.path(UPDATE_LOCK))
+            .unwrap()
+            .unwrap();
+        assert_eq!(trial(&env, list).await, Err("busy"));
+        drop(held);
+        // the job can't be written
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        full_flash(&env.root, TRIAL_JOB);
+        assert_eq!(trial(&env, list).await, Err("failed"));
+        assert!(
+            !env.runner
+                .seen()
+                .iter()
+                .any(|c| c.display().starts_with("/bin/sh"))
+        );
+    }
+
+    /// What fetching needs is shown to the builder where it is there: a
+    /// name that isn't would keep its jail from starting.
+    #[tokio::test]
+    async fn the_builder_sees_only_what_is_there_and_the_routers_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = router(&dir, 1, 900_000, FakeRunner::new());
+        env.root.mkdir_all("/etc/ssl/certs");
+        env.root
+            .write_atomic("/etc/ssl/certs/ca-certificates.crt", b"", 0o644)
+            .unwrap();
+        let shown = builder(&env, 64, &["router.lan".to_owned()], JOB, BUILT).display();
+        assert!(
+            shown.contains(" -r /etc/ssl/certs/ca-certificates.crt "),
+            "{shown}"
+        );
+        assert!(!shown.contains("uclient-fetch"), "{shown}");
+        assert!(shown.ends_with(" --protect router.lan"), "{shown}");
     }
 }

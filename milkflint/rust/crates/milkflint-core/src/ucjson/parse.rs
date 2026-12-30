@@ -316,8 +316,8 @@ impl Parser<'_> {
                 self.bump();
             }
         }
-        let text = std::str::from_utf8(self.s.get(start..self.at).unwrap_or_default())
-            .map_err(|_| "number expected")?;
+        let text =
+            std::str::from_utf8(self.s.get(start..self.at).unwrap_or_default()).unwrap_or_default();
         if double {
             // "1." and "1e" read as 1.0, as strtod reads their start
             let f = strtod_prefix(text);
@@ -335,14 +335,8 @@ impl Parser<'_> {
 
 /// The longest start of `text` that is a decimal number (C's `strtod`).
 fn strtod_prefix(text: &str) -> f64 {
-    let mut end = text.len();
-    while end > 0 {
-        if let Ok(f) = text.get(..end).unwrap_or_default().parse::<f64>() {
-            return f;
-        }
-        end = end.saturating_sub(1);
-    }
-    0.0
+    let read = |end| text.get(..end).and_then(|t| t.parse().ok());
+    (1..=text.len()).rev().find_map(read).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -360,6 +354,11 @@ mod tests {
 
     fn ok(t: &str) -> String {
         to_string(&parse(t).unwrap())
+    }
+
+    #[test]
+    fn an_asterisk_alone_ends_no_comment() {
+        assert_eq!(ok("/* 2*3 */[1]"), "[ 1 ]");
     }
 
     /// The VM's own answers (ucode 2026.01.16).
@@ -388,6 +387,13 @@ mod tests {
             ("['a\"b']", "[ \"a\\\"b\" ]"),
             ("[\"\\u00e9\\ud83d\\ude00\"]", "[ \"é😀\" ]"),
             ("[\"\\ud800x\"]", "[ \"\u{fffd}x\" ]"),
+            ("[\"\\ud800\\u0041\"]", "[ \"\u{fffd}A\" ]"),
+            ("[\"\\udc00\"]", "[ \"\u{fffd}\" ]"),
+            (
+                "[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"]",
+                "[ \"\\\"\\\\/\\b\\f\\n\\r\\t\" ]",
+            ),
+            ("[1 , 2 ]", "[ 1, 2 ]"),
             ("[9223372036854775808]", "[ 9223372036854775808 ]"),
             ("[-9223372036854775809]", "[ -9223372036854775808 ]"),
             ("[18446744073709551616]", "[ 18446744073709551615 ]"),
@@ -418,6 +424,19 @@ mod tests {
             "[-nan]",
             "[-]",
             "/* x",
+            "/ 1",
+            "{",
+            "{\"a\"",
+            "{\"a\":",
+            "{\"a\":1",
+            "{\"a\":1 \"b\":2}",
+            "[",
+            "[1",
+            "\"a",
+            "\"a\\",
+            "\"\\u00",
+            "\"\\ud800\\u",
+            "tru",
             "\u{feff}[1]",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
@@ -430,6 +449,9 @@ mod tests {
         assert!(parse(&deep(32)).is_ok());
         assert!(parse(&deep(33)).is_err());
         assert!(parse(&deep(100_000)).is_err());
+        let objects = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
+        assert!(parse(&objects(32)).is_ok());
+        assert!(parse(&objects(33)).is_err());
     }
 
     #[test]

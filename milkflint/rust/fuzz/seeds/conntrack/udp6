@@ -1,0 +1,1 @@
+ipv6     10 udp      17 29 src=2001:0db8:0000:0000:0000:0000:0000:0010 dst=2001:0db8:ffff:0000:0000:0000:0000:0001 sport=40000 dport=443 packets=3 bytes=300 [UNREPLIED] src=2001:0db8:ffff:0000:0000:0000:0000:0001 dst=2001:0db8:0000:0000:0000:0000:0000:0010 sport=443 dport=40000 packets=0 bytes=0 mark=0 zone=0 use=2

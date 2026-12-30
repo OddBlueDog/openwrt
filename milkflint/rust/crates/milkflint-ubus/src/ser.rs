@@ -75,6 +75,16 @@ impl<'a> ValueSerializer<'a> {
             key: None,
         })
     }
+
+    fn open_variant(self, ty: u8, variant: &str) -> Result<VariantCompound<'a>, Error> {
+        let outer = self.buf.open_msg(msg_type::TABLE, c_str_bytes(self.name))?;
+        let inner = self.buf.open_msg(ty, c_str_bytes(variant))?;
+        Ok(VariantCompound {
+            buf: self.buf,
+            outer,
+            inner,
+        })
+    }
 }
 
 /// An open array or table (or the top-level table, with no header).
@@ -98,18 +108,15 @@ impl Compound<'_> {
 /// A `{ variant: <content> }` wrapper around a tuple or struct variant: the
 /// outer table and the inner compound, closed in turn.
 struct VariantCompound<'a> {
-    outer: Option<Nest>,
-    inner: Compound<'a>,
+    buf: &'a mut BlobBuf,
+    outer: Nest,
+    inner: Nest,
 }
 
 impl VariantCompound<'_> {
     fn finish(self) -> Result<(), Error> {
-        let VariantCompound { outer, inner } = self;
-        let buf = inner.buf;
-        if let Some(nest) = inner.nest {
-            buf.close(nest)?;
-        }
-        outer.map_or(Ok(()), |nest| buf.close(nest))
+        self.buf.close(self.inner)?;
+        self.buf.close(self.outer)
     }
 }
 
@@ -363,16 +370,7 @@ impl<'a> ser::Serializer for ValueSerializer<'a> {
         variant: &'static str,
         _: usize,
     ) -> Result<VariantCompound<'a>, Error> {
-        let outer = self.buf.open_msg(msg_type::TABLE, c_str_bytes(self.name))?;
-        let inner = self.buf.open_msg(msg_type::ARRAY, c_str_bytes(variant))?;
-        Ok(VariantCompound {
-            outer: Some(outer),
-            inner: Compound {
-                buf: self.buf,
-                nest: Some(inner),
-                key: None,
-            },
-        })
+        self.open_variant(msg_type::ARRAY, variant)
     }
 
     fn serialize_map(self, _: Option<usize>) -> Result<Compound<'a>, Error> {
@@ -390,16 +388,7 @@ impl<'a> ser::Serializer for ValueSerializer<'a> {
         variant: &'static str,
         _: usize,
     ) -> Result<VariantCompound<'a>, Error> {
-        let outer = self.buf.open_msg(msg_type::TABLE, c_str_bytes(self.name))?;
-        let inner = self.buf.open_msg(msg_type::TABLE, c_str_bytes(variant))?;
-        Ok(VariantCompound {
-            outer: Some(outer),
-            inner: Compound {
-                buf: self.buf,
-                nest: Some(inner),
-                key: None,
-            },
-        })
+        self.open_variant(msg_type::TABLE, variant)
     }
 }
 
@@ -486,7 +475,7 @@ impl ser::SerializeTupleVariant for VariantCompound<'_> {
     type Error = Error;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        write_value(self.inner.buf, "", value)
+        write_value(self.buf, "", value)
     }
 
     fn end(self) -> Result<(), Error> {
@@ -503,7 +492,7 @@ impl ser::SerializeStructVariant for VariantCompound<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Error> {
-        write_value(self.inner.buf, key, value)
+        write_value(self.buf, key, value)
     }
 
     fn end(self) -> Result<(), Error> {

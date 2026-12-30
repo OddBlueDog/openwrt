@@ -1,6 +1,7 @@
 //! The core object's readings from the kernel's text, as
 //! `files/rpcd.uc` read them, without input or output.
 
+use milkflint_core::names::digits;
 use milkflint_core::uc::{self, Num};
 use serde_json::{Value, json};
 
@@ -65,7 +66,6 @@ pub fn cpu_list(s: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for part in s.trim().split(',') {
         let (lo, hi) = part.split_once('-').unwrap_or((part, part));
-        let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
         if !digits(lo) || !digits(hi) || part.matches('-').count() > 1 {
             continue;
         }
@@ -134,10 +134,7 @@ pub fn interrupts(text: &str) -> Vec<Irq> {
             let f = fields(line);
             let first = *f.first()?;
             let num = first.strip_suffix(':')?;
-            if num.is_empty()
-                || !num.bytes().all(|b| b.is_ascii_digit())
-                || f.len() < ncpu.saturating_add(3)
-            {
+            if !digits(num) || f.len() < ncpu.saturating_add(3) {
                 return None;
             }
             let count = (1..=ncpu).fold(0_i64, |acc, i| acc.saturating_add(int_of(f.get(i))));
@@ -166,27 +163,18 @@ pub fn net_thread(pid: i64, comm: &str, stat: &str, status: &str, schedstat: &st
     let after = proc_stat_after_comm(stat);
     let f: Vec<&str> = after.split(' ').collect();
     let time = int_of(f.get(11)).saturating_add(int_of(f.get(12)));
-    let s: Vec<&str> = schedstat.split(' ').collect();
-    let sched_ok = s.len() >= 3
-        && s.iter().take(3).enumerate().all(|(i, x)| {
-            let x = if i == 2 {
-                x.split(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .unwrap_or_default()
-            } else {
-                x
-            };
-            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
-        });
-    let third = s.get(2).map(|x| {
-        x.split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap_or_default()
-    });
+    // its time on a CPU, its time waiting for one, and how often it ran
+    let sched: Vec<Option<u64>> = schedstat
+        .split_whitespace()
+        .map(|n| n.parse().ok())
+        .collect();
+    let (wait, runs) = match sched.as_slice() {
+        [Some(_), Some(wait), Some(runs), ..] => (Some(*wait), Some(*runs)),
+        _ => (None, None),
+    };
     json!({
         "name": comm, "pid": pid, "cpus": cpus_allowed(status), "time": time,
-        "wait": if sched_ok { Value::from(int_of(s.get(1))) } else { Value::Null },
-        "runs": if sched_ok { Value::from(third.map_or(0, |t| uc::to_number(t).as_i64().unwrap_or(0))) } else { Value::Null },
+        "wait": wait, "runs": runs,
     })
 }
 
@@ -215,45 +203,20 @@ pub fn rss_table(dev: &str, text: &str) -> Option<Value> {
         rest.get(..n)?.parse().ok()
     })?;
     let mut table = vec![0_u64; rings.min(MAX_RINGS)];
-    for line in text.split('\n') {
-        let t = line.trim_start_matches([' ', '\t']);
-        let Some((idx, row)) = t.split_once(':') else {
-            continue;
-        };
-        if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let row = row.trim_start_matches([' ', '\t']);
-        if row.len() == t.len().saturating_sub(idx.len()).saturating_sub(1)
-            || row.is_empty()
-            || !row
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b' ' || b == b'\t')
-        {
-            continue;
-        }
-        for r in fields(row) {
-            if let Some(slot) = r.parse::<usize>().ok().and_then(|r| table.get_mut(r)) {
-                *slot = slot.saturating_add(1);
-            }
+    // "    8:      0     1 …": the first entry's number, then its row
+    let rows = text.lines().filter_map(|line| {
+        let mut row = line.split_whitespace();
+        digits(row.next()?.strip_suffix(':')?).then_some(row)
+    });
+    for ring in rows.flatten().filter_map(|r| r.parse::<usize>().ok()) {
+        if let Some(entries) = table.get_mut(ring) {
+            *entries = entries.saturating_add(1);
         }
     }
-    let hash = text.match_indices('\n').find_map(|(i, _)| {
-        let line = text.get(i.saturating_add(1)..)?;
-        let ws = line
-            .bytes()
-            .take_while(|b| *b == b' ' || *b == b'\t')
-            .count();
-        if ws == 0 {
-            return None;
-        }
-        let name_part = line.get(ws..)?;
-        let name: String = name_part
-            .chars()
-            .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-            .collect();
-        (!name.is_empty() && name_part.get(name.len()..)?.starts_with(": on")).then_some(name)
-    });
+    let hash = text
+        .lines()
+        .filter(|l| l.starts_with([' ', '\t']))
+        .find_map(|l| l.trim().strip_suffix(": on"));
     Some(json!({ "dev": dev, "rings": rings, "table": table, "hash": hash }))
 }
 
@@ -281,35 +244,16 @@ pub const HIDDEN: &str = "********";
 /// A process's command line from `/proc/<pid>/cmdline`, its secrets hidden,
 /// at most 1024 bytes (cut on a character).
 pub fn command_line(raw: &str) -> String {
-    let mut args: Vec<String> = raw
-        .split('\0')
-        .filter(|a| !a.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut i = 0;
-    while i < args.len() {
-        let next = i.saturating_add(1);
-        let set = args.get(i).and_then(|a| secret_set(a).map(str::to_owned));
-        if let Some(head) = set {
-            if let Some(a) = args.get_mut(i) {
-                *a = format!("{head}{HIDDEN}");
-            }
-        } else if next < args.len() && args.get(i).is_some_and(|a| secret_word(a)) {
-            if let Some(a) = args.get_mut(next) {
-                HIDDEN.clone_into(a);
-            }
-            i = next;
+    let mut hide = false;
+    let shown = raw.split('\0').filter(|a| !a.is_empty()).map(|arg| {
+        if std::mem::take(&mut hide) {
+            return HIDDEN.to_owned();
         }
-        i = i.saturating_add(1);
-    }
-    let mut line = args.join(" ");
-    if line.len() > 1024 {
-        let mut end = 1024;
-        while !line.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        line.truncate(end);
-    }
+        hide = secret_word(arg);
+        secret_set(arg).map_or_else(|| arg.to_owned(), |head| format!("{head}{HIDDEN}"))
+    });
+    let mut line = shown.collect::<Vec<_>>().join(" ");
+    line.truncate(line.floor_char_boundary(1024));
     line
 }
 
@@ -432,7 +376,6 @@ pub fn cake_rtt(read: impl Fn(&str) -> Option<String>) -> Value {
         "track": track,
         "wan": wan,
         "rwnd_clamp": clamp,
-        "rtt_interval": number("rtt_interval"),
         "conns": conns,
         "held": held,
     })
@@ -465,10 +408,12 @@ mod tests {
     fn lists_and_masks() {
         assert_eq!(cpu_list("1-3,5"), vec![1, 2, 3, 5]);
         assert_eq!(cpu_list(" 0\n"), vec![0]);
-        assert_eq!(cpu_list("a,2-x,7"), vec![7]);
+        assert_eq!(cpu_list("a,2-x,3-1,7"), vec![7]);
+        assert_eq!(cpu_list("1-2-3,4294967296,5"), vec![5]);
         assert_eq!(cpu_list("0-4294967295").len(), (MAX_CPUS + 1) as usize);
         assert_eq!(cpu_mask("e"), vec![1, 2, 3]);
         assert_eq!(cpu_mask("00000000,0000000f\n"), vec![0, 1, 2, 3]);
+        assert_eq!(cpu_mask("1,00000001"), [0, 32]);
         assert_eq!(cpu_mask("0"), Vec::<u32>::new());
         assert_eq!(cpu_mask(""), Vec::<u32>::new());
         assert_eq!(
@@ -505,6 +450,71 @@ mod tests {
     }
 
     #[test]
+    fn rss_rows_that_are_not_whole_numbers_count_what_is_there() {
+        // CRLF, a ring the port doesn't have, a word, and a hash that's off
+        let t = "table for eth1 with 2 RX ring(s):\r\n    0:  0 1 7 x 1\r\nx: 0\n:\n\n8:\nkey: 0\n    toeplitz: off\n";
+        assert_eq!(
+            rss_table("eth1", t),
+            Some(json!({"dev": "eth1", "rings": 2, "table": [1, 2], "hash": null}))
+        );
+        // a number of rings no port has: only so many are kept
+        let t = "with 4294967295 RX ring(s):\n 0: 0 0\n";
+        let table = rss_table("eth1", t).unwrap();
+        assert_eq!(table["table"].as_array().unwrap().len(), MAX_RINGS);
+        assert_eq!(table["table"][0], 2);
+        assert_eq!(rss_table("eth1", "with some RX ring(s)"), None);
+        assert_eq!(rss_table("eth1", "with 4 TX ring(s)"), None);
+    }
+
+    #[test]
+    fn a_threads_times_need_all_three_numbers() {
+        let stat = "31 (mt76-tx phy0) S 2 0 0 0 -1 0 0 0 0 0 3 4 0 0 20 0 1 0 1 0 0";
+        let status = "Name:\tx\nCpus_allowed_list:\t0-1\n";
+        assert_eq!(
+            net_thread(31, "mt76-tx phy0", stat, status, "100 20 3\n"),
+            json!({"name": "mt76-tx phy0", "pid": 31, "cpus": [0, 1], "time": 7, "wait": 20, "runs": 3})
+        );
+        for schedstat in ["", "100 20\n", "100 x 3\n", "x 20 3\n", "100 20 -3\n"] {
+            let t = net_thread(31, "mt76-tx phy0", stat, status, schedstat);
+            assert_eq!(
+                (&t["wait"], &t["runs"]),
+                (&Value::Null, &Value::Null),
+                "{schedstat:?}"
+            );
+        }
+        // gone between two reads
+        assert_eq!(
+            net_thread(31, "x", "", "", ""),
+            json!({"name": "x", "pid": 31, "cpus": [], "time": 0, "wait": null, "runs": null})
+        );
+    }
+
+    #[test]
+    fn a_long_command_line_ends_on_a_character() {
+        let line = command_line(&format!("a{}\0b\0", "\u{e9}".repeat(600)));
+        assert_eq!(line, format!("a{}", "\u{e9}".repeat(511)));
+        assert_eq!(command_line(""), "");
+        assert_eq!(command_line("\0\0sh\0\0-c\0"), "sh -c");
+        // a secret's word with nothing after it hides nothing
+        assert_eq!(command_line("x\0--token\0"), "x --token");
+    }
+
+    #[test]
+    fn names_and_memory() {
+        let names = user_names("root:x:0:0:root:/root:/bin/ash\n\nbad\nnobody:*:65534:65534\n");
+        assert_eq!(names.len(), 2);
+        assert_eq!(
+            (names["0"].as_str(), names["65534"].as_str()),
+            ("root", "nobody")
+        );
+        let meminfo = "MemTotal:        1024 kB\nMemFree:     x kB\nMemAvailable:\t 512 kB\n";
+        assert_eq!(meminfo_bytes(meminfo, "MemTotal"), 1024 * 1024);
+        assert_eq!(meminfo_bytes(meminfo, "MemAvailable"), 512 * 1024);
+        assert_eq!(meminfo_bytes(meminfo, "MemFree"), 0);
+        assert_eq!(meminfo_bytes(meminfo, "Mem"), 0);
+    }
+
+    #[test]
     fn secrets_hidden() {
         assert_eq!(
             command_line("pppd\0password\0hunter2\0nodetach\0"),
@@ -538,6 +548,7 @@ mod tests {
             true
         );
         assert_eq!(process(9, "gone", None, None, &|u| u.into()), None);
+        assert_eq!(process(9, ") (", None, None, &|u| u.into()), None);
     }
 
     /// A pretend `sch_cake`: its parameters' texts, and which were read
@@ -559,16 +570,15 @@ mod tests {
             ("rtt_track", "Y\n"),
             ("rtt_wan", "pppoe-wan,eth1.7\n"),
             ("rwnd_clamp", "2\n"),
-            ("rtt_interval", "200\n"),
             (
                 "rtt_stats",
-                "conns=23 wan=900 lan=850 syn=40 evict=0 full=0 late=1 clash=0 slots=8192 iv_short=5\n",
+                "conns=23 wan=900 lan=850 syn=40 evict=0 full=0 late=1 clash=0 slots=8192\n",
             ),
             ("rwnd_stats", "conns=3 acks=100 rewritten=60 start=4\n"),
         ]);
         assert_eq!(
             v,
-            json!({"track": true, "wan": ["pppoe-wan", "eth1.7"], "rwnd_clamp": 2, "rtt_interval": 200, "conns": 23, "held": 3})
+            json!({"track": true, "wan": ["pppoe-wan", "eth1.7"], "rwnd_clamp": 2, "conns": 23, "held": 3})
         );
     }
 
@@ -578,13 +588,12 @@ mod tests {
             ("rtt_track", "N\n"),
             ("rtt_wan", "\n"),
             ("rwnd_clamp", "0\n"),
-            ("rtt_interval", "0\n"),
             ("rtt_stats", "conns=0\n"),
             ("rwnd_stats", "conns=0\n"),
         ]);
         assert_eq!(
             v,
-            json!({"track": false, "wan": [], "rwnd_clamp": 0, "rtt_interval": 0, "conns": null, "held": null})
+            json!({"track": false, "wan": [], "rwnd_clamp": 0, "conns": null, "held": null})
         );
         assert!(!read.iter().any(|p| p.ends_with("_stats")), "{read:?}");
         // measuring, the receive-window setting off: its table isn't scanned
@@ -602,13 +611,13 @@ mod tests {
         let (v, _) = cake(&[]);
         assert_eq!(
             v,
-            json!({"track": null, "wan": null, "rwnd_clamp": null, "rtt_interval": null, "conns": null, "held": null})
+            json!({"track": null, "wan": null, "rwnd_clamp": null, "conns": null, "held": null})
         );
-        // rtt_track alone (no rwnd_clamp, rtt_interval in this module)
+        // rtt_track alone (no rwnd_clamp in this module)
         let (v, _) = cake(&[("rtt_track", "Y\n"), ("rtt_stats", "junk\n")]);
         assert_eq!(
             v,
-            json!({"track": true, "wan": null, "rwnd_clamp": null, "rtt_interval": null, "conns": null, "held": null})
+            json!({"track": true, "wan": null, "rwnd_clamp": null, "conns": null, "held": null})
         );
         assert_eq!(stat_count("connsx=1 conns=2", "conns"), Some(2));
         assert_eq!(stat_count("conns=-1", "conns"), None);

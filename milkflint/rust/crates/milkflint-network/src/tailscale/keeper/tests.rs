@@ -1,5 +1,8 @@
-use milkflint_sys::{FakeRunner, Output, Root};
+use std::sync::{Arc, Mutex};
+
+use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root};
 use milkflint_ubus::testing::FakeUbusd;
+use milkflint_ubus::{ArgType, Call, HandlerError, Object, Policy};
 use serde_json::json;
 
 use super::*;
@@ -40,6 +43,10 @@ async fn bench(options: &str, dhcp: &str) -> Bench {
     }
 }
 
+fn env(root: &Root, runner: FakeRunner) -> Env<FakeRunner> {
+    Env::new(Host::new(root.clone(), runner, FakeClock::new(0)))
+}
+
 impl Bench {
     fn stands(&self, state: &str, id: &str, have_key: bool) {
         self.tailscaled.answer(
@@ -53,7 +60,7 @@ impl Bench {
     }
 
     fn keeper(&self, runner: FakeRunner) -> Keeper<FakeRunner> {
-        Keeper::new(Env::new(self.root.clone(), runner))
+        Keeper::new(env(&self.root, runner))
     }
 }
 
@@ -211,8 +218,76 @@ async fn tidied_when_its_turned_off() {
     b.root
         .write_json(STATE_FILE, &json!({ "flags": [] }), 0o600)
         .unwrap();
-    let env = Env::new(b.root.clone(), FakeRunner::new());
+    let env = env(&b.root, FakeRunner::new());
     tidy(&env, &b.bus).await;
     assert_eq!(batches(&env), 1);
     assert!(!b.root.exists(STATE_FILE));
+}
+
+#[tokio::test]
+async fn every_service_hears_of_the_names_or_the_log_does() {
+    const EVENT: &Policy = &[("type", ArgType::String), ("data", ArgType::Table)];
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::clone(&heard);
+    let service = Object::new("service").method("event", EVENT, move |_: Call, v: Value| {
+        events.lock().unwrap().push(v);
+        async { Ok::<_, HandlerError>(json!({})) }
+    });
+    let (bus, _kept) = crate::tests::ubus(vec![service]).await;
+    let b = bench("", FORWARDED).await;
+    let saved = env(
+        &b.root,
+        FakeRunner::new().answer("/sbin/uci batch", Output::ok("")),
+    );
+    tidy(&saved, &bus).await;
+    let changed = json!({ "type": "config.change", "data": { "package": "dhcp" } });
+    assert_eq!(*heard.lock().unwrap(), [changed]);
+
+    // not saved: nobody is told it was
+    let full = FakeRunner::new().answer("/sbin/uci batch", Output::failed(1, "no space left"));
+    let full = env(&b.root, full);
+    tidy(&full, &bus).await;
+    assert_eq!(heard.lock().unwrap().len(), 1);
+    let log = crate::tests::ran(&full.runner).pop().unwrap();
+    let wrong = "/usr/bin/logger -t milkflint-tailscale the tailnet's names couldn't be set up: ";
+    assert!(log.starts_with(wrong), "{log}");
+}
+
+#[tokio::test]
+async fn it_looks_again_until_its_stopped() {
+    let b = bench("", DHCP).await;
+    b.stands("Running", "nONE", true);
+    let mut k = b.keeper(FakeRunner::new().answer(TAILSCALE, Output::ok("")));
+    // stopped before the first look is over, which is finished all the same
+    k.keep(&b.bus, async {}).await;
+    assert_eq!(ran(&k, TAILSCALE), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_waits_for_tailscaled_between_its_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path());
+    let bus = Bus::start_at(root.path("/ubus.sock"), Vec::new());
+    let mut k = Keeper::new(env(&root, FakeRunner::new()));
+    let start = Instant::now();
+    k.keep(&bus, tokio::time::sleep(Duration::from_secs(10)))
+        .await;
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(k.env.runner.seen().len(), 0);
+}
+
+#[test]
+fn the_tools_without_tailscale() {
+    if std::env::var_os("MILKFLINT_LINUX").is_none() {
+        return;
+    }
+    let root = Root::system();
+    let ran = crate::with_bus(async |bus| run(bus, async {}).await);
+    assert!(ran.is_some());
+    assert!(!root.exists(STATE_FILE));
+    // what a keeper before told goes, whatever became of the rest
+    root.mkdir_all("/var/run/milkflint");
+    root.write_atomic(STATE_FILE, b"{}", 0o600).unwrap();
+    assert_eq!(tidy_main(), 0);
+    assert!(!root.exists(STATE_FILE));
 }

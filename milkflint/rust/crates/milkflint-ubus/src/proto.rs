@@ -118,12 +118,12 @@ pub fn parse_start(start: &[u8; 12]) -> Result<(Header, usize), Error> {
     if version != 0 {
         return Err(Error::Malformed("ubus message version"));
     }
-    let raw_len = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3]) & 0x00ff_ffff)
-        .map_err(|_| Error::TooBig("message"))?;
+    let raw_len =
+        usize::try_from(u32::from_be_bytes([l0, l1, l2, l3]) & 0x00ff_ffff).unwrap_or(usize::MAX);
     if raw_len < HDR_LEN {
         return Err(Error::Malformed("ubus message length"));
     }
-    if crate::blob::padded(raw_len).is_none_or(|p| p > MAX_MSG_LEN) {
+    if crate::blob::padded(raw_len) > MAX_MSG_LEN {
         return Err(Error::TooBig("message"));
     }
     let header = Header {
@@ -134,7 +134,7 @@ pub fn parse_start(start: &[u8; 12]) -> Result<(Header, usize), Error> {
     Ok((header, raw_len.saturating_sub(HDR_LEN)))
 }
 
-/// A message's attributes that ubus uses, checked as libubus checks them
+/// A message's attributes that we use, checked as libubus checks them
 /// (`ubus_policy`): one of the wrong type or size is left out. When an
 /// attribute comes twice, the last counts.
 #[derive(Debug, Default, Clone, Copy)]
@@ -147,22 +147,14 @@ pub struct Fields<'a> {
     pub objid: Option<u32>,
     /// [`attr::METHOD`].
     pub method: Option<&'a [u8]>,
-    /// [`attr::OBJTYPE`].
-    pub objtype: Option<u32>,
     /// [`attr::SIGNATURE`]'s payload.
     pub signature: Option<&'a [u8]>,
     /// [`attr::DATA`]'s payload: a blobmsg table's entries.
     pub data: Option<&'a [u8]>,
     /// [`attr::TARGET`].
     pub target: Option<u32>,
-    /// [`attr::ACTIVE`].
-    pub active: Option<bool>,
     /// [`attr::NO_REPLY`].
     pub no_reply: Option<bool>,
-    /// [`attr::USER`].
-    pub user: Option<&'a [u8]>,
-    /// [`attr::GROUP`].
-    pub group: Option<&'a [u8]>,
 }
 
 fn u32_of(payload: &[u8]) -> Option<u32> {
@@ -203,14 +195,10 @@ impl<'a> Fields<'a> {
                 attr::OBJPATH => f.objpath = str_of(p),
                 attr::OBJID => f.objid = u32_of(p),
                 attr::METHOD => f.method = str_of(p),
-                attr::OBJTYPE => f.objtype = u32_of(p),
                 attr::SIGNATURE => f.signature = Some(p),
                 attr::DATA => f.data = Some(p),
                 attr::TARGET => f.target = u32_of(p),
-                attr::ACTIVE => f.active = u8_of(p),
                 attr::NO_REPLY => f.no_reply = u8_of(p),
-                attr::USER => f.user = str_of(p),
-                attr::GROUP => f.group = str_of(p),
                 _ => {}
             }
         }
@@ -274,8 +262,21 @@ mod tests {
     }
 
     #[test]
+    fn a_message_ubusd_would_drop_us_for_isnt_made() {
+        let mut body = BlobBuf::new();
+        body.extend(&vec![0; MAX_MSG_LEN]);
+        let header = Header {
+            ty: msg::DATA,
+            seq: 1,
+            peer: 1,
+        };
+        assert!(matches!(encode(header, &body), Err(Error::TooBig(_))));
+    }
+
+    #[test]
     fn fields_skip_wrong_sizes() {
         let mut body = BlobBuf::new();
+        assert!(body.put_attr(attr::NO_REPLY, &[1, 1]).is_ok());
         assert!(body.put_attr(attr::STATUS, &[0, 0, 7]).is_ok());
         assert!(body.put_string(attr::METHOD, "list").is_ok());
         assert!(body.put_attr(attr::OBJPATH, b"no-nul").is_ok());
@@ -283,5 +284,6 @@ mod tests {
         assert_eq!(f.status, None);
         assert_eq!(f.method, Some(&b"list"[..]));
         assert_eq!(f.objpath, None);
+        assert_eq!(f.no_reply, None);
     }
 }

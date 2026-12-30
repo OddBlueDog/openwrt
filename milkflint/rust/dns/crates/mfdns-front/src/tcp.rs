@@ -6,7 +6,8 @@
 //! resolver's side as it came. Each answer off the resolver's side has
 //! its CNAME targets checked and is written back to the device. IDs are
 //! the device's own throughout, so nothing has to be remembered between a
-//! query and its answer.
+//! query and its answer, but for one asked under another name: what the
+//! device asked is kept, a few at a time, to answer it with.
 //!
 //! A connection has two seconds to send its first query and is closed
 //! after ten with nothing passing; a message longer than the limits,
@@ -18,10 +19,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use mfdns_policy::{Action, Policy, refusal_for};
-use mfdns_wire::{Asked, Query, REPLY_MAX, Reply, Response, refusal};
+use mfdns_policy::{Action, Policy, Profile, Rewrite, refusal_for};
+use mfdns_wire::{
+    Asked, Echo, Query, REPLY_MAX, Reply, Response, cap_ttls, refusal, write_renamed_query,
+};
 
-use crate::{Delivery, Effects, Front, outcome_of};
+use crate::{
+    Delivery, Effects, Finished, Front, Outcome, answers, lifetime, name_of, outcome_of, restored,
+};
 
 /// How many TCP connections may be open at once.
 pub const TCP_CONNECTIONS: usize = 32;
@@ -48,6 +53,13 @@ const PREFIX: usize = 2;
 /// A DNS message is at least its header.
 const MESSAGE_MIN: usize = 12;
 
+/// How many queries asked under another name one connection may have
+/// waiting: a browser's A and AAAA, twice over.
+const RENAMED_MAX: usize = 4;
+
+/// The longest question of a name that is asked for under another.
+const RENAMED_QUESTION_MAX: usize = 48;
+
 /// Which way bytes are travelling.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -67,10 +79,45 @@ enum Fed {
     Cut,
 }
 
+/// A query passed on under another name, as the device asked it.
+#[derive(Clone, Copy)]
+struct Renamed {
+    id: u16,
+    echo: Echo,
+    rewrite: Rewrite,
+    len: u8,
+    question: [u8; RENAMED_QUESTION_MAX],
+}
+
+impl Renamed {
+    fn new(asked: &Asked<'_>, rewrite: Rewrite) -> Option<Self> {
+        let mut question = [0_u8; RENAMED_QUESTION_MAX];
+        question
+            .get_mut(..asked.question.len())?
+            .copy_from_slice(asked.question);
+        Some(Self {
+            id: asked.id,
+            echo: asked.echo,
+            rewrite,
+            len: u8::try_from(asked.question.len()).ok()?,
+            question,
+        })
+    }
+
+    fn question(&self) -> &[u8] {
+        self.question
+            .get(..usize::from(self.len))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Connection {
     open: bool,
     device: [u8; 16],
+    /// The interface of a link-local device, else 0.
+    interface: u32,
+    renamed: [Option<Renamed>; RENAMED_MAX],
     /// When it is closed unless a message passes first.
     deadline: Duration,
     /// Octets of an unfinished message held from each side.
@@ -93,6 +140,8 @@ impl Connections {
         let closed = Connection {
             open: false,
             device: [0; 16],
+            interface: 0,
+            renamed: [None; RENAMED_MAX],
             deadline: Duration::ZERO,
             held_query: 0,
             held_answer: 0,
@@ -107,7 +156,41 @@ impl Connections {
 
     /// Opens connection `number` for `device`. False if it cannot be:
     /// no such number, already open, or the device has its share.
-    pub(crate) fn open(&mut self, now: Duration, number: u8, device: [u8; 16]) -> bool {
+    /// Keeps what was asked of a query passed on under another name. False
+    /// with no room for it.
+    fn keep_renamed(&mut self, number: u8, renamed: Renamed) -> bool {
+        self.all
+            .get_mut(usize::from(number))
+            .and_then(|held| held.renamed.iter_mut().find(|slot| slot.is_none()))
+            .is_some_and(|slot| {
+                *slot = Some(renamed);
+                true
+            })
+    }
+
+    /// The query `response` answers, if it was passed on under another
+    /// name, taken out of the waiting ones.
+    fn take_renamed(&mut self, number: u8, response: &Response<'_>) -> Option<Renamed> {
+        self.all
+            .get_mut(usize::from(number))?
+            .renamed
+            .iter_mut()
+            .find(|slot| {
+                slot.is_some_and(|renamed| {
+                    renamed.id == response.id()
+                        && answers(response, renamed.question(), Some(renamed.rewrite))
+                })
+            })?
+            .take()
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        now: Duration,
+        number: u8,
+        device: [u8; 16],
+        interface: u32,
+    ) -> bool {
         let theirs = self
             .all
             .iter()
@@ -126,6 +209,8 @@ impl Connections {
         *connection = Connection {
             open: true,
             device,
+            interface,
+            renamed: [None; RENAMED_MAX],
             deadline: now.saturating_add(TCP_FIRST_QUERY),
             held_query: 0,
             held_answer: 0,
@@ -181,6 +266,14 @@ impl Connections {
         let start = usize::from(number).saturating_mul(room);
         block
             .get(start..start.saturating_add(room))
+            .unwrap_or_default()
+    }
+
+    /// The same room, to write in.
+    fn room_mut(block: &mut [u8], number: u8, room: usize) -> &mut [u8] {
+        let start = usize::from(number).saturating_mul(room);
+        block
+            .get_mut(start..start.saturating_add(room))
             .unwrap_or_default()
     }
 
@@ -302,7 +395,11 @@ impl Front {
         effects: &mut dyn Effects,
     ) -> bool {
         let message = framed.get(PREFIX..).unwrap_or_default();
-        let Some(device) = self.connections.get(connection).map(|held| held.device) else {
+        let Some((device, interface)) = self
+            .connections
+            .get(connection)
+            .map(|held| (held.device, held.interface))
+        else {
             return false;
         };
         let parsed = match Query::parse(message) {
@@ -317,7 +414,8 @@ impl Front {
                     && effects.tcp_to_device(connection, &reply) == Delivery::Taken;
             }
         };
-        let decision = policy.decide(&parsed);
+        let profile = policy.profiles.of(&device, interface);
+        let decision = policy.decide(&parsed, &profile);
         let delivery = match decision.action {
             Action::Answer(reply) => {
                 let delivery = answer_framed(&reply, &parsed.asked(), connection, effects);
@@ -325,16 +423,20 @@ impl Front {
                 Self::record(
                     &mut self.stats,
                     now,
-                    device,
-                    parsed.name(),
-                    parsed.kind().0,
-                    outcome,
-                    Duration::ZERO,
+                    &Finished {
+                        device,
+                        name: parsed.name(),
+                        kind: parsed.kind().0,
+                        outcome,
+                        took: Duration::ZERO,
+                        profile: profile.tag,
+                    },
                 );
                 delivery
             }
             // passed on as it came: recorded when its answer comes back
             Action::Forward(_) => effects.tcp_to_resolver(connection, framed),
+            Action::Rewrite(rewrite) => self.rename(connection, &parsed, rewrite, effects),
         };
         delivery == Delivery::Taken
     }
@@ -355,10 +457,14 @@ impl Front {
                 Fed::Wait => return,
                 Fed::Cut => return self.cut(connection, effects),
             };
-            let block = core::mem::take(&mut self.connections.answers);
-            let room = Connections::room(&block, connection, PREFIX.saturating_add(TCP_ANSWER_MAX));
+            let mut block = core::mem::take(&mut self.connections.answers);
+            let room = Connections::room_mut(
+                &mut block,
+                connection,
+                PREFIX.saturating_add(TCP_ANSWER_MAX),
+            );
             let kept = room
-                .get(..len)
+                .get_mut(..len)
                 .is_some_and(|framed| self.tcp_answer(now, connection, framed, policy, effects));
             self.connections.answers = block;
             if !kept {
@@ -374,12 +480,16 @@ impl Front {
         &mut self,
         now: Duration,
         connection: u8,
-        framed: &[u8],
+        framed: &mut [u8],
         policy: &Policy<'_>,
         effects: &mut dyn Effects,
     ) -> bool {
         let message = framed.get(PREFIX..).unwrap_or_default();
-        let Some(device) = self.connections.get(connection).map(|held| held.device) else {
+        let Some((device, interface)) = self
+            .connections
+            .get(connection)
+            .map(|held| (held.device, held.interface))
+        else {
             return false;
         };
         // an answer whose CNAME targets cannot be read is not passed on
@@ -387,31 +497,135 @@ impl Front {
             self.dropped.stray_answers = self.dropped.stray_answers.saturating_add(1);
             return false;
         };
+        let profile = policy.profiles.of(&device, interface);
+        if let Some(renamed) = self.connections.take_renamed(connection, &response) {
+            return self.restore(
+                now, connection, &renamed, &response, &profile, policy, effects,
+            );
+        }
+        let lifetime = lifetime(policy, &profile, &response, None, now);
         // nothing was kept of the query: the rules are asked about the
         // question again, and then about the answer
-        let decision = policy.review(&response);
-        let delivery = match decision.action {
+        let decision = policy.review(&response, &profile);
+        let mut outcome = outcome_of(decision.verdict);
+        let replied = match decision.action {
             Action::Answer(reply) => {
                 let asked = Asked {
                     id: response.id(),
                     echo: response.echo(),
                     question: response.question(),
                 };
-                answer_framed(&reply, &asked, connection, effects)
+                Some(answer_framed(&reply, &asked, connection, effects))
             }
-            Action::Forward(_) => effects.tcp_to_device(connection, framed),
+            Action::Forward(_) => None,
+            // asked before the profile asked for safe results: passed on
+            // as it was asked
+            Action::Rewrite(_) => {
+                outcome = Some((Outcome::Forwarded, 0));
+                None
+            }
         };
-        let outcome = outcome_of(decision.verdict);
         Self::record(
             &mut self.stats,
             now,
-            device,
-            response.name(),
-            response.kind().0,
-            outcome,
-            Duration::ZERO,
+            &Finished {
+                device,
+                name: response.name(),
+                kind: response.kind().0,
+                outcome,
+                took: Duration::ZERO,
+                profile: profile.tag,
+            },
         );
+        // passed on: the response has been read, and may be written over
+        let delivery = replied.unwrap_or_else(|| {
+            if let Some((most, answer)) = lifetime.zip(framed.get_mut(PREFIX..)) {
+                cap_ttls(answer, most);
+            }
+            effects.tcp_to_device(connection, framed)
+        });
         delivery == Delivery::Taken
+    }
+
+    /// Passes a query on under its service's other name, keeping what was
+    /// asked. A connection with too many of them waiting is not reading
+    /// its answers: refused.
+    fn rename(
+        &mut self,
+        connection: u8,
+        query: &Query<'_>,
+        rewrite: Rewrite,
+        effects: &mut dyn Effects,
+    ) -> Delivery {
+        let asked = query.asked();
+        let mut buffer = [0_u8; PREFIX + REPLY_MAX];
+        let (prefix, body) = buffer.split_at_mut(PREFIX);
+        let kept = Renamed::new(&asked, rewrite)
+            .is_some_and(|renamed| self.connections.keep_renamed(connection, renamed));
+        let Ok(len) = write_renamed_query(&asked, rewrite.target(), body) else {
+            return Delivery::Refused;
+        };
+        if !kept {
+            return Delivery::Refused;
+        }
+        prefix.copy_from_slice(&u16::try_from(len).unwrap_or(0).to_be_bytes());
+        let whole = buffer.get(..PREFIX.saturating_add(len)).unwrap_or_default();
+        effects.tcp_to_resolver(connection, whole)
+    }
+
+    /// Answers the device out of the resolver's answer for the name asked
+    /// in place of its own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one answer's whole context, used once"
+    )]
+    fn restore(
+        &mut self,
+        now: Duration,
+        connection: u8,
+        renamed: &Renamed,
+        response: &Response<'_>,
+        profile: &Profile,
+        policy: &Policy<'_>,
+        effects: &mut dyn Effects,
+    ) -> bool {
+        let Some(device) = self.connections.get(connection).map(|held| held.device) else {
+            return false;
+        };
+        let asked = Asked {
+            id: renamed.id,
+            echo: renamed.echo,
+            question: renamed.question(),
+        };
+        let mut buffer = [0_u8; PREFIX + REPLY_MAX];
+        let (prefix, body) = buffer.split_at_mut(PREFIX);
+        let Some(body) = body.first_chunk_mut::<REPLY_MAX>() else {
+            return false;
+        };
+        let name = name_of(renamed.question());
+        let lifetime = lifetime(policy, profile, response, Some(&name), now);
+        let Some(len) = restored(&asked, renamed.rewrite, response, policy, lifetime, body) else {
+            return false;
+        };
+        prefix.copy_from_slice(&u16::try_from(len).unwrap_or(0).to_be_bytes());
+        let kind = renamed
+            .question()
+            .last_chunk::<4>()
+            .map_or(0, |&[high, low, ..]| u16::from_be_bytes([high, low]));
+        Self::record(
+            &mut self.stats,
+            now,
+            &Finished {
+                device,
+                name: &name,
+                kind,
+                outcome: Some((Outcome::Rewritten, 0)),
+                took: Duration::ZERO,
+                profile: profile.tag,
+            },
+        );
+        let whole = buffer.get(..PREFIX.saturating_add(len)).unwrap_or_default();
+        effects.tcp_to_device(connection, whole) == Delivery::Taken
     }
 }
 

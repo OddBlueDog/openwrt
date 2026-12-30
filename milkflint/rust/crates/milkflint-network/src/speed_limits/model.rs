@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub use milkflint_core::names::SPEED_LIMIT_IFB_PREFIX as IFB_PREFIX;
 use milkflint_core::names::speed_limit_mac;
 use milkflint_sys::uci::{Package, as_list};
+use milkflint_sys::zones;
 
 /// The sections the All devices page writes (`milkflint.sl_<mac>`).
 pub const SECTION_TYPE: &str = "speed_limit";
@@ -131,8 +132,7 @@ pub fn settings(milkflint: Option<&Package>, firewall: Option<&Package>) -> Sett
 /// session device too.
 pub fn wan_devices(network: Option<&Package>, firewall: Option<&Package>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let zones = firewall.into_iter().flat_map(|p| p.of_type("zone"));
-    for (_, z) in zones.filter(|(_, z)| z.get_str("masq") == Some("1")) {
+    for z in zones::active(firewall).filter(|z| zones::masquerades(z)) {
         for net in as_list(z.get("network")) {
             let Some(s) = network.and_then(|p| p.section(&net)) else {
                 continue;
@@ -145,7 +145,11 @@ pub fn wan_devices(network: Option<&Package>, firewall: Option<&Package>) -> BTr
                 }
             }
             if s.get_str("proto") == Some("pppoe") {
-                let _ = out.insert(format!("pppoe-{net}"));
+                let name = s.get_str("pppname").filter(|n| !n.is_empty()).map_or_else(
+                    || format!("pppoe-{net}").chars().take(15).collect(),
+                    str::to_owned,
+                );
+                let _ = out.insert(name);
             }
         }
     }
@@ -241,23 +245,21 @@ pub fn routes(route: &str, ipv6_route: &str) -> Routes {
     let mut r = Routes::default();
     for line in route.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        let (Some(dev), Some(dest), Some(gw), Some(flags), Some(mask)) =
-            (f.first(), f.get(1), f.get(2), f.get(3), f.get(7))
+        let (Some(dev), Some(dest), Some(flags), Some(mask)) =
+            (f.first(), f.get(1), f.get(3), f.get(7))
         else {
             continue;
         };
         let hex = |t: &str| u32::from_str_radix(t, 16).ok();
-        let (Some(dest), Some(gw), Some(flags), Some(mask)) =
-            (hex(dest), hex(gw), hex(flags), hex(mask))
-        else {
+        let (Some(dest), Some(flags), Some(mask)) = (hex(dest), hex(flags), hex(mask)) else {
             continue;
         };
         if flags & RTF_REJECT != 0 {
             continue;
         }
-        if dest == 0 && mask == 0 {
+        if mask == 0 {
             let _ = r.defaults.insert((*dev).to_owned());
-        } else if gw == 0 && flags & RTF_GATEWAY == 0 && mask != 0 {
+        } else if flags & RTF_GATEWAY == 0 {
             let len = u8::try_from(mask.count_ones()).unwrap_or(32);
             let addr = Ipv4Addr::from((dest & mask).to_le_bytes());
             let _ =
@@ -268,15 +270,14 @@ pub fn routes(route: &str, ipv6_route: &str) -> Routes {
     }
     for line in ipv6_route.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        let (Some(dest), Some(len), Some(hop), Some(flags), Some(dev)) =
-            (f.first(), f.get(1), f.get(4), f.get(8), f.get(9))
+        let (Some(dest), Some(len), Some(flags), Some(dev)) =
+            (f.first(), f.get(1), f.get(8), f.get(9))
         else {
             continue;
         };
-        let (Some(dest), Some(len), Some(hop), Some(flags)) = (
+        let (Some(dest), Some(len), Some(flags)) = (
             u128::from_str_radix(dest, 16).ok(),
             u8::from_str_radix(len, 16).ok(),
-            u128::from_str_radix(hop, 16).ok(),
             u32::from_str_radix(flags, 16).ok(),
         ) else {
             continue;
@@ -284,9 +285,9 @@ pub fn routes(route: &str, ipv6_route: &str) -> Routes {
         if flags & RTF_REJECT != 0 || *dev == "lo" || len > 128 {
             continue;
         }
-        if dest == 0 && len == 0 {
+        if len == 0 {
             let _ = r.defaults.insert((*dev).to_owned());
-        } else if hop == 0 && flags & RTF_GATEWAY == 0 && len > 0 {
+        } else if flags & RTF_GATEWAY == 0 {
             let addr = mask6(Ipv6Addr::from(dest), len);
             let _ =
                 r.v6.entry((*dev).to_owned())
@@ -592,12 +593,11 @@ pub struct Qdisc {
     pub root: bool,
 }
 
-/// `tc -j qdisc show`'s list (nothing for what isn't one).
-pub fn qdiscs(json: &str) -> Vec<Qdisc> {
-    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(json) else {
-        return Vec::new();
-    };
-    list.iter()
+/// `tc -j qdisc show`'s list; `None` for what isn't one.
+pub fn qdiscs(json: &str) -> Option<Vec<Qdisc>> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let there = list
+        .iter()
         .filter_map(|q| {
             Some(Qdisc {
                 dev: q.get("dev")?.as_str()?.to_owned(),
@@ -605,14 +605,8 @@ pub fn qdiscs(json: &str) -> Vec<Qdisc> {
                 root: q.get("root").and_then(serde_json::Value::as_bool) == Some(true),
             })
         })
-        .collect()
-}
-
-/// Whether a device has tc ingress (an `ingress` or `clsact` qdisc).
-pub fn has_ingress(qdiscs: &[Qdisc], dev: &str) -> bool {
-    qdiscs
-        .iter()
-        .any(|q| q.dev == dev && (q.kind == "clsact" || q.kind == "ingress"))
+        .collect();
+    Some(there)
 }
 
 /// Whether a device has a `clsact` qdisc, the kind these limits put on a

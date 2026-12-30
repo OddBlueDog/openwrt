@@ -44,6 +44,12 @@ pub fn is_mac(text: &str) -> bool {
     text.len() == 17 && text.contains(':') && parse_mac(text).is_some()
 }
 
+/// Whether `text` is a whole number written with digits only: no sign, no
+/// space, not empty.
+pub fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Per-device speed limits use one ifb for each direction.
 pub const SPEED_LIMIT_IFB_PREFIX: &str = "sl";
 
@@ -52,12 +58,6 @@ pub fn speed_limit_mac(name: &str) -> Option<&str> {
     let tail = name.strip_prefix(SPEED_LIMIT_IFB_PREFIX)?;
     let mac = tail.strip_prefix(['d', 'u'])?;
     (mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit())).then_some(mac)
-}
-
-/// Whether `name` is a safe single path segment (non-empty, no `/`, no NUL,
-/// not `.` or `..`).
-pub fn is_safe_segment(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.bytes().any(|b| b == b'/' || b == 0)
 }
 
 /// Whether `name` is a safe device/interface name: `[A-Za-z0-9._-]`, non-empty,
@@ -92,6 +92,14 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn digits_and_nothing_else() {
+        assert!(digits("0") && digits("007") && digits("99999999999999999999999"));
+        for other in ["", " ", "+1", "-1", "1 ", "1.5", "0x1", "\u{663}"] {
+            assert!(!digits(other), "{other:?}");
+        }
+    }
+
+    #[test]
     fn mac_parsing_and_formatting() {
         let mac = parse_mac("AA:bb:0c:DD:ee:0F");
         assert_eq!(mac, Some([0xaa, 0xbb, 0x0c, 0xdd, 0xee, 0x0f]));
@@ -121,14 +129,30 @@ mod tests {
             assert!(!is_device_name(bad), "{bad}");
         }
         assert!(is_phy("phy0") && is_phy("phy12") && !is_phy("phy") && !is_phy("phy1234"));
-        assert!(is_safe_segment("wlan0") && !is_safe_segment("..") && !is_safe_segment("a/b"));
+    }
+
+    #[test]
+    fn a_speed_limits_device() {
+        assert_eq!(speed_limit_mac("sldaabbccddeeff"), Some("aabbccddeeff"));
+        assert_eq!(speed_limit_mac("sluAABBCCDDEE0f"), Some("AABBCCDDEE0f"));
+        for other in [
+            "",
+            "sl",
+            "sld",
+            "slxaabbccddeeff",
+            "sldaabbccddeef",
+            "sldaabbccddeegg",
+            "eth0",
+        ] {
+            assert_eq!(speed_limit_mac(other), None, "{other}");
+        }
     }
 
     proptest! {
         #[test]
         fn accepted_device_names_are_path_and_flag_safe(s in "\\PC{0,24}") {
             if is_device_name(&s) {
-                prop_assert!(is_safe_segment(&s));
+                prop_assert!(!s.contains(['/', '\0']) && !matches!(s.as_str(), "" | "." | ".."));
                 prop_assert!(!s.starts_with('-'));
             }
         }

@@ -181,8 +181,8 @@ const TOOLS: &[(&str, Tool)] = &[
     ("ovpn-sync", |args| {
         Some(milkflint_network::openvpn::cli::ovpn_sync_main(args))
     }),
-    ("ovpn-event", |_| {
-        Some(milkflint_network::openvpn::cli::ovpn_event_main())
+    ("ovpn-event", |args| {
+        Some(milkflint_network::openvpn::cli::ovpn_event_main(args))
     }),
     // Tailscale turned off: what its keeper set up in dnsmasq goes (the
     // keeper itself is a daemon)
@@ -190,6 +190,32 @@ const TOOLS: &[(&str, Tool)] = &[
         args.first()
             .is_some_and(|a| a == "tidy")
             .then(milkflint_network::tailscale::keeper::tidy_main)
+    }),
+    // the discovery feature's init: the pairs to run the reflector for
+    ("mdns-reflector", |args| {
+        args.first()
+            .is_some_and(|a| a == "plan")
+            .then(milkflint_network::mdns::plan_main)
+    }),
+    // a USB modem or phone plugged in (the usb-internet feature's hotplug
+    // scripts)
+    ("usb-internet", |args| {
+        Some(milkflint_system::usb_internet::main(
+            args,
+            &mut io::stderr().lock(),
+        ))
+    }),
+    // the UPS feature's init: whether there's a UPS to run the monitor for
+    ("ups-monitor", |args| {
+        args.first()
+            .is_some_and(|a| a == "present")
+            .then(milkflint_system::ups::present_main)
+    }),
+    // Smart Queue at a varying speed: the feature's init asks whether to run
+    ("autorate", |args| {
+        args.first()
+            .is_some_and(|a| a == "wanted")
+            .then(milkflint_network::autorate::wanted_main)
     }),
     // AdGuard Home's init: the VPN devices' dnsproxy's arguments
     ("adguardhome-monitor", |args| {
@@ -211,6 +237,10 @@ const TOOLS: &[(&str, Tool)] = &[
     }),
     ("banip-install", |args| {
         Some(milkflint_security::banip::service::install::main(args))
+    }),
+    // cuts established/offloaded forwarded flows on restrictive firewall/VLAN edits
+    ("firewall-cut", |args| {
+        Some(milkflint_security::firewall_cut::main(args))
     }),
     // test-bench's join CGI, and its run's tools (they write their own
     // output)
@@ -292,43 +322,11 @@ fn subcommand(args: &[OsString]) -> u8 {
 /// The dev checks (`milkflintd dev-…`).
 fn dev_subcommand(cmd: &str, rest: &[OsString]) -> u8 {
     match (cmd, rest) {
-        // a dev check (dev check): a config as ucode's get_all shows it
-        ("dev-uci-get-all", [package]) => {
-            let uci = milkflint_sys::uci::Uci::new(milkflint_sys::Root::system());
-            match uci.load(&package.to_string_lossy()) {
-                Ok(Some(p)) => {
-                    say(
-                        io::stdout(),
-                        &milkflint_core::ucjson::to_string(&p.to_ucode()),
-                    );
-                    say(io::stdout(), "\n");
-                    0
-                }
-                _ => 1,
-            }
-        }
-        // a dev check (dev check): a fixture's passes
-        // applied, with the driver's files under a folder, every write logged
-        ("dev-airtime-trace", [file, root]) => milkflint_collectors::airtime::trace_main(
-            &file.to_string_lossy(),
-            &root.to_string_lossy(),
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        ),
-        // a dev check (dev check): what the airtime
-        // service reads through nl80211, beside ucode's module
-        ("dev-airtime-nl80211", given) => milkflint_collectors::airtime::nl80211_main(
-            given,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        ),
         // a dev check (dev check): the logs keeper's
         // line helpers on each line of stdin, as JSON lines
         ("dev-log-lines", []) => {
             let mut input = Vec::new();
-            if io::Read::read_to_end(&mut io::stdin().lock(), &mut input).is_err() {
-                return 1;
-            }
+            let _: usize = io::Read::read_to_end(&mut io::stdin().lock(), &mut input).unwrap_or(0);
             let body = input.strip_suffix(b"\n").unwrap_or(&input);
             let mut out = io::stdout().lock();
             if !input.is_empty() {
@@ -340,9 +338,6 @@ fn dev_subcommand(cmd: &str, rest: &[OsString]) -> u8 {
             }
             0
         }
-        // a dev check (dev check): an interface's
-        // stations as the logs keeper reads them over nl80211
-        ("dev-station-dump", [dev]) => station_dump(&dev.to_string_lossy()),
         // a dev check (dev check): the scanner's parser
         // on a pretend radio's networks
         ("dev-wifi-scan-fixture", given) => {
@@ -395,7 +390,7 @@ fn dev_subcommand(cmd: &str, rest: &[OsString]) -> u8 {
 #[cfg(feature = "schema")]
 fn build_manifest() -> milkflint_ubus::schema::Manifest {
     let mut objects = Vec::new();
-    for feature in features::ALL {
+    for feature in features::ALL.iter().chain(features::ON_DEMAND) {
         for obj in (feature.objects)() {
             objects.push(obj.manifest(feature.name));
         }
@@ -405,14 +400,8 @@ fn build_manifest() -> milkflint_ubus::schema::Manifest {
 
 #[cfg(feature = "schema")]
 fn emit_schema() -> u8 {
-    let manifest = build_manifest();
-    let Ok(json) = serde_json::to_string_pretty(&manifest) else {
-        say(io::stderr(), "failed to serialize schema manifest\n");
-        return 1;
-    };
-    let mut out = io::stdout().lock();
-    say(&mut out, &json);
-    say(&mut out, "\n");
+    let manifest = serde_json::to_value(build_manifest()).unwrap_or_default();
+    say(io::stdout(), &format!("{manifest:#}\n"));
     0
 }
 
@@ -450,64 +439,19 @@ fn dns_a(name: &str, server: &str) -> u8 {
         );
         return 2;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let answers = rt.block_on(milkflint_sys::resolv::query(
+    let answers = milkflint_sys::block_on(milkflint_sys::resolv::query(
         &[std::net::SocketAddr::new(ip, port)],
         &[name.to_owned()],
         std::time::Duration::from_secs(2),
     ));
     let first = answers
         .iter()
-        .find(|(n, _)| n == name)
+        .flatten()
+        .find(|(n, _)| *n == name)
         .and_then(|(_, r)| r.a.first())
         .map_or("", String::as_str);
     say(io::stdout(), &format!("{first}\n"));
     0
-}
-
-/// `milkflintd dev-station-dump <dev>`: `{ mac: { field: value } }`.
-fn station_dump(dev: &str) -> u8 {
-    use milkflint_collectors::logs::stations::{StationSource as _, SystemStations};
-    let ifindex = milkflint_core::names::is_device_name(dev)
-        .then(|| {
-            milkflint_sys::Root::system()
-                .read_line(format!("/sys/class/net/{dev}/ifindex"))
-                .and_then(|i| i.parse::<u32>().ok())
-        })
-        .flatten();
-    let Some(ifindex) = ifindex else {
-        say(io::stderr(), "no such interface\n");
-        return 1;
-    };
-    match SystemStations::default().stations(ifindex) {
-        Ok(list) => {
-            let mut out = serde_json::Map::new();
-            for s in list {
-                let v = serde_json::json!({
-                    "signal": s.signal, "inactive": s.inactive_time,
-                    "tx_packets": s.tx_packets, "tx_bytes": s.tx_bytes, "tx_retries": s.tx_retries,
-                    "tx_failed": s.tx_failed, "rx_packets": s.rx_packets, "rx_bytes": s.rx_bytes,
-                    "tx_bitrate": s.tx_bitrate, "rx_bitrate": s.rx_bitrate,
-                });
-                drop(out.insert(s.mac, v));
-            }
-            say(
-                io::stdout(),
-                &milkflint_core::ucjson::to_string(&serde_json::Value::Object(out)),
-            );
-            say(io::stdout(), "\n");
-            0
-        }
-        Err(e) => {
-            say(io::stderr(), &format!("{e}\n"));
-            1
-        }
-    }
 }
 
 /// `milkflintd dev-agh-api <METHOD> <PATH> [JSON_BODY]`.
@@ -515,15 +459,9 @@ fn agh_api(method: &str, path: &str, body_text: Option<&str>) -> u8 {
     let body = body_text
         .filter(|s| !s.is_empty() && *s != "null")
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
     let env = milkflint_security::adguardhome::service::Env::system();
-    let reply = rt
-        .block_on(env.api(method, path, body.as_ref(), 10))
+    let reply = milkflint_sys::block_on(env.api(method, path, body.as_ref(), 10))
+        .flatten()
         .unwrap_or(serde_json::Value::Null);
     say(io::stdout(), &milkflint_core::ucjson::to_string(&reply));
     say(io::stdout(), "\n");
@@ -568,21 +506,16 @@ fn agh_check(file: &str) -> u8 {
     let Ok(text) = std::fs::read_to_string(file) else {
         return 1;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
     let env = milkflint_security::adguardhome::service::Env::system();
     let mut why = Vec::new();
-    let fixed = rt.block_on(
+    let fixed = milkflint_sys::block_on(
         milkflint_security::adguardhome::pkg_hook::settings_for_installed(
             &env,
             text.clone(),
             &mut why,
         ),
-    );
+    )
+    .flatten();
     let out = serde_json::json!({
         "ok": fixed.is_some(),
         "changed": fixed.as_deref().is_some_and(|f| f != text),
@@ -735,7 +668,7 @@ mod tests {
     #[test]
     fn all_features_policy_matches_args_schema() {
         let mut mismatches = Vec::new();
-        for feature in features::ALL {
+        for feature in features::ALL.iter().chain(features::ON_DEMAND) {
             for obj in (feature.objects)() {
                 mismatches.extend(milkflint_ubus::schema::check_policy_consistency(&obj));
             }

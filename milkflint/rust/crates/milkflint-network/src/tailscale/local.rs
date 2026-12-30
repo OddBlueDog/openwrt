@@ -84,7 +84,7 @@ impl Local {
 
 /// A pretend tailscaled for tests: answers each request by its path.
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests")]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 pub(crate) mod testing {
     use std::sync::{Arc, Mutex};
 
@@ -92,10 +92,13 @@ pub(crate) mod testing {
 
     use super::*;
 
+    /// The start of a path, and what it gets, one after the other.
+    type Answers = (String, Vec<String>);
+
     /// What it's been asked, and what it answers.
     #[derive(Debug, Clone, Default)]
     pub(crate) struct FakeTailscaled {
-        answers: Arc<Mutex<Vec<(String, String)>>>,
+        answers: Arc<Mutex<Vec<Answers>>>,
         pub(crate) asked: Arc<Mutex<Vec<String>>>,
     }
 
@@ -125,9 +128,17 @@ pub(crate) mod testing {
 
         /// From now on, a request whose path starts with `path` gets `json`.
         pub(crate) fn answer(&self, path: &str, json: &str) {
+            self.answer_each(path, &[json]);
+        }
+
+        /// One of these each time, the last from then on.
+        pub(crate) fn answer_each(&self, path: &str, json: &[&str]) {
             let mut a = self.answers.lock().unwrap();
             a.retain(|(p, _)| p != path);
-            a.push((path.to_owned(), json.to_owned()));
+            a.push((
+                path.to_owned(),
+                json.iter().map(|&j| j.to_owned()).collect(),
+            ));
         }
 
         fn reply(&self, line: &str) -> String {
@@ -140,9 +151,12 @@ pub(crate) mod testing {
                 .answers
                 .lock()
                 .unwrap()
-                .iter()
+                .iter_mut()
                 .find(|(p, _)| path.starts_with(p.as_str()))
-                .map(|(_, j)| j.clone());
+                .map(|(_, each)| match each.len() {
+                    1 => each[0].clone(),
+                    _ => each.remove(0),
+                });
             found.map_or_else(
                 || "HTTP/1.0 404 Not Found\r\n\r\nno such thing".to_owned(),
                 |j| format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{j}"),

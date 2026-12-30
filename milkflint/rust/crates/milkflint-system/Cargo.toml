@@ -1,6 +1,6 @@
 [package]
 name = "milkflint-system"
-description = "MilkFlint's system features and helpers: rtprio, bcrypt, dashboard, themes, admin password, backup/reset, upgrade, package updates and USB storage"
+description = "MilkFlint's system features and helpers: rtprio, bcrypt, dashboard, themes, admin password, backup/reset, upgrade, package updates, USB storage, a UPS and internet over USB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,8 +27,10 @@ schemars = { workspace = true, optional = true }
 schema = ["dep:schemars", "milkflint-ubus/schema", "milkflint-core/schema"]
 
 [dev-dependencies]
+milkflint-sys = { workspace = true, features = ["testing"] }
 milkflint-ubus = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -45,26 +45,6 @@ pub fn as_list(v: Option<&UciValue>) -> Vec<String> {
     }
 }
 
-/// [`as_list`] for a JSON value (an option's value as `current()` has it).
-pub fn as_list_value(v: Option<&Value>) -> Vec<Value> {
-    match v {
-        Some(Value::Array(a)) => a.clone(),
-        Some(Value::String(s)) if !s.is_empty() => split_blank(trim(s))
-            .into_iter()
-            .map(|w| Value::String(w.to_owned()))
-            .collect(),
-        // a number or a boolean: ucode splits its text
-        Some(x @ (Value::Number(_) | Value::Bool(_))) => {
-            let text = template(Some(x));
-            split_blank(trim(&text))
-                .into_iter()
-                .map(|w| Value::String(w.to_owned()))
-                .collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// A uci value as ucode's cursor gives it.
 pub fn uci_value(v: Option<&UciValue>) -> Value {
     v.map_or(Value::Null, UciValue::to_ucode)

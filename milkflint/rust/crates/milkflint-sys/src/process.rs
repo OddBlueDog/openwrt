@@ -10,8 +10,10 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::future::Future;
-use std::io;
+use std::io::{self, Seek as _, Write as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -135,11 +137,30 @@ impl Cmd {
 
     /// Left running when the caller stops waiting for it (its future
     /// dropped: a daemon ended by SIGTERM mid-call), as a shell's child
-    /// outlives a shell that's killed; its deadline still ends it.
+    /// outlives a shell that's killed. From then on it has no deadline. Its
+    /// input is there whole, and what it writes breaks no pipe.
     #[must_use]
     pub const fn keep_on_drop(mut self) -> Self {
         self.keep_on_drop = true;
         self
+    }
+
+    /// The program about to be started, in its own group if it's to have one.
+    fn command(&self) -> io::Result<tokio::process::Command> {
+        if !self.program.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not an absolute path: {}", self.program.display()),
+            ));
+        }
+        let mut command = tokio::process::Command::new(&self.program);
+        let _ = command
+            .args(&self.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        if self.own_group {
+            let _ = command.process_group(0);
+        }
+        Ok(command)
     }
 
     /// The program.
@@ -150,6 +171,12 @@ impl Cmd {
     /// Its arguments.
     pub fn arg_list(&self) -> &[OsString] {
         &self.args
+    }
+
+    /// What it reads on stdin, for a test's runner that acts on it.
+    pub fn stdin_text(&self) -> String {
+        let bytes = self.stdin.as_ref().map(|s| s.0.as_slice());
+        String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned()
     }
 
     /// `program arg arg…`, for logs and test matching.
@@ -269,9 +296,8 @@ impl RawLines {
     pub fn from_list(list: Vec<Vec<u8>>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(list.len().max(1));
         for l in list {
-            if tx.try_send(l).is_err() {
-                break;
-            }
+            // there's room for all of them
+            tx.try_send(l).unwrap_or(());
         }
         Self {
             _group: GroupGuard::new(None),
@@ -343,59 +369,48 @@ impl Runner for SystemRunner {
     }
 
     fn start(&self, cmd: Cmd) -> io::Result<()> {
-        if !cmd.program.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not an absolute path: {}", cmd.program.display()),
-            ));
-        }
-        let mut command = tokio::process::Command::new(&cmd.program);
+        let mut command = cmd.command()?;
         let _ = command
-            .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false);
-        if cmd.own_group {
-            let _ = command.process_group(0);
-        }
         // dropped unwaited: tokio reaps it when it exits
         drop(command.spawn()?);
         Ok(())
     }
 
     async fn run(&self, mut cmd: Cmd) -> io::Result<Output> {
-        if !cmd.program.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not an absolute path: {}", cmd.program.display()),
-            ));
-        }
-        let mut command = tokio::process::Command::new(&cmd.program);
-        let _ = command
-            .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
-            .stdin(if cmd.stdin.is_some() {
+        let mut command = cmd.command()?;
+        let _ = command.kill_on_drop(!cmd.keep_on_drop);
+        let (mut merged, mut files) = (None, None);
+        if cmd.keep_on_drop {
+            let (mut input, out, err) = (memory_file()?, memory_file()?, memory_file()?);
+            if let Some(bytes) = cmd.stdin.take() {
+                input.write_all(&bytes.0)?;
+                input.rewind()?;
+            }
+            let errors = if cmd.merge_stderr { &out } else { &err };
+            let _ = command
+                .stdin(input)
+                .stdout(out.try_clone()?)
+                .stderr(errors.try_clone()?);
+            files = Some((out, err));
+        } else {
+            let _ = command.stdin(if cmd.stdin.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
-            })
-            .kill_on_drop(!cmd.keep_on_drop);
-        if cmd.own_group {
-            let _ = command.process_group(0);
+            });
+            if cmd.merge_stderr {
+                // 2>&1: both into one pipe, read as stdout
+                let (reader, writer) = io::pipe()?;
+                let _ = command.stdout(writer.try_clone()?).stderr(writer);
+                merged = Some(reader);
+            } else {
+                let _ = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
         }
-        // 2>&1: both into one pipe, read as stdout
-        let merged = if cmd.merge_stderr {
-            let (reader, writer) = io::pipe()?;
-            let _ = command
-                .stdout(Stdio::from(writer.try_clone()?))
-                .stderr(Stdio::from(writer));
-            Some(reader)
-        } else {
-            let _ = command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            None
-        };
         let mut child = command.spawn()?;
         // the command holds the pipe's writing end: dropped, so the reader sees its end
         drop(command);
@@ -438,6 +453,10 @@ impl Runner for SystemRunner {
             });
             tokio::time::timeout(cmd.timeout, work).await
         };
+        if let Some((out, err)) = &files {
+            (stdout, out_cut) = written(out, cmd.max_stdout)?;
+            (stderr, err_cut) = written(err, cmd.max_stderr)?;
+        }
         let Ok(status) = timed else {
             group_guard.disarm();
             if cmd.own_group {
@@ -466,35 +485,60 @@ impl Runner for SystemRunner {
     }
 }
 
-/// Discards bytes up to and including the next `b'\n'` (or EOF) with zero heap
-/// allocation, preventing OOM on overlong lines.
-async fn discard_until_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<bool> {
-    loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok(false);
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            reader.consume(pos.saturating_add(1));
-            return Ok(true);
-        }
-        let n = buf.len();
-        reader.consume(n);
+/// A file without a name, gone once nobody has it open: for a program that
+/// may outlive its caller. In memory, as `/tmp` can be full.
+fn memory_file() -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let file = rustix::fs::memfd_create("milkflint", rustix::fs::MemfdFlags::CLOEXEC)?.into();
+    #[cfg(not(target_os = "linux"))]
+    let file = tempfile::tempfile()?;
+    Ok(file)
+}
+
+/// What is in `file`, up to `cap` bytes, and whether there is more. The
+/// file's position is the program's, which may still be writing.
+fn written(file: &File, cap: usize) -> io::Result<(Vec<u8>, bool)> {
+    let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let mut kept = vec![0; size.min(cap)];
+    let read = file.read_at(&mut kept, 0)?;
+    kept.truncate(read);
+    Ok((kept, size > cap))
+}
+
+/// A program's next line, without its newline and cut at [`MAX_LINE`]: what
+/// is past that is read and thrown away, never kept in memory. `None` at
+/// the end.
+async fn next_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX);
+    if (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', &mut line)
+        .await?
+        == 0
+    {
+        return Ok(None);
     }
+    if line.last() == Some(&b'\n') {
+        let _ = line.pop();
+    } else if line.len() >= MAX_LINE {
+        loop {
+            let more = reader.fill_buf().await?;
+            let end = more.iter().position(|b| *b == b'\n');
+            let used = end.map_or(more.len(), |at| at.saturating_add(1));
+            reader.consume(used);
+            if end.is_some() || used == 0 {
+                break;
+            }
+        }
+    }
+    Ok(Some(line))
 }
 
 impl SystemRunner {
     fn spawn_raw_lines(cmd: &Cmd) -> io::Result<RawLines> {
-        if !cmd.program.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not an absolute path: {}", cmd.program.display()),
-            ));
-        }
-        let mut command = tokio::process::Command::new(&cmd.program);
+        let mut command = cmd.command()?;
         let _ = command
-            .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -506,40 +550,24 @@ impl SystemRunner {
         let stdout = child.stdout.take();
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         drop(tokio::spawn(async move {
-            let mut eof = false;
+            // whether the program closed its output, and not that the lines
+            // are no longer wanted
+            let mut ended = false;
             if let Some(stdout) = stdout {
                 let mut reader = tokio::io::BufReader::new(stdout);
-                let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX);
-                loop {
-                    let mut buf = Vec::new();
-                    match (&mut reader).take(limit).read_until(b'\n', &mut buf).await {
-                        Ok(0) => {
-                            eof = true;
-                            break;
-                        }
-                        Err(_) => break,
-                        Ok(_) => {
-                            if buf.last() == Some(&b'\n') {
-                                buf.truncate(buf.len().saturating_sub(1));
-                            } else if buf.len() >= MAX_LINE {
-                                match discard_until_newline(&mut reader).await {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        eof = true;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            if tx.send(buf).await.is_err() {
-                                break;
-                            }
-                        }
+                while let Ok(line) = next_line(&mut reader).await {
+                    let Some(line) = line else {
+                        ended = true;
+                        break;
+                    };
+                    if tx.send(line).await.is_err() {
+                        break;
                     }
                 }
             }
             // Disarm before reaping so GroupGuard::drop can never SIGKILL a recycled PID.
             let g = task_group.swap(0, Ordering::AcqRel);
-            if !eof && g != 0 {
+            if !ended {
                 kill_group(Some(g));
             }
             drop(child.wait().await);
@@ -801,20 +829,30 @@ mod tests {
 
     #[tokio::test]
     async fn started_programs_may_stay_in_the_callers_group() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
+        const MARK: &str = "MILKFLINT_TEST_GROUP_FILE";
         let ours = rustix::process::getpgrp()
             .as_raw_nonzero()
             .get()
             .to_string();
+        // Ask the child directly. OpenWrt's BusyBox ps lacks the pgid
+        // column and a failed ps used to look like a different group.
+        if let Some(path) = std::env::var_os(MARK) {
+            let path = PathBuf::from(path);
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, ours)?;
+            return std::fs::rename(tmp, path);
+        }
+        let dir = tempfile::tempdir()?;
         for (own, mark) in [
             (true, dir.path().join("own")),
             (false, dir.path().join("ours")),
         ] {
-            let script = format!(
-                "ps -o pgid= -p $$ | tr -d ' ' > {}.tmp; mv {0}.tmp {0}",
-                mark.display()
-            );
-            let cmd = Cmd::new("/bin/sh").args(["-c", &script]);
+            let cmd = Cmd::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "process::tests::started_programs_may_stay_in_the_callers_group",
+                ])
+                .env(MARK, &mark);
             SystemRunner.start(if own { cmd } else { cmd.in_caller_group() })?;
             for _ in 0..50 {
                 if mark.exists() {
@@ -823,9 +861,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let group = std::fs::read_to_string(&mark)?;
-            assert_eq!(group.trim() == ours, !own, "{group}");
+            assert_eq!(group == ours, !own, "{group}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn what_a_test_double_reads_on_stdin() {
+        assert_eq!(Cmd::new("/bin/cat").stdin("line\n").stdin_text(), "line\n");
+        assert_eq!(Cmd::new("/bin/cat").stdin_text(), "");
     }
 
     #[tokio::test]
@@ -891,6 +935,139 @@ mod tests {
         );
         assert!(fake.run(Cmd::new("/sbin/uci").arg("show")).await.is_err());
         assert_eq!(fake.seen().len(), 3);
+        Ok(())
+    }
+
+    /// Without a group of its own: at the deadline the program itself is
+    /// killed, and neither the caller's group, which it is in, nor what it
+    /// started.
+    #[tokio::test]
+    async fn kills_only_the_program_at_its_deadline_in_the_callers_group() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let end = dir.path().join("end");
+        let script = "echo $$; (sleep 1.2; echo end > $END) & exec sleep 30";
+        let cmd = Cmd::new("/bin/sh").args(["-c", script]).env("END", &end);
+        let out = SystemRunner
+            .run(cmd.timeout(Duration::from_secs(1)).in_caller_group())
+            .await?;
+        assert!(out.timed_out && out.signal == Some(9));
+        let program = out.stdout_text().trim().parse().ok();
+        let program = program.and_then(rustix::process::Pid::from_raw).unwrap();
+        assert!(rustix::process::test_kill_process(program).is_err());
+        for _ in 0..100 {
+            if end.exists() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("what it started was killed too");
+    }
+
+    #[tokio::test]
+    async fn a_long_last_line() -> io::Result<()> {
+        let script = "head -c 100000 /dev/zero | tr '\\0' x";
+        let mut lines = SystemRunner.lines(Cmd::new("/bin/sh").args(["-c", script]))?;
+        assert_eq!(lines.next().await.map(|l| l.len()), Some(MAX_LINE));
+        assert_eq!(lines.next().await, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_password_stays_out_of_the_log() {
+        let cmd = Cmd::new("/usr/bin/x").arg("a").stdin("hunter2");
+        let shown = format!("{cmd:?}");
+        assert!(
+            shown.contains("[REDACTED]") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert_eq!(cmd.program(), &PathBuf::from("/usr/bin/x"));
+        assert_eq!(cmd.arg_list(), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_fakes_other_answers() {
+        let mut lines = Lines::from_list(vec!["a".to_owned()]);
+        assert_eq!(lines.next().await.as_deref(), Some("a"));
+        assert_eq!(lines.next().await, None);
+        let fake = FakeRunner::new();
+        assert!(fake.start(Cmd::new("/bin/a")).is_ok());
+        let none = fake.lines(Cmd::new("/bin/b")).unwrap_err();
+        assert_eq!(none.to_string(), "not scripted: /bin/b");
+        let refusing = fake.fail_start(io::ErrorKind::PermissionDenied);
+        let refused = refusing.start(Cmd::new("/bin/c")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refusing.seen().len(), 3);
+    }
+
+    /// `script` run with `END` for a file it may write at its end, up to a
+    /// second and a half after its caller has gone (at 100 ms); what is in it.
+    async fn after_the_caller_left(script: &str, change: fn(Cmd) -> Cmd) -> Option<usize> {
+        let dir = tempfile::tempdir().unwrap();
+        let end = dir.path().join("end");
+        let cmd = Cmd::new("/bin/sh").args(["-c", script]).env("END", &end);
+        let run = SystemRunner.run(change(cmd));
+        let left = tokio::time::timeout(Duration::from_millis(100), run).await;
+        assert!(left.is_err());
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        std::fs::metadata(end).ok()?.len().try_into().ok()
+    }
+
+    /// More than a pipe holds.
+    const LONG: usize = 200_000;
+
+    #[tokio::test]
+    async fn a_kept_program_goes_on_without_its_caller() {
+        let script = "sleep 0.4; echo hello; echo problem >&2; cat > $END";
+        let kept = |cmd: Cmd| cmd.stdin(vec![b'x'; LONG]).keep_on_drop();
+        assert_eq!(after_the_caller_left(script, kept).await, Some(LONG));
+    }
+
+    #[tokio::test]
+    async fn any_other_ends_with_its_caller_and_all_it_started() {
+        let script = "(sleep 0.4; echo end > $END) & wait";
+        assert_eq!(after_the_caller_left(script, |cmd| cmd).await, None);
+    }
+
+    #[tokio::test]
+    async fn what_a_program_started_ends_at_its_deadline_too() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let end = dir.path().join("end");
+        let script = "(sleep 0.5; echo end > $END) & sleep 30";
+        let cmd = Cmd::new("/bin/sh").args(["-c", script]).env("END", &end);
+        let out = SystemRunner
+            .run(cmd.timeout(Duration::from_millis(100)))
+            .await?;
+        assert!(out.timed_out);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!end.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_kept_programs_output() -> io::Result<()> {
+        let script = "cat; echo a; echo b >&2; echo c; [ -z \"$1\" ] || exec sleep \"$1\"";
+        let cmd = |wait: &str| {
+            let cmd = Cmd::new("/bin/sh").args(["-c", script, "sh", wait]);
+            cmd.stdin("in\n").keep_on_drop()
+        };
+        let out = SystemRunner.run(cmd("")).await?;
+        assert_eq!(
+            (out.stdout_text().as_str(), out.stderr_text().as_str()),
+            ("in\na\nc\n", "b\n")
+        );
+        assert!(out.success() && !out.truncated);
+        let out = SystemRunner
+            .run(cmd("").merge_stderr().max_stdout(7))
+            .await?;
+        assert_eq!(
+            (out.stdout_text().as_str(), out.stderr.len()),
+            ("in\na\nb\n", 0)
+        );
+        assert!(out.truncated);
+        let late = cmd("30").timeout(Duration::from_millis(500));
+        let out = SystemRunner.run(late).await?;
+        assert!(out.timed_out);
+        assert_eq!(out.stdout_text(), "in\na\nc\n");
         Ok(())
     }
 }

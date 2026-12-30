@@ -8,7 +8,9 @@ use milkflint_core::ucjson;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::model::{Band, Class, Num, Phy};
+use super::num::Num;
+use super::policy::{Band, Class};
+use super::read::Phy;
 
 /// `status`'s reply.
 #[derive(Debug, Serialize)]

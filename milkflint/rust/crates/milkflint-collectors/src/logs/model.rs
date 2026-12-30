@@ -2,6 +2,7 @@
 //! log is, what the samples' files and programs say, and every line the
 //! keeper writes, as the ucode keeper wrote them.
 
+pub mod cake;
 pub mod debug;
 pub mod dns;
 pub mod fmt;

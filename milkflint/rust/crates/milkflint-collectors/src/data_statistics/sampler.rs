@@ -24,17 +24,18 @@
 //! for nlbw), `USAGE_STATE` (the baseline file), `USAGE_CLOCK` (ntpd's state
 //! file).
 
-use std::io::Write as _;
+use std::ops::Deref;
 use std::time::Duration;
 
-use milkflint_core::ucjson;
-use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
+use milkflint_core::{uc, ucjson};
+use milkflint_sys::{Cmd, Host, Runner, SystemRunner, kept};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::model::{self, CLOCK_SET, DIR, DIR_RAM, EVERY, MAX_GAP};
 use super::service::{NLBW, switches};
-use crate::ucode::{self, Throw};
+use crate::append;
+use crate::ucode::Throw;
 
 /// The baseline.
 pub const STATE: &str = "/tmp/milkflint/usage-history.json";
@@ -55,9 +56,8 @@ pub struct Env {
 }
 
 impl Env {
-    /// This process's.
-    pub fn from_process() -> Self {
-        let var = |k: &str| std::env::var(k).ok();
+    /// What `var` gives for each name.
+    pub fn of(var: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             now: var("USAGE_NOW"),
             nlbw: var("USAGE_NLBW"),
@@ -69,25 +69,30 @@ impl Env {
 
 /// The sampler with what it reads from.
 #[derive(Debug)]
-pub struct Sampler<'a, R, C> {
-    /// Files.
-    pub root: &'a Root,
-    /// nlbw.
-    pub runner: &'a R,
-    /// The clock.
-    pub clock: &'a C,
+pub struct Sampler<R = SystemRunner> {
+    /// Files, nlbw and the time.
+    pub host: Host<R>,
     /// The environment's settings.
-    pub env: &'a Env,
+    pub env: Env,
 }
 
-impl<R: Runner, C: Clock> Sampler<'_, R, C> {
+impl<R> Deref for Sampler<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.host
+    }
+}
+
+impl<R: Runner> Sampler<R> {
     fn state(&self) -> &str {
         self.env.state.as_deref().unwrap_or(STATE)
     }
 
+    /// Settings that can't be read don't turn it off: it goes on, as its
+    /// service does.
     fn on(&self) -> bool {
-        let (enabled, history) = switches(self.root);
-        enabled && history
+        switches(&self.root).is_none_or(|(enabled, history)| enabled && history)
     }
 
     /// The figures are gone while it's off, from the storage and RAM alike
@@ -108,9 +113,9 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
     /// Where the hour files go now, those in the other place moved here
     /// first (the Data usage switch changed).
     fn dir(&self) -> &'static str {
-        let dir = model::history_dir(self.root);
-        let other = if dir == DIR { DIR_RAM } else { DIR };
-        if let Err(e) = kept::move_files(self.root, other, dir) {
+        let dir = model::history_dir(&self.root);
+        let other = model::other_dir(dir);
+        if let Err(e) = kept::move_files(&self.root, other, dir) {
             warn!("{other} to {dir}: {e}");
         }
         dir
@@ -131,7 +136,7 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
         let cmd = Cmd::new(program)
             .args(args.iter().copied())
             .max_stdout(8 << 20);
-        self.runner.run(cmd).await.ok().map(|o| o.stdout_text())
+        self.host.run(cmd).await.map(|o| o.stdout_text())
     }
 
     /// nlbwmon's totals, `None` when it didn't answer with JSON.
@@ -139,12 +144,10 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
         let text = self.nlbw(&["-c", "json", "-g", "mac"]).await;
         let parsed = text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
         // ucode's `parsed ? columns(parsed) : null`
-        match parsed {
-            None | Some(Value::Null | Value::Bool(false)) => Ok(None),
-            Some(Value::Number(n)) if n.as_f64() == Some(0.0) => Ok(None),
-            Some(Value::String(s)) if s.is_empty() => Ok(None),
-            Some(v) => model::columns(&v).map(Some),
-        }
+        parsed
+            .filter(|v| uc::truthy(v))
+            .map(|v| model::columns(&v))
+            .transpose()
     }
 
     /// The baseline, if it's one to count from at `now`.
@@ -156,7 +159,7 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
             .flatten()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
-        let t = s.get("t").and_then(ucode::whole);
+        let t = s.get("t").and_then(uc::whole);
         let totals = s.get("totals").and_then(Value::as_object);
         match (t, totals) {
             (Some(t), Some(totals))
@@ -188,8 +191,8 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
             .env
             .now
             .as_deref()
-            .and_then(ucode::int_of_text)
-            .unwrap_or_else(|| i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX));
+            .and_then(uc::int_text)
+            .unwrap_or_else(|| self.now());
         if now < CLOCK_SET {
             return Ok(true);
         }
@@ -226,26 +229,21 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
         drop(std::fs::create_dir_all(self.root.path("/tmp/milkflint")));
         let text = ucjson::to_string(&json!({ "t": now, "totals": cur, "period": period }));
         if let Err(e) = self.root.write_atomic(self.state(), text.as_bytes(), 0o644) {
-            warn!("{}: {e}", self.state());
+            let state = self.state();
+            warn!("{state}: {e}");
         }
         if prev.is_some() {
-            let moved = model::moved(
-                model::delta(prev.as_ref(), &cur, new_period)
-                    .inspect_err(|_| self.drop_baseline())?,
-            );
+            let delta = model::delta(prev.as_ref(), &cur, new_period);
+            let moved = model::moved(delta.inspect_err(|_| self.drop_baseline())?);
             // the switch may have been turned off while nlbw was read
             if !moved.is_empty() && self.on() {
                 drop(std::fs::create_dir_all(self.root.path(dir)));
                 let mut line = ucjson::to_string(&json!({ "t": now, "d": moved }));
                 line.push('\n');
                 let path = self.root.path(model::hour_file(dir, now));
-                let written = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(line.as_bytes()));
-                if let Err(e) = written {
-                    warn!("{}: {e}", path.display());
+                if let Err(e) = append::line(&path, &line) {
+                    let path = path.display();
+                    warn!("{path}: {e}");
                 }
             }
         }
@@ -281,9 +279,7 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
     /// seconds.
     pub async fn run(&self) {
         loop {
-            if self.tick().await.is_err() {
-                Self::threw();
-            }
+            let _: u8 = self.once().await;
             tokio::time::sleep(Duration::from_secs(EVERY)).await;
         }
     }
@@ -299,7 +295,7 @@ impl<R: Runner, C: Clock> Sampler<'_, R, C> {
 )]
 mod tests {
     use super::*;
-    use milkflint_sys::{FakeClock, FakeRunner, Output};
+    use milkflint_sys::{FakeClock, FakeRunner, Output, Root};
 
     const T0: i64 = 1_800_000_000;
 
@@ -328,19 +324,96 @@ mod tests {
         ))
     }
 
+    fn sampler(
+        f: &Fixture,
+        clock: &FakeClock,
+        runner: &FakeRunner,
+        env: Env,
+    ) -> Sampler<FakeRunner> {
+        Sampler {
+            host: Host::new(f.root.clone(), runner.clone(), clock.clone()),
+            env,
+        }
+    }
+
     async fn tick(f: &Fixture, now: i64, runner: &FakeRunner) -> u8 {
         let env = Env {
             now: Some(now.to_string()),
             ..Env::default()
         };
-        Sampler {
-            root: &f.root,
-            runner,
-            clock: &FakeClock::new(0),
-            env: &env,
+        sampler(f, &FakeClock::new(0), runner, env).once().await
+    }
+
+    #[test]
+    fn what_tests_may_set() {
+        let env = Env::of(|k| Some(k.to_ascii_lowercase()));
+        let set = [env.now, env.nlbw, env.state, env.clock].map(Option::unwrap);
+        assert_eq!(
+            set,
+            ["usage_now", "usage_nlbw", "usage_state", "usage_clock"]
+        );
+    }
+
+    #[tokio::test]
+    async fn nlbw_that_says_nothing_leaves_the_baseline() {
+        let f = fixture("1");
+        for text in ["", "null", "0", "\"\"", "false", "not json"] {
+            let r = FakeRunner::new().answer("/usr/sbin/nlbw -c json", Output::ok(text));
+            assert_eq!(tick(&f, T0, &r).await, 0, "{text}");
+            assert!(!f.root.exists(STATE), "{text}");
         }
-        .once()
-        .await
+        assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
+        // a table with a row that isn't one: said, and nothing kept
+        let bad = r#"{"columns":["mac","rx_bytes","tx_bytes"],"data":[5]}"#;
+        let r = FakeRunner::new().answer("/usr/sbin/nlbw -c json", Output::ok(bad));
+        assert_eq!(tick(&f, T0, &r).await, 254);
+        assert!(!f.root.exists(STATE));
+    }
+
+    /// Storage that takes nothing: the figures of that time are lost, the
+    /// sampler goes on.
+    #[tokio::test]
+    async fn figures_that_cant_be_written() {
+        let f = fixture("1");
+        // (each folder's place taken by a file)
+        std::fs::create_dir_all(f.root.path("/tmp/milkflint")).unwrap();
+        std::fs::write(f.root.path(DIR_RAM), "").unwrap();
+        std::fs::create_dir_all(f.root.path(DIR)).unwrap();
+        std::fs::write(f.root.path(model::hour_file(DIR, T0)), "x\n").unwrap();
+        let r = FakeRunner::new()
+            .answer("/usr/sbin/nlbw -c json", table(1000, 500))
+            .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"))
+            .answer("/usr/sbin/nlbw -c json", table(1500, 600));
+        assert_eq!(tick(&f, T0, &r).await, 0);
+        assert_eq!(tick(&f, T0 + 60, &r).await, 0);
+        // what couldn't be moved to RAM is still on the storage
+        assert!(f.root.exists(model::hour_file(DIR, T0)));
+        std::fs::remove_dir_all(f.root.path("/tmp/milkflint")).unwrap();
+        std::fs::write(f.root.path("/tmp/milkflint"), "").unwrap();
+        let r = FakeRunner::new()
+            .answer("/usr/sbin/nlbw -c json", table(1000, 500))
+            .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"));
+        assert_eq!(tick(&f, T0 + 120, &r).await, 0);
+        assert_eq!(f.root.read("/tmp/milkflint").unwrap().as_deref(), Some(""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_goes_on_every_five_minutes() {
+        let f = fixture("1");
+        let r = FakeRunner::new()
+            .answer("/usr/sbin/nlbw -c json", table(1000, 500))
+            .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"))
+            // one that throws doesn't end it
+            .answer(
+                "/usr/sbin/nlbw -c json",
+                Output::ok(r#"{"columns":["mac","rx_bytes","tx_bytes"],"data":[5]}"#),
+            );
+        let clock = FakeClock::new(u64::try_from(T0).unwrap());
+        let sampler = sampler(&f, &clock, &r, Env::default());
+        let looked = Duration::from_secs(2 * EVERY + 1);
+        assert!(tokio::time::timeout(looked, sampler.run()).await.is_err());
+        assert_eq!(r.seen().len(), 4);
+        assert!(f.root.exists(STATE));
     }
 
     fn lines(f: &Fixture) -> Vec<String> {
@@ -413,6 +486,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_a_power_cut_left_half_written_spoils_only_itself() {
+        let f = fixture("1");
+        let hour = f.root.path(model::hour_file(DIR_RAM, T0));
+        std::fs::create_dir_all(f.root.path(DIR_RAM)).unwrap();
+        std::fs::write(hour, "{ \"t\": 1").unwrap();
+        let r = FakeRunner::new()
+            .answer("/usr/sbin/nlbw -c json", table(1000, 500))
+            .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"))
+            .answer("/usr/sbin/nlbw -c json", table(1500, 600));
+        assert_eq!(tick(&f, T0, &r).await, 0);
+        assert_eq!(tick(&f, T0 + 300, &r).await, 0);
+        let got = lines(&f);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[1].ends_with("[ 500, 100 ] } }"), "{got:?}");
+    }
+
+    #[tokio::test]
     async fn off_removes_the_figures() {
         let f = fixture("0");
         std::fs::create_dir_all(f.root.path(DIR)).unwrap();
@@ -424,6 +514,34 @@ mod tests {
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
         assert!(!f.root.exists(DIR) && !f.root.exists(DIR_RAM) && !f.root.exists(STATE));
         assert_eq!(tick(&f, T0, &FakeRunner::new()).await, 0);
+    }
+
+    /// A mistake made editing the settings by hand: nothing is known to be
+    /// off, nor to be kept somewhere else.
+    #[tokio::test]
+    async fn settings_that_cant_be_read_change_nothing() {
+        let f = fixture("1");
+        let nlbwmon = "config nlbwmon\n\toption database_directory '/etc/nlbwmon'\n";
+        std::fs::write(f.root.path("/etc/config/nlbwmon"), nlbwmon).unwrap();
+        let r = FakeRunner::new()
+            .answer("/usr/sbin/nlbw -c json", table(1000, 500))
+            .answer("/usr/sbin/nlbw -c list", Output::ok("2026-11-01\n"));
+        assert_eq!(tick(&f, T0, &r).await, 0);
+        for (n, broken) in (1..).zip(["milkflint", "nlbwmon"]) {
+            let path = f.root.path(format!("/etc/config/{broken}"));
+            let good = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{good}\toption x 'y\n")).unwrap();
+            let r = FakeRunner::new().answer(
+                "/usr/sbin/nlbw -c json",
+                table(1000 + 500 * n, 500 + 100 * n),
+            );
+            assert_eq!(tick(&f, T0 + 300 * n, &r).await, 0);
+            let kept = f.root.read(model::hour_file(DIR, T0)).unwrap().unwrap();
+            let lines = i64::try_from(kept.lines().count()).unwrap();
+            assert_eq!(lines, n, "{broken}: {kept}");
+            assert!(!f.root.exists(DIR_RAM), "{broken}");
+            std::fs::write(&path, good).unwrap();
+        }
     }
 
     #[tokio::test]

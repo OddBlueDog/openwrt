@@ -4,17 +4,14 @@
 
 use serde_json::{Map, Value, json};
 
-use super::uc::{get, template, truthy};
+use super::uc::{get, num, plus, template, truthy};
 
 /// `nft -tj list sets table inet banIP`: `[ (name, type) ]` of banIP's own
 /// table (names a set may have).
 pub fn sets(json_text: &str) -> Vec<(String, Value)> {
     let parsed = super::super::model::json_or_null(json_text);
     let mut out = Vec::new();
-    for x in nftables(&parsed) {
-        let Some(s) = get(Some(x), "set").filter(|s| truthy(*s)) else {
-            continue;
-        };
+    for s in listed(&parsed, "set") {
         if get(Some(s), "table").and_then(Value::as_str) != Some("banIP") {
             continue;
         }
@@ -47,12 +44,14 @@ pub fn set_name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
 }
 
-/// `j?.nftables ?? []`, as a list.
-fn nftables(j: &Value) -> Vec<&Value> {
-    match get(Some(j), "nftables") {
-        Some(Value::Array(a)) => a.iter().collect(),
-        _ => Vec::new(),
-    }
+/// The `what`s (`set`, `rule`, `counter`) of a listing.
+fn listed<'a>(j: &'a Value, what: &'static str) -> impl Iterator<Item = &'a Value> {
+    get(Some(j), "nftables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |x| get(Some(x), what))
+        .filter(|v| truthy(*v))
 }
 
 /// A rule's facts: the set it matches (and whether as `!=`), its ports,
@@ -68,11 +67,8 @@ struct RuleFacts {
 
 fn rule_facts(r: &Value, accept_counts: bool) -> RuleFacts {
     let mut f = RuleFacts::default();
-    let exprs = match get(Some(r), "expr") {
-        Some(Value::Array(a)) => a.as_slice(),
-        _ => &[],
-    };
-    for e in exprs {
+    let exprs = get(Some(r), "expr").and_then(Value::as_array);
+    for e in exprs.into_iter().flatten() {
         let m = get(Some(e), "match");
         if let Some(Value::String(right)) = get(m, "right")
             && let Some(name) = right.strip_prefix('@')
@@ -84,33 +80,20 @@ fn rule_facts(r: &Value, accept_counts: bool) -> RuleFacts {
         let dport = get(get(left, "payload"), "field").and_then(Value::as_str) == Some("dport")
             || get(get(left, "th"), "field").and_then(Value::as_str) == Some("dport");
         if dport {
-            let r_ = get(m, "right");
-            let set = get(r_, "set").filter(|s| r_.is_some_and(Value::is_object) && truthy(*s));
-            f.ports = match set {
-                // `map()` of a set that isn't a list is null, and so its `join`
-                Some(Value::Array(items)) => Some(
-                    items
-                        .iter()
-                        .map(|p| match get(Some(p), "range") {
-                            Some(range) if p.is_object() && truthy(Some(range)) => match range {
-                                Value::Array(ends) => ends
-                                    .iter()
-                                    .map(|x| template(Some(x)))
-                                    .collect::<Vec<_>>()
-                                    .join("-"),
-                                other => template(Some(other)),
-                            },
-                            _ => template(Some(p)),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                Some(_) => None,
-                None => Some(template(r_)),
+            let right = get(m, "right");
+            let texts = |a: &Vec<Value>| a.iter().map(|v| template(Some(v))).collect::<Vec<_>>();
+            let port = |p: &Value| {
+                let range = get(Some(p), "range").and_then(Value::as_array);
+                range.map_or_else(|| template(Some(p)), |ends| texts(ends).join("-"))
             };
+            let ports = get(right, "set").and_then(Value::as_array);
+            f.ports = Some(ports.map_or_else(
+                || template(right),
+                |ports| ports.iter().map(port).collect::<Vec<_>>().join(" "),
+            ));
         }
         if let Some(c) = get(Some(e), "counter").filter(|c| truthy(*c)) {
-            f.packets = get(Some(c), "packets").cloned();
+            f.packets = get(Some(c), "packets").filter(|p| !p.is_null()).cloned();
         }
         let has = |k: &str| e.as_object().is_some_and(|o| o.contains_key(k));
         if accept_counts && has("accept") {
@@ -134,44 +117,39 @@ pub fn set_rules(inbound: &str, outbound: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for (dir, text) in [("in", inbound), ("out", outbound)] {
         let parsed = super::super::model::json_or_null(text);
-        for item in nftables(&parsed) {
-            let Some(rule) = get(Some(item), "rule").filter(|r| truthy(*r)) else {
-                continue;
-            };
+        for rule in listed(&parsed, "rule") {
             let facts = rule_facts(rule, true);
             let (Some(set), Some(verdict)) = (facts.set.filter(|s| !s.is_empty()), facts.verdict)
             else {
                 continue;
             };
-            if !out.contains_key(&set) {
-                drop(out.insert(
-                    set.clone(),
-                    json!({ "in": false, "out": false, "in_packets": null, "out_packets": null, "ports": null, "verdict": null }),
-                ));
-            }
-            let Some(Value::Object(entry)) = out.get_mut(&set) else {
-                continue;
-            };
+            // in one chain or both, in one rule or more
+            let mut entry = out
+                .get(&set)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| {
+                    [("in", json!(false)), ("out", json!(false))]
+                        .into_iter()
+                        .chain(
+                            ["in_packets", "out_packets", "ports", "verdict"]
+                                .map(|k| (k, Value::Null)),
+                        )
+                        .map(|(k, v)| (k.to_owned(), v))
+                        .collect()
+                });
             drop(entry.insert(dir.to_owned(), json!(true)));
             let key = format!("{dir}_packets");
-            let packets = facts.packets.filter(|p| !p.is_null());
-            let value = packets.as_ref().map_or(Value::Null, |pkts| {
-                let before = entry
-                    .get(&key)
-                    .filter(|v| !v.is_null())
-                    .map_or(milkflint_core::uc::Num::Int(0), |v| {
-                        super::uc::plus(Some(v))
-                    });
-                super::uc::num(super::status::add(before, super::uc::plus(Some(pkts))))
+            let packets = facts.packets.map_or(Value::Null, |new| {
+                num(super::status::add(plus(entry.get(&key)), plus(Some(&new))))
             });
-            drop(entry.insert(key, value));
-            drop(entry.insert(
-                "verdict".into(),
-                json!(if facts.invert { "allow-only" } else { verdict }),
-            ));
+            drop(entry.insert(key, packets));
+            let verdict = if facts.invert { "allow-only" } else { verdict };
+            drop(entry.insert("verdict".into(), json!(verdict)));
             if let Some(ports) = facts.ports.filter(|p| !p.is_empty()) {
                 drop(entry.insert("ports".into(), json!(ports)));
             }
+            drop(out.insert(set, Value::Object(entry)));
         }
     }
     out
@@ -185,67 +163,34 @@ pub fn flood(text: &str) -> Option<Map<String, Value>> {
     } else {
         milkflint_core::ucjson::parse(text).ok()?
     };
-    let mut out = Map::new();
-    for x in nftables(&j) {
-        let Some(c) = get(Some(x), "counter").filter(|c| truthy(*c)) else {
-            continue;
-        };
-        let name = match get(Some(c), "name") {
-            None | Some(Value::Null) => String::new(),
-            Some(v) => template(Some(v)),
-        };
-        if let Some(short) = name.strip_prefix("cnt_") {
-            drop(out.insert(short.to_owned(), super::uc::field(Some(c), "packets")));
-        }
-    }
-    Some(out)
+    let counters = listed(&j, "counter").filter_map(|c| {
+        let name = get(Some(c), "name")?.as_str()?.strip_prefix("cnt_")?;
+        Some((name.to_owned(), super::uc::field(Some(c), "packets")))
+    });
+    Some(counters.collect())
 }
 
 /// The monitor's `read_counters()`: the packets each dropping or rejecting
 /// rule has counted (`<chain>/<set>/<handle>`), and the flood counters'
 /// sum.
-pub fn read_counters(
-    inbound: &str,
-    outbound: &str,
-    counters: &str,
-) -> (Vec<(String, Value)>, Value) {
-    let mut rules = Vec::new();
+pub fn read_counters(inbound: &str, outbound: &str, counters: &str) -> (Map<String, Value>, i64) {
+    let mut rules = Map::new();
     for (chain, text) in [("_inbound", inbound), ("_outbound", outbound)] {
-        let j = super::super::model::json_or_null(text);
-        for x in nftables(&j) {
-            let Some(r) = get(Some(x), "rule").filter(|r| truthy(*r)) else {
-                continue;
-            };
+        for r in listed(&super::super::model::json_or_null(text), "rule") {
             let f = rule_facts(r, false);
-            if let (Some(p), Some(_)) = (f.packets.filter(|p| !p.is_null()), f.verdict) {
-                let key = format!(
-                    "{chain}/{}/{}",
-                    f.set.unwrap_or_default(),
-                    template(get(Some(r), "handle"))
-                );
-                match rules.iter_mut().find(|(k, _)| *k == key) {
-                    Some(slot) => slot.1 = p,
-                    None => rules.push((key, p)),
-                }
+            if let (Some(packets), Some(_)) = (f.packets, f.verdict) {
+                let set = f.set.unwrap_or_default();
+                let handle = template(get(Some(r), "handle"));
+                drop(rules.insert(format!("{chain}/{set}/{handle}"), packets));
             }
         }
     }
-    let j = super::super::model::json_or_null(counters);
-    let mut total = milkflint_core::uc::Num::Int(0);
-    for x in nftables(&j) {
-        let Some(c) = get(Some(x), "counter").filter(|c| truthy(*c)) else {
-            continue;
-        };
-        let name = get(Some(c), "name").map_or_else(String::new, |v| template(Some(v)));
-        if name.starts_with("cnt_") {
-            let p = match get(Some(c), "packets") {
-                None | Some(Value::Null) => milkflint_core::uc::Num::Int(0),
-                v => super::uc::plus(v),
-            };
-            total = super::status::add(total, p);
-        }
-    }
-    (rules, super::uc::num(total))
+    let floods = flood(counters).unwrap_or_default();
+    let total = floods
+        .values()
+        .filter_map(|packets| plus(Some(packets)).as_i64())
+        .fold(0, i64::saturating_add);
+    (rules, total)
 }
 
 /// The plugin's `DUMP_AWK`, a line at a time: nft's listing of a table (or
@@ -564,14 +509,12 @@ mod tests {
             r#"{"nftables": [{"counter": {"name": "cnt_icmpflood", "packets": 4}}, {"counter": {"name": "x", "packets": 9}}]}"#,
         );
         assert_eq!(
-            rules,
-            vec![
-                ("_inbound/debl.v4/7".to_owned(), json!(3)),
-                ("_inbound/allowlist.v4/8".to_owned(), json!(1)),
-                ("_outbound/debl.v4/9".to_owned(), json!(2))
-            ]
+            Value::Object(rules),
+            json!({
+                "_inbound/debl.v4/7": 3, "_inbound/allowlist.v4/8": 1, "_outbound/debl.v4/9": 2,
+            })
         );
-        assert_eq!(flood_sum, json!(4));
+        assert_eq!(flood_sum, 4);
         assert_eq!(
             flood(r#"{"nftables": [{"counter": {"name": "cnt_synflood", "packets": 4}}]}"#),
             Some(serde_json::from_value(json!({ "synflood": 4 })).unwrap())
@@ -626,6 +569,75 @@ mod tests {
             matched: 0,
         };
         assert!(!h.line("1.2.3.4\t0\t") && h.line("1.2.3.4\t2\t") && !h.line("x"));
+    }
+
+    /// A list with a rule for TCP and one for UDP, one that lets through,
+    /// one without a counter, and rules of no list.
+    #[test]
+    fn rules_of_the_same_list() {
+        let inbound = json!({ "nftables": [
+            { "rule": { "handle": 1, "expr": [
+                { "match": { "right": "@a.v4" } },
+                { "match": { "left": { "payload": { "field": "dport" } }, "right": 22 } },
+                { "counter": { "packets": 3 } }, { "drop": null },
+            ] } },
+            { "rule": { "handle": 2, "expr": [
+                { "match": { "right": "@a.v4" } }, { "counter": { "packets": 4 } }, { "drop": null },
+            ] } },
+            { "rule": { "handle": 3, "expr": [
+                { "match": { "right": "@b.v4" } }, { "accept": null },
+            ] } },
+            { "rule": { "handle": 4, "expr": [{ "counter": { "packets": 9 } }, { "drop": null }] } },
+            { "rule": { "handle": 5, "expr": [{ "match": { "right": "@c.v4" } }] } },
+            { "rule": { "handle": 6 } },
+        ] })
+        .to_string();
+        let got = set_rules(&inbound, "");
+        assert_eq!(
+            Value::Object(got),
+            json!({
+                "a.v4": {
+                    "in": true, "out": false, "in_packets": 7, "out_packets": null,
+                    "ports": "22", "verdict": "drop",
+                },
+                "b.v4": {
+                    "in": true, "out": false, "in_packets": null, "out_packets": null,
+                    "ports": null, "verdict": "accept",
+                },
+            })
+        );
+        // what lets through isn't a drop; one that matches no list is
+        let (rules, floods) = read_counters(&inbound, "", "broken");
+        assert_eq!(
+            Value::Object(rules),
+            json!({ "_inbound/a.v4/1": 3, "_inbound/a.v4/2": 4, "_inbound//4": 9 })
+        );
+        assert_eq!(floods, 0);
+    }
+
+    #[test]
+    fn listings_that_are_not_whole() {
+        let counters = json!({ "nftables": [
+            { "counter": { "name": null, "packets": 1 } }, { "counter": null }, 5,
+            { "counter": { "name": "cnt_udpflood" } }, { "counter": { "packets": 1 } },
+        ] });
+        assert_eq!(
+            flood(&counters.to_string()).map(Value::Object),
+            Some(json!({ "udpflood": null }))
+        );
+        assert_eq!(read_counters("", "", &counters.to_string()).1, 0);
+        assert_eq!(
+            sets(r#"{ "nftables": [{ "set": { "table": "banIP" } }] }"#),
+            []
+        );
+        assert_eq!(sets(r#"{ "nftables": 5 }"#), []);
+        // elements before any set's name, and an exponent without digits
+        let mut d = Dump::new();
+        assert_eq!(d.line("\t\telements = { 1.2.3.4 }"), DumpLine::None);
+        assert_eq!(
+            (awk_num("1e"), awk_num("2.5e+3x"), awk_num("-")),
+            (1.0, 2500.0, 0.0)
+        );
     }
 
     proptest! {

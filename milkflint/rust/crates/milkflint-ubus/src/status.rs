@@ -124,4 +124,19 @@ mod tests {
             assert_eq!(Status::from_code(code).code(), code);
         }
     }
+
+    #[test]
+    fn each_code_says_what_it_is() {
+        let texts: Vec<String> = (0..=14)
+            .map(|code| Status::from_code(code).to_string())
+            .collect();
+        assert_eq!(texts[0], "success");
+        assert_eq!(texts[4], "not found");
+        assert_eq!(texts[7], "request timed out");
+        assert_eq!(texts[14], "status 14");
+        let mut once = texts.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), texts.len(), "{texts:?}");
+    }
 }

@@ -696,6 +696,18 @@ mod tests {
     }
 
     #[test]
+    fn devices_of_one_name_stay_in_one_order() {
+        let r = raw(json!({ "Peer": {
+            "k1": { "ID": "n2", "HostName": "Nas" }, "k2": { "ID": "n1", "HostName": "nas" },
+            "k3": { "ID": "n0", "HostName": "tv", "ExitNodeOption": true },
+        } }));
+        let ids: Vec<String> = r.peers().0.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["n1", "n2", "n0"]);
+        // one that has no address yet can't be chosen
+        assert_eq!(r.exit_nodes().len(), 0);
+    }
+
+    #[test]
     fn relayed_by_a_device_of_the_tailnet() {
         let r = raw(json!({ "Peer": { "k": {
             "Active": true, "CurAddr": "", "PeerRelay": "198.51.100.9:7777:vni:12", "Relay": "lhr"

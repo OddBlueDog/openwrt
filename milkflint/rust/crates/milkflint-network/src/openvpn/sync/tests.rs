@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use milkflint_sys::{Clock, FakeClock, FakeRunner, Root};
+use milkflint_sys::{Clock, FakeClock, FakeRunner, Host, Root};
 use milkflint_ubus::testing::FakeUbusd;
-use milkflint_ubus::{ArgType, Call, HandlerError, Object, Policy};
+use milkflint_ubus::{ArgType, Call, HandlerError, Object, Policy, Status};
 
 use super::*;
 
@@ -19,8 +19,10 @@ const SERVICE_SIGNAL: &Policy = &[
     ("signal", ArgType::Int32),
 ];
 
-/// procd's `service`: openvpn's instances as `instances` has them now.
+/// procd's `service`: openvpn's instances as `instances` has them now. One
+/// with `gone` ends before a signal reaches it.
 fn procd(instances: Arc<Mutex<Value>>, signals: Signals) -> Vec<Object> {
+    let signalled = Arc::clone(&instances);
     vec![
         Object::new("service")
             .method("list", SERVICE_LIST, move |_c: Call, a: Value| {
@@ -37,6 +39,7 @@ fn procd(instances: Arc<Mutex<Value>>, signals: Signals) -> Vec<Object> {
             })
             .method("signal", SERVICE_SIGNAL, move |_c: Call, a: Value| {
                 let signals = Arc::clone(&signals);
+                let list = signalled.lock().unwrap().clone();
                 async move {
                     let inst = a
                         .get("instance")
@@ -44,8 +47,11 @@ fn procd(instances: Arc<Mutex<Value>>, signals: Signals) -> Vec<Object> {
                         .unwrap_or("")
                         .to_owned();
                     let sig = a.get("signal").and_then(Value::as_i64).unwrap_or(0);
+                    if list[&inst]["gone"] == true {
+                        return Err(HandlerError::from(Status::NotFound));
+                    }
                     signals.lock().unwrap().push((inst, sig));
-                    Ok::<_, HandlerError>(json!({}))
+                    Ok(json!({}))
                 }
             }),
     ]
@@ -90,11 +96,11 @@ async fn bench(config: &str) -> Bench {
     let runner = FakeRunner::new();
     let clock = Arc::new(FakeClock::new(real_now()));
     let dyn_clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
-    let env = Env {
+    let env = Env(Host {
         root,
         runner: Arc::new(runner.clone()),
         clock: dyn_clock,
-    };
+    });
     Bench {
         _dir: dir,
         _fake: fake,
@@ -219,6 +225,16 @@ fn who_may_connect() {
             ),
         ]
     );
+    // no mask to give a device its address with: that one can't connect
+    let bare = Package::parse(
+        "openvpn",
+        &CONFIG.replace("'10.9.0.0 255.255.255.0'", "'10.9.0.0'"),
+    )
+    .unwrap();
+    assert_eq!(
+        wanted_ccd(&bare, "ovpn_in").into_keys().collect::<Vec<_>>(),
+        ["ovpn_in_cc"]
+    );
     // a server that's off, or isn't there: nobody
     assert_eq!(wanted_ccd(&cfg, "ovpn_in2").len(), 0);
     let off = Package::parse(
@@ -227,6 +243,20 @@ fn who_may_connect() {
     )
     .unwrap();
     assert_eq!(wanted_ccd(&off, "ovpn_in").len(), 0);
+}
+
+#[tokio::test]
+async fn a_device_whose_file_cannot_be_written_is_in_the_log() {
+    let b = bench(CONFIG).await;
+    // a folder where its file goes: as with no room left, it can't be written
+    b.write("/etc/openvpn/ovpn_in/ccd/ovpn_in_aa/x", "");
+    let _report = sync(&b.env, &b.bus).await;
+    assert!(b.read("/etc/openvpn/ovpn_in/ccd/ovpn_in_cc").is_some());
+    let ran: Vec<String> = b.runner.seen().iter().map(Cmd::display).collect();
+    let said: Vec<&String> = ran.iter().filter(|c| c.contains("logger")).collect();
+    let line =
+        "/usr/bin/logger -t milkflint-openvpn ovpn_in: couldn't save the settings of ovpn_in_aa (";
+    assert!(said.len() == 1 && said[0].starts_with(line), "{said:?}");
 }
 
 #[tokio::test]
@@ -367,6 +397,22 @@ async fn new_credentials_restart_the_tunnel() {
 }
 
 #[tokio::test]
+async fn new_credentials_whose_restart_couldnt_start_are_still_new() {
+    let mut b = bench(CONFIG).await;
+    *b.instances.lock().unwrap() = json!({ "ovpn_out": { "running": true, "pid": 20 } });
+    let _: Report = sync(&b.env, &b.bus).await;
+    b.write(
+        "/etc/config/openvpn",
+        &CONFIG.replace("option password 'pw'", "option password 'new'"),
+    );
+    b.env.0.runner = Arc::new(FakeRunner::new().fail_start(std::io::ErrorKind::OutOfMemory));
+    assert_eq!(sync(&b.env, &b.bus).await.restarts.len(), 0);
+    b.env.0.runner = Arc::new(b.runner.clone());
+    assert_eq!(sync(&b.env, &b.bus).await.restarts, ["ovpn_out"]);
+    assert_eq!(sync(&b.env, &b.bus).await.restarts.len(), 0);
+}
+
+#[tokio::test]
 async fn the_restart_waits_for_the_files() {
     let b = bench(CONFIG).await;
     *b.instances.lock().unwrap() = json!({ "ovpn_out": { "running": true, "pid": 20 } });
@@ -378,6 +424,8 @@ async fn the_restart_waits_for_the_files() {
     assert!(!credentials_written(&b.env, "ovpn_out"));
     b.write(&userpass, "alice\npw\n");
     assert!(credentials_written(&b.env, "ovpn_out"));
+    // nothing to wait for
+    assert!(credentials_written(&b.env, "ovpn_out2"));
     assert!(restart(&b.env, &b.bus, "ovpn_out", 20, Duration::ZERO).await);
     assert_eq!(b.signals(), [("ovpn_out".to_owned(), 15)]);
     // procd restarted it already (another pid), or it stopped: nothing
@@ -519,4 +567,84 @@ async fn credentials_files_go_once_nothing_needs_them() {
     );
     let _ = sync(&b.env, &b.bus).await;
     assert!(b.read("/var/run/openvpn.ovpn_out.userpass").is_none());
+}
+
+#[tokio::test]
+async fn the_keys_password_is_waited_for_too() {
+    let b = bench(CONFIG).await;
+    let (userpass, pass) = names::credential_files("ovpn_out");
+    b.write(&userpass, "alice\npw\n");
+    b.set("ovpn_out", "cert_password", "k");
+    assert!(!credentials_written(&b.env, "ovpn_out"));
+    b.write(&pass, "k\n");
+    assert!(credentials_written(&b.env, "ovpn_out"));
+    // and is all there is, without a login
+    let only = CONFIG.replace("username 'alice'", "cert_password 'k2'");
+    b.write("/etc/config/openvpn", &only);
+    assert!(!credentials_written(&b.env, "ovpn_out"));
+    b.write(&pass, "k2\n");
+    assert!(credentials_written(&b.env, "ovpn_out"));
+}
+
+#[tokio::test]
+async fn an_instance_that_ends_before_its_signal() {
+    let b = bench(CONFIG).await;
+    b.write("/etc/openvpn/ovpn_in/ccd/ovpn_in_gone", "x\n");
+    *b.instances.lock().unwrap() = json!({
+        "ovpn_in": { "running": true, "pid": 10, "gone": true },
+        "ovpn_out": { "running": true, "pid": 20, "gone": true },
+    });
+    let (userpass, _) = names::credential_files("ovpn_out");
+    b.write(&userpass, "alice\npw\n");
+    // nobody was sent away, and nothing says so
+    assert_eq!(sync(&b.env, &b.bus).await.kicked.len(), 0);
+    assert_eq!(b.ccd(), ["ovpn_in_aa", "ovpn_in_cc"]);
+    assert!(!restart(&b.env, &b.bus, "ovpn_out", 20, Duration::ZERO).await);
+    assert_eq!(b.runner.seen().len(), 0);
+    let state: Value = serde_json::from_str(&b.read(STATE).unwrap()).unwrap();
+    assert_eq!(state["kicked"], json!({}));
+}
+
+#[tokio::test]
+async fn folders_where_files_go_stay() {
+    let b = bench(CONFIG).await;
+    *b.instances.lock().unwrap() = json!({ "ovpn_in": { "running": true, "pid": 10 } });
+    let device = "/etc/openvpn/ovpn_in/ccd/ovpn_in_aa";
+    let stored = format!("{STORE}/kept");
+    b.env.root.mkdir_all(device);
+    b.env.root.mkdir_all(&stored);
+    b.env.root.mkdir_all("/var/run/openvpn.ovpn_out2.userpass");
+    // the others are written all the same, and nobody is sent away
+    let first = sync(&b.env, &b.bus).await;
+    assert_eq!(b.ccd(), ["ovpn_in_aa", "ovpn_in_cc"]);
+    assert!(b.read("/etc/openvpn/ovpn_in/ccd/ovpn_in_cc").is_some());
+    assert_eq!((first.kicked.len(), b.signals().len()), (0, 0));
+    assert_eq!(first.removed.len(), 0);
+    // no setting uses it, but it can't be removed as a file
+    b.clock.advance(Duration::from_hours(72));
+    assert_eq!(sync(&b.env, &b.bus).await.removed.len(), 0);
+    assert!(b.env.root.exists(&stored));
+    assert_eq!(age(&b.env, "/nowhere"), 0);
+}
+
+#[tokio::test]
+async fn a_tunnel_thats_up_gets_the_mtu_set_on_the_page() {
+    let b = bench(CONFIG).await;
+    b.write(
+        "/etc/config/network",
+        "config interface 'ovpn_out'\n\toption proto 'none'\n\
+         config rule 'ovpn_out_via'\n\toption mark '0x10000000/0xf0000000'\n",
+    );
+    b.write(
+        "/etc/config/milkflint",
+        "config vpn_tunnel 'ovpn_out'\n\toption mtu '1400'\n",
+    );
+    b.write("/sys/class/net/ovpn_out/mtu", "1500\n");
+    assert_eq!(sync(&b.env, &b.bus).await.mtu, ["ovpn_out"]);
+    b.write("/sys/class/net/ovpn_out/mtu", "1400\n");
+    assert_eq!(sync(&b.env, &b.bus).await.mtu.len(), 0);
+    assert_eq!(
+        b.runner.seen().iter().map(Cmd::display).collect::<Vec<_>>(),
+        ["/sbin/ip link set dev ovpn_out mtu 1400"]
+    );
 }

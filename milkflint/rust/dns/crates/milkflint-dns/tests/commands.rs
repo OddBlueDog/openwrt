@@ -292,16 +292,8 @@ fn a_wrong_command_line_prints_the_usage() {
 
 #[test]
 fn what_cannot_be_done_fails_and_says_why() {
-    // a list that is not there: no index is written
     let index = scratch("never-written").display().to_string();
     let missing = scratch("no-such-list.txt").display().to_string();
-    let (status, printed, errors) = run(&["build", &index, &format!("block:gone={missing}")]);
-    assert_eq!((status, printed.as_str()), (1, ""));
-    assert!(
-        errors.starts_with(&format!("milkflint-dns: {missing}: ")),
-        "{errors}"
-    );
-    assert!(std::fs::read(scratch("never-written")).is_err());
 
     // a list's name too long for an index
     let long = "x".repeat(256);
@@ -311,6 +303,7 @@ fn what_cannot_be_done_fails_and_says_why() {
         errors,
         "milkflint-dns: list 0: a list's name is 1 to 255 bytes\n"
     );
+    assert!(std::fs::read(scratch("never-written")).is_err());
     let (status, _, errors) = run(&["build", &index, "--protect", "Lan"]);
     assert_eq!(
         (status, errors.as_str()),
@@ -346,6 +339,33 @@ fn what_cannot_be_done_fails_and_says_why() {
         errors,
         "milkflint-dns: not a domain name: an empty label or one of more than 63 octets\n"
     );
+}
+
+/// An upgrade from a version that did not keep a pasted list's text leaves
+/// the list turned on and its file gone: the others are built all the same.
+#[test]
+fn a_list_whose_file_cannot_be_read_is_left_out_alone() {
+    let index = scratch("one-gone").display().to_string();
+    let gone = scratch("no-such-list.txt").display().to_string();
+    // a folder opens, and fails when it is read
+    let folder = env!("CARGO_TARGET_TMPDIR");
+    let there = scratch("one-there.txt");
+    std::fs::write(&there, MALWARE).unwrap();
+    let (status, printed, errors) = run(&[
+        "build",
+        &index,
+        &format!("block:gone={gone}"),
+        &format!("allow:folder={folder}"),
+        &format!("block:there={}", there.display()),
+    ]);
+    assert_eq!((status, errors.as_str()), (0, ""), "{printed}");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines[0], "list name=gone failed=unreadable");
+    assert_eq!(lines[1], "list name=folder failed=unreadable");
+    assert!(lines[2].starts_with("list name=there source=file lines=1 rules=1 "));
+    assert_eq!(field(lines[3], "rules"), "1");
+    let (_, verdict, _) = run(&["explain", &index, "tracker.net"]);
+    assert!(verdict.contains("by there on tracker.net"), "{verdict}");
 }
 
 #[test]

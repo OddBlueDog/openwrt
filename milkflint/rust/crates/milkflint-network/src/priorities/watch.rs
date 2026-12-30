@@ -2,9 +2,10 @@
 //! classification enter these kernel counters. No flow or payload inspection.
 use std::collections::BTreeMap;
 
+use milkflint_sys::{Host, Runner};
 use serde::Serialize;
 
-use super::{NFT, Result, policy::mac, run};
+use super::{NFT, Result, nft::TABLE, policy::mac, run};
 
 const SAMPLE_MS: u64 = 4000;
 const MIN_MS: u64 = 12000;
@@ -62,24 +63,19 @@ fn parse(text: &str, class: &'static str, counts: &mut BTreeMap<Key, u64>) -> Op
     Some(n >= 256)
 }
 
-async fn read() -> Result<(BTreeMap<Key, u64>, bool)> {
+async fn read<R: Runner>(host: &Host<R>) -> Result<(BTreeMap<Key, u64>, bool)> {
     let mut counts = BTreeMap::new();
     let mut full = false;
     for (name, class) in [("watch_game", "gaming"), ("watch_voice", "voice")] {
-        let output = run(
-            name,
-            NFT,
-            &["-n", "list", "set", "inet", "mf_priorities", name],
-            None,
-        )
-        .await?;
+        let args = ["-n", "list", "set", "inet", TABLE, name];
+        let output = run(host, name, NFT, &args, None).await?;
         full |= parse(&output, class, &mut counts).ok_or("Incomplete device counters")?;
     }
     Ok((counts, full))
 }
 
 impl Watch {
-    pub(super) async fn sample(&mut self, ms: u64) {
+    pub(super) async fn sample<R: Runner>(&mut self, host: &Host<R>, ms: u64) {
         if self
             .last
             .is_some_and(|last| ms.saturating_sub(last) < SAMPLE_MS.saturating_sub(500))
@@ -88,7 +84,7 @@ impl Watch {
         }
         // No slow or failed diagnostic read may stall the transfer detector.
         if let Ok(Ok((counts, full))) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), read()).await
+            tokio::time::timeout(std::time::Duration::from_millis(500), read(host)).await
         {
             self.update(ms, counts, full);
         } else {
@@ -143,14 +139,39 @@ impl Watch {
 
 #[cfg(test)]
 mod tests {
+    use milkflint_sys::{FakeClock, FakeRunner, Output, Root};
+
     use super::*;
 
-    #[test]
-    fn limit_alerts_and_keep_the_busiest_independent_of_class() {
+    #[tokio::test]
+    async fn a_full_set_is_said_whichever_it_is() {
+        let set = |name: &str, devices: usize| {
+            let one = |i| format!("02:00:00:00:00:{i:02x} counter packets 1 bytes 2");
+            let all: Vec<_> = (0..devices).map(one).collect();
+            Output::ok(format!(
+                "set {name} {{ type ether_addr\n elements = {{ {} }} }}",
+                all.join(", ")
+            ))
+        };
+        for (game, voice, full) in [(256, 1, true), (1, 256, true), (255, 255, false)] {
+            let list = |name| format!("{NFT} -n list set inet {TABLE} {name}");
+            let runner = FakeRunner::new()
+                .answer(&list("watch_game"), set("watch_game", game))
+                .answer(&list("watch_voice"), set("watch_voice", voice));
+            let mut watch = Watch::default();
+            watch
+                .sample(&Host::new(Root::system(), runner, FakeClock::new(0)), 0)
+                .await;
+            assert_eq!(watch.report.full, full, "{game} {voice}");
+        }
+    }
+
+    /// Sixteen devices that use a priority for bulk, and `more`.
+    fn sixteen_and(more: u64) -> Watch {
         let mut watch = Watch::default();
         for sample in 0_u64..=3 {
             let mut data = BTreeMap::new();
-            for id in 0_u64..=16 {
+            for id in 0_u64..16_u64.saturating_add(more) {
                 let device = format!("02:00:00:00:00:{id:02x}");
                 for (class, rate) in [
                     ("gaming", 1_000_000_u64.saturating_add(id)),
@@ -162,6 +183,14 @@ mod tests {
             }
             watch.update(sample.saturating_mul(4000), data, false);
         }
+        watch
+    }
+
+    #[test]
+    fn limit_alerts_and_keep_the_busiest_independent_of_class() {
+        // as many as are shown is all of them
+        assert!(!sixteen_and(0).report.full);
+        let mut watch = sixteen_and(1);
         assert!(watch.report.full);
         assert_eq!(watch.report.alerts.len(), 16);
         assert!(
@@ -205,6 +234,10 @@ mod tests {
         assert_eq!(tick(24000, 62_000_000), 0);
         assert_eq!(tick(40000, 90_000_000), 0);
         assert_eq!(tick(44000, 1), 0);
+        // cut short, or something else's
+        for bad in ["set watch_voice { type ether_addr", "set x { type mark }"] {
+            assert_eq!(parse(bad, "voice", &mut BTreeMap::new()), None, "{bad}");
+        }
         assert!(
             parse(
                 "type ether_addr elements = { broken }",

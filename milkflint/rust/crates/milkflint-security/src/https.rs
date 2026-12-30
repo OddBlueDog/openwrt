@@ -10,16 +10,16 @@
 //! wrote the DER to `/tmp` for `sha256sum`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use milkflint_core::b64;
 use milkflint_core::uc::truthy;
-use milkflint_sys::uci::{Uci, UciValue};
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
-use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
+use milkflint_sys::uci::UciValue;
+use milkflint_sys::{Cmd, Host, Runner};
+use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex;
 
 /// Where uhttpd's init script puts the certificate it makes.
 pub const OWN_CERT: &str = "/etc/uhttpd.crt";
@@ -88,12 +88,17 @@ pub fn fingerprint(bytes: &[u8]) -> String {
         })
 }
 
-/// What the running uhttpd serves, from every instance's command line (one
-/// per uhttpd section): `{ running, https, redirect }`.
-pub fn running(services: Option<&Value>) -> Value {
-    let mut running = false;
-    let mut https = Vec::new();
-    let mut redirect = false;
+/// What the running uhttpd serves.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Serving {
+    pub running: bool,
+    pub https: Vec<String>,
+    pub redirect: bool,
+}
+
+/// From every instance's command line (one per uhttpd section).
+pub fn serving(services: Option<&Value>) -> Serving {
+    let mut now = Serving::default();
     let instances = services
         .and_then(|s| s.get("uhttpd"))
         .and_then(|u| u.get("instances"))
@@ -102,7 +107,7 @@ pub fn running(services: Option<&Value>) -> Value {
         if !inst.get("running").is_some_and(truthy) {
             continue;
         }
-        running = true;
+        now.running = true;
         let cmd = inst
             .get("command")
             .and_then(Value::as_array)
@@ -111,37 +116,29 @@ pub fn running(services: Option<&Value>) -> Value {
         while let Some(arg) = cmd.get(i) {
             match (arg.as_str(), cmd.get(i.saturating_add(1))) {
                 (Some("-s"), Some(Value::String(addr))) => {
-                    https.push(Value::String(addr.clone()));
+                    now.https.push(addr.clone());
                     i = i.saturating_add(1);
                 }
-                (Some("-q"), _) => redirect = true,
+                (Some("-q"), _) => now.redirect = true,
                 _ => {}
             }
             i = i.saturating_add(1);
         }
     }
-    json!({ "running": running, "https": https, "redirect": redirect })
+    now
 }
 
 #[derive(Debug)]
 struct Https<R> {
-    root: Root,
-    runner: Arc<R>,
+    host: Host<R>,
     later: Duration,
-    renewing: Arc<AtomicBool>,
-}
-
-struct RenewGuard(Arc<AtomicBool>);
-
-impl Drop for RenewGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
+    /// Locked from a renewal's start until uhttpd has been restarted.
+    renewing: Arc<Mutex<()>>,
 }
 
 impl<R: Runner + 'static> Https<R> {
     fn files(&self) -> (Option<String>, Option<String>) {
-        let uhttpd = Uci::new(self.root.clone()).load("uhttpd").ok().flatten();
+        let uhttpd = self.host.uci("uhttpd");
         let get = |o: &str| uhttpd.as_ref().and_then(|p| p.get("main", o));
         (path_of(get("cert"), OWN_CERT), path_of(get("key"), OWN_KEY))
     }
@@ -151,35 +148,40 @@ impl<R: Runner + 'static> Https<R> {
     }
 
     fn generator(&self) -> bool {
-        self.root.is_executable("/usr/sbin/px5g") || self.root.is_executable("/usr/bin/openssl")
+        let root = &self.host.root;
+        root.is_executable("/usr/sbin/px5g") || root.is_executable("/usr/bin/openssl")
     }
 
-    async fn status(&self, call: &Call) -> Value {
+    fn cert(&self, path: &str) -> Option<Value> {
+        let root = &self.host.root;
+        let bytes = der(&root.read_bytes(path).ok().flatten()?)?;
+        let modified = std::fs::metadata(root.path(path)).and_then(|m| m.modified());
+        let modified = modified
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        Some(json!({
+            "der": b64::encode(&bytes),
+            "sha256": fingerprint(&bytes),
+            "modified": modified.map(|d| d.as_secs()),
+        }))
+    }
+
+    async fn status(&self, bus: &Bus) -> Value {
         let files = self.files();
-        let cert = files.0.as_deref().and_then(|path| {
-            let bytes = der(&self.root.read_bytes(path).ok().flatten()?)?;
-            let modified = std::fs::metadata(self.root.path(path))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs());
-            Some(json!({ "der": b64::encode(&bytes), "sha256": fingerprint(&bytes), "modified": modified }))
-        });
-        let services: Option<Value> = call
-            .bus()
+        let services: Option<Value> = bus
             .call("service", "list", &json!({ "name": "uhttpd" }))
             .await
             .ok();
-        let mut out = json!({
-            "tls": self.root.exists("/lib/libustream-ssl.so"),
+        let now = serving(services.as_ref());
+        json!({
+            "tls": self.host.root.exists("/lib/libustream-ssl.so"),
             "generator": self.generator(),
             "own": Self::own(&files),
-            "cert": cert,
-        });
-        if let (Some(o), Value::Object(r)) = (out.as_object_mut(), running(services.as_ref())) {
-            o.extend(r);
-        }
-        out
+            "cert": files.0.as_deref().and_then(|path| self.cert(path)),
+            "running": now.running,
+            "https": now.https,
+            "redirect": now.redirect,
+        })
     }
 
     /// A new self-signed certificate: the old one goes and uhttpd's init
@@ -193,54 +195,46 @@ impl<R: Runner + 'static> Https<R> {
         if !self.generator() {
             return json!({ "error": "nothing to make a certificate with" });
         }
-        if self
-            .renewing
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return json!({ "renewing": true });
+        if let Ok(renewing) = Arc::clone(&self.renewing).try_lock_owned() {
+            let (host, later) = (self.host.clone(), self.later);
+            drop(tokio::spawn(async move {
+                tokio::time::sleep(later).await;
+                for f in [OWN_CERT, OWN_KEY] {
+                    // gone already is fine
+                    host.root.remove(f);
+                }
+                let restart = Cmd::new("/etc/init.d/uhttpd").arg("restart");
+                if let Err(e) = host.runner.start(restart) {
+                    tracing::error!("couldn't restart uhttpd: {e}");
+                }
+                drop(renewing);
+            }));
         }
-        let guard = RenewGuard(Arc::clone(&self.renewing));
-        let (root, runner, later) = (self.root.clone(), Arc::clone(&self.runner), self.later);
-        drop(tokio::spawn(async move {
-            let _guard = guard;
-            tokio::time::sleep(later).await;
-            for f in [OWN_CERT, OWN_KEY] {
-                // gone already is fine
-                std::fs::remove_file(root.path(f)).unwrap_or(());
-            }
-            if let Err(e) = runner.start(Cmd::new("/etc/init.d/uhttpd").arg("restart")) {
-                tracing::error!("couldn't restart uhttpd: {e}");
-            }
-        }));
         json!({ "renewing": true })
     }
 }
 
 /// `milkflint.https`.
-pub fn objects_with<R: Runner + 'static>(root: Root, runner: R, later: Duration) -> Vec<Object> {
+pub fn objects_with<R: Runner + 'static>(host: Host<R>, later: Duration) -> Vec<Object> {
     let h = Arc::new(Https {
-        root,
-        runner: Arc::new(runner),
+        host,
         later,
-        renewing: Arc::new(AtomicBool::new(false)),
+        renewing: Arc::default(),
     });
-    let r = Arc::clone(&h);
     vec![
         Object::new("milkflint.https")
-            .method("status", NO_ARGS, move |call: Call, (): ()| {
-                let s = Arc::clone(&h);
-                async move { Ok::<_, HandlerError>(s.status(&call).await) }
+            .method_on(&h, "status", NO_ARGS, |h, call: Call, (): ()| async move {
+                Ok::<_, HandlerError>(h.status(call.bus()).await)
             })
-            .method("renew", NO_ARGS, move |_: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(r.renew()))
+            .method_on(&h, "renew", NO_ARGS, |h, _: Call, (): ()| async move {
+                Ok::<_, HandlerError>(h.renew())
             }),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner, Duration::from_secs(1))
+    objects_with(Host::system(), Duration::from_secs(1))
 }
 
 #[cfg(test)]
@@ -253,7 +247,8 @@ pub fn objects() -> Vec<Object> {
 )]
 mod tests {
     use super::*;
-    use milkflint_sys::FakeRunner;
+    use milkflint_sys::{FakeClock, FakeRunner, Root};
+    use milkflint_ubus::ArgType;
 
     #[test]
     fn der_from_pem_or_der() {
@@ -301,13 +296,14 @@ mod tests {
             "odd": { "running": true, "command": ["-s", 5, "-s"] }
         } } });
         assert_eq!(
-            running(Some(&svc)),
-            json!({ "running": true, "https": ["0.0.0.0:443", "[::]:443"], "redirect": true })
+            serving(Some(&svc)),
+            Serving {
+                running: true,
+                https: vec!["0.0.0.0:443".to_owned(), "[::]:443".to_owned()],
+                redirect: true
+            }
         );
-        assert_eq!(
-            running(None),
-            json!({ "running": false, "https": [], "redirect": false })
-        );
+        assert_eq!(serving(None), Serving::default());
     }
 
     fn root_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Root) {
@@ -323,10 +319,9 @@ mod tests {
 
     fn h(root: Root, runner: FakeRunner) -> Https<FakeRunner> {
         Https {
-            root,
-            runner: Arc::new(runner),
+            host: Host::new(root, runner, FakeClock::new(0)),
             later: Duration::ZERO,
-            renewing: Arc::new(AtomicBool::new(false)),
+            renewing: Arc::default(),
         }
     }
 
@@ -361,5 +356,67 @@ mod tests {
             h(other, FakeRunner::new()).renew(),
             json!({ "error": "not the router\u{2019}s own certificate" })
         );
+    }
+
+    /// Asked for twice, it is made once; and again once that is done, also
+    /// after a restart that failed.
+    #[tokio::test]
+    async fn one_renewal_at_a_time() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, root) = root_with(&[("/usr/bin/openssl", b"")]);
+        let run = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.path("/usr/bin/openssl"), run).unwrap();
+        let runner = FakeRunner::new()
+            .fail_start(std::io::ErrorKind::NotFound)
+            .fail_start(std::io::ErrorKind::NotFound);
+        let hs = h(root, runner.clone());
+        for (times, restarts) in [(3, 1), (1, 2)] {
+            for _ in 0..times {
+                assert_eq!(hs.renew(), json!({ "renewing": true }));
+            }
+            drop(hs.renewing.lock().await);
+            assert_eq!(runner.seen().len(), restarts);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_page_is_told() {
+        let der = [0x30, 0x01, 0x02];
+        let (_dir, root) = root_with(&[(OWN_CERT, &der), ("/lib/libustream-ssl.so", b"")]);
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = std::fs::File::options();
+        let file = file.clone().write(true).open(root.path(OWN_CERT)).unwrap();
+        file.set_modified(at).unwrap();
+        let procd = Object::new("service").method(
+            "list",
+            &[("name", ArgType::String)],
+            |_: Call, _: Value| async move {
+                Ok::<Value, HandlerError>(json!({ "uhttpd": { "instances": { "instance1": {
+                "running": true, "command": ["/usr/sbin/uhttpd", "-s", "[::]:443", "-q"] } } } }))
+            },
+        );
+        let host = Host::new(root.clone(), FakeRunner::new(), FakeClock::new(0));
+        let mut objects = objects_with(host, Duration::ZERO);
+        objects.push(procd);
+        let (_fake, _server, client) = crate::tests::served(objects).await;
+        let call = async |method: &str| -> Value {
+            let reply = client.call("milkflint.https", method, &json!({})).await;
+            reply.unwrap()
+        };
+        let cert = json!({ "der": "MAEC", "sha256": fingerprint(&der), "modified": 1_700_000_000 });
+        let mut told = json!({
+            "tls": true, "generator": false, "own": true, "cert": cert,
+            "running": true, "https": ["[::]:443"], "redirect": true,
+        });
+        assert_eq!(call("status").await, told);
+        let error = json!({ "error": "nothing to make a certificate with" });
+        assert_eq!(call("renew").await, error);
+        // several files: none is the router's, as uhttpd wouldn't start
+        root.mkdir_all("/etc/config");
+        let several = "config uhttpd 'main'\n\tlist cert '/etc/uhttpd.crt'\n";
+        std::fs::write(root.path("/etc/config/uhttpd"), several).unwrap();
+        told["own"] = json!(false);
+        told["cert"] = Value::Null;
+        assert_eq!(call("status").await, told);
     }
 }

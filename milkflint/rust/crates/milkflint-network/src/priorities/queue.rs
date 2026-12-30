@@ -53,9 +53,30 @@ impl Queue {
     /// its name, then by the device saved with the priorities (a PPPoE
     /// change moves the same section from the port to the session), and last
     /// on those: Smart Queue can be set up after the priorities, or in LuCI.
-    pub(super) fn read(sqm: Option<&Package>, milk: &Package, wans: &BTreeSet<&str>) -> Self {
+    pub(super) fn read(
+        sqm: Option<&Package>,
+        milk: &Package,
+        wans: &BTreeSet<&str>,
+        multi_wan: bool,
+    ) -> Self {
         let Some(sqm) = sqm else { return Self::Off };
-        let on = |q: &&Section| q.stype == "queue" && q.get_str("enabled") == Some("1");
+        // During failover the primary's queue stays enabled in UCI. When
+        // only the backup has a default route, that queue can neither sort
+        // its packets nor restore their marks. Look for the backup's queue
+        // or use LAN restoration. Leave ambiguous multi-path handling to Layout.
+        let only = wans.first().filter(|_| multi_wan && wans.len() == 1);
+        let enabled = |q: &Section| q.stype == "queue" && q.get_str("enabled") == Some("1");
+        let its_own = |q: &Section| q.get_str("interface") == only.copied();
+        let has_own = sqm.of_type("queue").any(|(_, q)| enabled(q) && its_own(q));
+        // eth1's queue has eth1.35's packets too
+        let on_its_port = |q: &Section, wan: &str| {
+            q.get_str("interface")
+                .and_then(|port| wan.strip_prefix(port))
+                .is_some_and(|vlan| vlan.starts_with('.'))
+        };
+        let on = |q: &&Section| {
+            enabled(q) && only.is_none_or(|wan| its_own(q) || (!has_own && on_its_port(q, wan)))
+        };
         let named = milk
             .get_str("priorities", "queue")
             .and_then(|name| sqm.section(name))
@@ -67,6 +88,7 @@ impl Queue {
             .or_else(|| {
                 queues().find(|q| q.get_str("interface").is_some_and(|dev| wans.contains(dev)))
             })
+            .or_else(|| queues().find(|q| wans.iter().any(|wan| on_its_port(q, wan))))
         else {
             return Self::Off;
         };

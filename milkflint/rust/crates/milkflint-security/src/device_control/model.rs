@@ -10,14 +10,19 @@
 //! difference: a hand-edited state file's time that isn't a whole number
 //! (or is past `i64`) is dropped, where ucode kept it and wrote it back.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 use indexmap::IndexMap;
+use milkflint_core::names;
 use milkflint_core::uc::{self, Num};
 use milkflint_sys::nft::{Element, SetDelta, SetUpdate, replace_batch, update_batch};
-use milkflint_sys::uci::{Package, UciValue};
+use milkflint_sys::tz::day_name;
+use milkflint_sys::uci::{Package, Section, UciValue, as_list};
+use milkflint_sys::zones;
 use serde_json::{Map, Value, json};
+
+use crate::firewall_cut::Family;
 
 pub const STATE_PATH: &str = "/etc/milkflint/device-control.json";
 pub const RUN_DIR: &str = "/var/run/milkflint";
@@ -27,6 +32,10 @@ pub const CLOCK_PATH: &str = "/var/run/milkflint/device-control-clock.json";
 pub const PID_PATH: &str = "/var/run/milkflint/device-control.pid";
 pub const PAUSED_SET: &str = "devctl_paused";
 pub const EXTRA_SET: &str = "devctl_extra";
+/// Devices off the internet for having spent their time limit.
+pub const BUDGET_SET: &str = "devctl_over";
+/// There once the clock has been set since the router started.
+pub const CLOCK_SET_PATH: &str = "/var/run/milkflint/device-control-clock-set";
 pub const MAX_DEVICES: usize = 64;
 /// Longest duration a pause or extra time may be set for (a week and a day).
 pub const MAX_S: i64 = 8 * 86_400;
@@ -50,7 +59,7 @@ const PLAIN_KEYS: [&str; 13] = [
 
 /// Lower-case colon-separated 6-byte MAC address (`aa:bb:cc:dd:ee:ff`).
 pub fn is_mac(m: &str) -> bool {
-    milkflint_core::names::is_mac(m) && !m.bytes().any(|b| b.is_ascii_uppercase())
+    names::is_mac(m) && !m.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// Validates and deduplicates a requested MAC list (1..=64 entries, lower case).
@@ -79,42 +88,56 @@ pub fn until_of(raw: Option<i64>, now: i64) -> Option<i64> {
     (v == 0 || (v > now && now.checked_add(MAX_S).is_some_and(|max| v <= max))).then_some(v)
 }
 
-/// Persisted pause/extra-time state, pruned to still-active entries, in
-/// the order the devices were added.
+/// Apps blocked or allowed from the card, until it is ended or its time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Override {
+    /// Their ids; none, in an allow, is every app.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Unix time; 0, in a block, is until it is ended.
+    #[serde(default)]
+    pub until: i64,
+}
+
+/// Persisted pause/extra-time state and overrides, pruned to still-active
+/// entries, in the order the devices were added.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub paused: IndexMap<String, i64>,
     pub extra: IndexMap<String, i64>,
+    /// By the person's section.
+    pub block: BTreeMap<String, Override>,
+    pub allow: BTreeMap<String, Override>,
     pub changed: bool,
 }
 
 impl State {
     /// Parses state JSON and drops invalid or expired entries.
-    pub fn from_json(raw: Option<&Value>, now: i64) -> Self {
+    pub fn from_json(raw: &Value, now: i64) -> Self {
         let mut out = Self::default();
-        let Some(obj) = raw.and_then(Value::as_object) else {
-            return out;
-        };
-        for (kind, is_paused) in [("paused", true), ("extra", false)] {
-            let Some(entries) = obj.get(kind).and_then(Value::as_object) else {
-                continue;
-            };
-            for (k, v) in entries {
+        let entries = |kind: &str| raw.get(kind).and_then(Value::as_object).into_iter();
+        for (kind, is_paused, into) in [
+            ("paused", true, &mut out.paused),
+            ("extra", false, &mut out.extra),
+        ] {
+            for (k, v) in entries(kind).flatten() {
                 let mac = k.to_ascii_lowercase();
-                let until = until_value(v);
-                match until {
-                    Some(u) if is_mac(&mac) && u >= 0 => {
-                        let keep = if u == 0 { is_paused } else { u > now };
-                        if keep {
-                            let target = if is_paused {
-                                &mut out.paused
-                            } else {
-                                &mut out.extra
-                            };
-                            let _ = target.insert(mac, u);
-                        } else {
-                            out.changed = true;
-                        }
+                match until_value(v) {
+                    Some(u) if is_mac(&mac) && (u > now || (u == 0 && is_paused)) => {
+                        let _ = into.insert(mac, u);
+                    }
+                    _ => out.changed = true,
+                }
+            }
+        }
+        for (kind, lasts, into) in [
+            ("block_apps", true, &mut out.block),
+            ("allow_apps", false, &mut out.allow),
+        ] {
+            for (target, v) in entries(kind).flatten() {
+                match serde_json::from_value::<Override>(v.clone()) {
+                    Ok(o) if o.until > now || (lasts && o.until == 0) => {
+                        let _ = into.insert(target.clone(), o);
                     }
                     _ => out.changed = true,
                 }
@@ -123,17 +146,31 @@ impl State {
         out
     }
 
-    /// Serializes `{ "paused": {...}, "extra": {...} }` as JSON.
+    /// What is left of it at `now`.
+    #[must_use]
+    pub fn at(&self, now: i64) -> Self {
+        Self::from_json(&self.to_json(), now)
+    }
+
+    /// Serializes `{ "paused": {...}, "extra": {...} }` as JSON, with
+    /// `block_apps` and `allow_apps` when there are overrides.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "paused": map_to_value(&self.paused),
             "extra": map_to_value(&self.extra),
-        })
+        });
+        // only when there are any: the file is otherwise as it always was
+        for (kind, overrides) in [("block_apps", &self.block), ("allow_apps", &self.allow)] {
+            if let (false, Some(object)) = (overrides.is_empty(), out.as_object_mut()) {
+                let _ = object.insert(kind.to_owned(), json!(overrides));
+            }
+        }
+        out
     }
 }
 
 /// A double that is a whole number in `i64`'s range, as one.
-fn whole(f: f64) -> Option<i64> {
+pub(super) fn whole(f: f64) -> Option<i64> {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
@@ -189,20 +226,6 @@ pub fn map_to_value(m: &IndexMap<String, i64>) -> Value {
     Value::Object(obj)
 }
 
-/// Parses a colon-separated 6-byte MAC address into its raw wire octets.
-pub fn parse_mac_bytes(mac: &str) -> Option<[u8; 6]> {
-    let mut parts = mac.split(':');
-    let mut out = [0_u8; 6];
-    for slot in &mut out {
-        let part = parts.next()?;
-        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *slot = u8::from_str_radix(part, 16).ok()?;
-    }
-    parts.next().is_none().then_some(out)
-}
-
 fn timeout_ms(until: i64, now: i64) -> Option<u64> {
     if until == 0 {
         None
@@ -212,111 +235,103 @@ fn timeout_ms(until: i64, now: i64) -> Option<u64> {
     }
 }
 
+/// A device in a set, and how long it stays (`None`: until it is taken out).
+type Key = ([u8; 6], Option<u64>);
+
+fn key(mac: &str, until: i64, now: i64) -> io::Result<Key> {
+    let bytes = names::parse_mac(mac)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"))?;
+    Ok((bytes, timeout_ms(until, now)))
+}
+
+fn keys<'a>(
+    devices: impl IntoIterator<Item = (&'a String, &'a i64)>,
+    now: i64,
+) -> io::Result<Vec<Key>> {
+    let devices = devices.into_iter();
+    devices.map(|(mac, until)| key(mac, *until, now)).collect()
+}
+
+fn elements(keys: &[Key]) -> Vec<Element<'_>> {
+    keys.iter()
+        .map(|(mac, timeout_ms)| Element {
+            key: mac.as_slice(),
+            timeout_ms: *timeout_ms,
+        })
+        .collect()
+}
+
 /// Encodes an atomic `NETLINK_NETFILTER` batch that flushes and repopulates
 /// both `fw4` Device control MAC sets from `st`.
 ///
 /// # Errors
 /// Invalid MAC or netlink encoding error.
 pub fn nft_fill_batch(st: &State, now: i64) -> io::Result<(Vec<u8>, u32)> {
-    let mut paused_keys = Vec::with_capacity(st.paused.len());
-    for (mac, &until) in &st.paused {
-        let Some(bytes) = parse_mac_bytes(mac) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
-        };
-        paused_keys.push((bytes, timeout_ms(until, now)));
-    }
-    let mut extra_keys = Vec::with_capacity(st.extra.len());
-    for (mac, &until) in &st.extra {
-        let Some(bytes) = parse_mac_bytes(mac) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
-        };
-        extra_keys.push((bytes, timeout_ms(until, now)));
-    }
-    let paused_elems: Vec<Element<'_>> = paused_keys
-        .iter()
-        .map(|(k, ms)| Element {
-            key: k.as_slice(),
-            timeout_ms: *ms,
-        })
-        .collect();
-    let extra_elems: Vec<Element<'_>> = extra_keys
-        .iter()
-        .map(|(k, ms)| Element {
-            key: k.as_slice(),
-            timeout_ms: *ms,
-        })
-        .collect();
+    let (paused, extra) = (keys(&st.paused, now)?, keys(&st.extra, now)?);
     replace_batch(
         "fw4",
         &[
             SetUpdate {
                 set: PAUSED_SET,
-                elements: &paused_elems,
+                elements: &elements(&paused),
             },
             SetUpdate {
                 set: EXTRA_SET,
-                elements: &extra_elems,
+                elements: &elements(&extra),
             },
         ],
     )
 }
 
 /// Encodes an atomic `NETLINK_NETFILTER` batch that updates `macs` in both
-/// `fw4` Device control sets.
-///
-/// Destroys any prior entries for `macs` and inserts any active ones. Returns
-/// `Ok(None)` when `macs` is empty.
+/// `fw4` Device control sets: any prior entries go, the active ones come.
 ///
 /// # Errors
-/// Invalid MAC or netlink encoding error.
-pub fn nft_put_batch(st: &State, macs: &[String], now: i64) -> io::Result<Option<(Vec<u8>, u32)>> {
-    if macs.is_empty() {
-        return Ok(None);
-    }
-    let mut destroy_buf = Vec::with_capacity(macs.len());
-    let mut add_paused_buf = Vec::new();
-    let mut add_extra_buf = Vec::new();
-    for mac in macs {
-        let Some(bytes) = parse_mac_bytes(mac) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
-        };
-        destroy_buf.push(bytes);
-        if let Some(&until) = st.paused.get(mac) {
-            add_paused_buf.push((bytes, timeout_ms(until, now)));
-        }
-        if let Some(&until) = st.extra.get(mac) {
-            add_extra_buf.push((bytes, timeout_ms(until, now)));
-        }
-    }
-    let destroy_keys: Vec<&[u8]> = destroy_buf.iter().map(<[u8; 6]>::as_slice).collect();
-    let add_paused: Vec<Element<'_>> = add_paused_buf
-        .iter()
-        .map(|(k, ms)| Element {
-            key: k.as_slice(),
-            timeout_ms: *ms,
-        })
-        .collect();
-    let add_extra: Vec<Element<'_>> = add_extra_buf
-        .iter()
-        .map(|(k, ms)| Element {
-            key: k.as_slice(),
-            timeout_ms: *ms,
-        })
-        .collect();
-    update_batch(
+/// Invalid MAC, none, or netlink encoding error.
+pub fn nft_put_batch(st: &State, macs: &[String], now: i64) -> io::Result<(Vec<u8>, u32)> {
+    let active = |set: &IndexMap<String, i64>| {
+        let of = macs.iter().filter_map(|mac| set.get_key_value(mac));
+        keys(of, now)
+    };
+    let (paused, extra) = (active(&st.paused)?, active(&st.extra)?);
+    let all = macs.iter().map(|mac| key(mac, 0, now));
+    let all = all.collect::<io::Result<Vec<_>>>()?;
+    let destroy: Vec<&[u8]> = all.iter().map(|(mac, _)| mac.as_slice()).collect();
+    let batch = update_batch(
         "fw4",
         &[
             SetDelta {
                 set: PAUSED_SET,
-                destroy: &destroy_keys,
-                add: &add_paused,
+                destroy: &destroy,
+                add: &elements(&paused),
             },
             SetDelta {
                 set: EXTRA_SET,
-                destroy: &destroy_keys,
-                add: &add_extra,
+                destroy: &destroy,
+                add: &elements(&extra),
             },
         ],
+    )?;
+    batch.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no devices"))
+}
+
+/// Encodes an atomic batch that fills the set of devices out of time with
+/// `off`, each until its limit's period ends.
+///
+/// # Errors
+/// Invalid MAC or netlink encoding error.
+pub fn nft_budget_batch(off: &BTreeMap<String, i64>, now: i64) -> io::Result<(Vec<u8>, u32)> {
+    let soonest = now.saturating_add(1);
+    let out = off
+        .iter()
+        .map(|(mac, until)| key(mac, *until.max(&soonest), now))
+        .collect::<io::Result<Vec<_>>>()?;
+    replace_batch(
+        "fw4",
+        &[SetUpdate {
+            set: BUDGET_SET,
+            elements: &elements(&out),
+        }],
     )
 }
 
@@ -333,29 +348,6 @@ pub struct DeviceRule {
     pub days: Option<Vec<usize>>,
     pub invert: bool,
     pub exempt: bool,
-}
-
-/// device-control.uc's `as_list`.
-///
-/// A list as it is; text split at runs of spaces and tabs once trimmed
-/// (`[""]` for text that is only blanks, as ucode's `split` gives);
-/// nothing for no value or empty text.
-pub fn as_list(v: Option<&UciValue>) -> Vec<String> {
-    match v {
-        None => Vec::new(),
-        Some(UciValue::List(items)) => items.clone(),
-        Some(UciValue::Single(s)) if s.is_empty() => Vec::new(),
-        Some(UciValue::Single(s)) => {
-            let t = uc::trim(s);
-            if t.is_empty() {
-                return vec![String::new()];
-            }
-            t.split([' ', '\t'])
-                .filter(|w| !w.is_empty())
-                .map(str::to_owned)
-                .collect()
-        }
-    }
 }
 
 /// fw4's `H[:M[:S]]` as seconds of the day, as device-control.uc read it.
@@ -376,14 +368,19 @@ pub fn parse_seconds(v: Option<&str>) -> Option<f64> {
     Some(h.mul_add(3600.0, m.mul_add(60.0, s)))
 }
 
+/// fw4's days, 0 for Monday.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Weekdays {
+pub(super) enum Weekdays {
+    /// Not said: every day.
     None,
     Bad,
-    Set { days: Vec<usize>, invert: bool },
+    Set {
+        days: Vec<usize>,
+        invert: bool,
+    },
 }
 
-fn parse_weekdays(v: Option<&UciValue>) -> Weekdays {
+pub(super) fn parse_weekdays(v: Option<&UciValue>) -> Weekdays {
     let mut list = as_list(v);
     if list.is_empty() {
         return Weekdays::None;
@@ -410,93 +407,92 @@ fn parse_weekdays(v: Option<&UciValue>) -> Weekdays {
     Weekdays::Set { days, invert }
 }
 
-fn internet_zones(firewall: &Package) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for (_, z) in firewall.of_type("zone") {
-        // a zone without a name is ucode's key "null"; a list as a name is
-        // no key a rule's dest could name
-        let name = match z.get("name") {
-            None => "null",
-            Some(UciValue::Single(s)) => s.as_str(),
-            Some(UciValue::List(_)) => continue,
-        };
-        let nets = as_list(z.get("network"));
-        if name == "wan" || nets.iter().any(|n| n == "wan" || n == "wan6") {
-            let _ = out.insert(name.to_owned());
-        }
-    }
-    out
-}
-
 /// Extracts Device control rules from `/etc/config/firewall`.
 pub fn device_rules(firewall: Option<&Package>) -> Vec<DeviceRule> {
     let Some(fw) = firewall else {
         return Vec::new();
     };
-    let wan = internet_zones(fw);
-    let mut out = Vec::new();
-    let extra_exempt = format!("!{EXTRA_SET}");
-    for (_, r) in fw.of_type("rule") {
-        if r.get("enabled").and_then(UciValue::as_str) == Some("0") {
+    let mut names = HashSet::new();
+    let mut wan = HashSet::new();
+    for z in zones::active(Some(fw)) {
+        let Some(name) = z.get_str("name") else {
             continue;
-        }
-        let target = r
-            .get("target")
-            .and_then(UciValue::as_str)
-            .unwrap_or_default();
-        if !target.eq_ignore_ascii_case("REJECT") && !target.eq_ignore_ascii_case("DROP") {
-            continue;
-        }
-        // to the internet zone, or to any zone: only that covers a device
-        // sent through a VPN tunnel, and it's how Device control writes them
-        let dest = r.get("dest").and_then(UciValue::as_str).unwrap_or_default();
-        if dest != "*" && !wan.contains(dest) {
-            continue;
-        }
-        let macs: Vec<String> = as_list(r.get("src_mac"))
-            .into_iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect();
-        if macs.is_empty() {
-            continue;
-        }
-        if r.options
-            .iter()
-            .any(|(k, _)| !k.starts_with('.') && !PLAIN_KEYS.contains(&k.as_str()))
-        {
-            continue;
-        }
-        let proto: Vec<String> = as_list(r.get("proto"))
-            .into_iter()
-            .map(|p| p.to_ascii_lowercase())
-            .collect();
-        if !proto
-            .iter()
-            .any(|p| matches!(p.as_str(), "all" | "any" | "*"))
-        {
-            continue;
-        }
-        // any other ipset (or a list of them) isn't one of the page's rules
-        let ipset = r.get("ipset");
-        let exempt = ipset.and_then(UciValue::as_str) == Some(extra_exempt.as_str());
-        if ipset.is_some() && !exempt {
-            continue;
-        }
-        let (days, invert) = match parse_weekdays(r.get("weekdays")) {
-            Weekdays::Bad => continue,
-            Weekdays::None => (None, false),
-            Weekdays::Set { days, invert } => (Some(days), invert),
         };
-        out.push(DeviceRule {
-            macs,
-            start: parse_seconds(r.get("start_time").and_then(UciValue::as_str)),
-            stop: parse_seconds(r.get("stop_time").and_then(UciValue::as_str)),
-            days,
-            invert,
-            exempt,
-        });
+        let _ = names.insert(name);
+        if name == "wan"
+            || as_list(z.get("network"))
+                .iter()
+                .any(|n| n == "wan" || n == "wan6")
+        {
+            let _ = wan.insert(name);
+        }
     }
-    out
+    // fw4 skips a rule naming a zone that isn't active, and one without a
+    // source is for what the router itself sends. Treating either as a
+    // block would end the device's live connections at each start time.
+    fw.of_type("rule")
+        .filter(|(_, r)| {
+            r.get_str("src")
+                .is_some_and(|src| src == "*" || names.contains(src))
+        })
+        .filter_map(|(_, r)| device_rule(r, &wan))
+        .collect()
+}
+
+/// `r` as one of the page's, `None` for any other: off, no block, not of
+/// particular devices, not of everything, with an option the page's don't
+/// have, or one fw4 skips the rule for.
+fn device_rule(r: &Section, wan: &HashSet<&str>) -> Option<DeviceRule> {
+    let one = |option: &str| r.get(option).and_then(UciValue::as_str);
+    let any = |option: &str, of: &[&str]| {
+        let mut values = as_list(r.get(option)).into_iter();
+        values.any(|v| of.iter().any(|o| v.eq_ignore_ascii_case(o)))
+    };
+    let target = one("target").unwrap_or_default();
+    let blocks = target.eq_ignore_ascii_case("REJECT") || target.eq_ignore_ascii_case("DROP");
+    // to the internet zone, or to any zone: only that covers a device
+    // sent through a VPN tunnel, and it's how Device control writes them
+    let dest = one("dest").unwrap_or_default();
+    let macs: Vec<String> = as_list(r.get("src_mac"))
+        .into_iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+    let mut options = r.options.iter().map(|(k, _)| k.as_str());
+    let plain = options.all(|k| k.starts_with('.') || PLAIN_KEYS.contains(&k));
+    // fw4 takes a list for two of them only
+    let list = |k: &str| r.get(k).is_some_and(|v| v.as_str().is_none());
+    let single = !PLAIN_KEYS
+        .iter()
+        .any(|k| list(k) && !matches!(*k, "src_mac" | "proto"));
+    let time = |option: &str| match one(option) {
+        None => Some(None),
+        some => parse_seconds(some).map(Some),
+    };
+    // any other ipset (or a list of them) isn't one of the page's rules
+    let exempt = one("ipset").and_then(|set| set.strip_prefix('!')) == Some(EXTRA_SET);
+    let pages = zones::enabled(r)
+        && blocks
+        && (dest == "*" || wan.contains(dest))
+        && !macs.is_empty()
+        && plain
+        && single
+        && Family::of(r).is_some()
+        && any("proto", &["all", "any", "*"])
+        && (exempt || r.get("ipset").is_none());
+    let (days, invert) = match parse_weekdays(r.get("weekdays")) {
+        Weekdays::Bad => return None,
+        Weekdays::None => (None, false),
+        Weekdays::Set { days, invert } => (Some(days), invert),
+    };
+    let (start, stop) = (time("start_time")?, time("stop_time")?);
+    pages.then_some(DeviceRule {
+        macs,
+        start,
+        stop,
+        days,
+        invert,
+        exempt,
+    })
 }
 
 /// Local day (0 = Monday .. 6 = Sunday), second of the day, and Unix timestamp
@@ -581,51 +577,19 @@ pub fn next_edge(rules: &[DeviceRule], st: &State, now: i64, off: i64) -> f64 {
             }
         }
     }
-    for &until in st.paused.values() {
-        if until > 0 {
-            take(as_f64(until));
-        }
-    }
-    for &until in st.extra.values() {
+    // 0 is until it is ended, which is no time to come
+    for &until in st.paused.values().chain(st.extra.values()) {
         take(as_f64(until));
+    }
+    for apps in st.block.values().chain(st.allow.values()) {
+        take(as_f64(apps.until));
     }
     best
 }
 
-/// `YYYY-MM-DD` for UTC time `unix + off` (Howard Hinnant's civil-from-days algorithm).
+/// `YYYY-MM-DD` for UTC time `unix + off`.
 pub fn date_of(unix: i64, off: i64) -> String {
-    let days = unix
-        .saturating_add(off)
-        .div_euclid(86_400)
-        .saturating_add(719_468);
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe
-        .saturating_sub(doe / 1460)
-        .saturating_add(doe / 36_524)
-        .saturating_sub(doe / 146_096))
-        / 365;
-    let base_year = yoe.saturating_add(era.saturating_mul(400));
-    let doy = doe.saturating_sub(
-        yoe.saturating_mul(365)
-            .saturating_add(yoe / 4)
-            .saturating_sub(yoe / 100),
-    );
-    let mp = (doy.saturating_mul(5).saturating_add(2)) / 153;
-    let mday = doy
-        .saturating_sub((mp.saturating_mul(153).saturating_add(2)) / 5)
-        .saturating_add(1);
-    let month = if mp < 10 {
-        mp.saturating_add(3)
-    } else {
-        mp.saturating_sub(9)
-    };
-    let year = if month <= 2 {
-        base_year.saturating_add(1)
-    } else {
-        base_year
-    };
-    format!("{year:04}-{month:02}-{mday:02}")
+    day_name(unix.saturating_add(off))
 }
 
 /// Parses `nlbw -c json -g mac` output into `{ mac: [rx_bytes, tx_bytes] }`,
@@ -637,10 +601,7 @@ pub fn parse_nlbw_totals(raw: &str) -> Option<IndexMap<String, [u64; 2]>> {
     let col = |name: &str| cols.iter().position(|c| c.as_str() == Some(name));
     let (cm, crx, ctx) = (col("mac")?, col("rx_bytes")?, col("tx_bytes")?);
     let mut out: IndexMap<String, [u64; 2]> = IndexMap::new();
-    for row in data {
-        let Some(fields) = row.as_array() else {
-            continue;
-        };
+    for fields in data.iter().filter_map(Value::as_array) {
         let mac = fields
             .get(cm)
             .and_then(Value::as_str)
@@ -663,16 +624,10 @@ pub fn parse_nlbw_totals(raw: &str) -> Option<IndexMap<String, [u64; 2]>> {
 pub fn compute_today(
     baseline: Option<&Value>,
     now_totals: Option<&IndexMap<String, [u64; 2]>>,
-) -> Value {
-    let Some(base) = baseline else {
-        return Value::Null;
-    };
-    let Some(base_totals) = base.get("totals").and_then(Value::as_object) else {
-        return Value::Null;
-    };
-    let Some(current) = now_totals else {
-        return Value::Null;
-    };
+) -> Option<Value> {
+    let base = baseline?;
+    let base_totals = base.get("totals")?.as_object()?;
+    let current = now_totals?;
     let mut devices = Map::new();
     for (mac, v) in current {
         let b = base_totals
@@ -692,11 +647,11 @@ pub fn compute_today(
         };
         drop(devices.insert(mac.clone(), json!([diff[0], diff[1]])));
     }
-    json!({
-        "since": base.get("since").cloned().unwrap_or(Value::Null),
-        "midnight": base.get("midnight").cloned().unwrap_or(Value::Null),
-        "devices": devices,
-    })
+    Some(json!({
+        "since": base.get("since"),
+        "midnight": base.get("midnight"),
+        "devices": Value::Object(devices),
+    }))
 }
 
 /// Formats `seen` map (`mac -> seconds since last confirmed`) from kernel
@@ -706,38 +661,23 @@ pub fn seen_from_neighbors<S: std::hash::BuildHasher>(
     ifnames: &std::collections::HashMap<i32, String, S>,
 ) -> Value {
     let mut out: IndexMap<String, u32> = IndexMap::new();
+    let device = |mac: &Vec<u8>| {
+        // not a group's address (its first byte is odd), nor none
+        mac.len() == 6 && mac.first().is_some_and(|b| b & 1 == 0) && mac.iter().any(|b| *b != 0)
+    };
     for n in neighbors {
-        if ifnames.get(&n.ifindex).is_some_and(|d| d == "lo") {
-            continue;
-        }
-        let Some(confirmed) = n.confirmed else {
-            continue;
-        };
-        let Some(mac) = n.lladdr_text() else {
-            continue;
-        };
-        if !is_mac(&mac) || mac == "00:00:00:00:00:00" {
-            continue;
-        }
-        // skip multicast group MACs (first byte odd)
-        if n.lladdr
-            .as_ref()
-            .and_then(|b| b.first())
-            .is_some_and(|b| b & 1 != 0)
+        let local = ifnames.get(&n.ifindex).is_some_and(|d| d == "lo");
+        if let (false, Some(confirmed), Some(mac)) =
+            (local, n.confirmed, n.lladdr.as_ref().filter(|m| device(m)))
         {
-            continue;
-        }
-        let ago = confirmed / 100;
-        let entry = out.entry(mac).or_insert(ago);
-        if ago < *entry {
-            *entry = ago;
+            let ago = confirmed / 100;
+            let entry = out.entry(names::format_mac(mac)).or_insert(ago);
+            *entry = ago.min(*entry);
         }
     }
-    let mut obj = Map::with_capacity(out.len());
-    for (mac, ago) in out {
-        drop(obj.insert(mac, Value::from(ago)));
-    }
-    Value::Object(obj)
+    json!(Map::from_iter(
+        out.into_iter().map(|(mac, ago)| (mac, Value::from(ago)))
+    ))
 }
 
 #[cfg(test)]
@@ -773,7 +713,7 @@ mod tests {
             "paused": { "AA:BB:CC:DD:EE:01": 0, "aa:bb:cc:dd:ee:02": 900, "aa:bb:cc:dd:ee:03": 1200 },
             "extra": { "aa:bb:cc:dd:ee:04": 0, "aa:bb:cc:dd:ee:05": 1500, "bad": 1500 }
         });
-        let st = State::from_json(Some(&raw), 1000);
+        let st = State::from_json(&raw, 1000);
         assert!(st.changed);
         assert_eq!(st.paused.len(), 2);
         assert_eq!(st.paused.get("aa:bb:cc:dd:ee:01"), Some(&0));
@@ -824,7 +764,7 @@ mod tests {
                 "aa:bb:cc:dd:ee:05": " 6000 ", "aa:bb:cc:dd:ee:06": 7000.5}}"#,
         )
         .unwrap();
-        let st = State::from_json(Some(&raw), 1000);
+        let st = State::from_json(&raw, 1000);
         assert!(st.changed);
         let keys: Vec<&str> = st.paused.keys().map(String::as_str).collect();
         assert_eq!(
@@ -866,12 +806,12 @@ mod tests {
         let fw = Package::parse(
             "firewall",
             "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\
-             config rule\n\toption dest '*'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule\n\toption src '*'\n\toption dest '*'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
              \toption proto 'all'\n\toption target 'REJECT'\n\toption ipset '!devctl_extra'\n\
              \toption start_time '21:00'\n\toption weekdays '!Sat Sun'\n\
-             config rule\n\toption dest 'wan'\n\toption src_mac 'aa:bb:cc:dd:ee:02'\n\
+             config rule\n\toption src '*'\n\toption dest 'wan'\n\toption src_mac 'aa:bb:cc:dd:ee:02'\n\
              \toption proto 'all'\n\toption target 'DROP'\n\tlist ipset '!devctl_extra'\n\
-             config rule\n\toption dest 'wan'\n\toption src_mac 'aa:bb:cc:dd:ee:03'\n\
+             config rule\n\toption src '*'\n\toption dest 'wan'\n\toption src_mac 'aa:bb:cc:dd:ee:03'\n\
              \toption proto 'tcp'\n\toption target 'DROP'\n",
         )
         .unwrap();
@@ -897,6 +837,23 @@ mod tests {
     }
 
     #[test]
+    fn a_block_or_allow_from_the_card_ends_on_time() {
+        let until = |until| Override {
+            apps: vec!["clips".to_owned()],
+            until,
+        };
+        let mut st = State::default();
+        let next = |state: &State| whole(next_edge(&[], state, 3600, 0)).unwrap();
+        // until it is ended: no time to look again at but midnight
+        let _ = st.block.insert("devctl_kid1".to_owned(), until(0));
+        assert_eq!(next(&st), 86_400);
+        let _ = st.allow.insert("devctl_kid2".to_owned(), until(3725));
+        assert_eq!(next(&st), 3725);
+        let _ = st.block.insert("devctl_kid1".to_owned(), until(3661));
+        assert_eq!(next(&st), 3661);
+    }
+
+    #[test]
     fn civil_date_matches_known_dates() {
         assert_eq!(date_of(0, 0), "1970-01-01");
         assert_eq!(date_of(1_700_000_000, 0), "2023-11-14");
@@ -910,30 +867,12 @@ mod tests {
         let totals = parse_nlbw_totals(raw).unwrap();
         let base =
             json!({ "since": 100, "midnight": 0, "totals": { "aa:bb:cc:dd:ee:01": [100, 50] } });
-        let out = compute_today(Some(&base), Some(&totals));
+        let out = compute_today(Some(&base), Some(&totals)).unwrap();
         assert_eq!(out["devices"]["aa:bb:cc:dd:ee:01"], json!([400, 150]));
     }
 
     #[test]
-    fn mac_bytes_and_netlink_batches_encode_permanent_and_timed_entries() {
-        assert_eq!(
-            parse_mac_bytes("aa:bb:cc:dd:ee:01"),
-            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])
-        );
-        assert_eq!(
-            parse_mac_bytes("AA:BB:CC:DD:EE:FF"),
-            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
-        );
-        for bad in [
-            "",
-            "aa:bb:cc:dd:ee",
-            "aa:bb:cc:dd:ee:01:02",
-            "zz:bb:cc:dd:ee:01",
-            "a:bb:cc:dd:ee:01",
-        ] {
-            assert_eq!(parse_mac_bytes(bad), None, "{bad}");
-        }
-
+    fn netlink_batches_encode_permanent_and_timed_entries() {
         let mut st = State::default();
         let _ = st.paused.insert("aa:bb:cc:dd:ee:01".to_owned(), 0);
         let _ = st
@@ -952,7 +891,7 @@ mod tests {
         assert!(fill.windows(8).any(|w| w == 3_600_000_u64.to_be_bytes()));
         assert!(fill.windows(8).any(|w| w == 1_000_u64.to_be_bytes()));
 
-        assert_eq!(nft_put_batch(&st, &[], 1_700_000_000).unwrap(), None);
+        assert!(nft_put_batch(&st, &[], 1_700_000_000).is_err());
         let (put, put_ack) = nft_put_batch(
             &st,
             &[
@@ -961,7 +900,6 @@ mod tests {
             ],
             1_700_000_000,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(put_ack, 5); // destroy + add for each set, then commit
         assert!(
@@ -987,5 +925,215 @@ mod tests {
         let _ = st.paused.insert("bad-mac".to_owned(), 0);
         assert!(nft_fill_batch(&st, 1_700_000_000).is_err());
         assert!(nft_put_batch(&st, &["bad-mac".to_owned()], 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn a_device_stays_online_when_fw4_skips_its_rule_or_zone() {
+        let count = |zone: &str, rule: &str| {
+            let text = format!(
+                "config zone\n option name uplink\n list network wan\n {zone}\n\
+                 config zone\n option name lan\n list network lan\n\
+                 config zone\n option name old\n option enabled off\n\
+                 config rule\n option dest uplink\n option src '*'\n option target REJECT\n\
+                 option src_mac 'aa:bb:cc:dd:ee:01'\n option proto all\n {rule}\n"
+            );
+            device_rules(Some(&Package::parse("firewall", &text).unwrap())).len()
+        };
+        assert_eq!(count("option masq yes", "option enabled on"), 1);
+        for bad in [
+            "option enabled false",
+            "option enabled off",
+            "option enabled no",
+            "list enabled 1",
+            "option enabled 2",
+        ] {
+            assert_eq!(count("", bad), 0, "rule: {bad}");
+            assert_eq!(count(bad, ""), 0, "zone: {bad}");
+        }
+        assert_eq!(count("option masq wrong", ""), 0);
+        assert_eq!(count("", "option src old"), 0);
+        assert_eq!(count("", "option src missing"), 0);
+        for good in [
+            "option src lan",
+            "option family any",
+            "option family inet",
+            "option start_time 21:00\n option stop_time 7",
+            "option weekdays 'mon tue'",
+            "list src_mac aa:bb:cc:dd:ee:02",
+            "list proto all",
+        ] {
+            assert_eq!(count("", good), 1, "{good}");
+        }
+        for bad in [
+            "list src '*'",
+            "list src lan",
+            "list dest uplink",
+            "list target REJECT",
+            "list name kids",
+            "list log 1",
+            "list family ipv4",
+            "option family both",
+            "list start_time 21:00",
+            "option start_time 25:00",
+            "option stop_time late",
+            "list weekdays mon",
+        ] {
+            assert_eq!(count("", bad), 0, "{bad}");
+        }
+    }
+
+    /// Firewall rules that aren't the page's: of its shape but for one thing.
+    #[test]
+    fn rules_of_the_households_own_are_not_the_pages() {
+        let base = [
+            ("src", "*"),
+            ("dest", "wan"),
+            ("src_mac", "aa:bb:cc:dd:ee:01"),
+            ("proto", "ANY"),
+            ("target", "reject"),
+        ];
+        let rules = |changed: &[(&str, &str)]| {
+            let mut text = "config zone\n\toption name 'wan6'\n\tlist network 'wan6'\n\
+                            config zone\n\tlist network 'wan'\n\
+                            config zone\n\toption name 'lan'\n\tlist network 'lan'\nconfig rule\n"
+                .replace("'wan6'\n\tlist", "'wan'\n\tlist");
+            let kept = base
+                .iter()
+                .filter(|(k, _)| !changed.iter().any(|(c, _)| c == k));
+            for (k, v) in kept.chain(changed).filter(|(_, v)| !v.is_empty()) {
+                text = format!("{text}\toption {k} '{v}'\n");
+            }
+            device_rules(Some(&Package::parse("firewall", &text).unwrap())).len()
+        };
+        assert_eq!(rules(&[]), 1);
+        assert_eq!(rules(&[("ipset", "!devctl_extra"), ("weekdays", "mon")]), 1);
+        for changed in [
+            ("enabled", "0"),
+            ("target", "ACCEPT"),
+            ("target", ""),
+            ("dest", "lan"),
+            ("dest", ""),
+            // what the router itself sends
+            ("src", ""),
+            ("src_mac", ""),
+            ("dest_port", "80"),
+            ("proto", "tcp"),
+            ("proto", ""),
+            ("ipset", "blocked"),
+            ("weekdays", "someday"),
+        ] {
+            assert_eq!(rules(&[changed]), 0, "{changed:?}");
+        }
+        assert_eq!(device_rules(None), Vec::<DeviceRule>::new());
+    }
+
+    #[test]
+    fn a_rules_hours_and_days() {
+        let rule = |start: Option<f64>, stop: Option<f64>, days: Option<Vec<usize>>| DeviceRule {
+            macs: Vec::new(),
+            start,
+            stop,
+            days,
+            invert: false,
+            exempt: false,
+        };
+        let (eight, ten) = (Some(28_800.0), Some(36_000.0));
+        for (r, sec, blocks) in [
+            (rule(eight, ten, None), 28_799.0, false),
+            (rule(eight, ten, None), 28_800.0, true),
+            (rule(eight, ten, None), 36_001.0, false),
+            // over midnight
+            (rule(ten, eight, None), 30_000.0, false),
+            (rule(ten, eight, None), 10.0, true),
+            // from or until a time of the day
+            (rule(eight, None, None), 28_799.0, false),
+            (rule(eight, None, None), 80_000.0, true),
+            (rule(None, eight, None), 28_801.0, false),
+            (rule(None, eight, None), 0.0, true),
+            (rule(None, None, Some(vec![1])), 0.0, true),
+            (rule(None, None, Some(vec![2])), 0.0, false),
+        ] {
+            assert_eq!(rule_blocks(&r, 1, sec), blocks, "{r:?} {sec}");
+        }
+        let days = |v: &str| parse_weekdays(Some(&UciValue::Single(v.to_owned())));
+        assert_eq!(days("Mon noday"), Weekdays::Bad);
+        assert_eq!(
+            days("! tuesday"),
+            Weekdays::Set {
+                days: vec![1],
+                invert: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_state_edited_by_hand() {
+        let raw = json!({
+            "paused": { "aa:bb:cc:dd:ee:01": [], "aa:bb:cc:dd:ee:02": "never", "aa:bb:cc:dd:ee:03": -5,
+                "aa:bb:cc:dd:ee:04": "5000.5" },
+            "block_apps": { "devctl_a": { "apps": ["clips"], "until": 900 }, "devctl_b": 5 },
+            "allow_apps": 5,
+        });
+        let st = State::from_json(&raw, 1000);
+        let nothing = State {
+            changed: true,
+            ..State::default()
+        };
+        assert_eq!(st, nothing);
+        assert!(!loosely_true(&json!([true])));
+        let bad = |m: &str| macs_of(Some(&[json!("aa:bb:cc:dd:ee:01"), json!(m)]));
+        assert_eq!(bad("printer"), None);
+        assert_eq!(macs_of(None), None);
+    }
+
+    /// The counter starts again each month: what it has then is all today's.
+    #[test]
+    fn a_day_the_counters_start_again() {
+        let totals = IndexMap::from([
+            ("aa:bb:cc:dd:ee:01".to_owned(), [70, 20]),
+            ("aa:bb:cc:dd:ee:02".to_owned(), [5, 6]),
+        ]);
+        let base = json!({ "totals": { "aa:bb:cc:dd:ee:01": [100, 10] } });
+        let today = compute_today(Some(&base), Some(&totals)).unwrap();
+        assert_eq!(
+            today,
+            json!({ "since": null, "midnight": null, "devices": {
+                "aa:bb:cc:dd:ee:01": [70, 20], "aa:bb:cc:dd:ee:02": [5, 6]
+            } })
+        );
+        assert_eq!(compute_today(None, Some(&totals)), None);
+        assert_eq!(
+            compute_today(Some(&json!({ "totals": 1 })), Some(&totals)),
+            None
+        );
+        assert_eq!(compute_today(Some(&base), None), None);
+    }
+
+    #[test]
+    fn when_a_device_was_last_seen() {
+        let entry = |ifindex, mac: Option<&[u8]>, confirmed| milkflint_sys::netlink::Neighbor {
+            family: 2,
+            ifindex,
+            state: 2,
+            dst: None,
+            lladdr: mac.map(<[u8]>::to_vec),
+            confirmed,
+        };
+        let phone: &[u8] = &[2, 0, 0, 0, 0, 1];
+        let seen = seen_from_neighbors(
+            &[
+                entry(3, Some(phone), Some(900)),
+                entry(4, Some(phone), Some(500)),
+                entry(4, Some(phone), Some(700)),
+                // the router itself, one never heard of, a group, no address
+                entry(1, Some(phone), Some(0)),
+                entry(3, Some(&[2, 0, 0, 0, 0, 2]), None),
+                entry(3, Some(&[1, 0, 0x5e, 0, 0, 1]), Some(100)),
+                entry(3, Some(&[0; 6]), Some(100)),
+                entry(3, None, Some(100)),
+            ],
+            &std::collections::HashMap::from([(1, "lo".to_owned())]),
+        );
+        assert_eq!(seen, json!({ "02:00:00:00:00:01": 5 }));
     }
 }

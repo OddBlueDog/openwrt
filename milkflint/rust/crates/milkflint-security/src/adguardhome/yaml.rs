@@ -5,7 +5,9 @@
 //! change them in place: each value keeps the lines it came from, so a
 //! change rewrites only those lines and leaves everything else as AdGuard
 //! Home wrote it. Scalars stay as written (raw), quotes and all; [`value`]
-//! unquotes. Every rule here is the ucode's, regular expressions included
+//! unquotes. A text of several lines (`|`, as a certificate pasted into
+//! AdGuard Home's pages is kept) is passed over with its lines: its value
+//! is its mark, not its text. Every rule here is the ucode's, regular expressions included
 //! (musl's: `(.*?)` is greedy there, so a line's text keeps its trailing
 //! spaces).
 
@@ -68,10 +70,10 @@ impl Node {
 
     /// A map's value for `key` (its last), `None` for anything else.
     pub fn get(&self, key: &str) -> Option<&Self> {
-        match &self.kind {
-            Kind::Map(entries) => entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
-            Kind::Scalar(_) | Kind::List(_) => None,
-        }
+        let Kind::Map(entries) = &self.kind else {
+            return None;
+        };
+        entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     const fn is_map(&self) -> bool {
@@ -124,6 +126,17 @@ fn is_item(text: &str) -> bool {
     text == "-" || text.starts_with("- ")
 }
 
+/// Whether a value starts a text on the lines after it: `|` or `>`, then
+/// only its indent and chomping marks (`/^[|>][0-9+-]*[ ]*(#.*)?$/`).
+fn is_block_text(raw: &str) -> bool {
+    raw.strip_prefix(['|', '>']).is_some_and(|rest| {
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-'))
+            .trim_start_matches(' ');
+        rest.is_empty() || rest.starts_with('#')
+    })
+}
+
 struct Parser {
     lines: Vec<Line>,
 }
@@ -133,21 +146,17 @@ impl Parser {
         self.lines.get(i)
     }
 
-    /// The block at line `i` (indent `ind` or more): a list or a map.
-    fn block(&mut self, i: usize, ind: usize, depth: usize) -> (Option<Node>, usize) {
-        let Some(line) = self.line(i) else {
-            return (None, i);
-        };
-        if line.indent < ind || depth >= MAX_DEPTH {
-            return (None, i);
+    /// A one-line value, or a block text and its lines: those after `i`
+    /// that are deeper than `ind`, its key's or its item's indent.
+    fn scalar(&self, mut i: usize, ind: usize, raw: &str, n: usize) -> (Node, usize) {
+        let mut node = Node::scalar(raw.to_owned(), n);
+        if is_block_text(raw) {
+            while let Some(line) = self.line(i).filter(|l| l.indent > ind) {
+                node.end = line.n.saturating_add(1);
+                i = i.saturating_add(1);
+            }
         }
-        let at = line.indent;
-        let (node, next) = if is_item(&line.text) {
-            self.list(i, at, depth.saturating_add(1))
-        } else {
-            self.map(i, at, depth.saturating_add(1))
-        };
-        (Some(node), next)
+        (node, i)
     }
 
     /// A key's value: on its line, or the block after it (deeper, or a
@@ -159,17 +168,22 @@ impl Parser {
         raw: Option<&str>,
         n: usize,
         depth: usize,
-    ) -> (Option<Node>, usize) {
+    ) -> (Node, usize) {
         if let Some(r) = raw.filter(|r| !r.is_empty()) {
-            return (Some(Node::scalar(r.to_owned(), n)), i);
+            return self.scalar(i, key_ind, r, n);
         }
         if let Some(next) = self.line(i)
             && (next.indent > key_ind || (next.indent == key_ind && is_item(&next.text)))
+            && depth < MAX_DEPTH
         {
             let at = next.indent;
-            return self.block(i, at, depth);
+            return if is_item(&next.text) {
+                self.list(i, at, depth.saturating_add(1))
+            } else {
+                self.map(i, at, depth.saturating_add(1))
+            };
         }
-        (Some(Node::scalar(String::new(), n)), i)
+        (Node::scalar(String::new(), n), i)
     }
 
     fn map(&mut self, mut i: usize, ind: usize, depth: usize) -> (Node, usize) {
@@ -192,8 +206,7 @@ impl Parser {
                 break;
             };
             let n = line.n;
-            let (v, next) = self.value(i.saturating_add(1), ind, raw.as_deref(), n, depth);
-            let mut v = v.unwrap_or_else(|| Node::scalar(String::new(), n));
+            let (mut v, next) = self.value(i.saturating_add(1), ind, raw.as_deref(), n, depth);
             v.key_line = Some(n);
             v.key_indent = Some(ind);
             node.end = node.end.max(v.end);
@@ -224,21 +237,21 @@ impl Parser {
             if key_line(&rest).is_some() && depth < MAX_DEPTH {
                 // "- key: value": a map whose keys sit where this one's does
                 let at = ind.saturating_add(line.text.len().saturating_sub(rest.len()));
-                if let Some(slot) = self.lines.get_mut(i) {
-                    *slot = Line {
-                        n,
-                        indent: at,
-                        text: rest,
-                    };
-                }
+                let key = Line {
+                    n,
+                    indent: at,
+                    text: rest,
+                };
+                drop(self.lines.get_mut(i).map(|l| std::mem::replace(l, key)));
                 let (m, next) = self.map(i, at, depth.saturating_add(1));
                 node.end = node.end.max(m.end);
                 items.push(m);
                 i = next;
             } else {
-                items.push(Node::scalar(rest, n));
-                i = i.saturating_add(1);
-                node.end = node.end.max(n.saturating_add(1));
+                let (item, next) = self.scalar(i.saturating_add(1), ind, &rest, n);
+                node.end = node.end.max(item.end);
+                items.push(item);
+                i = next;
             }
         }
         node.kind = Kind::List(items);
@@ -258,7 +271,7 @@ pub fn parse(text: &str) -> Option<Node> {
 pub fn node_at<'a>(tree: Option<&'a Node>, path: &str) -> Option<&'a Node> {
     let mut n = tree;
     for k in path.split('.') {
-        n = n.filter(|x| x.is_map())?.get(k);
+        n = n?.get(k);
     }
     n
 }
@@ -308,13 +321,8 @@ pub fn node_value(n: &Node) -> Value {
         }
         Kind::List(items) => Value::Array(items.iter().map(node_value).collect()),
         Kind::Map(entries) => {
-            let mut o = Map::new();
-            for (k, _) in entries {
-                if let Some(v) = n.get(k) {
-                    drop(o.insert(k.clone(), node_value(v)));
-                }
-            }
-            Value::Object(o)
+            let last = entries.iter().map(|(k, v)| (k, n.get(k).unwrap_or(v)));
+            Value::Object(last.map(|(k, v)| (k.clone(), node_value(v))).collect())
         }
     }
 }
@@ -346,7 +354,11 @@ fn splice(lines: &mut Vec<String>, from: usize, to: usize, block: Vec<String>) {
 }
 
 /// The settings with `path`'s value replaced (or added at the end of its
-/// parent map); `None` when the parent isn't a map in the file.
+/// parent map).
+///
+/// `None` when the parent isn't a map in the file, or when the key wasn't
+/// found and part of the file couldn't be read: it may be there, and where
+/// the reading stopped is no place to add it.
 pub fn set(text: &str, path: &str, repl: &Repl) -> Option<String> {
     let tree = parse(text)?;
     let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
@@ -374,6 +386,7 @@ pub fn set(text: &str, path: &str, repl: &Repl) -> Option<String> {
             let from = n.key_line.unwrap_or(n.start);
             splice(&mut lines, from, n.end.max(from.saturating_add(1)), block);
         }
+        None if lines_of(text).last().is_some_and(|l| l.n >= tree.end) => return None,
         None => splice(&mut lines, parent.end, parent.end, block),
     }
     Some(lines.join("\n"))
@@ -381,16 +394,24 @@ pub fn set(text: &str, path: &str, repl: &Repl) -> Option<String> {
 
 /// The settings with `block` in place of the `users` key (or added at the
 /// end of the file's map, or of the text when it has none).
-pub fn replace_users(text: &str, tree: Option<&Node>, block: Vec<String>) -> String {
+///
+/// `None` when it found no `users` but couldn't read the file to its end:
+/// there may be one further on, and a second would go in before it.
+pub fn replace_users(text: &str, tree: Option<&Node>, block: Vec<String>) -> Option<String> {
     let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
     if let Some(n) = node_at(tree, "users") {
         let from = n.key_line.unwrap_or(n.start);
         splice(&mut lines, from, n.end.max(from.saturating_add(1)), block);
     } else {
+        if let Some(t) = tree
+            && lines_of(text).last().is_some_and(|l| l.n >= t.end)
+        {
+            return None;
+        }
         let at = tree.map_or(lines.len(), |t| t.end);
         splice(&mut lines, at, at, block);
     }
-    lines.join("\n")
+    Some(lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -496,6 +517,46 @@ mod tests {
         assert_eq!(set("# only\n", "a", &Repl::Raw("1".into())), None);
         let t = set("a: 1", "b", &Repl::Raw("2".into())).unwrap();
         assert_eq!(t, "a: 1\nb: 2");
+    }
+
+    /// A certificate pasted into AdGuard Home's encryption page.
+    const CERT: &str = "dns:\n  port: 53\ntls:\n  enabled: true\n  certificate_chain: |\n    -----BEGIN CERTIFICATE-----\n    MIIB\n\n    -----END CERTIFICATE-----\n  private_key: |-\n    -----BEGIN PRIVATE KEY-----\n    a: b\n    -----END PRIVATE KEY-----\n  strict_sni_check: false\ndhcp:\n  enabled: true\nschema_version: 29\n";
+
+    #[test]
+    fn what_follows_a_pasted_certificate_is_read() {
+        let t = parse(CERT);
+        assert_eq!(value(t.as_ref(), "tls.strict_sni_check"), json!("false"));
+        assert_eq!(value(t.as_ref(), "dhcp.enabled"), json!("true"));
+        assert_eq!(value(t.as_ref(), "schema_version"), json!("29"));
+        assert_eq!(value(t.as_ref(), "tls.private_key.a"), Value::Null);
+    }
+
+    #[test]
+    fn a_change_leaves_a_pasted_certificate_whole() {
+        let t = set(CERT, "schema_version", &Repl::Raw("28".into())).unwrap();
+        assert_eq!(t, CERT.replace("schema_version: 29", "schema_version: 28"));
+        // added at the end of its map, past the texts' lines
+        let t = set(CERT, "tls.server_name", &Repl::Raw("x".into())).unwrap();
+        assert!(t.contains("  strict_sni_check: false\n  server_name: x\ndhcp:"));
+        // replaced: all of its lines go
+        let t = set(CERT, "tls.certificate_chain", &Repl::Raw("\"\"".into())).unwrap();
+        assert!(t.contains("  enabled: true\n  certificate_chain: \"\"\n  private_key: |-\n"));
+    }
+
+    #[test]
+    fn block_texts_in_lists_and_their_marks() {
+        let t = parse("a:\n  - |2-  # c\n    x: y\n  - z\nb: >\n  folded\nc: |x\nd: 1\n");
+        assert_eq!(value(t.as_ref(), "a"), json!(["|2-  # c", "z"]));
+        assert_eq!(value(t.as_ref(), "c"), json!("|x"));
+        assert_eq!(value(t.as_ref(), "d"), json!("1"));
+    }
+
+    #[test]
+    fn nothing_is_added_where_the_reading_stopped() {
+        let odd = "a: 1\nb c: 2\n  d: 3\ne: 4\n";
+        assert_eq!(set(odd, "e", &Repl::Raw("5".into())), None);
+        let t = set(odd, "a", &Repl::Raw("5".into())).unwrap();
+        assert_eq!(t, "a: 5\nb c: 2\n  d: 3\ne: 4\n");
     }
 
     #[test]

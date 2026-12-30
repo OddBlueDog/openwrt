@@ -156,4 +156,32 @@ mod tests {
         assert!(a.recv(1500).is_none());
         Ok(())
     }
+
+    /// The kernel answers a ping to itself.
+    #[tokio::test]
+    async fn a_ping_and_its_answer() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        let ping = Stamped::icmp().unwrap();
+        // an echo request, its checksum over the type and the number
+        assert!(ping.send_to(&[8, 0, 0xf7, 0xf8, 0, 7, 0, 0], ([127, 0, 0, 1], 0).into()));
+        let answered = async {
+            loop {
+                ping.wait(Duration::from_secs(5)).await;
+                let (data, at) = ping.recv(1500).unwrap();
+                // the request itself is heard too; the reply's type is 0
+                if data.get(20) == Some(&0) {
+                    return (data, at);
+                }
+            }
+        };
+        let (data, at) = tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .unwrap();
+        assert_eq!(data.get(24..26), Some(&[0, 7][..]));
+        assert!(at.is_some());
+        let v6 = Stamped::udp(true).unwrap();
+        assert!(v6.send_to(b"hi", "[::1]:9".parse().unwrap()));
+    }
 }

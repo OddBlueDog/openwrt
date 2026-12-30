@@ -5,7 +5,7 @@
 //! (their addresses reach banIP's downloader and their rules banIP's
 //! parser, so nothing odd may get through).
 
-use milkflint_core::ucjson;
+use milkflint_core::{names, ucjson};
 use serde_json::{Map, Value, json};
 
 use super::lists::{Kind, parse_entry};
@@ -90,7 +90,7 @@ fn flag_word(w: &str) -> bool {
     if matches!(w, "gz" | "tcp" | "udp") {
         return true;
     }
-    let digits = |s: &str| (1..=5).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit());
+    let digits = |s: &str| s.len() <= 5 && names::digits(s);
     match w.split_once('-') {
         Some((a, b)) => digits(a) && digits(b),
         None => digits(w),
@@ -219,21 +219,21 @@ pub fn custom_state(own: &Map<String, Value>, text: &str) -> &'static str {
     }
 }
 
-/// The catalogue banIP uses (its custom file when that loads, else its
-/// own): `{ feeds, state, custom_loads }` as `config` gives it.
+/// The feeds banIP uses: its custom file's (`text`) when that loads, else
+/// its own.
+pub fn in_use(builtin: &Map<String, Value>, text: &str) -> Map<String, Value> {
+    match ucjson::parse(text) {
+        Ok(Value::Object(o)) if !o.is_empty() => o,
+        _ => builtin.clone(),
+    }
+}
+
+/// The catalogue banIP uses: `{ feeds, state, custom_loads }` as `config`
+/// gives it.
 pub fn catalogue(builtin: &Map<String, Value>, own: &Map<String, Value>, text: &str) -> Value {
-    let custom = if trim(text).is_empty() {
-        None
-    } else {
-        ucjson::parse(text).ok().filter(|v| !v.is_null())
-    };
-    let used = match &custom {
-        Some(Value::Object(o)) if !o.is_empty() => o,
-        _ => builtin,
-    };
     let mine = own_list(own);
     let mut feeds = Vec::new();
-    for (name, f) in used {
+    for (name, f) in &in_use(builtin, text) {
         if !f.is_object() {
             continue;
         }
@@ -262,7 +262,7 @@ pub fn catalogue(builtin: &Map<String, Value>, own: &Map<String, Value>, text: &
     json!({
         "feeds": feeds,
         "state": custom_state(own, text),
-        "custom_loads": trim(text).is_empty() || custom.is_some(),
+        "custom_loads": trim(text).is_empty() || ucjson::parse(text).is_ok_and(|v| !v.is_null()),
     })
 }
 
@@ -318,8 +318,8 @@ fn suricata_address(line: &str) -> Option<&str> {
 pub fn count_rule(text: &str, rule: &str) -> Value {
     let parts: Vec<&str> = rule.split(' ').collect();
     let a = parts.get(1).copied().unwrap_or("1");
-    let two = a.len() == 2 && a.bytes().all(|c| c.is_ascii_digit());
-    let one = a.len() == 1 && a.bytes().all(|c| c.is_ascii_digit());
+    let two = a.len() == 2 && names::digits(a);
+    let one = a.len() == 1 && names::digits(a);
     let digit = |i: usize| {
         a.get(i..=i)
             .and_then(|d| d.parse::<i64>().ok())
@@ -583,6 +583,37 @@ mod tests {
             count_rule("", "feed x y"),
             json!({ "v4": 0, "v6": 0, "sample": [] })
         );
+    }
+
+    #[test]
+    fn a_custom_file_of_other_things() {
+        let builtin = Map::new();
+        let cat = catalogue(
+            &builtin,
+            &own_feeds(None),
+            r#"{ "x": 5, "y": { "chain": "out" } }"#,
+        );
+        assert_eq!(cat["feeds"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            (&cat["feeds"][0]["name"], &cat["feeds"][0]["chain"]),
+            (&json!("y"), &json!("out"))
+        );
+        for (line, found) in [
+            (
+                r#"content:"1.2.3"; content:"1.2.3.4x"; content:"1.2.3.4""#,
+                Some("1.2.3.4"),
+            ),
+            (r#"content:"1.2.3.4567""#, None),
+        ] {
+            assert_eq!(suricata_address(line), found, "{line}");
+        }
+        let six = (1..=6)
+            .map(|n| format!("1.1.1.{n}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let counted = count_rule(&six, "feed 1");
+        assert_eq!(counted["v4"], 6);
+        assert_eq!(counted["sample"].as_array().map(Vec::len), Some(5));
     }
 
     proptest! {

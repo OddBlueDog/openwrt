@@ -66,7 +66,7 @@ pub(super) fn parse_database(text: &str) -> BTreeMap<String, Installed> {
 
 /// The database at `path`; one without a package in it is an error.
 pub(super) fn database(root: &Root, path: &str) -> io::Result<BTreeMap<String, Installed>> {
-    let db = parse_database(&root.read(path)?.unwrap_or_default());
+    let db = parse_database(&root.read_lossy(path).unwrap_or_default());
     if db.is_empty() {
         return Err(io::Error::other("no apk database"));
     }
@@ -106,7 +106,7 @@ fn ask(entry: &str) -> Option<Ask> {
 
 /// The services' scripts the installed packages have, in apk's database
 /// (`R:` under `F:etc/init.d`).
-pub(super) fn service_scripts(database: &str) -> BTreeSet<&str> {
+fn service_scripts(database: &str) -> BTreeSet<&str> {
     let mut there = false;
     let mut names = BTreeSet::new();
     for line in database.lines() {
@@ -119,6 +119,13 @@ pub(super) fn service_scripts(database: &str) -> BTreeSet<&str> {
     names
 }
 
+/// [`service_scripts`] of the packages installed now.
+pub(super) fn owned_scripts(root: &Root) -> BTreeSet<String> {
+    let database = root.read_lossy(APK_INSTALLED).unwrap_or_default();
+    let names = service_scripts(&database);
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// The services turned off: they'd start with the router (`START=`) but
 /// have no link in `/etc/rc.d`. One whose stand-in is still in its place
 /// ([`held`]) is off too. Only those of packages that didn't come with the
@@ -126,9 +133,9 @@ pub(super) fn service_scripts(database: &str) -> BTreeSet<&str> {
 /// user's own is theirs to keep.
 pub(super) fn services_off(root: &Root) -> BTreeSet<String> {
     let links = root.list("/etc/rc.d");
-    let database = root.read_or_empty(APK_INSTALLED);
-    service_scripts(&database)
-        .into_iter()
+    owned_scripts(root)
+        .iter()
+        .map(String::as_str)
         .filter(|name| valid_service(name) && !root.exists(format!("/rom/etc/init.d/{name}")))
         .filter(|name| {
             let script = format!("/etc/init.d/{name}");

@@ -6,32 +6,52 @@
 //! its sysfs path (a USB bus) before anything reads, mounts or unmounts it.
 //! Nothing here writes to what's on a drive: no formatting or erasing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::future::poll_fn;
 use std::io::{self, Write as _};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::task::Poll;
+use std::time::Duration;
 
 use milkflint_core::SecretString;
 use milkflint_core::fs::FileLock;
-use milkflint_sys::uci::Uci;
-use milkflint_sys::{Cmd, Root, Runner};
-use milkflint_ubus::{Bus, HandlerError, Status};
+use milkflint_sys::uci::{self, Uci};
+use milkflint_sys::{Cmd, Host, Root, Runner, SystemRunner};
+use milkflint_ubus::{Bus, HandlerError, Status, procd};
 use serde_json::{Value, json};
 
 use super::model::{self, BlockInfo, Mount};
 
-/// Taken by Safely remove, and by the hotplug tool while it mounts.
+/// Taken by Safely remove: one at a time, as each may stop Samba for a moment.
 pub const LOCK: &str = "/var/run/milkflint/storage.lock";
+/// Taken by the hotplug tool while it mounts, so no two pick the same mount
+/// point.
+pub const MOUNT_LOCK: &str = "/var/run/milkflint/storage-mount.lock";
+/// While it's there no drive is mounted, plugged in now or before: the UPS
+/// monitor has them unmounted while its battery is low.
+pub const HOLD: &str = "/var/run/milkflint/storage-hold";
 /// Taken while the sharing account's password is set, and while the
 /// accounts no settings use are removed.
 pub const ACCOUNTS_LOCK: &str = "/var/run/milkflint/storage-accounts.lock";
-/// The account whose password was just set (its name): kept though no
-/// settings name it yet, for a while (the page saves the name right after).
+/// The account whose password was just set, and the router's uptime then.
+///
+/// It's kept though no settings name it yet, for a while: the page saves the
+/// name right after. (By the uptime, as the clock may be put right meanwhile.)
 pub const NEW_ACCOUNT: &str = "/var/run/milkflint/storage-new-account";
 /// How long that is.
 pub const NEW_ACCOUNT_WAIT: Duration = Duration::from_secs(600);
 /// How long a drive gets to answer a read (its folders, its free space).
 pub const DRIVE_WAIT: Duration = Duration::from_secs(3);
+/// How long mounting waits for another that's under way. Hotplug's events
+/// come one after another: a longer wait would hold up all of them.
+const MOUNT_WAIT: Duration = Duration::from_secs(10);
+/// How long a drive gets to be written out as it's unmounted: a slow stick
+/// takes minutes for what the router has in memory for it.
+const WRITTEN_OUT: Duration = Duration::from_mins(10);
+/// How long Safely remove may take: cut off in the middle, it would leave
+/// Samba stopped, and a drive still written to as one that's free to go.
+pub const EJECT_WAIT: Duration = Duration::from_mins(15);
 /// Samba's password file (`passdb backend = smbpasswd`, its private dir).
 pub const SMBPASSWD: &str = "/etc/samba/smbpasswd";
 /// smbpasswd's own smb.conf: Samba's files, whether Samba has run or not
@@ -46,12 +66,19 @@ const SMBPASSWD_CONF_TEXT: &str = "[global]\n\
     \tcache directory = /var/cache/samba\n\
     \tpid directory = /var/run/samba\n";
 
-/// The feature's state: where files are, how programs run.
+/// The feature on its router, with the drives' reads that are under way.
 #[derive(Debug)]
-pub struct Storage<R> {
-    pub root: Root,
-    pub runner: R,
-    pub gate: Gate,
+pub struct Storage<R = SystemRunner> {
+    host: Host<R>,
+    pub(super) gate: Gate,
+}
+
+impl<R> Deref for Storage<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.host
+    }
 }
 
 /// Reads of a drive, off the async runtime, each within a time limit.
@@ -146,6 +173,13 @@ fn invalid(why: &str) -> HandlerError {
 }
 
 impl<R: Runner> Storage<R> {
+    pub fn new(host: Host<R>) -> Self {
+        Self {
+            host,
+            gate: Gate::default(),
+        }
+    }
+
     /// Where a path really leads, links followed, as a path under the root
     /// (for sysfs: a drive's own files go through [`Gate`]).
     pub fn real(&self, abs: &str) -> Option<String> {
@@ -190,17 +224,22 @@ impl<R: Runner> Storage<R> {
     }
 
     fn mounts(&self) -> Vec<Mount> {
-        model::mounts(&self.root.read_or_empty("/proc/mounts"))
+        self.mounts_now().unwrap_or_default()
+    }
+
+    /// What is mounted; `None` when that can't be read.
+    fn mounts_now(&self) -> Option<Vec<Mount>> {
+        let text = self.root.read_lossy("/proc/mounts")?;
+        Some(model::mounts(&text))
     }
 
     async fn block_infos(&self) -> Vec<(String, BlockInfo)> {
         let cmd = Cmd::new("/sbin/block")
             .arg("info")
             .timeout(Duration::from_secs(20));
-        self.runner
-            .run(cmd)
+        self.run(cmd)
             .await
-            .map_or_else(|_| Vec::new(), |o| model::block_infos(&o.stdout_text()))
+            .map_or_else(Vec::new, |o| model::block_infos(&o.stdout_text()))
     }
 
     /// Bytes used and free (for anyone, as `df` says) on a mounted file
@@ -281,20 +320,21 @@ impl<R: Runner> Storage<R> {
         out
     }
 
-    fn uci(&self, package: &str, section: &str, option: &str) -> Option<String> {
-        Uci::new(self.root.clone()).get_str(package, section, option)
+    fn setting(&self, package: &str, section: &str, option: &str) -> Option<String> {
+        let saved = self.uci(package)?;
+        saved.get_str(section, option).map(str::to_owned)
     }
 
     /// The sharing account's saved name.
     fn account(&self) -> String {
-        self.uci("milkflint", "storage", "account")
+        self.setting("milkflint", "storage", "account")
             .filter(|a| model::account_ok(a))
             .unwrap_or_else(|| "share".to_owned())
     }
 
     /// `status`.
     pub async fn status(&self, bus: &Bus) -> Value {
-        let on = |o: &str| self.uci("milkflint", "storage", o).as_deref() == Some("1");
+        let on = |o: &str| self.setting("milkflint", "storage", o).as_deref() == Some("1");
         let account = self.account();
         let lan: Option<Value> = bus
             .call("network.interface.lan", "status", &json!({}))
@@ -306,8 +346,8 @@ impl<R: Runner> Storage<R> {
             .map(str::to_owned);
         json!({
             "drives": self.drives().await,
-            "sharing": { "on": on("sharing"), "running": service_running(bus, "samba4").await },
-            "media": { "on": on("media"), "running": service_running(bus, "minidlna").await },
+            "sharing": { "on": on("sharing"), "running": procd::running(bus, "samba4").await },
+            "media": { "on": on("media"), "running": procd::running(bus, "minidlna").await },
             "account": {
                 "password_set": model::password_set(&self.root.read_or_empty(SMBPASSWD), &account),
                 "name": account,
@@ -362,16 +402,22 @@ impl<R: Runner> Storage<R> {
         Ok(dev.disk)
     }
 
-    /// The lock for the hotplug tool's mounting: Safely remove takes it too.
+    /// The lock for the hotplug tool's mounting. `None`: another has been
+    /// mounting for so long that it may never end, which must not keep every
+    /// other drive from being mounted.
     pub async fn lock_for_mount(&self) -> Option<FileLock> {
-        self.lock(Duration::from_secs(10)).await
+        self.lock(MOUNT_LOCK, MOUNT_WAIT).await
     }
 
-    async fn lock(&self, wait: Duration) -> Option<FileLock> {
-        let path = self.root.path(LOCK);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).ok()?;
-        }
+    /// The lock on one drive, for as long as it's being mounted or removed.
+    async fn lock_drive(&self, disk: &str, wait: Duration) -> Option<FileLock> {
+        let path = format!("/var/run/milkflint/storage-drive-{disk}.lock");
+        self.lock(&path, wait).await
+    }
+
+    async fn lock(&self, path: &str, wait: Duration) -> Option<FileLock> {
+        let path = self.root.path(path);
+        std::fs::create_dir_all(path.parent()?).ok()?;
         let mut left = wait;
         loop {
             if let Ok(Some(l)) = FileLock::try_acquire(&path) {
@@ -386,32 +432,41 @@ impl<R: Runner> Storage<R> {
         }
     }
 
-    async fn run_ok(&self, cmd: Cmd) -> bool {
-        self.runner.run(cmd).await.is_ok_and(|o| o.success())
-    }
-
     /// A line in the router's log.
     async fn log(&self, text: &str) {
-        let cmd = Cmd::new("/usr/bin/logger").args(["-t", "milkflint-storage", text]);
-        // the log is a nicety: nothing to do when it isn't there
-        let _: bool = self.run_ok(cmd).await;
+        self.host.log("milkflint-storage", text).await;
     }
 
     async fn init(&self, service: &str, action: &str) -> bool {
         let path = format!("/etc/init.d/{service}");
         self.root.is_executable(&path)
             && self
-                .run_ok(Cmd::new(path).arg(action).timeout(Duration::from_secs(30)))
+                .succeeds(Cmd::new(path).arg(action).timeout(Duration::from_secs(30)))
                 .await
     }
 
-    async fn umount(&self, target: &str) -> bool {
-        self.run_ok(
-            Cmd::new("/bin/umount")
-                .arg(target)
-                .timeout(Duration::from_secs(30)),
-        )
-        .await
+    /// Whether it's unmounted now, with everything written to the drive. Its
+    /// mount point goes with it, so nothing is written there instead.
+    async fn umount(&self, m: &Mount) -> bool {
+        let cmd = Cmd::new("/bin/umount").arg(&m.target).timeout(WRITTEN_OUT);
+        // one that ran out of time can have got there all the same (its
+        // options say nothing: a failing drive turns read-only by itself)
+        let is_it = |other: &Mount| other.device == m.device && other.target == m.target;
+        let gone = self.succeeds(cmd).await
+            || self
+                .mounts_now()
+                .is_some_and(|mounts| !mounts.iter().any(is_it));
+        if gone {
+            self.remove_mount_point(m);
+        }
+        gone
+    }
+
+    /// The empty folder a drive was mounted on; something else there stays.
+    fn remove_mount_point(&self, m: &Mount) {
+        if m.target.starts_with("/mnt/") {
+            std::fs::remove_dir(self.root.path(&m.target)).unwrap_or(());
+        }
     }
 
     /// Unmounts every volume of a disk; why it couldn't, when it couldn't.
@@ -439,8 +494,8 @@ impl<R: Runner> Storage<R> {
         }
         let mut left = Vec::new();
         for m in &mounted {
-            if !self.umount(&m.target).await {
-                left.push(m.target.clone());
+            if !self.umount(m).await {
+                left.push(m);
             }
         }
         if !left.is_empty() {
@@ -451,23 +506,15 @@ impl<R: Runner> Storage<R> {
                     stopped.push(s);
                 }
             }
-            let mut still = Vec::new();
-            for t in &left {
-                if !self.umount(t).await {
-                    still.push(t.clone());
-                }
+            let mut in_use = false;
+            for m in left {
+                in_use |= !self.umount(m).await;
             }
             for s in stopped {
                 let _: bool = self.init(s, "start").await;
             }
-            if !still.is_empty() {
+            if in_use {
                 return Some("The drive is in use: close what’s open on it, then try again.");
-            }
-        }
-        for m in &mounted {
-            if m.target.starts_with("/mnt/") {
-                // the empty mount point; something else there stays
-                std::fs::remove_dir(self.root.path(&m.target)).unwrap_or(());
             }
         }
         None
@@ -486,8 +533,13 @@ impl<R: Runner> Storage<R> {
     /// Not a USB drive: invalid argument.
     pub async fn eject(&self, device: Option<&str>) -> Result<Value, HandlerError> {
         let disk = self.usb_disk(device)?;
-        let Some(_lock) = self.lock(Duration::from_secs(20)).await else {
-            return Ok(failed("The drive is busy: try again in a moment."));
+        let wait = Duration::from_secs(20);
+        let busy = || Ok(failed("The drive is busy: try again in a moment."));
+        let Some(_one) = self.lock(LOCK, wait).await else {
+            return busy();
+        };
+        let Some(_drive) = self.lock_drive(&disk, wait).await else {
+            return busy();
         };
         if let Some(why) = self.unmount_disk(&disk).await {
             return Ok(failed(why));
@@ -531,7 +583,7 @@ impl<R: Runner> Storage<R> {
                 "The router’s accounts are busy: try again in a moment.",
             ));
         };
-        if let Err(why) = self.ensure_account(&account) {
+        if let Err(why) = self.ensure_account(&account).await {
             return Ok(failed(why));
         }
         if !self.smbpasswd_conf() {
@@ -541,27 +593,26 @@ impl<R: Runner> Storage<R> {
             .args(["-c", SMBPASSWD_CONF, "-s", "-a", &account])
             .stdin(model::smbpasswd_input(password.expose()))
             .timeout(Duration::from_secs(20));
-        if !self.run_ok(set).await {
+        if !self.succeeds(set).await {
             return Ok(failed("Samba didn’t take the password."));
         }
         // an account a new name replaces stays until the settings that
         // name the new one are saved: then the init's prune removes it
+        let new = format!("{account}\n{}\n", self.steady());
         self.root
-            .write_atomic(NEW_ACCOUNT, account.as_bytes(), 0o600)
+            .write_atomic(NEW_ACCOUNT, new.as_bytes(), 0o600)
             .unwrap_or(());
         Ok(done())
     }
 
     async fn accounts_lock(&self) -> Option<FileLock> {
-        let path = self.root.path(ACCOUNTS_LOCK);
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        for _ in 0..50 {
-            if let Ok(Some(l)) = FileLock::try_acquire(&path) {
-                return Some(l);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        None
+        self.lock(ACCOUNTS_LOCK, Duration::from_secs(10)).await
+    }
+
+    /// The lock OpenWrt's own `user_add` takes. Waited for without holding
+    /// up the rest: a package's script may have it for a while.
+    async fn passwd_lock(&self) -> Option<FileLock> {
+        self.lock("/var/lock/passwd", Duration::from_secs(5)).await
     }
 
     /// smbpasswd's own smb.conf, and the folders Samba's files go in.
@@ -591,31 +642,28 @@ impl<R: Runner> Storage<R> {
         let Some(_lock) = self.accounts_lock().await else {
             return Vec::new();
         };
-        let used: Vec<String> = Uci::new(self.root.clone())
-            .load("samba4")
-            .ok()
-            .flatten()
-            .map_or_else(Vec::new, |p| {
-                p.of_type("sambashare")
-                    .filter_map(|(_, s)| s.get_str("users").map(str::to_owned))
-                    .flat_map(|u| {
-                        model::share_users(&u)
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
-            });
-        let mut keep = used;
-        let new = self.root.path(NEW_ACCOUNT);
-        let recent = std::fs::metadata(&new)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| {
-                SystemTime::now()
-                    .duration_since(t)
-                    .is_ok_and(|a| a < NEW_ACCOUNT_WAIT)
-            });
-        if recent && let Some(name) = self.root.read_line(NEW_ACCOUNT) {
-            keep.push(name);
+        let uci = Uci::new(self.root.clone());
+        // settings that can't be read don't say that nothing uses an account
+        let (Ok(Some(_)), Ok(shares)) = (uci.load("milkflint"), uci.load("samba4")) else {
+            return Vec::new();
+        };
+        // samba4's init takes `users` as a list as well
+        let users: Vec<String> = shares
+            .iter()
+            .flat_map(|p| p.of_type("sambashare"))
+            .flat_map(|(_, s)| uci::values(s.get("users")))
+            .collect();
+        let mut keep: Vec<String> = users
+            .iter()
+            .flat_map(|u| model::share_users(u))
+            .map(str::to_owned)
+            .collect();
+        let new = self.root.read_or_empty(NEW_ACCOUNT);
+        if let Some((name, set)) = new.trim_end().split_once('\n')
+            && let Ok(set) = set.parse()
+            && self.steady().saturating_sub(set) < NEW_ACCOUNT_WAIT.as_secs().cast_signed()
+        {
+            keep.push(name.to_owned());
         }
         let gone = model::unused_accounts(
             &self.root.read_or_empty("/etc/passwd"),
@@ -630,10 +678,10 @@ impl<R: Runner> Storage<R> {
                 let cmd = Cmd::new("/usr/bin/smbpasswd")
                     .args(["-c", SMBPASSWD_CONF, "-x", g])
                     .timeout(Duration::from_secs(20));
-                let _: bool = self.run_ok(cmd).await;
+                let _: bool = self.succeeds(cmd).await;
             }
         }
-        if self.drop_accounts(&gone).is_err() {
+        if self.drop_accounts(&gone).await.is_err() {
             return Vec::new();
         }
         self.log(&format!(
@@ -644,14 +692,21 @@ impl<R: Runner> Storage<R> {
         gone
     }
 
+    /// `/etc/passwd` or `/etc/shadow`, to change it: never taken for empty
+    /// when it can't be read, as root's own line would go with the rest.
+    fn accounts_file(&self, path: &str) -> io::Result<String> {
+        self.root
+            .read(path)?
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
     /// The account in /etc/passwd and /etc/shadow, made if it's new.
-    fn ensure_account(&self, account: &str) -> Result<(), &'static str> {
-        let dir = self.root.path("/var/lock");
-        std::fs::create_dir_all(&dir).unwrap_or(());
-        // OpenWrt's user_add takes the same lock
-        let _lock = FileLock::acquire(&dir.join("passwd"))
-            .map_err(|_| "The router’s accounts are busy.")?;
-        let passwd = self.root.read_or_empty("/etc/passwd");
+    async fn ensure_account(&self, account: &str) -> Result<(), &'static str> {
+        let Some(_lock) = self.passwd_lock().await else {
+            return Err("The router’s accounts are busy.");
+        };
+        let failed = |_: io::Error| "Couldn’t add the account.";
+        let passwd = self.accounts_file("/etc/passwd").map_err(failed)?;
         match model::account_owner(&passwd, account) {
             Some(false) => {
                 return Err("That name is one of the router’s own accounts: choose another.");
@@ -659,22 +714,23 @@ impl<R: Runner> Storage<R> {
             Some(true) => {}
             None => {
                 let uid = model::free_uid(&passwd).ok_or("No user id is free.")?;
-                let shadow = self.root.read_or_empty("/etc/shadow");
+                let shadow = self.accounts_file("/etc/shadow").map_err(failed)?;
                 let (p, s) = model::with_account(&passwd, &shadow, account, uid);
                 self.root
                     .write_atomic("/etc/shadow", s.as_bytes(), 0o600)
                     .and_then(|()| self.root.write_atomic("/etc/passwd", p.as_bytes(), 0o644))
-                    .map_err(|_| "Couldn’t add the account.")?;
+                    .map_err(failed)?;
             }
         }
         Ok(())
     }
 
-    fn drop_accounts(&self, names: &[String]) -> io::Result<()> {
-        let dir = self.root.path("/var/lock");
-        let _lock = FileLock::acquire(&dir.join("passwd"))?;
-        let passwd = self.root.read_or_empty("/etc/passwd");
-        let shadow = self.root.read_or_empty("/etc/shadow");
+    async fn drop_accounts(&self, names: &[String]) -> io::Result<()> {
+        let Some(_lock) = self.passwd_lock().await else {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        };
+        let passwd = self.accounts_file("/etc/passwd")?;
+        let shadow = self.accounts_file("/etc/shadow")?;
         self.root.write_atomic(
             "/etc/shadow",
             model::without_users(&shadow, names).as_bytes(),
@@ -690,10 +746,10 @@ impl<R: Runner> Storage<R> {
     /// `rescan`: the media server reads every folder again (its database
     /// deleted, then it starts afresh), only while it's on.
     pub async fn rescan(&self) -> Value {
-        if self.uci("milkflint", "storage", "media").as_deref() != Some("1") {
+        if self.setting("milkflint", "storage", "media").as_deref() != Some("1") {
             return failed("The media server is off.");
         }
-        let Some(db) = model::minidlna_db(self.uci("minidlna", "config", "db_dir").as_deref())
+        let Some(db) = model::minidlna_db(self.setting("minidlna", "config", "db_dir").as_deref())
         else {
             return failed("The media server’s database is somewhere unusual: restart it instead.");
         };
@@ -715,9 +771,16 @@ impl<R: Runner> Storage<R> {
     /// it) mounts read-only. Its mount point is made for it and goes with
     /// it: one that's there already and not empty (or something else's
     /// mount point: a drive with the same UUID) isn't used; the device's
-    /// name is then tried.
+    /// name is then tried. None while they're held unmounted ([`HOLD`]), nor
+    /// one of a drive that's being removed safely.
     pub async fn mount_add(&self, name: &str) -> Mounted {
+        if self.root.exists(HOLD) {
+            return Mounted::Not;
+        }
         let Some(dev) = model::parse_dev(name) else {
+            return Mounted::Not;
+        };
+        let Some(_drive) = self.lock_drive(&dev.disk, MOUNT_WAIT).await else {
             return Mounted::Not;
         };
         if !self.usb(name) || (dev.part.is_none() && !self.partitions(&dev.disk).is_empty()) {
@@ -737,12 +800,12 @@ impl<R: Runner> Storage<R> {
             return Mounted::Not;
         };
         let mounts = self.mounts();
-        let Some(target) = [
+        let places = [
             model::mount_dir(info.uuid.as_deref(), name),
             format!("{}/{name}", model::MNT),
-        ]
-        .into_iter()
-        .find(|t| !mounts.iter().any(|m| m.target == *t) && self.free_dir(t)) else {
+        ];
+        let free = |t: &String| !mounts.iter().any(|m| m.target == *t) && self.free_dir(t);
+        let Some(target) = places.into_iter().find(free) else {
             self.log(&format!("{name}: no free mount point")).await;
             return Mounted::Not;
         };
@@ -754,16 +817,23 @@ impl<R: Runner> Storage<R> {
                 .args(["-t", fs, "-o", &opts, &device, &target])
                 .timeout(Duration::from_secs(60))
         };
-        if self.run_ok(mount(options.to_owned())).await {
-            self.log(&format!("{name} ({fs}) mounted at {target}"))
-                .await;
-            return Mounted::Now;
-        }
-        if fs == "ntfs3" && self.run_ok(mount(format!("ro,{options}"))).await {
-            self.log(&format!(
+        let said = if self.succeeds(mount(options.to_owned())).await {
+            Some(format!("{name} ({fs}) mounted at {target}"))
+        } else if fs == "ntfs3" && self.succeeds(mount(format!("ro,{options}"))).await {
+            Some(format!(
                 "{name} (NTFS) mounted read-only at {target}: Windows didn’t finish with it"
             ))
-            .await;
+        } else {
+            None
+        };
+        if let Some(line) = said {
+            // pulled out, or all of them unmounted for a low battery, while
+            // this one was being mounted: nobody saw it to unmount it
+            if self.root.exists(HOLD) || !self.usb(name) {
+                self.mount_remove(name).await;
+                return Mounted::Not;
+            }
+            self.log(&line).await;
             return Mounted::Now;
         }
         // the empty mount point, so nothing is ever written to the router's own storage there
@@ -777,7 +847,7 @@ impl<R: Runner> Storage<R> {
     /// it runs (it doesn't see a drive mounted on a folder it watches): as
     /// the page's Rescan, nothing when it's off or not running.
     pub async fn media_follows(&self) {
-        if self.uci("milkflint", "storage", "media").as_deref() == Some("1")
+        if self.setting("milkflint", "storage", "media").as_deref() == Some("1")
             && self.init("minidlna", "running").await
         {
             self.log("a drive was mounted: the media server reads the drives again")
@@ -795,9 +865,9 @@ impl<R: Runner> Storage<R> {
         for m in self.mounts().into_iter().filter(|m| m.device == device) {
             if m.target.starts_with("/mnt/") {
                 let _: bool = self
-                    .run_ok(Cmd::new("/bin/umount").args(["-l", &m.target]))
+                    .succeeds(Cmd::new("/bin/umount").args(["-l", &m.target]))
                     .await;
-                std::fs::remove_dir(self.root.path(&m.target)).unwrap_or(());
+                self.remove_mount_point(&m);
             }
         }
     }
@@ -832,10 +902,13 @@ impl<R: Runner> Storage<R> {
     }
 
     /// Every USB drive's volumes mounted (at start: the ones plugged in at
-    /// boot), after the empty leftovers under /mnt are cleared away; how
-    /// many were mounted now.
-    pub async fn mount_all(&self) -> usize {
-        self.clean_mnt();
+    /// boot); how many were mounted now. If it's `alone` ([`MOUNT_LOCK`]),
+    /// the empty leftovers under /mnt are cleared away first: one of them
+    /// may be the mount point another has just made.
+    pub async fn mount_all(&self, alone: bool) -> usize {
+        if alone {
+            self.clean_mnt();
+        }
         let mut now = 0usize;
         for disk in self.disks() {
             for v in self.volumes(&disk) {
@@ -847,31 +920,48 @@ impl<R: Runner> Storage<R> {
         now
     }
 
-    /// Every USB drive unmounted (at shutdown), lazily when one is busy.
+    /// Every USB drive unmounted (at shutdown), lazily when one is busy: all
+    /// at the same time, as a slow one can take longer than there is.
     pub async fn unmount_all(&self) {
-        let _: bool = self.run_ok(Cmd::new("/bin/sync")).await;
+        let mut drives: BTreeMap<String, Vec<Mount>> = BTreeMap::new();
         for m in self.usb_mounts() {
-            if !self.umount(&m.target).await {
-                let _: bool = self
-                    .run_ok(Cmd::new("/bin/umount").args(["-l", &m.target]))
-                    .await;
+            let dev = m.device.strip_prefix("/dev/").and_then(model::parse_dev);
+            if let Some(dev) = dev {
+                drives.entry(dev.disk).or_default().push(m);
             }
-            std::fs::remove_dir(self.root.path(&m.target)).unwrap_or(());
         }
+        let mut drives: Vec<_> = drives
+            .into_values()
+            .map(|volumes| Box::pin(self.unmount_volumes(volumes)))
+            .collect();
+        poll_fn(|cx| {
+            drives.retain_mut(|drive| drive.as_mut().poll(cx).is_pending());
+            if drives.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
         self.clean_mnt();
     }
-}
 
-/// Whether a procd service has a running instance.
-async fn service_running(bus: &Bus, name: &str) -> bool {
-    let svc: Option<Value> = bus
-        .call("service", "list", &json!({ "name": name }))
-        .await
-        .ok();
-    svc.as_ref()
-        .and_then(|s| s.get(name)?.get("instances")?.as_object().cloned())
-        .is_some_and(|i| {
-            i.values()
-                .any(|inst| inst.get("running").and_then(Value::as_bool) == Some(true))
-        })
+    /// A drive's volumes unmounted, the last one mounted first: it can be
+    /// inside another.
+    async fn unmount_volumes(&self, volumes: Vec<Mount>) {
+        let mut busy = false;
+        for m in volumes.iter().rev() {
+            if !self.umount(m).await {
+                let _: bool = self
+                    .succeeds(Cmd::new("/bin/umount").args(["-l", &m.target]))
+                    .await;
+                self.remove_mount_point(m);
+                busy = true;
+            }
+        }
+        // what has it open keeps it: only this writes it out
+        if busy {
+            let _: bool = self.succeeds(Cmd::new("/bin/sync")).await;
+        }
+    }
 }

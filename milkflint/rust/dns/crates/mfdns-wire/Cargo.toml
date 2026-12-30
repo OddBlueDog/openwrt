@@ -1,6 +1,6 @@
 [package]
 name = "mfdns-wire"
-description = "DNS names and messages for MilkFlint's DNS filter: validated views over borrowed bytes, replies written into a caller's buffer"
+description = "DNS names and messages for MilkFlint's DNS filter: validated views over borrowed bytes, replies written into a caller's buffer (milkflintd's mDNS reflector walks messages with it too)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

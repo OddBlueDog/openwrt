@@ -48,8 +48,9 @@ pub enum Refused {
 }
 
 /// The longest program a pattern may become (counted repetitions copy
-/// their body).
-pub const MAX_PROGRAM: usize = 200_000;
+/// their body). The largest banIP brings has about 560; a step can hold a
+/// whole bracket.
+pub const MAX_PROGRAM: usize = 20_000;
 /// Maximum group/repetition nesting depth (prevents stack overflow on
 /// compilation or AST drop).
 const MAX_DEPTH: usize = 64;
@@ -168,11 +169,6 @@ impl Parser<'_> {
         self.s.get(i).copied().unwrap_or(0)
     }
 
-    /// A bracket's character at `i` and how many bytes it takes.
-    fn bracket_char(&self, i: usize) -> (u32, usize) {
-        (u32::from(self.at(i)), 1)
-    }
-
     /// musl's `tre_parse`, for EREs: alternatives, groups, repetitions.
     fn parse(&self) -> Result<Node, Refused> {
         // the groups open: (their alternatives so far, the branch so far)
@@ -212,18 +208,14 @@ impl Parser<'_> {
                     break;
                 }
                 let group = Node::Alt(std::mem::take(&mut alts));
+                let Some((outer_alts, outer_branch)) = stack.pop() else {
+                    return Ok(group);
+                };
                 if end {
-                    return if stack.is_empty() {
-                        Ok(group)
-                    } else {
-                        Err(Refused::Paren)
-                    };
+                    return Err(Refused::Paren);
                 }
                 // ')': the group is an atom of the branch around it
                 i = i.saturating_add(1);
-                let Some((outer_alts, outer_branch)) = stack.pop() else {
-                    return Err(Refused::Paren);
-                };
                 alts = outer_alts;
                 branch = outer_branch;
                 node = group;
@@ -423,20 +415,16 @@ impl Parser<'_> {
                     _ => return Err(Refused::Class),
                 }
             }
-            let (lo, len) = self.bracket_char(i);
-            i = i.saturating_add(len);
+            let lo = u32::from(c);
             let mut hi = lo;
-            if self.at(i) == b'-' && self.at(i.saturating_add(1)) != b']' {
-                let end_at = i.saturating_add(1);
-                if end_at >= self.s.len() {
-                    return Err(Refused::Range);
-                }
-                let (end, end_len) = self.bracket_char(end_at);
-                hi = end;
+            i = i.saturating_add(1);
+            if c1 == b'-' && c2 != b']' {
+                hi = u32::from(c2);
+                // a pattern that ends here has 0 at `c2`
                 if lo > hi {
                     return Err(Refused::Range);
                 }
-                i = end_at.saturating_add(end_len);
+                i = i.saturating_add(2);
             }
             set.ranges.push((lo, hi));
         }
@@ -515,7 +503,12 @@ impl Compiler {
             }
             Node::Repeat(body, min, max) => {
                 for _ in 0..*min {
+                    let before = self.prog.len();
                     self.node(body)?;
+                    // a body without a step stays one however often
+                    if self.prog.len() == before {
+                        break;
+                    }
                 }
                 match max {
                     None => {
@@ -572,10 +565,6 @@ impl Regex {
     /// # Errors
     /// What musl refuses, or a program past [`MAX_PROGRAM`] steps.
     pub fn new(pattern: &str) -> Result<Self, Refused> {
-        Self::build(pattern)
-    }
-
-    fn build(pattern: &str) -> Result<Self, Refused> {
         let node = Parser {
             s: c_bytes(pattern),
         }
@@ -601,15 +590,16 @@ impl Regex {
 
     /// Adds `start` and what it leads to without reading (splits, jumps,
     /// assertions that hold) to `list`; `true` when that reaches the end.
+    /// `seen` has the last position (from 1) each step was added at.
     fn add(
         &self,
         list: &mut Vec<usize>,
-        seen: &mut [u32],
-        round: u32,
+        seen: &mut [usize],
         start: usize,
         s: &[u8],
         pos: usize,
     ) -> bool {
+        let round = pos.saturating_add(1);
         let mut work = vec![start];
         let mut matched = false;
         while let Some(pc) = work.pop() {
@@ -629,8 +619,7 @@ impl Regex {
                     }
                 }
                 Some(Inst::Match) => matched = true,
-                Some(_) => list.push(pc),
-                None => {}
+                _ => list.push(pc),
             }
         }
         matched
@@ -640,34 +629,28 @@ impl Regex {
     /// its first NUL).
     pub fn is_match(&self, subject: &str) -> bool {
         let s = c_bytes(subject);
-        let mut seen = vec![0_u32; self.prog.len()];
-        let mut round: u32 = 1;
+        let mut seen = vec![0; self.prog.len()];
         let mut now: Vec<usize> = Vec::new();
         let mut next: Vec<usize> = Vec::new();
         for pos in 0..=s.len() {
             // a new start at every position (an unanchored search)
-            if self.add(&mut now, &mut seen, round, 0, s, pos) {
+            if self.add(&mut now, &mut seen, 0, s, pos) {
                 return true;
             }
             let Some(&c) = s.get(pos) else {
                 return false;
             };
-            round = round.wrapping_add(1).max(1);
-            if round == 1 {
-                seen.fill(0);
-            }
             for &pc in &now {
                 let step = match self.prog.get(pc) {
                     Some(Inst::Char(x)) => *x == u32::from(c),
-                    Some(Inst::Any) => true,
                     Some(Inst::Set(set)) => set.has(c),
-                    _ => false,
+                    // any character: the list has no other steps
+                    _ => true,
                 };
                 if step
                     && self.add(
                         &mut next,
                         &mut seen,
-                        round,
                         pc.saturating_add(1),
                         s,
                         pos.saturating_add(1),
@@ -768,6 +751,9 @@ mod tests {
             "((a)",
             "\\x{41",
             "[[:alpha:]",
+            "[a-",
+            "[a-z",
+            "[-",
         ] {
             assert!(!valid(bad), "{bad}");
             assert!(Regex::new(bad).is_err(), "{bad}");
@@ -827,6 +813,105 @@ mod tests {
         assert!(!m("[^[:alpha:]]", "abc"));
         assert!(m("(a|b)c|d", "bc"));
         assert!(m("((a)(b))+", "abab"));
+    }
+
+    /// Each class against what C's `isalnum()` and the rest take, a byte
+    /// at a time (NUL ends a subject, and past 0x7f is in none).
+    #[test]
+    fn the_classes() {
+        let count = |pattern: &str| {
+            let re = Regex::new(pattern).unwrap();
+            (1..=0x7f_u8)
+                .filter(|c| re.is_match(&char::from(*c).to_string()))
+                .count()
+        };
+        for (class, n) in [
+            ("alnum", 62),
+            ("alpha", 52),
+            ("blank", 2),
+            ("cntrl", 32),
+            ("digit", 10),
+            ("graph", 94),
+            ("lower", 26),
+            ("print", 95),
+            ("punct", 32),
+            ("space", 6),
+            ("upper", 26),
+            ("xdigit", 22),
+        ] {
+            assert_eq!(count(&format!("[[:{class}:]]")), n, "{class}");
+            assert_eq!(count(&format!("[^[:{class}:]]")), 127 - n, "not {class}");
+        }
+        for (escape, n) in [
+            ("w", 63),
+            ("W", 64),
+            ("s", 6),
+            ("S", 121),
+            ("d", 10),
+            ("D", 117),
+        ] {
+            assert_eq!(count(&format!("\\{escape}")), n, "{escape}");
+        }
+        for (escape, c) in [
+            ("t", "\t"),
+            ("n", "\n"),
+            ("r", "\r"),
+            ("f", "\x0c"),
+            ("e", "\x1b"),
+        ] {
+            assert!(m(&format!("^\\{escape}$"), c), "{escape}");
+        }
+    }
+
+    #[test]
+    fn words_edges() {
+        assert!(m("\\<cat\\>", "a cat.") && !m("\\<cat\\>", "cats"));
+        assert!(m("o\\Bn", "con") && !m("n\\B", "con") && m("\\B", "") && !m("\\B", "a"));
+    }
+
+    /// A pattern that would take too much memory or time is refused.
+    #[test]
+    fn patterns_past_the_limits() {
+        for big in [
+            "(".repeat(MAX_DEPTH + 1),
+            format!("a{}", "*".repeat(MAX_DEPTH + 1)),
+            "(a{255}){100}".to_owned(),
+            "((a{255}){255}){255}".to_owned(),
+        ] {
+            assert_eq!(Regex::new(&big).unwrap_err(), Refused::TooBig);
+        }
+        assert!(Regex::new("(a{255}){70}").is_ok());
+    }
+
+    /// Repeats of nothing, one within the other: each is one step of work,
+    /// not as many as their counts multiplied.
+    #[test]
+    fn a_repeat_of_nothing_is_compiled_once() {
+        let nested = |inner: &str, count: &str, deep: usize| {
+            format!(
+                "{}{inner}{}a",
+                "(".repeat(deep),
+                format!("){count}").repeat(deep)
+            )
+        };
+        let patterns = [
+            nested("", "{255}", 25),
+            nested("b{0}", "{255}", 25),
+            nested("()()", "{200}{255}", 15),
+        ];
+        let (done, ready) = std::sync::mpsc::channel();
+        let _: std::thread::JoinHandle<()> = std::thread::spawn(move || {
+            for p in patterns {
+                let found = Regex::new(&p).map(|re| (re.is_match(""), re.is_match("ba")));
+                done.send((p, found)).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let (p, found) = ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("compiled at once");
+            assert_eq!(found, Ok((false, true)), "{p}");
+        }
     }
 
     proptest! {

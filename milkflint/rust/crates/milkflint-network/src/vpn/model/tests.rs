@@ -68,6 +68,19 @@ fn sample_reads_both_dumps() {
 }
 
 #[test]
+fn judge_after_the_clock_is_set_back() {
+    // data went out with nothing back, before and after
+    let back = T - 86_400;
+    let mut h: Vec<Sample> = [T, back, back + 10, back + 20]
+        .iter()
+        .zip([20_000, 30_000, 40_000, 50_000])
+        .map(|(at, tx)| s(*at, 5000, tx, *at, Some(25)))
+        .collect();
+    assert_eq!(judge(&mut h, back + 20), Some("no-answer"));
+    assert_eq!(h.len(), 3, "the one from before it says nothing");
+}
+
+#[test]
 fn judge_suspects() {
     let mut h = vec![
         s(T, 5000, 20000, T - 60, Some(25)),
@@ -477,17 +490,17 @@ fn the_probe() {
     assert_eq!(&q[q.len() - 4..], &[0, 1, 0, 1]);
     let mut reply = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
     reply.extend_from_slice(&q[12..]);
-    assert!(probe_reply(&reply, 0x1234));
+    assert!(probe_reply(&reply, &probe_query(0x1234)));
     let mut refused = reply.clone();
     refused[3] = 0x85;
     assert!(
-        probe_reply(&refused, 0x1234),
+        probe_reply(&refused, &probe_query(0x1234)),
         "a REFUSED reply still answers"
     );
-    assert!(!probe_reply(&reply, 0x1235));
-    assert!(!probe_reply(&q, 0x1234), "the query itself");
-    assert!(!probe_reply(&[0x12, 0x34, 0x81], 0x1234));
-    assert!(!probe_reply(&[], 0x1234));
+    assert!(!probe_reply(&reply, &probe_query(0x1235)));
+    assert!(!probe_reply(&q, &probe_query(0x1234)), "the query itself");
+    assert!(!probe_reply(&[0x12, 0x34, 0x81], &probe_query(0x1234)));
+    assert!(!probe_reply(&[], &probe_query(0x1234)));
     let servers = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
     assert_eq!(
         [
@@ -697,6 +710,53 @@ proptest! {
         let _ = tunnel_state(Some(&text));
         let mut h = vec![sample("wg_out", Some(&dump), true, T), sample("wg_out", Some(&line), false, T + 10)];
         let _ = judge(&mut h, T + 20);
-        let _ = probe_reply(text.as_bytes(), 7);
+        let _ = probe_reply(text.as_bytes(), &probe_query(7));
     }
+}
+
+#[test]
+fn values_the_page_has_no_use_for() {
+    // the watcher's file holding something else, and one without a time
+    assert_eq!(tunnel_state(Some("[ true ]")), Value::Null);
+    assert_eq!(tunnel_state(Some(r#"{ "up": true }"#))["since"], 0);
+    // netifd's flag as a number or text
+    for (v, up) in [
+        (json!(true), true),
+        (json!(1), true),
+        (json!("1.0"), true),
+        (json!(1.5), false),
+        (json!("yes"), false),
+        (json!([1]), false),
+    ] {
+        assert_eq!(loose_true(Some(&v)), up, "{v}");
+    }
+    assert!(!loose_true(None));
+}
+
+#[test]
+fn a_check_without_a_probe_changes_nothing_while_down() {
+    let down = State {
+        up: false,
+        oks: 2,
+        reason: json!("no-answer"),
+        ..start(T)
+    };
+    let ev = Event {
+        suspect: None,
+        probed: false,
+        answered: false,
+        now: T + 10,
+    };
+    assert_eq!(step(&down, &ev), down);
+    // nor what failed so far, for one that's up and suspected
+    let up = State {
+        fails: 2,
+        ..start(T)
+    };
+    let suspected = Event {
+        suspect: Some("no-answer"),
+        ..ev
+    };
+    assert_eq!(step(&up, &suspected), up);
+    assert_eq!(judge(&mut Vec::new(), T), None);
 }

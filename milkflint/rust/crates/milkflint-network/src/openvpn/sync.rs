@@ -197,7 +197,7 @@ fn age<R: Runner>(env: &Env<R>, path: &str) -> i64 {
 
 /// A server's `ccd/` made as the settings want it: (devices whose file
 /// changed or went, devices wanted).
-fn write_ccd<R: Runner>(
+async fn write_ccd<R: Runner>(
     env: &Env<R>,
     server: &str,
     wanted: &BTreeMap<String, String>,
@@ -206,13 +206,13 @@ fn write_ccd<R: Runner>(
     let mut touched = BTreeSet::new();
     for (dev, text) in wanted {
         let path = format!("{dir}/{dev}");
-        let old = env.read(&path);
+        let old = env.root.read_lossy(&path);
         if old.as_deref() != Some(text.as_str()) {
-            if env
-                .root
-                .write_atomic(&path, text.as_bytes(), 0o644)
-                .is_err()
-            {
+            if let Err(e) = env.root.write_atomic(&path, text.as_bytes(), 0o644) {
+                env.log(&format!(
+                    "{server}: couldn't save the settings of {dev} ({e})"
+                ))
+                .await;
                 continue;
             }
             if old.is_some() {
@@ -289,9 +289,15 @@ fn restart_for_credentials<R: Runner>(
                 s.name.clone(),
                 pid.to_string(),
             ]);
-            if env.runner.start(cmd).is_ok() {
-                report.restarts.push(s.name.clone());
+            if env.runner.start(cmd).is_err() {
+                // the old ones stay noted, so the next run starts it
+                creds.extend(
+                    old.get_key_value(&s.name)
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+                continue;
             }
+            report.restarts.push(s.name.clone());
         }
         drop(creds.insert(s.name.clone(), Value::from(hash)));
     }
@@ -360,12 +366,13 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus) -> Report {
             drop(ensure_dir(&env.root, &dir, 0o711));
             drop(ensure_dir(&env.root, &format!("{dir}/ccd"), 0o755));
         }
-        let touched = write_ccd(env, server, &wanted);
+        let touched = write_ccd(env, server, &wanted).await;
         if !on || !service::running(procd.get(server)) {
             continue;
         }
         let text = env
-            .read(&service::status_file(&cfg, server))
+            .root
+            .read_lossy(service::status_file(&cfg, server))
             .unwrap_or_default();
         let (clients, updated) = status::server_status(&text);
         let away: Vec<&str> = clients

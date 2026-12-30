@@ -1,12 +1,13 @@
 //! The keeper's Wi-Fi samples: each radio's devices, the channel, the TWT
 //! and MU/OFDMA counters, and 802.11k (how a device hears us).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::logs::stations::Station;
+use crate::netdevs;
 use milkflint_core::uc;
-use milkflint_sys::{Clock, Cmd, Output, Runner};
+use milkflint_sys::{Cmd, Output, Runner};
 use serde_json::{Value, json};
 
 use super::super::model::fmt::{int, int_of, ms_of_us, number, s_arg};
@@ -57,12 +58,15 @@ pub(crate) struct StationSample {
     pub(crate) sleep: Option<Sleep>,
 }
 
+/// A device doing well is asked how it hears us this often, in seconds.
+const ASK_EVERY: u64 = 600;
+
 /// An interface name read from ubus or sysfs, safe in a path.
 fn safe(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
-impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
+impl<R: Runner + 'static> Keeper<R> {
     /// A station's debugfs file.
     fn station_file(&self, phy: &str, dev: &str, mac: &str, name: &str) -> Vec<u8> {
         self.bytes_of(&format!(
@@ -81,9 +85,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             .unwrap_or_default();
         let mut out = Vec::new();
         for o in objs {
-            let Some(dev) = o.path.strip_prefix("hostapd.") else {
-                continue;
-            };
+            let dev = o.path.strip_prefix("hostapd.").unwrap_or_default();
             if !safe(dev) {
                 continue;
             }
@@ -111,8 +113,18 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         out
     }
 
-    /// An interface's devices from the kernel's station table (nl80211).
+    /// An access point's devices from the kernel's station table (nl80211),
+    /// its VLANs' devices with them.
     async fn station_dump(&self, dev: &str) -> Vec<Station> {
+        let mut out = Vec::new();
+        for netdev in netdevs::with_vlans(&self.env.root, dev) {
+            out.extend(self.netdev_stations(&netdev).await);
+        }
+        out
+    }
+
+    /// One netdev's.
+    async fn netdev_stations(&self, dev: &str) -> Vec<Station> {
         let Some(ifindex) = self
             .env
             .root
@@ -247,21 +259,35 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             self.radios.push(radio);
         }
         self.prev = seen;
+        if minute {
+            self.forget_departed();
+        }
         notx
+    }
+
+    /// What's kept of the devices here now and of those asked lately, whose
+    /// answers may still come; the others' goes, as phones come back with
+    /// another address and guests don't come back.
+    fn forget_departed(&mut self) {
+        let now = self.now();
+        let asked = &mut self.rrm.asked;
+        asked.retain(|_, (t, _)| now.abs_diff(*t) < ASK_EVERY);
+        let here: HashSet<&str> = self.stations.iter().map(|st| st.s.mac.as_str()).collect();
+        let keep = |mac: &str| here.contains(mac) || asked.contains_key(mac);
+        self.signals.retain(|mac, _| keep(mac));
+        self.homes.retain(|mac, _| keep(mac));
     }
 
     /// The channel's survey (iw asks the firmware for its counters).
     async fn survey(&self, dev: &str) -> Option<super::super::model::wifi::Survey> {
         let out = self
             .env
-            .runner
             .run(
                 Cmd::new(IW)
                     .args(["dev", dev, "survey", "dump"])
                     .timeout(CALL),
             )
-            .await
-            .ok()?;
+            .await?;
         survey(&out.stdout)
     }
 
@@ -393,12 +419,12 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             .copied()
             .unwrap_or(0);
         let now = self.now();
-        let wait = if a.why.is_some() { 60 } else { 600 };
+        let wait = if a.why.is_some() { 60 } else { ASK_EVERY };
         let recent = self
             .rrm
             .asked
             .get(&a.mac)
-            .is_some_and(|(t, _)| now.saturating_sub(*t) < wait);
+            .is_some_and(|(t, _)| now.abs_diff(*t) < wait);
         if caps & 0x41 == 0 || recent {
             return;
         }
@@ -447,7 +473,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             }
             self.job.pending = None;
         }
-        let runner = self.env.runner.clone();
+        let runner = std::sync::Arc::clone(&self.env.runner);
         let mut handle = tokio::spawn(async move {
             let mut out = HashMap::new();
             for (name, cmd) in cmds {
@@ -462,42 +488,24 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             out
         });
         let waited = tokio::time::timeout(Duration::from_millis(ms), &mut handle).await;
-        let now = self.now();
-        match waited {
-            Ok(Ok(out)) => {
-                if self.job.stuck != 0 {
-                    let after = super::super::model::fmt::span(now.saturating_sub(self.job.stuck));
-                    if self.debug_log.is_some() {
-                        self.debug_line(
-                            "warn",
-                            "counters",
-                            &format!("RTNL tc and ethtool answer again, after {after}"),
-                        );
-                    }
-                    self.job.stuck = 0;
-                }
-                Some(out)
+        let now = self.env.steady();
+        let Ok(ended) = waited else {
+            self.job.pending = Some(handle);
+            if self.job.stuck.is_none() {
+                self.job.stuck = Some(now);
+                let line = format!(
+                    "RTNL tc and ethtool haven't answered within {} s: the kernel's network lock may be stuck (no CAKE numbers until they do)",
+                    ms / 1000
+                );
+                self.debug_line("warn", "counters", &line);
             }
-            Ok(Err(_)) => None,
-            Err(_) => {
-                self.job.pending = Some(handle);
-                if self.job.stuck == 0 {
-                    self.job.stuck = now;
-                    // the Wi-Fi log's MU line uses this too, with or
-                    // without a debug log
-                    if self.debug_log.is_some() {
-                        self.debug_line(
-                            "warn",
-                            "counters",
-                            &format!(
-                                "RTNL tc and ethtool haven't answered within {} s: the kernel's network lock may be stuck (no CAKE numbers until they do)",
-                                ms / 1000
-                            ),
-                        );
-                    }
-                }
-                None
-            }
+            return None;
+        };
+        if let Some(since) = self.job.stuck.take() {
+            let after = super::super::model::fmt::span(now.saturating_sub(since));
+            let line = format!("RTNL tc and ethtool answer again, after {after}");
+            self.debug_line("warn", "counters", &line);
         }
+        ended.ok()
     }
 }

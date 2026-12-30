@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# One crate, run from the DNS workspace by check.sh.
+set -euo pipefail
+crate=$1
+result=0
+PROPTEST_CASES=64 cargo mutants -p "$crate" --test-tool nextest \
+  -j "${MUTANTS_JOBS:-4}" > /dev/null || result=$?
+# Surviving mutants (2) and timeouts (3) still give a score. A failed
+# baseline or tool could leave empty files or a previous crate's score.
+case "$result" in
+  0 | 2 | 3) ;;
+  *)
+    echo "error: cargo mutants failed for $crate (exit $result)" >&2
+    exit "$result"
+    ;;
+esac
+# A mutant that hangs the tests was noticed, like one that fails them.
+reports="${CARGO_MUTANTS_OUTPUT:-.}/mutants.out"
+caught=$(cat "$reports/caught.txt" "$reports/timeout.txt" | wc -l)
+missed=$(wc -l < "$reports/missed.txt")
+echo "    $crate: $((caught)) caught, $((missed)) missed"
+if ((caught + missed == 0)); then
+  echo "error: no viable mutants tested for $crate" >&2
+  exit 1
+fi
+if ((caught * 100 < (caught + missed) * 85)); then
+  echo "error: under 85% of $crate's mutants are caught. The missed ones follow." >&2
+  cat "$reports/missed.txt" >&2
+  exit 1
+fi

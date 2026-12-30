@@ -40,7 +40,7 @@ getrandom = "0.4.4"
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 # what std cannot open on Linux: packet information, IPv6-only sockets, a
 # connection not waited for, epoll, signalfd, the index's mapping. mfdns-sys only
-nix = { version = "0.32.0", default-features = false, features = ["socket", "net", "uio", "event", "signal", "mman"] }
+nix = { version = "0.32.0", default-features = false, features = ["socket", "net", "uio", "event", "signal", "mman", "time"] }
 
 # tests only
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

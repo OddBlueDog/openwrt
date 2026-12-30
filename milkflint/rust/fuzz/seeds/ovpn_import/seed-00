@@ -1,0 +1,20 @@
+client
+dev tun
+proto udp
+remote vpn.example 1194
+cipher AES-256-GCM
+up /bin/sh
+<connection>
+remote b.example 443 tcp
+</connection>
+<ca>
+-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+</ca>
+<auth-user-pass>
+me
+pw
+</auth-user-pass>
+setenv opt x
+verb 3

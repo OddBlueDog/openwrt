@@ -83,3 +83,34 @@ pub fn marked(to: &SocketAddr, mark: u32, device: &str) -> io::Result<UdpSocket>
         "SO_MARK and SO_BINDTODEVICE are Linux's",
     ))
 }
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn, reason = "tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn packets_leave_by_the_device_named() -> io::Result<()> {
+        for home in ["127.0.0.1:0", "[::1]:0"] {
+            let there = UdpSocket::bind(home)?;
+            let to = there.local_addr()?;
+            let mut sockets = vec![marked(&to, 0x1000_0000, "lo")?];
+            if to.is_ipv4() {
+                sockets.push(bound_v4("lo")?);
+            }
+            for from in sockets {
+                let _: usize = from.send_to(b"hi", to)?;
+                let mut buf = [0; 8];
+                assert_eq!(there.recv(&mut buf)?, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_that_isnt_there() {
+        let to = SocketAddr::from(([127, 0, 0, 1], 9));
+        assert!(marked(&to, 1, "none0").is_err() && bound_v4("none0").is_err());
+    }
+}

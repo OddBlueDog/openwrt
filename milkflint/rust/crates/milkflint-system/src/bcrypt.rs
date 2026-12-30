@@ -191,4 +191,34 @@ mod tests {
         assert_eq!(run(&["check"], b"pw\n").0, 2);
         assert_eq!(run(&["bogus", "a", "b"], b"pw\n").0, 2);
     }
+
+    #[test]
+    fn a_password_no_hash_is_made_of() {
+        for bad in ["", &"a".repeat(73)] {
+            let made = hash(&SecretString::new(bad.into()));
+            assert_eq!(made, Err("password must be 1 to 72 bytes".into()));
+            assert!(!check(&SecretString::new(bad.into()), "*0"));
+        }
+    }
+
+    /// Gives its answers in turn, each a read's.
+    struct Pipe(Vec<std::io::Result<&'static [u8]>>);
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = self.0.remove(0)?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn a_read_thats_interrupted_goes_on_and_one_that_fails_is_no_password() {
+        let main = |mut pipe: Pipe| main(&[], &mut pipe, &mut Vec::new(), &mut Vec::new());
+        let error = |kind| Err(std::io::Error::from(kind));
+        let signal = error(std::io::ErrorKind::Interrupted);
+        assert_eq!(main(Pipe(vec![Ok(b"p"), signal, Ok(b"\n")])), 0);
+        let broken = error(std::io::ErrorKind::BrokenPipe);
+        assert_eq!(main(Pipe(vec![Ok(b"p"), broken])), 2);
+    }
 }

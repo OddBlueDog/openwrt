@@ -42,12 +42,9 @@ pub mod msg_type {
     pub const DOUBLE: u8 = 8;
 }
 
-/// `len` rounded up to the 4-byte boundary, or `None` if that overflows.
-pub(crate) const fn padded(len: usize) -> Option<usize> {
-    match len.checked_add(ALIGN - 1) {
-        Some(v) => Some(v & !(ALIGN - 1)),
-        None => None,
-    }
+/// `len` rounded up to the 4-byte boundary.
+pub(crate) const fn padded(len: usize) -> usize {
+    len.saturating_add(ALIGN - 1) & !(ALIGN - 1)
 }
 
 /// One attribute as read from a buffer.
@@ -83,13 +80,9 @@ impl<'a> Iterator for Attrs<'a> {
         let (head, _) = self.rest.split_first_chunk::<HDR_LEN>()?;
         let word = u32::from_be_bytes(*head);
         let raw_len = usize::try_from(word & LEN_MASK).unwrap_or(usize::MAX);
-        let Some(pad_len) = padded(raw_len) else {
-            self.rest = &[];
-            return Some(Err(Error::Malformed("attribute length overflows")));
-        };
         // the last attribute of a buffer may end unpadded (a message's own
         // container does): accept it when its raw length fits
-        let take = pad_len.min(self.rest.len());
+        let take = padded(raw_len).min(self.rest.len());
         if raw_len < HDR_LEN || raw_len > self.rest.len() {
             self.rest = &[];
             return Some(Err(Error::Malformed("attribute length out of bounds")));
@@ -135,7 +128,7 @@ impl<'a> MsgAttr<'a> {
             .split_first_chunk::<2>()
             .ok_or(Error::Malformed("blobmsg name header cut short"))?;
         let name_len = usize::from(u16::from_be_bytes(*len));
-        let hdr_len = name_hdr_len(name_len).ok_or(Error::Malformed("blobmsg name too long"))?;
+        let hdr_len = name_hdr_len(name_len);
         if hdr_len > attr.payload.len() {
             return Err(Error::Malformed("blobmsg name runs past its attribute"));
         }
@@ -158,11 +151,8 @@ impl<'a> MsgAttr<'a> {
 }
 
 /// The bytes a blobmsg name header takes: length word, name, NUL, padding.
-const fn name_hdr_len(name_len: usize) -> Option<usize> {
-    match name_len.checked_add(3) {
-        Some(v) => padded(v),
-        None => None,
-    }
+const fn name_hdr_len(name_len: usize) -> usize {
+    padded(name_len.saturating_add(3))
 }
 
 /// Writes attributes into a buffer, nesting by patching each container's
@@ -194,16 +184,6 @@ impl BlobBuf {
     /// The buffer's bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
-    }
-
-    /// How many bytes are written.
-    pub const fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Whether nothing is written.
-    pub const fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     fn header_word(id: u8, extended: bool) -> u32 {
@@ -400,6 +380,32 @@ mod tests {
         assert!(matches!(Attrs::new(&bytes).next(), Some(Err(_))));
         let short = [0x03, 0, 0, 2];
         assert!(matches!(Attrs::new(&short).next(), Some(Err(_))));
+    }
+
+    #[test]
+    fn what_a_header_cant_say_isnt_written() {
+        let mut b = BlobBuf::new();
+        let long = vec![b'n'; usize::from(u16::MAX) + 1];
+        assert!(matches!(
+            b.put_msg(msg_type::INT8, &long, &[1]),
+            Err(Error::TooBig(_))
+        ));
+        assert!(matches!(
+            b.put_attr(1, &vec![0; MAX_RAW_LEN]),
+            Err(Error::TooBig(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_names_cut_short() {
+        for payload in [&[0][..], &[0, 9, b'a', 0], &[0, 1, b'a']] {
+            let attr = Attr {
+                id: 3,
+                extended: true,
+                payload,
+            };
+            assert!(MsgAttr::parse(attr).is_err(), "{payload:?}");
+        }
     }
 
     #[test]

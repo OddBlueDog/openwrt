@@ -1014,6 +1014,23 @@ fn wildcard_and_host_rules_remain_independent_across_disables_and_merge_boundari
 }
 
 #[test]
+fn an_important_rule_reaches_as_far_as_it_says() {
+    let text = "||whole.example^$important\n|host.example^$important\n*.below.example^$important\n";
+    let built = build(&[(blocklist("rules"), text)]);
+    let index = Index::validate(&built.file).unwrap();
+    for (label, itself, below) in [
+        ("whole", true, true),
+        ("host", true, false),
+        ("below", false, true),
+    ] {
+        for (prefix, expected) in [("", itself), ("x.", below)] {
+            let name = format!("{prefix}{label}.example");
+            assert_eq!(!blocked_by(&index, &name).is_empty(), expected, "{name}");
+        }
+    }
+}
+
+#[test]
 fn a_type_restriction_never_becomes_an_unconditional_hash_entry() {
     let rules = "||one.example^$dnstype=A\n||one.example^$dnstype=AAAA\n||one.example^$dnstype=A,badfilter\n||two.example^$dnstype=TXT,important\n";
     let built = build(&[(blocklist("a"), rules), (blocklist("b"), rules)]);

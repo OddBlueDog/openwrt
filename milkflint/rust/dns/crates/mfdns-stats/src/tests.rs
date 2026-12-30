@@ -47,6 +47,7 @@ fn lookup(secs: u64, name: &str, outcome: Outcome) -> Lookup<'_> {
         outcome,
         lists: 0,
         took: Duration::from_micros(300),
+        profile: 0,
     }
 }
 
@@ -105,6 +106,10 @@ fn off_means_no_memory_and_nothing_kept() {
     assert_eq!(stats.top(Top::Devices, Duration::from_secs(999)).count(), 0);
     assert_eq!(stats.recent().count(), 0);
     assert_eq!(stats.levels(), NONE);
+    // with nothing kept, there is nothing to forget
+    let before = stats.totals();
+    stats.clear();
+    assert_eq!((stats.totals(), stats.heap_bytes()), (before, 0));
 }
 
 #[test]
@@ -721,6 +726,7 @@ fn any_outcome() -> impl Strategy<Value = Outcome> {
     prop_oneof![
         Just(Outcome::Special),
         Just(Outcome::Blocked),
+        Just(Outcome::App),
         Just(Outcome::Observed),
         Just(Outcome::Allowed),
         Just(Outcome::Forwarded),
@@ -804,10 +810,10 @@ proptest! {
                 let counts = asked_in.entry(hour).or_default();
                 counts.0 += 1;
                 match outcome {
-                    Outcome::Blocked => counts.1 += 1,
+                    Outcome::Blocked | Outcome::App => counts.1 += 1,
                     Outcome::Failed => counts.3 += 1,
                     Outcome::Special => {}
-                    Outcome::Observed | Outcome::Allowed | Outcome::Forwarded | Outcome::Paused => counts.2 += 1,
+                    Outcome::Observed | Outcome::Allowed | Outcome::Forwarded | Outcome::Paused | Outcome::Rewritten => counts.2 += 1,
                 }
             }
         }
@@ -817,7 +823,7 @@ proptest! {
             .collect();
         prop_assert_eq!(hours, asked_in);
         // and the totals
-        let blocked = everything.iter().filter(|(_, _, outcome, _, _)| *outcome == Outcome::Blocked).count();
+        let blocked = everything.iter().filter(|(_, _, outcome, _, _)| matches!(*outcome, Outcome::Blocked | Outcome::App)).count();
         prop_assert_eq!(stats.totals().asked, u64::try_from(everything.len()).unwrap());
         prop_assert_eq!(stats.totals().blocked, u64::try_from(blocked).unwrap());
     }
@@ -850,7 +856,7 @@ proptest! {
             let expected: Vec<(u64, u32, u32)> = (oldest..=newest)
                 .map(|number| {
                     let here: Vec<_> = since_clear.iter().filter(|(when, _)| when / FIVE == number).collect();
-                    let blocked = here.iter().filter(|(_, outcome)| *outcome == Outcome::Blocked).count();
+                    let blocked = here.iter().filter(|(_, outcome)| matches!(*outcome, Outcome::Blocked | Outcome::App)).count();
                     (number, u32::try_from(here.len()).unwrap(), u32::try_from(blocked).unwrap())
                 })
                 .collect();

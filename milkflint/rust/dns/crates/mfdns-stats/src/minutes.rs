@@ -79,12 +79,11 @@ impl Ring {
             self.newest = number;
         }
         // a lookup from before the day that ends now has no slot left
-        if !self.holds(number) {
-            return;
-        }
-        if let Some(slot) = self.slots.get_mut(Self::place(number)) {
+        let held = self.holds(number);
+        let slot = self.slots.get_mut(Self::place(number));
+        if let Some(slot) = slot.filter(|_| held) {
             slot.asked = slot.asked.saturating_add(1);
-            if lookup.outcome == Outcome::Blocked {
+            if matches!(lookup.outcome, Outcome::Blocked | Outcome::App) {
                 slot.blocked = slot.blocked.saturating_add(1);
             }
         }

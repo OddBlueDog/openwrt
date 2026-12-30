@@ -20,6 +20,7 @@
 //! direct, one list for every tunnel.
 
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use milkflint_core::uc;
 use serde_json::Value;
@@ -51,7 +52,7 @@ pub const PRIORITY_BASE: u32 = 1000;
 /// by uid).
 pub const VPN_USER: &str = "adguardvpn";
 /// The account the tunnels' DNS forwarders run as (each bound to its
-/// tunnel's device, not marked).
+/// tunnel's device, marked by that device rather than by uid).
 pub const FORWARDER_USER: &str = "dnsmasq";
 /// The router's own dnsmasq, as dnsmasq's `--server` takes it.
 pub const DNSMASQ_LOCAL: &str = "127.0.0.1#53";
@@ -59,7 +60,7 @@ pub const DNSMASQ_LOCAL: &str = "127.0.0.1#53";
 /// A client tunnel's protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// WireGuard (`proto wireguard`).
+    /// WireGuard and `AmneziaWG` share the same routing, DNS and watch policy.
     WireGuard,
     /// OpenVPN (`proto none` and an `openvpn.<name>` instance).
     OpenVpn,
@@ -296,24 +297,19 @@ fn is(v: Option<&UciValue>, text: &str) -> bool {
     v.and_then(UciValue::as_str) == Some(text)
 }
 
-/// `/^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/`, each part
-/// 255 at most.
+/// An IPv4 address as dnsmasq reads one: four numbers up to 255, and none
+/// with a 0 before it, which would be an octal one.
 pub fn is_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            (1..=3).contains(&p.len())
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u16>().is_ok_and(|v| v <= 255)
-        })
+    s.parse::<Ipv4Addr>().is_ok()
 }
 
-/// A colon, only hex digits and colons, `::` once at most.
+/// An IPv6 address, without an interface or a port.
 pub fn is_ipv6(s: &str) -> bool {
-    s.contains(':')
-        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-        && s.split("::").count() <= 2
+    s.parse::<Ipv6Addr>().is_ok()
 }
+
+/// The files of [`Configs::load`].
+pub const CONFIGS: [&str; 5] = ["network", "firewall", "milkflint", "dhcp", "openvpn"];
 
 /// The configs the VPN reads, as a fresh cursor reads them (`None`: no
 /// such file, or one libuci refuses), and the OpenVPN tunnels' runtime
@@ -390,7 +386,7 @@ impl Configs {
             return None;
         }
         let kind = match iface.get_str("proto") {
-            Some("wireguard") => Kind::WireGuard,
+            Some("wireguard" | "amneziawg") => Kind::WireGuard,
             Some("none")
                 if self
                     .openvpn
@@ -451,6 +447,11 @@ impl Configs {
         out
     }
 
+    /// Which WireGuard interfaces need the separate `AmneziaWG` tool.
+    pub fn amneziawg(&self, name: &str) -> bool {
+        self.network.as_ref().and_then(|n| n.get_str(name, "proto")) == Some("amneziawg")
+    }
+
     /// The tunnel named so, if it is one.
     pub fn tunnel(&self, name: &str) -> Option<Tunnel> {
         self.tunnels().into_iter().find(|t| t.name == name)
@@ -488,7 +489,7 @@ impl Configs {
         t: &'a Tunnel,
     ) -> impl Iterator<Item = (&'a str, bool, &'a Section)> + 'a {
         self.rules().filter_map(|r| {
-            if is(r.get("enabled"), "0") {
+            if !crate::zones::enabled(r) {
                 return None;
             }
             mark_rule_zone(&t.name, &r.name).map(|(z, six)| (z, six, r))
@@ -500,7 +501,7 @@ impl Configs {
     pub fn legacy_skip(&self) -> Vec<String> {
         let mut skip: Vec<String> = Vec::new();
         for r in self.rules() {
-            if r.name == "wg_out_skip" && !is(r.get("enabled"), "0") {
+            if r.name == "wg_out_skip" && crate::zones::enabled(r) {
                 skip = as_list(r.get("src_mac"));
             }
         }
@@ -782,7 +783,6 @@ pub fn forwarder_wanted(cfg: &Configs, t: &Tunnel, mode: ForwarderMode) -> bool 
     }
 }
 
-/// `/^[A-Za-z0-9.-]+$/`.
 /// The tunnels whose forwarder runs, each with its mode (`state` gives a
 /// tunnel's watcher's state file text), in priority order.
 pub fn forwarders(
@@ -1143,6 +1143,125 @@ mod tests {
     }
 
     #[test]
+    fn what_an_openvpn_server_gives() {
+        let net = "config interface 'ovpn_out'\n\toption proto 'none'\n\
+                   config interface 'wg_out'\n\toption proto 'amneziawg'\n\
+                   config rule 'ovpn_out_via'\n\toption mark '0x20000000/0xf0000000'\n";
+        let mut c = cfg("", net, "", "config openvpn 'ovpn_out'\n");
+        let t = c.tunnel("ovpn_out").unwrap();
+        assert_eq!(
+            (t.kind.as_str(), wg(&c).kind.as_str()),
+            ("openvpn", "wireguard")
+        );
+        assert!(c.amneziawg("wg_out") && !c.amneziawg("ovpn_out") && !c.amneziawg("wg_out2"));
+        assert_eq!(c.pushed_domains(&t), Vec::<String>::new());
+        for (text, domains, ipv6) in [
+            (
+                r#"{"domains":["corp.example",7,"b.example"],"ipv6":["fd00::2"]}"#,
+                2,
+                true,
+            ),
+            (r#"{"domains":"corp.example","ipv6":[]}"#, 0, false),
+            (r#"{"ipv6":" "}"#, 0, false),
+            (r#"["corp.example"]"#, 0, false),
+        ] {
+            drop(c.runtime.insert("ovpn_out".into(), text.into()));
+            assert_eq!(
+                (c.pushed_domains(&t).len(), c.has_ipv6(&t)),
+                (domains, ipv6),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_forwarder_runs() {
+        use ForwarderMode::{Normal, Refuse};
+        let kill = format!("{NET}config rule 'wg_out_kill'\n");
+        let (up, down) = (Some(r#"{"up":true}"#), Some(r#"{"up":false}"#));
+        let runs = |c: &Configs, state: Option<&str>| -> Vec<(String, ForwarderMode)> {
+            forwarders(c, |_| state.map(str::to_owned))
+                .into_iter()
+                .map(|(t, mode)| (t.name, mode))
+                .collect()
+        };
+        let wg = |mode| vec![("wg_out".to_owned(), mode)];
+        // with the kill switch: refusing while the tunnel is down
+        let c = cfg(MF, &kill, FW, "");
+        assert_eq!(runs(&c, up), wg(Normal));
+        assert_eq!(runs(&c, down), wg(Refuse));
+        assert_eq!(runs(&c, None), wg(Normal));
+        assert_eq!(runs(&c, Some("junk")), wg(Normal));
+        // without it, the VPN's DNS or none at all
+        assert_eq!(runs(&cfg(MF, NET, FW, ""), down), wg(Normal));
+        assert_eq!(runs(&cfg("", NET, FW, ""), down), []);
+        assert_eq!(runs(&cfg("", &kill, FW, ""), down), wg(Refuse));
+        assert_eq!(runs(&cfg("", &kill, FW, ""), up), []);
+        // turned off while it was down: the old state file changes nothing
+        assert_eq!(runs(&cfg(MF, &kill, "", ""), down), []);
+
+        // OpenVPN whose server hasn't given its DNS yet refuses from boot
+        let mut c = cfg(
+            "config vpn_tunnel 'ovpn_out'\n\toption use_vpn_dns '1'\n",
+            "config interface 'ovpn_out'\n\toption proto 'none'\n\
+             config rule 'ovpn_out_via'\n\toption mark '0x20000000/0xf0000000'\n\
+             config rule 'ovpn_out_kill'\n",
+            "config rule 'ovpn_out_mark_lan'\n",
+            "config openvpn 'ovpn_out'\n\toption enabled '1'\n",
+        );
+        let ovpn = |mode| vec![("ovpn_out".to_owned(), mode)];
+        assert_eq!(runs(&c, None), ovpn(Refuse));
+        // connected, and it has none to give: the router's own answers
+        drop(c.runtime.insert("ovpn_out".into(), r#"{"up":true}"#.into()));
+        assert_eq!(runs(&c, None), []);
+        let with_dns = r#"{"up":true,"dns":["10.8.0.1"]}"#;
+        drop(c.runtime.insert("ovpn_out".into(), with_dns.into()));
+        assert_eq!(runs(&c, None), ovpn(Normal));
+    }
+
+    #[test]
+    fn devices_left_out_of_a_tunnel() {
+        let texts = |l: &[&str]| -> Vec<String> { l.iter().map(|s| (*s).to_owned()).collect() };
+        let list = texts(&[
+            "AA:00:00:00:00:01",
+            " ! aa:00:00:00:00:02 ",
+            "!",
+            "",
+            "Aa:00:00:00:00:02",
+        ]);
+        assert_eq!(
+            split_macs(&list),
+            (texts(&["AA:00:00:00:00:01"]), texts(&["aa:00:00:00:00:02"]))
+        );
+        let skip = |rule: &str| cfg("", NET, &format!("{FW}{rule}"), "").legacy_skip();
+        let rule = "config rule 'wg_out_skip'\n\tlist src_mac 'aa:00:00:00:00:01'\n";
+        assert_eq!(skip(rule), ["aa:00:00:00:00:01"]);
+        assert_eq!(
+            skip(&format!("{rule}\toption enabled '0'\n")),
+            Vec::<String>::new()
+        );
+        assert_eq!(skip(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_route_that_turns_ipv6_away() {
+        let listed = "unreachable default dev lo table 2100 metric 1 pref medium\n\
+                      unreachable default dev lo table 2100 metric 1 pref medium\n\
+                      unreachable default dev lo table 2101 metric 4278198272 error -101\n\
+                      unreachable default dev lo table 2115 metric 1\n\
+                      unreachable default dev lo metric 1\n\
+                      unreachable fd00::/8 dev lo table 2102 metric 1\n\
+                      default dev wg_out table 2103 metric 1\n\
+                      unreachable default dev lo table 2114 metric 1\n\
+                      unreachable default table\n";
+        assert_eq!(no_ipv6_tables(listed), [2100, 2114]);
+        assert_eq!(
+            no_ipv6_route("del", 2100).join(" "),
+            "-6 route del unreachable default table 2100 metric 1"
+        );
+    }
+
+    #[test]
     fn load_reads_the_runtime_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
@@ -1186,11 +1305,45 @@ mod tests {
         );
         assert!(host_name("a-b.c9") && !host_name("a.9c") && !host_name("-a.b") && !host_name("a"));
         assert!(!host_name(&format!("{}.com", "a".repeat(64))));
+        assert!(host_name(&"a.".repeat(126)[..251]) && !host_name(&"a.".repeat(128)[..255]));
+        let c = Configs {
+            dhcp: Some(pkg("dhcp", "config dnsmasq\n\toption port '53'\n")),
+            ..Configs::default()
+        };
+        assert_eq!(c.dnsmasq("port").and_then(UciValue::as_str), Some("53"));
+        assert_eq!((c.dnsmasq("x"), c.direct(None)), (None, Vec::new()));
         assert_eq!(
             as_list(Some(&UciValue::Single("  ".into()))),
             vec![String::new()]
         );
-        assert!(is_ipv4("10.0.0.255") && !is_ipv4("10.0.0.0256") && !is_ipv4("1.2.3"));
-        assert!(is_ipv6("fd00::1") && !is_ipv6("fd00::1::2") && !is_ipv6("1.2.3.4"));
+    }
+
+    /// What the router's own dnsmasq starts with as `--server=<ip>@<tunnel>`,
+    /// and what it stops at or reads as another address.
+    #[test]
+    fn addresses_dnsmasq_can_ask() {
+        for ip in ["10.0.0.255", "0.0.0.0"] {
+            assert!(is_ipv4(ip) && !is_ipv6(ip), "{ip}");
+        }
+        for ip in ["fd00::1", "::1", "1:2:3:4:5:6:7:8", "64:ff9b::192.0.2.1"] {
+            assert!(is_ipv6(ip) && !is_ipv4(ip), "{ip}");
+        }
+        for not in [
+            // the first is read as 8.0.0.1
+            "010.0.0.1",
+            "10.0.0.256",
+            "10.0.0.0256",
+            "10.0.0",
+            "",
+            ":",
+            ":::",
+            "abc:",
+            "123456:1",
+            "1:2:3:4:5:6:7:8:9",
+            "fd00::1::2",
+            "fd00::1#53",
+        ] {
+            assert!(!is_ipv4(not) && !is_ipv6(not), "{not}");
+        }
     }
 }

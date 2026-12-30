@@ -1,67 +1,14 @@
 //! `milkflint.devices links`: the port each wired device is on and how fast
 //! that port's link runs, for All devices.
-//!
-//! From the bridges' own tables in `/sys` (`brforward`, as `brctl
-//! showmacs` reads them). `bridge fdb` would have the switch chip read out
-//! its table as well, entry by entry, too much for a page that asks every
-//! few seconds.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read as _};
 
 use milkflint_core::names::format_mac;
-use milkflint_sys::Root;
+use milkflint_sys::{Root, bridge};
 
 use super::wire::{Link, Links};
 
 const NET: &str = "/sys/class/net";
-/// The kernel's `struct __fdb_entry`: the address (6 bytes), the port's
-/// number (low byte), whether it's the router's own, its age (4), the
-/// number's high byte, then padding.
-const ENTRY: usize = 16;
-/// More than any home has; a table that's longer is cut off here.
-const MAX_ENTRIES: usize = 8192;
-
-/// The devices a bridge has learned, each with the number of its port and
-/// how long ago it was last heard there.
-fn learned(table: &[u8]) -> impl Iterator<Item = ([u8; 6], u16, u32)> + '_ {
-    let (entries, _) = table.as_chunks::<ENTRY>();
-    entries
-        .iter()
-        .filter_map(|&[a, b, c, d, e, f, low, own, s, t, u, v, high, ..]| {
-            let number = u16::from_le_bytes([low, high]);
-            (own == 0).then_some(([a, b, c, d, e, f], number, u32::from_ne_bytes([s, t, u, v])))
-        })
-}
-
-/// A bridge's table. The kernel gives whole entries only, a page at most at
-/// a time.
-fn table(root: &Root, bridge: &str) -> io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(root.path(format!("{NET}/{bridge}/brforward")))?;
-    let mut out = Vec::new();
-    let mut page = [0_u8; 256 * ENTRY];
-    while out.len() < MAX_ENTRIES * ENTRY {
-        let n = file.read(&mut page)?;
-        let Some(read) = page.get(..n).filter(|r| !r.is_empty()) else {
-            break;
-        };
-        out.extend_from_slice(read);
-    }
-    Ok(out)
-}
-
-/// A bridge's ports, by number.
-fn ports(root: &Root, bridge: &str) -> BTreeMap<u16, String> {
-    root.list(format!("{NET}/{bridge}/brif"))
-        .into_iter()
-        .filter_map(|port| {
-            let text = root.read_line(format!("{NET}/{bridge}/brif/{port}/port_no"))?;
-            let number = u16::from_str_radix(text.trim_start_matches("0x"), 16).ok()?;
-            Some((number, port))
-        })
-        .collect()
-}
-
 /// An Ethernet port's speed now, in Mbit/s. None for one without a link, and
 /// for what has no speed (Wi-Fi, a tunnel).
 fn speed(root: &Root, port: &str) -> Option<u32> {
@@ -78,35 +25,23 @@ fn speed(root: &Root, port: &str) -> Option<u32> {
 /// One that moved to another subnet's port stays in the old bridge's table
 /// for some minutes: it's where it was heard last.
 pub fn links(root: &Root) -> Links {
-    let mut heard: BTreeMap<[u8; 6], (u32, String)> = BTreeMap::new();
-    for bridge in root.list(NET) {
-        let ports = ports(root, &bridge);
-        if ports.is_empty() {
+    let heard = bridge::heard(root);
+    let mut on: BTreeMap<&str, Vec<[u8; 6]>> = BTreeMap::new();
+    for (mac, source) in heard.iter() {
+        if source.wireless {
             continue;
         }
-        let table = table(root, &bridge).unwrap_or_default();
-        for (mac, number, age) in learned(&table) {
-            // lan3.20 is VLAN 20 on lan3: the same cable
-            let port = ports.get(&number).and_then(|p| p.split('.').next());
-            if let Some(port) = port
-                && heard.get(&mac).is_none_or(|(before, _)| age < *before)
-            {
-                let _ = heard.insert(mac, (age, port.to_owned()));
-            }
-        }
-    }
-    let mut on: BTreeMap<String, Vec<[u8; 6]>> = BTreeMap::new();
-    for (mac, (_, port)) in heard {
-        on.entry(port).or_default().push(mac);
+        on.entry(&source.port).or_default().push(*mac);
     }
     let mut out = Links::default();
     for (port, macs) in on {
-        let Some(speed) = speed(root, &port) else {
+        let Some(speed) = speed(root, port) else {
             continue;
         };
         for mac in &macs {
             let link = Link {
-                port: port.clone(),
+                port: port.to_owned(),
+                recent: heard.get(mac).is_some_and(bridge::Heard::recent),
                 speed,
                 shared: macs.len() > 1,
             };
@@ -120,6 +55,7 @@ pub fn links(root: &Root) -> Links {
 mod tests {
     use super::*;
 
+    const ENTRY: usize = 16;
     const OWN: u8 = 1;
     const LEARNED: u8 = 0;
 
@@ -166,6 +102,9 @@ mod tests {
         put(&root, "lan2/speed", b"100\n");
         put(&root, "lan3/speed", b"-1\n");
         put(&root, "lan4/speed", b"4294967295\n");
+        // Even if a driver reports a numeric speed, a radio isn't a cable.
+        put(&root, "phy1-ap0/speed", b"1000\n");
+        put(&root, "phy1-ap0/phy80211/index", b"1\n");
         let ports = [
             ("lan1", "0x1"),
             ("lan2", "0x2"),
@@ -192,6 +131,12 @@ mod tests {
             entry(5, 0x101, LEARNED),
         ];
         bridge(&root, "br-lan", &ports, &table);
+        assert!(
+            bridge::heard(&root)
+                .get(&[2, 0xaa, 0, 0, 0, 6])
+                .unwrap()
+                .wireless
+        );
         let one = |last, port: &str, speed| {
             (
                 format!("02:aa:00:00:00:0{last}"),
@@ -240,6 +185,29 @@ mod tests {
                 on(3, "lan2", true)
             ]
         );
+    }
+
+    #[test]
+    fn carrier_and_age_matter_even_if_the_link_reports_a_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        put(&root, "lan1/speed", b"1000");
+        put(&root, "lan2/speed", b"1000");
+        put(&root, "lan2/carrier", b"0");
+        let mut old = entry(3, 1, LEARNED);
+        old[8..12].copy_from_slice(&6000_u32.to_ne_bytes());
+        let mut group = entry(4, 1, LEARNED);
+        group[0] = 1;
+        bridge(
+            &root,
+            "br-lan",
+            &[("lan1", "1"), ("lan2", "2")],
+            &[entry(1, 1, LEARNED), entry(2, 2, LEARNED), old, group],
+        );
+        let devices = links(&root).devices;
+        assert_eq!(devices.len(), 2);
+        assert!(devices["02:aa:00:00:00:01"].recent);
+        assert!(!devices["02:aa:00:00:00:03"].recent);
     }
 
     #[test]

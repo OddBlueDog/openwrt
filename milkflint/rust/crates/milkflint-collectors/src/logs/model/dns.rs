@@ -26,23 +26,7 @@ struct Pending {
 }
 
 impl Pending {
-    /// `<client> <name> <type>`.
-    fn key(&self) -> Vec<u8> {
-        let mut k = Vec::with_capacity(
-            self.client
-                .len()
-                .saturating_add(self.name.len())
-                .saturating_add(self.qtype.len())
-                .saturating_add(2),
-        );
-        k.extend_from_slice(&self.client);
-        k.push(b' ');
-        k.extend_from_slice(&self.name);
-        k.push(b' ');
-        k.extend_from_slice(&self.qtype);
-        k
-    }
-
+    /// The same device asking the same.
     fn same(&self, other: &Self) -> bool {
         self.client == other.client && self.name == other.name && self.qtype == other.qtype
     }
@@ -67,8 +51,6 @@ pub type Line = (&'static str, Vec<u8>);
 pub struct Dns {
     pending: HashMap<Vec<u8>, Pending>,
     next_seq: u64,
-    /// `<client> <name> <type>`: when it was last answered.
-    answered: HashMap<Vec<u8>, i64>,
     /// Address: the device's name, from the DHCP leases.
     hosts: HashMap<Vec<u8>, Vec<u8>>,
     counts: Counts,
@@ -153,7 +135,6 @@ impl Dns {
         let Some(p) = self.pending.remove(m.id) else {
             return true;
         };
-        let _ = self.answered.insert(p.key(), ms);
         // the device asking the same again gets a new number: the wait is
         // from its first ask
         let mut first = p.ms;
@@ -167,7 +148,8 @@ impl Dns {
                 true
             }
         });
-        let took_ms = ms.saturating_sub(first);
+        // (nothing, where the clock was set back meanwhile)
+        let took_ms = ms.saturating_sub(first).max(0);
         let asked = if times > 1 {
             format!(" (asked {times} times)").into_bytes()
         } else {
@@ -232,27 +214,23 @@ impl Dns {
         // in the order ucode's object had them
         let mut gone: Vec<Pending> = Vec::new();
         self.pending.retain(|_, p| {
-            if now_ms.saturating_sub(p.ms) < LOST_MS {
-                return true;
+            let waited = now_ms.saturating_sub(p.ms);
+            if waited >= LOST_MS {
+                gone.push(p.clone());
             }
-            gone.push(p.clone());
-            false
+            // (nor one from a time still to come: the clock was set back)
+            (-LOST_MS..LOST_MS).contains(&waited)
         });
         gone.sort_by_key(|p| p.seq);
         // a device asking again gets a new number: one line for them all
-        let mut lost: Vec<(Vec<u8>, Pending, u64)> = Vec::new();
+        let mut lost: Vec<(Pending, u64)> = Vec::new();
         for p in gone {
-            let key = p.key();
-            // answered under another of its numbers
-            if self.answered.get(&key).copied().unwrap_or(0) >= p.ms {
-                continue;
-            }
-            match lost.iter_mut().find(|(k, _, _)| *k == key) {
-                Some(entry) => entry.2 = entry.2.saturating_add(1),
-                None => lost.push((key, p, 1)),
+            match lost.iter_mut().find(|(first, _)| first.same(&p)) {
+                Some((_, times)) => *times = times.saturating_add(1),
+                None => lost.push((p, 1)),
             }
         }
-        for (_, p, times) in lost {
+        for (p, times) in lost {
             self.counts.lost = self.counts.lost.saturating_add(1);
             let mut text = cat(&[
                 format!("not answered within {} s: ", LOST_MS / 1000).as_bytes(),
@@ -274,8 +252,6 @@ impl Dns {
         if secs < 60 {
             return false;
         }
-        self.answered
-            .retain(|_, ms| *ms <= now_ms && now_ms.saturating_sub(*ms) <= 60_000);
         let d = &mut self.counts;
         if d.asked > 0 {
             d.times.sort_unstable();
@@ -461,5 +437,50 @@ mod tests {
         assert!(d.line(5_200, b"1 a/1 reply x is 1.2.3.4", true, &mut out));
         let _ = d.tick(100, &mut out);
         assert!(out.iter().all(|(_, t)| !t.starts_with(b"not answered")));
+    }
+
+    #[test]
+    fn an_answer_settles_only_its_own_question() {
+        let mut d = Dns::new(0);
+        let mut out = Vec::new();
+        assert!(d.line(5_000, b"1 a/1 query[A] x from a", true, &mut out));
+        assert!(d.line(5_000, b"2 b/1 query[A] x from b", true, &mut out));
+        // one whose question came before this started
+        assert!(d.line(5_100, b"9 c/1 reply y is 1.2.3.4", true, &mut out));
+        assert!(d.line(5_200, b"1 a/1 reply x is 1.2.3.4", true, &mut out));
+        assert_eq!(out, Vec::<Line>::new());
+        assert!(!d.tick(20, &mut out));
+        assert_eq!(texts(&out), ["warn not answered within 10 s: x (A) for b"]);
+    }
+
+    #[test]
+    fn questions_from_before_the_clock_was_set_back() {
+        let mut d = Dns::new(5000);
+        let mut out = Vec::new();
+        assert!(d.line(5_000_000, b"1 a/1 query[A] x from a", true, &mut out));
+        assert!(d.line(5_000_000, b"2 b/1 query[A] y from b", true, &mut out));
+        // an hour back: how long one took can't be told, and the other isn't
+        // waited for until the clock has caught up
+        assert!(d.line(1_400_000, b"1 a/1 reply x is 1.2.3.4", true, &mut out));
+        assert!(!d.tick(1400, &mut out));
+        assert!(d.tick(5020, &mut out));
+        assert_eq!(
+            texts(&out),
+            [
+                "info 2 lookups in 3620 s: 0 answered by the router, 1 from the internet (typically 0 ms, slowest 0 ms)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_question_after_the_clock_was_set_back_can_be_lost() {
+        let mut d = Dns::new(5000);
+        let mut out = Vec::new();
+        assert!(d.line(5_000_000, b"1 a/1 query[A] x from a", true, &mut out));
+        assert!(d.line(5_000_020, b"1 a/1 reply x is 1.2.3.4", true, &mut out));
+        // an hour back: that answer isn't this question's
+        assert!(d.line(1_400_000, b"2 a/2 query[A] x from a", true, &mut out));
+        assert!(!d.tick(1410, &mut out));
+        assert_eq!(texts(&out), ["warn not answered within 10 s: x (A) for a"]);
     }
 }

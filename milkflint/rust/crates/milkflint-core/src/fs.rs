@@ -14,11 +14,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// # Errors
 /// The folder can't be written, or the disk is full.
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    write_with_counter(path, bytes, mode, &COUNTER)
+}
+
+fn write_with_counter(path: &Path, bytes: &[u8], mode: u32, counter: &AtomicU32) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (tmp, mut file) = create_temp(path, mode)?;
+    let (tmp, mut file) = create_temp(path, mode, counter)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -30,16 +35,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         return result;
     }
     // the rename itself, through a power cut (best-effort on fs that forbid dir fsync)
-    if let Ok(d) = File::open(dir) {
-        drop(d.sync_all());
-    }
+    drop(File::open(dir).and_then(|d| d.sync_all()));
     Ok(())
 }
 
 /// Opens a new unique temporary file beside `path`, retrying on collisions.
-fn create_temp(path: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
+fn create_temp(path: &Path, mode: u32, counter: &AtomicU32) -> io::Result<(PathBuf, File)> {
     for _ in 0..16 {
-        let tmp = temp_name(path);
+        let tmp = temp_name(path, counter.fetch_add(1, Ordering::Relaxed));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -58,13 +61,12 @@ fn create_temp(path: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
 }
 
 /// `.<name>.<pid>.<n>.tmp` beside `path` (bounded well below Linux `NAME_MAX`).
-fn temp_name(path: &Path) -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+fn temp_name(path: &Path, count: u32) -> PathBuf {
     let raw = path
         .file_name()
         .map_or_else(|| "file".into(), |f| f.to_string_lossy());
-    let name: String = raw.chars().take(120).collect();
+    // Linux counts bytes, including for a name containing non-ASCII text.
+    let name = raw.get(..raw.floor_char_boundary(120)).unwrap_or_default();
     path.with_file_name(format!(".{name}.{}.{count}.tmp", std::process::id()))
 }
 
@@ -162,6 +164,17 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "files: miri isolates the file system")]
+    fn a_multibyte_name_leaves_room_for_the_temporary_suffix() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("界".repeat(84)); // 252 of Linux's 255 bytes
+        atomic_write(&path, b"saved", 0o600)?;
+        assert_eq!(fs::read(&path)?, b"saved");
+        assert!(temp_name(&path, u32::MAX).file_name().unwrap().len() <= 255);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "files: miri isolates the file system")]
     fn a_held_lock_is_busy_until_dropped() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("lock");
@@ -180,9 +193,60 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "files: miri isolates the file system")]
+    fn a_write_that_fails_leaves_the_old_file_and_nothing_else() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // a folder can't be replaced by a file: the rename fails
+        let taken = dir.path().join("taken");
+        fs::create_dir_all(taken.join("inside"))?;
+        assert!(atomic_write(&taken, b"x", 0o600).is_err());
+        assert!(taken.join("inside").is_dir());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1, "no temporary file");
+        assert!(atomic_write(&dir.path().join("no/folder"), b"x", 0o600).is_err());
+        // a name alone is in the folder the process is in (the crate's)
+        assert!(atomic_write(Path::new("src"), b"x", 0o600).is_err());
+        assert!(!fs::read_dir(".")?.flatten().any(|e| {
+            let name = e.file_name();
+            name.to_string_lossy().starts_with(".src.")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "files: miri isolates the file system")]
+    fn a_temporary_name_that_is_taken_is_passed_over() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state");
+        // Other tests can write files concurrently. Use our own sequence.
+        let counter = AtomicU32::new(1);
+        let at = |n| temp_name(&path, n);
+        fs::write(at(1), "left")?;
+        write_with_counter(&path, b"new", 0o600, &counter)?;
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        assert_eq!(fs::read_to_string(at(1))?, "left");
+        // it doesn't look for ever
+        for n in 3..19 {
+            fs::write(at(n), "left")?;
+        }
+        let full = write_with_counter(&path, b"newer", 0o600, &counter);
+        assert_eq!(
+            full.map_err(|e| e.kind()),
+            Err(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "files: miri isolates the file system")]
     fn missing_files_read_as_none() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         assert_eq!(read_optional(&dir.path().join("nope"))?, None);
+        fs::write(dir.path().join("there"), "text")?;
+        let there = read_optional(&dir.path().join("there"))?;
+        assert_eq!(there.as_deref(), Some("text"));
+        assert!(read_optional(dir.path()).is_err(), "a folder");
+        assert!(FileLock::acquire(dir.path()).is_err());
+        assert!(FileLock::try_acquire(dir.path()).is_err());
         Ok(())
     }
 }

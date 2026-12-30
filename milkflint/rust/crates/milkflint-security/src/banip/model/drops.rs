@@ -1,8 +1,7 @@
 //! The drops and events the monitor keeps (tab-separated files in RAM), as
 //! the page asks for them, and an address's registry record (RDAP).
 
-use std::collections::HashMap;
-
+use indexmap::IndexMap;
 use milkflint_core::uc_sort;
 use serde_json::{Map, Value, json};
 
@@ -31,42 +30,22 @@ pub struct Filter {
 
 /// Counts in the order first seen (ties in a ucode sort come out in it).
 #[derive(Debug, Default)]
-struct Tally {
-    order: Vec<(String, i64)>,
-    at: HashMap<String, usize>,
-}
+struct Tally(IndexMap<String, i64>);
 
 impl Tally {
     fn add(&mut self, key: &str) {
-        if let Some(&i) = self.at.get(key) {
-            if let Some(slot) = self.order.get_mut(i) {
-                slot.1 = slot.1.saturating_add(1);
-            }
-        } else {
-            let _: Option<usize> = self.at.insert(key.to_owned(), self.order.len());
-            self.order.push((key.to_owned(), 1));
-        }
+        let n = self.0.entry(key.to_owned()).or_default();
+        *n = n.saturating_add(1);
     }
 
     /// The `n` biggest, as the plugin's `top()` sorts them.
     fn top(&self, n: usize) -> Value {
-        let mut list: Vec<&(String, i64)> = self.order.iter().collect();
-        uc_sort::sort_by(&mut list, |a, b| b.1.cmp(&a.1));
-        Value::Array(
-            list.into_iter()
-                .take(n)
-                .map(|(k, c)| json!({ "key": k, "count": c }))
-                .collect(),
-        )
-    }
-
-    fn object(&self) -> Value {
-        Value::Object(
-            self.order
-                .iter()
-                .map(|(k, c)| (k.clone(), json!(c)))
-                .collect(),
-        )
+        let mut list: Vec<(&String, &i64)> = self.0.iter().collect();
+        uc_sort::sort_by(&mut list, |a, b| b.1.cmp(a.1));
+        list.into_iter()
+            .take(n)
+            .map(|(k, c)| json!({ "key": k, "count": c }))
+            .collect()
     }
 }
 
@@ -105,25 +84,25 @@ fn matches_filter(f: &Filter, cols: &[&str]) -> bool {
     true
 }
 
+/// The last 100 events, the newest first.
 fn parse_events(events: &str) -> Vec<Value> {
-    let mut ev = Vec::new();
-    for l in events.split('\n').rev() {
-        if ev.len() >= 100 {
-            break;
-        }
-        let x: Vec<&str> = l.split('\t').collect();
-        if x.len() >= 3 {
+    events
+        .split('\n')
+        .rev()
+        .map(|l| l.split('\t').collect::<Vec<&str>>())
+        .filter(|x| x.len() >= 3)
+        .take(100)
+        .map(|x| {
             let g = |j: usize| x.get(j).copied().unwrap_or_default();
-            ev.push(json!({
+            json!({
                 "t": num(milkflint_core::uc::to_number(g(0))),
                 "kind": g(1),
                 "address": g(2),
                 "set": g(3),
                 "detail": g(4),
-            }));
-        }
-    }
-    ev
+            })
+        })
+        .collect()
 }
 
 /// `drops`' reply (`ok` added): the newest first, filtered, paged, the top
@@ -196,7 +175,7 @@ pub fn drops(old: &str, now: &str, events: &str, f: &Filter, offset: usize, limi
             "devices": dst.top(10),
             "ports": port.top(10),
             "sets": set.top(10),
-            "directions": dir.object(),
+            "directions": Map::from_iter(dir.0.into_iter().map(|(k, n)| (k, json!(n)))),
         },
         "first": first,
         "events": ev,
@@ -216,11 +195,7 @@ pub fn lookup_record(j: &Value, address: &str, at: i64) -> Value {
         let vc = get(Some(e), "vcardArray")
             .and_then(Value::as_array)
             .and_then(|a| a.get(1));
-        let fields: &[Value] = match vc {
-            Some(Value::Array(a)) => a,
-            _ => &[],
-        };
-        for f in fields {
+        for f in vc.and_then(Value::as_array).into_iter().flatten() {
             let is_fn = f.as_array().and_then(|a| a.first()).and_then(Value::as_str) == Some("fn");
             let registrant = get(Some(e), "roles")
                 .and_then(Value::as_array)
@@ -239,10 +214,9 @@ pub fn lookup_record(j: &Value, address: &str, at: i64) -> Value {
         .and_then(Value::as_array)
         .and_then(|a| a.first());
     let network = if super::uc::truthy(c0) {
-        let prefix = match get(c0, "v4prefix") {
-            None | Some(Value::Null) => get(c0, "v6prefix"),
-            p => p,
-        };
+        let prefix = get(c0, "v4prefix")
+            .filter(|p| !p.is_null())
+            .or_else(|| get(c0, "v6prefix"));
         json!(format!(
             "{}/{}",
             template(prefix),
@@ -269,10 +243,9 @@ pub fn lookup_record(j: &Value, address: &str, at: i64) -> Value {
         Some(Value::String(o)) => json!(milkflint_core::uc::substr(&o, 0, Some(120))),
         _ => Value::Null,
     };
-    let port43 = match get(Some(j), "port43") {
-        None | Some(Value::Null) => String::new(),
-        Some(v) => template(Some(v)),
-    };
+    let port43 = get(Some(j), "port43")
+        .filter(|v| !v.is_null())
+        .map_or_else(String::new, |v| template(Some(v)));
     let registry = port43.strip_prefix("whois.").unwrap_or(&port43);
     json!({
         "at": at,
@@ -406,5 +379,69 @@ mod tests {
         let kept = keep_newest(&cache);
         assert_eq!(kept.len(), 500);
         assert_eq!(kept.keys().next().map(String::as_str), Some("a599"));
+    }
+
+    /// An outgoing drop's device is its source; one with no port (a protocol
+    /// without any) counts under none.
+    #[test]
+    fn what_each_drop_counts_under() {
+        let rows = "1\tin\t\tdrop\t\teth1\t\t1.1.1.1\t2.2.2.2\tgre\t\t\t\n\
+                    2\tin\t\tdrop\tdebl.v4\teth1\t\t1.1.1.1\t2.2.2.2\tudp\t5\t53\t\n";
+        let events = (0..150)
+            .map(|n| format!("{n}\tmonitor\t1.1.1.1\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let got = drops("", rows, &events, &Filter::default(), 0, 50);
+        assert_eq!(
+            got["top"]["ports"],
+            json!([{ "key": "udp/53", "count": 1 }])
+        );
+        assert_eq!(
+            got["top"]["sets"],
+            json!([{ "key": "debl.v4", "count": 1 }])
+        );
+        let kept = got["events"].as_array().unwrap();
+        assert_eq!(
+            (kept.len(), &kept[0]["t"], &kept[99]["t"]),
+            (100, &json!(149), &json!(50))
+        );
+        for (field, wanted, other) in [("set", "debl.v4", "x"), ("proto", "gre", "tcp")] {
+            let total = |v: &str| {
+                let mut f = Filter::default();
+                let slot = if field == "set" {
+                    &mut f.set
+                } else {
+                    &mut f.proto
+                };
+                *slot = Some(v.to_owned());
+                drops("", rows, "", &f, 0, 50)["total"].clone()
+            };
+            assert_eq!(
+                (total(wanted), total(other), total("")),
+                (json!(1), json!(0), json!(2))
+            );
+        }
+    }
+
+    #[test]
+    fn rdap_records_that_leave_things_out() {
+        let record = |j: Value| lookup_record(&j, "2001:db8::1", 5);
+        let r = record(json!({
+            "cidr0_cidrs": [{ "v6prefix": "2001:db8::", "length": 32 }],
+            "port43": null,
+            "entities": [
+                { "roles": ["abuse"], "vcardArray": ["vcard", [["fn", {}, "text", "Abuse"]]] },
+                { "roles": ["registrant"], "vcardArray": "x" },
+                { "roles": ["registrant"], "vcardArray": ["vcard", [["fn"]]] },
+                { "roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Org"]]] },
+            ],
+        }));
+        assert_eq!(r["network"], "2001:db8::/32");
+        assert_eq!((&r["org"], &r["registry"]), (&json!("Org"), &Value::Null));
+        let none = record(json!({ "startAddress": "x" }));
+        assert_eq!(
+            (&none["network"], &none["org"]),
+            (&Value::Null, &Value::Null)
+        );
     }
 }

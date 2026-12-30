@@ -8,7 +8,7 @@
 //! in RAM (`/tmp/milkflint-usage`) unless the Logs page keeps data usage
 //! after a restart, on the router's storage (`/root/milkflint-usage`).
 
-use milkflint_core::uc_sort;
+use milkflint_core::{uc, uc_sort};
 use milkflint_sys::uci::Uci;
 use milkflint_sys::{Root, kept, tz};
 use serde_json::{Map, Value, json};
@@ -26,13 +26,22 @@ pub const NLBWMON_DEFAULT: &str = "/var/lib/nlbwmon";
 /// storage ([`DIR`]) when that is (the Logs page's Data usage switch sets
 /// nlbwmon's `database_directory`), else in RAM ([`DIR_RAM`]).
 pub fn history_dir(root: &Root) -> &'static str {
-    let db = Uci::new(root.clone()).get_str("nlbwmon", "@nlbwmon[0]", "database_directory");
-    if kept::on_storage(db.as_deref().unwrap_or(NLBWMON_DEFAULT)) {
-        DIR
-    } else {
-        DIR_RAM
-    }
+    let nlbwmon = Uci::new(root.clone()).load("nlbwmon");
+    let db = nlbwmon.map(|p| Some(p?.get_str("@nlbwmon[0]", "database_directory")?.to_owned()));
+    let stored = db.map_or_else(
+        // it can't be read: they stay where they are
+        |_| root.exists(DIR),
+        |db| kept::on_storage(db.as_deref().unwrap_or(NLBWMON_DEFAULT)),
+    );
+    if stored { DIR } else { DIR_RAM }
 }
+
+/// The one of the two places that isn't `dir`: the hour files are there
+/// until the sampler moves them, at its first look after a switch.
+pub fn other_dir(dir: &str) -> &'static str {
+    if dir == DIR { DIR_RAM } else { DIR }
+}
+
 /// Seconds a sample is read, and an hour's file kept after the hour ends.
 pub const KEEP: i64 = 86_400;
 /// Seconds a line may be ahead of the clock.
@@ -78,11 +87,7 @@ pub fn columns(nlbw: &Value) -> Result<Map<String, Value>, Throw> {
         };
         let k = mac.to_ascii_lowercase();
         let num = |v: Value| {
-            if ucode::whole(&v).is_some() {
-                v
-            } else {
-                json!(0)
-            }
+            if uc::whole(&v).is_some() { v } else { json!(0) }
         };
         let d = num(ucode::index(row, cr)?);
         let u = num(ucode::index(row, ct)?);
@@ -205,7 +210,7 @@ pub fn expired(name: &str, now: i64, synced: bool) -> bool {
 
 /// A line's time when the windows and the series read it.
 fn valid(line: &Value, now: i64) -> Option<i128> {
-    let t = line.get("t").and_then(ucode::whole)?;
+    let t = line.get("t").and_then(uc::whole)?;
     line.get("d")
         .filter(|d| d.is_object())
         .map(|_| t)
@@ -222,10 +227,8 @@ pub fn since(lines: &[Value], now: i64) -> Option<i128> {
 
 /// `v[i] ?? 0`.
 fn or_zero(v: &Value, i: usize) -> Value {
-    ucode::index(v, i)
-        .ok()
-        .filter(|x| !x.is_null())
-        .unwrap_or_else(|| json!(0))
+    let x = ucode::index(v, i).ok();
+    x.filter(|x| !x.is_null()).unwrap_or_else(|| json!(0))
 }
 
 /// Each device's bytes over the last 1, 4, 8 and 24 hours: `{ "<mac>": {
@@ -275,10 +278,8 @@ pub fn windows(lines: &[Value], now: i64) -> Map<String, Value> {
 pub fn series(lines: &[Value], mac: &str, now: i64) -> Vec<Value> {
     let mut pts = Vec::new();
     for line in lines {
-        let Some(t) = valid(line, now) else {
-            continue;
-        };
-        let Some(d) = line.get("d").and_then(Value::as_object) else {
+        let (Some(t), Some(d)) = (valid(line, now), line.get("d").and_then(Value::as_object))
+        else {
             continue;
         };
         let (mut down, mut up) = (json!(0), json!(0));
@@ -450,6 +451,22 @@ mod tests {
             )),
             json!({})
         );
+    }
+
+    #[test]
+    fn figures_that_arent_a_list_or_are_one_short() {
+        let odd = vec![json!({"t": NOW, "d": {"a": "x", "b": [7]}})];
+        assert_eq!(
+            Value::Object(windows(&odd, NOW)),
+            json!({"b": {"h1": [7, 0], "h4": [7, 0], "h8": [7, 0], "h24": [7, 0]}})
+        );
+        assert_eq!(series(&odd, "a", NOW), [json!([NOW, 0, 0])]);
+        assert_eq!(series(&odd, "b", NOW), [json!([NOW, 7, 0])]);
+        // a line that isn't one of ours, among them
+        let none = vec![json!({"t": NOW, "d": 5}), json!({"d": {}}), json!(5)];
+        assert_eq!(windows(&none, NOW), Map::new());
+        assert_eq!(series(&none, "", NOW), Vec::<Value>::new());
+        assert_eq!(since(&none, NOW), None);
     }
 
     #[test]

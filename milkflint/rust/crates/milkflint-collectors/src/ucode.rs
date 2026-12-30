@@ -3,18 +3,14 @@
 //! How it compares, adds, indexes and converts the values it reads from
 //! files it doesn't control. Checked in the QEMU VM (ucode 2026.01.16).
 
-use milkflint_core::uc::{self, number};
+use milkflint_core::names::digits;
+use milkflint_core::uc::{self, number, whole};
 use serde_json::{Number, Value};
 
 /// A ucode exception ("left-hand side expression is not an array or
 /// object"): rpcd answers the call with `UnknownError`, a tool stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Throw;
-
-/// A whole number of JSON (`type(v) == 'int'`: `2.0` is a double).
-pub fn whole(v: &Value) -> Option<i128> {
-    uc::whole(v)
-}
 
 /// ucode's `a > b`: text against text by its bytes, whole numbers exactly,
 /// anything else as numbers (NaN is never greater).
@@ -49,18 +45,6 @@ pub fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// ucode's `max(...values)`: the first, replaced by each one greater than
-/// it; `null` for none.
-pub fn max(values: &[Value]) -> Value {
-    let mut best: Option<&Value> = None;
-    for v in values {
-        if best.is_none_or(|b| greater(v, b)) {
-            best = Some(v);
-        }
-    }
-    best.cloned().unwrap_or(Value::Null)
-}
-
 /// A whole number as JSON: 64-bit when it fits, else unsigned (ucode's
 /// integers go up to 2^64 - 1), else a double.
 #[allow(
@@ -77,6 +61,15 @@ pub fn int_json(n: i128) -> Value {
     Number::from_f64(n as f64).map_or(Value::Null, Value::Number)
 }
 
+/// What `null` and a boolean count as beside a whole number.
+fn as_whole(v: &Value) -> Option<i128> {
+    match v {
+        Value::Null => Some(0),
+        Value::Bool(x) => Some(i128::from(u8::from(*x))),
+        other => whole(other),
+    }
+}
+
 /// ucode's `a + b`: text joins when either side is text; numbers (with
 /// `null` 0 and booleans 0/1) add, whole ones exactly; anything else is
 /// NaN, here `null` (JSON has no NaN).
@@ -84,19 +77,10 @@ pub fn add(a: &Value, b: &Value) -> Value {
     if matches!(a, Value::String(_)) || matches!(b, Value::String(_)) {
         return Value::String(uc::template(Some(a)) + &uc::template(Some(b)));
     }
-    let as_int = |v: &Value| match v {
-        Value::Null => Some(0),
-        Value::Bool(x) => Some(i128::from(u8::from(*x))),
-        other => whole(other),
-    };
-    if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
+    if let (Some(x), Some(y)) = (as_whole(a), as_whole(b)) {
         return int_json(x.saturating_add(y));
     }
-    if matches!(a, Value::Array(_) | Value::Object(_))
-        || matches!(b, Value::Array(_) | Value::Object(_))
-    {
-        return Value::Null;
-    }
+    // (a list or an object is NaN)
     Number::from_f64(number(Some(a)) + number(Some(b))).map_or(Value::Null, Value::Number)
 }
 
@@ -104,10 +88,8 @@ pub fn add(a: &Value, b: &Value) -> Value {
 /// 0/1), whole ones exactly; NaN (here `null`) for anything else.
 pub fn sub(a: &Value, b: &Value) -> Value {
     let as_int = |v: &Value| match v {
-        Value::Null => Some(0),
-        Value::Bool(x) => Some(i128::from(u8::from(*x))),
         Value::String(t) => t.trim().parse::<i64>().ok().map(i128::from),
-        other => whole(other),
+        other => as_whole(other),
     };
     if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         return int_json(x.saturating_sub(y));
@@ -130,16 +112,7 @@ pub fn index(v: &Value, i: usize) -> Result<Value, Throw> {
 pub fn index_ref(v: &Value, i: usize) -> Result<Option<&Value>, Throw> {
     match v {
         Value::Array(a) => Ok(a.get(i)),
-        Value::Object(o) => {
-            let key = match i {
-                0 => "0",
-                1 => "1",
-                2 => "2",
-                3 => "3",
-                _ => return Ok(o.get(&i.to_string())),
-            };
-            Ok(o.get(key))
-        }
+        Value::Object(o) => Ok(o.get(&i.to_string())),
         _ => Err(Throw),
     }
 }
@@ -156,36 +129,6 @@ pub fn field<'a>(v: &'a Value, name: &str) -> Result<Option<&'a Value>, Throw> {
     }
 }
 
-/// ucode's `int(text)`: blanks, a sign, decimal digits, the rest ignored;
-/// `None` (NaN) without digits. Out of range saturates.
-pub fn int_of_text(s: &str) -> Option<i64> {
-    let s = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let (negative, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, s.get(1..).unwrap_or_default()),
-        Some(b'+') => (false, s.get(1..).unwrap_or_default()),
-        _ => (false, s),
-    };
-    let mut mag: u64 = 0;
-    let mut any = false;
-    for b in digits.bytes().take_while(u8::is_ascii_digit) {
-        any = true;
-        mag = mag
-            .saturating_mul(10)
-            .saturating_add(u64::from(b.saturating_sub(b'0')));
-    }
-    any.then(|| {
-        if negative {
-            if mag >= i64::MIN.unsigned_abs() {
-                i64::MIN
-            } else {
-                i64::try_from(mag).map_or(i64::MIN, i64::saturating_neg)
-            }
-        } else {
-            i64::try_from(mag).unwrap_or(i64::MAX)
-        }
-    })
-}
-
 /// ucode's `int(v)`: `None` for NaN.
 #[allow(
     clippy::cast_possible_truncation,
@@ -195,7 +138,7 @@ pub fn int_of(v: Option<&Value>) -> Option<i64> {
     match v {
         None | Some(Value::Null) => Some(0),
         Some(Value::Bool(b)) => Some(i64::from(*b)),
-        Some(Value::String(s)) => int_of_text(s),
+        Some(Value::String(s)) => uc::int_text(s),
         Some(Value::Number(n)) => n.as_i64().or_else(|| {
             n.as_u64().map(|_| i64::MAX).or_else(|| {
                 n.as_f64()
@@ -207,18 +150,11 @@ pub fn int_of(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `+text` (ucode's number of a string a program printed): whole when it
-/// has no fraction or exponent, else a double.
+/// `+text` (ucode's number of a string a program printed): whole when it's
+/// only digits, else a double.
 pub fn parse_number(s: &str) -> Option<Value> {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
-        if s.starts_with('-') {
-            if let Ok(n) = s.parse::<i64>() {
-                return Some(Value::Number(n.into()));
-            }
-        } else if let Ok(n) = s.parse::<u64>() {
-            return Some(Value::Number(n.into()));
-        }
+    if let Some(n) = s.parse::<u64>().ok().filter(|_| digits(s)) {
+        return Some(Value::Number(n.into()));
     }
     s.parse::<f64>()
         .ok()
@@ -305,14 +241,6 @@ mod tests {
             sub(&json!(0), &json!(i64::MIN)),
             json!(9_223_372_036_854_775_808_u64)
         );
-        // [ max(1.5, "3", 2), max("abc", 1), max(1, "abc"), max(null, 1),
-        // max(1, null) ] = [ "3", "abc", 1, 1, 1 ]
-        assert_eq!(max(&[json!(1.5), json!("3"), json!(2)]), json!("3"));
-        assert_eq!(max(&[json!("abc"), json!(1)]), json!("abc"));
-        assert_eq!(max(&[json!(1), json!("abc")]), json!(1));
-        assert_eq!(max(&[json!(null), json!(1)]), json!(1));
-        assert_eq!(max(&[json!(1), json!(null)]), json!(1));
-        assert_eq!(max(&[]), json!(null));
         // sort([3, "2", null, 1.5, "abc"], (a, b) => a - b) = [ null, 1.5, "2", 3, "abc" ]
         let mut v = vec![json!(3), json!("2"), json!(null), json!(1.5)];
         v.sort_by(compare);
@@ -323,6 +251,26 @@ mod tests {
         assert!(!greater(&json!("abc"), &json!(1)));
         assert!(!greater(&json!([1]), &json!(0)));
         assert!(greater(&json!(true), &json!(0)));
+        // text against text: by its bytes, not its number
+        assert!(greater(&json!("9"), &json!("10")));
+        assert!(greater_or_equal(&json!("9"), &json!("10")));
+        assert!(!greater_or_equal(&json!("10"), &json!("9")));
+        assert!(greater_or_equal(&json!(2), &json!(2)));
+        assert!(greater_or_equal(&json!(2.5), &json!("2.5")));
+        assert!(!greater_or_equal(&json!("abc"), &json!(0)));
+        // [ [1] + 1, {} - 1, true - null ] = [ NaN, NaN, 1 ]
+        assert_eq!(add(&json!([1]), &json!(1)), json!(null));
+        assert_eq!(sub(&json!({}), &json!(1)), json!(null));
+        assert_eq!(sub(&json!(true), &json!(null)), json!(1));
+        // past 2^64 a double
+        assert_eq!(
+            add(&json!(u64::MAX), &json!(u64::MAX)),
+            json!(36_893_488_147_419_103_000.0)
+        );
+        // no whole number in these, and one that saturates
+        assert_eq!(int_of(Some(&json!([1]))), None);
+        assert_eq!(int_of(Some(&json!(u64::MAX))), Some(i64::MAX));
+        assert_eq!(int_of(None), Some(0));
     }
 
     #[test]
@@ -333,6 +281,7 @@ mod tests {
         assert_eq!(field(&json!(null), "t"), Err(Throw));
         assert_eq!(index(&json!([7, 8]), 1), Ok(json!(8)));
         assert_eq!(index(&json!({"0": 5}), 0), Ok(json!(5)));
+        assert_eq!(index(&json!({"7": 5}), 7), Ok(json!(5)));
         assert_eq!(index(&json!({}), 0), Ok(json!(null)));
         assert_eq!(index(&json!(5), 0), Err(Throw));
         assert_eq!(uc::prop(Some(&json!("x")), "t"), None);
@@ -342,6 +291,10 @@ mod tests {
     fn numbers_a_program_printed() {
         assert_eq!(parse_number("12"), Some(json!(12)));
         assert_eq!(parse_number("0.016"), Some(json!(0.016)));
+        assert_eq!(
+            parse_number("18446744073709551616"),
+            Some(json!(18_446_744_073_709_552_000.0))
+        );
         assert_eq!(
             parse_number("12.000").map(|v| ucjson::to_string(&v)),
             Some("12.0".to_owned())
@@ -356,7 +309,6 @@ mod tests {
     proptest! {
         #[test]
         fn never_panic(s in ".{0,40}") {
-            let _ = int_of_text(&s);
             let _ = parse_number(&s);
             let v = Value::String(s);
             let _ = add(&v, &json!(1));

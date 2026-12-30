@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
 
-use milkflint_sys::{Root, netlink};
+use milkflint_sys::Root;
+use milkflint_sys::netlink::{self, Neighbor};
 
 use super::detect::{Flow, Sample};
 use super::lan::Layout;
@@ -28,11 +29,8 @@ pub(super) fn read(
             .any(|r| r.enabled && matches!(r.device, Source::Mac(_)))
     {
         for family in [netlink::AF_INET, netlink::AF_INET6] {
-            for n in netlink::neighbors(family).map_err(|_| "Device addresses unavailable.")? {
-                if let (Some(addr), Some(ether)) = (n.dst, n.lladdr_text()) {
-                    drop(neighbors.insert(addr, ether));
-                }
-            }
+            let known = netlink::neighbors(family).map_err(|_| "Device addresses unavailable.")?;
+            neighbors.extend(known.iter().filter_map(ether));
         }
     }
     let file = std::fs::File::open(root.path("/proc/net/nf_conntrack")).map_err(|_| MISSING)?;
@@ -43,6 +41,11 @@ pub(super) fn read(
         &neighbors,
         ms,
     )
+}
+
+/// A device's address and its MAC, when the kernel knows both.
+pub(super) fn ether(n: &Neighbor) -> Option<(IpAddr, String)> {
+    n.dst.zip(n.lladdr_text())
 }
 
 pub(super) fn parse(
@@ -58,13 +61,14 @@ pub(super) fn parse(
         line.clear();
         let size = input
             .by_ref()
-            .take(2049)
+            .take(2048)
             .read_line(&mut line)
             .map_err(|_| MISSING)?;
         if size == 0 {
             break;
         }
-        if size > 2048 || !line.ends_with('\n') {
+        // cut short, or longer than any
+        if !line.ends_with('\n') {
             return Err(MISSING);
         }
         if matches!(line.split_ascii_whitespace().nth(2), Some("tcp" | "udp")) {

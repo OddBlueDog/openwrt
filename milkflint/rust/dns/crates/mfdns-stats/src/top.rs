@@ -195,3 +195,27 @@ impl<const K: usize> Table<K> {
         tags.saturating_add(self.slots.capacity().saturating_mul(size_of::<Slot<K>>()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tag is a hash of 32 bits, so two keys can have the same one: each
+    /// is still counted on its own.
+    #[test]
+    fn two_keys_with_one_tag_are_two_keys() {
+        let mut table = Table::<16>::new(8, 7);
+        // (found by trying: the seed keeps anyone outside from doing so)
+        let (first, second) = (b"a114877.example", b"a130574.example");
+        assert_eq!(table.tag(first), table.tag(second));
+        for key in [&first[..], second, second, first, second] {
+            table.add(key, 1);
+        }
+        let mut counts: Vec<_> = table
+            .iter()
+            .map(|entry| (entry.key, entry.count, entry.extra))
+            .collect();
+        counts.sort_by_key(|(_, count, _)| *count);
+        assert_eq!(counts, [(&first[..], 2, 2), (&second[..], 3, 3)]);
+    }
+}

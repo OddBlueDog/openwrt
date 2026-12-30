@@ -4,20 +4,30 @@
 //! lists. Given a query it says what to do ([`Policy::decide`]): answer it
 //! here, with which answer, or pass it to the resolver; and given the
 //! resolver's answer it says whether a CNAME target in it is blocked
-//! ([`Policy::screen`]). With each goes the [`Verdict`]: why.
+//! ([`Policy::screen`]). With each goes the [`Verdict`]: why. Both are
+//! asked for one [`Profile`]: what the asking device is filtered by
+//! ([`Profiles::of`]).
 //!
 //! The order of precedence:
 //!
 //! 1. Protocol rules and special names.
-//! 2. Paused: pass everything on.
-//! 3. The user's allow rules. Nothing overrides them.
-//! 4. The user's block rules.
-//! 5. A list added as an allowlist allows across all lists.
-//! 6. Across blocklists, an explicit `@@` exception wins at equal
+//! 2. An app the profile is kept from ([`Apps`]): blocked, whatever else
+//!    says. A pause, the user's allow rules and observing do not lift it,
+//!    nor keep a CNAME target that is an app's from being blocked.
+//! 3. Paused: pass everything on.
+//! 4. The user's allow rules. No list or block rule overrides them.
+//! 5. The user's block rules. Steps 5 to 7 leave out what the profile
+//!    does not block by.
+//! 6. A list added as an allowlist allows across all lists.
+//! 7. Across blocklists, an explicit `@@` exception wins at equal
 //!    priority. `$important` beats ordinary rules. Exclusions generated
-//!    by `$denyallow` or RPZ passthrough stay local to their list.
-//! 7. Otherwise pass it on and apply 3 to 6 to each CNAME target, using
-//!    the record type of the alias itself.
+//!    by `$denyallow`, RPZ passthrough or dnsmasq's `server=/…/#` stay
+//!    local to their list, and lift its blocks on the names above them
+//!    and its wider ones on the same name.
+//! 8. Otherwise pass it on and apply 2 and 4 to 7 to each CNAME target,
+//!    using the record type of the alias itself.
+//! 9. A name that is not blocked, of a service the profile asks for safe
+//!    results, is asked for under that service's other name ([`Rewrite`]).
 //!
 //! No list can block a protected name ([`PROTECTED`] and the names in
 //! [`Settings::protected`]): that is decided here, where the index is
@@ -32,10 +42,19 @@
 #[cfg(test)]
 extern crate std;
 
+mod apps;
+mod profile;
+mod safe;
 #[cfg(test)]
 mod tests;
 
-use mfdns_index::{Domain, Exact, Index, Kind, ListSet, MAX_DOMAIN};
+pub use apps::{AppDomain, Apps};
+pub use profile::{APPROACH, Client, Profile, Profiles, Restrict, Subnet};
+pub use safe::Rewrite;
+
+use core::cmp::Ordering;
+
+use mfdns_index::{Domain, Exact, Index, Kind, ListSet, MAX_DOMAIN, Scope};
 use mfdns_wire::{
     Answer, Authority, Class, ExtendedError, Name, Query, QueryError, Rcode, RecordType, Reply,
     Response, Ttl,
@@ -136,6 +155,10 @@ pub struct Policy<'a> {
     pub own: Exact<'a>,
     /// The index of the lists; `None` until the first one is built.
     pub index: Option<Index<'a>>,
+    /// The profiles, and who is bound to each.
+    pub profiles: Profiles<'a>,
+    /// The domains of the apps a profile is kept from, or soon will be.
+    pub apps: Apps<'a>,
 }
 
 /// A name or a kind of query that is answered here whatever the rules say.
@@ -163,6 +186,8 @@ pub enum Cause {
     OwnRule,
     /// These lists.
     Lists(ListSet),
+    /// The name is these apps', which the profile is kept from.
+    Apps(u64),
 }
 
 /// Where the rule matched.
@@ -201,13 +226,18 @@ pub enum Verdict {
     Unlisted,
     /// The filter is paused: passed on.
     Paused,
+    /// Asked for under another name, for the profile's safe results.
+    Rewritten(Rewrite),
 }
 
 /// Whether the resolver's answer is to be looked into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    /// Its CNAME targets go through [`Policy::screen`].
+    /// Its CNAME targets may be blocked as a name is, by lists and as an
+    /// app's.
     Aliases,
+    /// Its CNAME targets may be an app's; no list decides them.
+    Apps,
     /// It goes to the device as it comes.
     Nothing,
 }
@@ -219,6 +249,9 @@ pub enum Action {
     Answer(Reply),
     /// Pass it to the resolver.
     Forward(Screen),
+    /// Pass it on asking for the other name, and give the device that
+    /// name's answer as its own.
+    Rewrite(Rewrite),
 }
 
 /// What to do with a lookup, and why.
@@ -261,21 +294,65 @@ impl Sources {
     }
 }
 
+/// The lists whose blocks do not count for a name.
+#[derive(Clone, Copy)]
+struct Excluded<'a, 'd> {
+    /// The lists the profile skips: each is as one that excludes every
+    /// name.
+    skip: ListSet,
+    /// Where the exclusions on the name are, if there are any.
+    exclusions: Option<(Exact<'a>, Domain<'d>, RecordType)>,
+}
+
+impl Excluded<'_, '_> {
+    /// Those for a block on `suffix`, which in the lists of `subtree` is
+    /// on that name and everything under it. A list's exclusion lifts its
+    /// blocks on the names above it. A block on the same name stands, as
+    /// in dnsmasq, unless the exclusion is the narrower of the two: for
+    /// the name alone, or for those under it alone. A block closer to the
+    /// name asked stands.
+    fn at(self, suffix: Domain<'_>, subtree: ListSet) -> ListSet {
+        let Some((table, domain, kind)) = self.exclusions else {
+            return self.skip;
+        };
+        table
+            .matches(domain)
+            .filter(|r| r.kind == Kind::Exclusion && r.types.contains(kind.0))
+            .fold(self.skip, |all, r| {
+                // both are suffixes of one name: as long is the same
+                let lifted = match r.domain.as_bytes().len().cmp(&suffix.as_bytes().len()) {
+                    Ordering::Greater => r.lists,
+                    Ordering::Equal if r.scope != Scope::Subtree => r.lists.intersection(subtree),
+                    Ordering::Equal | Ordering::Less => ListSet::EMPTY,
+                };
+                all.union(lifted)
+            })
+    }
+}
+
 /// The small exact table holds every exception, and any rule with a
 /// priority or a type constraint. Ordinary blocks stay in the hash index.
-fn exact_decision(
-    table: Exact<'_>,
-    domain: Domain<'_>,
+fn exact_decision<'a, 'd>(
+    table: Exact<'a>,
+    domain: Domain<'d>,
     kind: RecordType,
-) -> (Option<Found>, ListSet) {
+    skip: ListSet,
+) -> (Option<Found>, Excluded<'a, 'd>) {
     let mut allow = Sources::default();
     let mut exception = Sources::default();
     let mut important = Sources::default();
     let mut important_exception = Sources::default();
     let mut typed_block = Sources::default();
-    let mut excluded = ListSet::EMPTY;
+    let mut excluded = Excluded {
+        skip,
+        exclusions: None,
+    };
     let applicable = || table.matches(domain).filter(|r| r.types.contains(kind.0));
     for record in applicable() {
+        let lists = record.lists.minus(skip);
+        if lists.is_empty() {
+            continue;
+        }
         let sources = match record.kind {
             Kind::Allow => &mut allow,
             Kind::Exception => &mut exception,
@@ -283,22 +360,29 @@ fn exact_decision(
             Kind::ImportantException => &mut important_exception,
             Kind::Block => &mut typed_block,
             Kind::Exclusion => {
-                excluded = excluded.union(record.lists);
+                excluded.exclusions = Some((table, domain, kind));
                 continue;
             }
         };
-        sources.add(record.lists, record.domain);
+        sources.add(lists, record.domain);
     }
     let block = |sources: Sources, rule| {
-        let lists = sources.lists.minus(excluded);
-        let mut hit = Sources { lists, ..sources }.found()?;
-        // Only a partial exclusion can leave a block with the wrong
-        // suffix. In that case find the first surviving match.
-        if lists != sources.lists {
-            let first = applicable().find(|r| r.kind == rule && !r.lists.is_subset_of(excluded))?;
-            hit.labels = labels(first.domain);
+        let mut left = sources;
+        // An exclusion can take some of the blocks, the first among them.
+        if excluded.exclusions.is_some() && !sources.lists.is_empty() {
+            left = Sources::default();
+            for record in applicable().filter(|r| r.kind == rule) {
+                let subtree = match record.scope {
+                    Scope::Subtree => record.lists,
+                    Scope::Host | Scope::Descendants => ListSet::EMPTY,
+                };
+                left.add(
+                    record.lists.minus(excluded.at(record.domain, subtree)),
+                    record.domain,
+                );
+            }
         }
-        Some(Found::Blocked(hit))
+        left.found().map(Found::Blocked)
     };
     let verdict = allow
         .found()
@@ -370,6 +454,16 @@ fn lookup_domain<'b>(name: &Name, buffer: &'b mut [u8; MAX_DOMAIN]) -> Option<Do
     Domain::for_lookup(name.labels(), buffer).ok()
 }
 
+/// What is left to look for in the answer to a name no list may block: a
+/// CNAME target that is one of the apps `profile` is kept from.
+const fn for_apps(profile: &Profile) -> Screen {
+    if profile.apps == 0 {
+        Screen::Nothing
+    } else {
+        Screen::Apps
+    }
+}
+
 const fn forward(verdict: Verdict, screen: Screen) -> Decision {
     Decision {
         verdict,
@@ -378,20 +472,20 @@ const fn forward(verdict: Verdict, screen: Screen) -> Decision {
 }
 
 impl Policy<'_> {
-    /// What to do with `query`.
-    pub fn decide(&self, query: &Query<'_>) -> Decision {
+    /// What to do with `query` from a device filtered by `profile`.
+    pub fn decide(&self, query: &Query<'_>, profile: &Profile) -> Decision {
         // the rules are about the Internet's names; the other classes
         // carry a few diagnostic queries, which the resolver answers
         if query.class() != Class::IN {
             return forward(Verdict::Unlisted, Screen::Nothing);
         }
-        self.examine(query.name(), query.kind())
+        self.examine(query.name(), query.kind(), profile)
     }
 
     /// What to do with a query of type `kind` for `name`, in the Internet
     /// class: [`Policy::decide`] without the packet, which is also what
     /// "Check a name" asks.
-    pub fn examine(&self, name: &Name, kind: RecordType) -> Decision {
+    pub fn examine(&self, name: &Name, kind: RecordType, profile: &Profile) -> Decision {
         let mut buffer = [0_u8; MAX_DOMAIN];
         let domain = lookup_domain(name, &mut buffer);
         if let Some(special) = self.special(domain, kind) {
@@ -401,36 +495,125 @@ impl Policy<'_> {
                 action: Action::Answer(reply),
             };
         }
-        if self.settings.filtering == Filtering::Paused {
-            return forward(Verdict::Paused, Screen::Nothing);
+        if let Some(found) = domain.and_then(|domain| self.app(domain, profile.apps)) {
+            return Decision {
+                verdict: Verdict::Blocked(found),
+                action: Action::Answer(self.blocked_reply(kind)),
+            };
         }
-        match domain.map_or(Found::Unlisted, |domain| self.find(domain, kind)) {
-            Found::Blocked(found) => self.blocked(found, kind),
-            Found::Allowed(found) => forward(Verdict::Allowed(found), Screen::Nothing),
+        if self.settings.filtering == Filtering::Paused {
+            return forward(Verdict::Paused, for_apps(profile));
+        }
+        let found = domain.map_or(Found::Unlisted, |domain| self.find(domain, kind, profile));
+        if let Found::Blocked(found) = found
+            && self.settings.mode == Mode::Block
+        {
+            return self.blocked(found, kind, profile);
+        }
+        if let Some(decision) = domain.and_then(|domain| self.rewritten(domain, kind, profile)) {
+            return decision;
+        }
+        match found {
+            Found::Blocked(found) => self.blocked(found, kind, profile),
+            Found::Allowed(found) => forward(Verdict::Allowed(found), for_apps(profile)),
             Found::Unlisted => forward(Verdict::Unlisted, Screen::Aliases),
         }
     }
 
-    /// Looks into the resolver's answer to a query that was passed on to
-    /// have it screened: `None` to send it to the device as it is, or
+    /// The safe results `profile` asks for under `domain`, if it is one of
+    /// their names: for addresses, the other name's; no records that would
+    /// send a browser round it.
+    fn rewritten(
+        &self,
+        domain: Domain<'_>,
+        kind: RecordType,
+        profile: &Profile,
+    ) -> Option<Decision> {
+        let rewrite = Rewrite::of(domain.as_bytes(), profile)?;
+        let action = match kind {
+            RecordType::A | RecordType::AAAA => Action::Rewrite(rewrite),
+            RecordType::SVCB | RecordType::HTTPS => {
+                Action::Answer(self.special_reply(Special::Discovery, kind))
+            }
+            _ => return None,
+        };
+        Some(Decision {
+            verdict: Verdict::Rewritten(rewrite),
+            action,
+        })
+    }
+
+    /// Looks into the resolver's answer to a query that was passed on, for
+    /// what `screen` said to: `None` to send it to the device as it is, or
     /// what to do instead because one of its CNAME targets is blocked.
-    pub fn screen(&self, response: &Response<'_>) -> Option<Decision> {
-        if self.settings.filtering == Filtering::Paused || response.class() != Class::IN {
+    pub fn screen(
+        &self,
+        response: &Response<'_>,
+        profile: &Profile,
+        screen: Screen,
+    ) -> Option<Decision> {
+        if screen == Screen::Nothing || response.class() != Class::IN {
+            return None;
+        }
+        let through_alias = |found| Match {
+            through: Through::Alias,
+            ..found
+        };
+        // the apps first: a list that only observes one target must not
+        // keep a later one from being seen
+        let app = response.aliases().find_map(|target| {
+            let mut buffer = [0_u8; MAX_DOMAIN];
+            self.app(lookup_domain(&target, &mut buffer)?, profile.apps)
+        });
+        if let Some(found) = app {
+            return Some(Decision {
+                verdict: Verdict::Blocked(through_alias(found)),
+                action: Action::Answer(self.blocked_reply(response.kind())),
+            });
+        }
+        if screen == Screen::Apps || self.settings.filtering == Filtering::Paused {
             return None;
         }
         response.aliases().find_map(|target| {
             let mut buffer = [0_u8; MAX_DOMAIN];
             let domain = lookup_domain(&target, &mut buffer)?;
-            match self.find(domain, RecordType::CNAME) {
+            match self.find(domain, RecordType::CNAME, profile) {
                 Found::Blocked(found) => {
-                    let through_alias = Match {
-                        through: Through::Alias,
-                        ..found
-                    };
-                    Some(self.blocked(through_alias, response.kind()))
+                    Some(self.blocked(through_alias(found), response.kind(), profile))
                 }
                 Found::Allowed(_) | Found::Unlisted => None,
             }
+        })
+    }
+
+    /// Whether `name` is one of `apps`' names.
+    pub fn is_of_apps(&self, name: &Name, apps: u64) -> bool {
+        let mut buffer = [0_u8; MAX_DOMAIN];
+        apps != 0
+            && lookup_domain(name, &mut buffer)
+                .is_some_and(|domain| self.app(domain, apps).is_some())
+    }
+
+    /// Whether `response`'s name, or a CNAME target in it, is one of
+    /// `apps`' names.
+    pub fn any_of_apps(&self, response: &Response<'_>, apps: u64) -> bool {
+        apps != 0
+            && (self.is_of_apps(response.name(), apps)
+                || response
+                    .aliases()
+                    .any(|target| self.is_of_apps(&target, apps)))
+    }
+
+    /// The match of `domain` among `apps`, if it is one of their names.
+    fn app(&self, domain: Domain<'_>, apps: u64) -> Option<Match> {
+        if apps == 0 {
+            return None;
+        }
+        let (of, labels) = self.apps.of(domain);
+        (of & apps != 0).then_some(Match {
+            cause: Cause::Apps(of & apps),
+            labels,
+            through: Through::Name,
         })
     }
 
@@ -438,25 +621,25 @@ impl Policy<'_> {
     /// query it answers, as over TCP: what [`Policy::decide`] says of its
     /// question now and, where that says to look into the answer, what
     /// [`Policy::screen`] finds there.
-    pub fn review(&self, response: &Response<'_>) -> Decision {
+    pub fn review(&self, response: &Response<'_>, profile: &Profile) -> Decision {
         if response.class() != Class::IN {
             return forward(Verdict::Unlisted, Screen::Nothing);
         }
-        let decision = self.examine(response.name(), response.kind());
+        let decision = self.examine(response.name(), response.kind(), profile);
         match decision.action {
-            Action::Forward(Screen::Aliases) => self.screen(response).unwrap_or(decision),
-            Action::Forward(Screen::Nothing) | Action::Answer(_) => decision,
+            Action::Forward(screen) => self.screen(response, profile, screen).unwrap_or(decision),
+            Action::Answer(_) | Action::Rewrite(_) => decision,
         }
     }
 
     /// A name the rules block: answered so, or only noted.
-    fn blocked(&self, found: Match, kind: RecordType) -> Decision {
+    fn blocked(&self, found: Match, kind: RecordType, profile: &Profile) -> Decision {
         match self.settings.mode {
             Mode::Block => Decision {
                 verdict: Verdict::Blocked(found),
                 action: Action::Answer(self.blocked_reply(kind)),
             },
-            Mode::Observe => forward(Verdict::Observed(found), Screen::Nothing),
+            Mode::Observe => forward(Verdict::Observed(found), for_apps(profile)),
         }
     }
 
@@ -548,7 +731,7 @@ impl Policy<'_> {
     }
 
     /// Steps 3 to 6 for one name.
-    fn find(&self, domain: Domain<'_>, kind: RecordType) -> Found {
+    fn find(&self, domain: Domain<'_>, kind: RecordType, profile: &Profile) -> Found {
         let own = |labels| Match {
             cause: Cause::OwnRule,
             labels,
@@ -570,6 +753,9 @@ impl Policy<'_> {
                 | Kind::Exclusion => {}
             }
         }
+        if profile.blocking == Switch::Off {
+            return Found::Unlisted;
+        }
         if let Some(labels) = own_block {
             return Found::Blocked(own(labels));
         }
@@ -582,16 +768,19 @@ impl Policy<'_> {
         let mut hits = index.hits(domain);
         let first = hits.next();
         let excluded = if hits.clone().may_have_exact() {
-            let (decision, local) = exact_decision(index.exact(), domain, kind);
+            let (decision, local) = exact_decision(index.exact(), domain, kind, profile.skip);
             if let Some(found) = decision {
                 return found;
             }
             local
         } else {
-            ListSet::EMPTY
+            Excluded {
+                skip: profile.skip,
+                exclusions: None,
+            }
         };
         for hit in first.into_iter().chain(hits) {
-            let lists = hit.lists.minus(excluded);
+            let lists = hit.lists.minus(excluded.at(hit.suffix, hit.subtree));
             if !lists.is_empty() {
                 return Found::Blocked(Match {
                     cause: Cause::Lists(lists),

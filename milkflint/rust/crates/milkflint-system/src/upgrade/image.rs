@@ -14,7 +14,7 @@ use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use milkflint_sys::{Cmd, Root, Runner};
+use milkflint_sys::{Cmd, Host, Root, Runner};
 
 use super::added::{Installed, parse_database, world_name};
 use super::wire::Firmware;
@@ -285,21 +285,20 @@ pub(super) fn apk_files(kept: &[String]) -> Vec<String> {
         .collect()
 }
 
-async fn quiet<R: Runner>(runner: &R, cmd: Cmd) -> bool {
-    runner
-        .run(cmd.timeout(TIMEOUT))
-        .await
-        .is_ok_and(|o| o.success())
+/// Mounts or unmounts; whether it worked.
+async fn quiet<R: Runner>(host: &Host<R>, cmd: Cmd) -> bool {
+    host.succeeds(cmd.timeout(TIMEOUT)).await
 }
 
 /// Lets go of an image still mounted (a check that was stopped half-way):
 /// sysupgrade needs the file, and the loop device goes with the mount.
-pub(super) async fn unmount<R: Runner>(root: &Root, runner: &R) {
-    if root
+pub(super) async fn unmount<R: Runner>(host: &Host<R>) {
+    if host
+        .root
         .read_or_empty("/proc/mounts")
         .lines()
         .any(|l| l.split(' ').nth(1) == Some(MOUNT))
-        && !quiet(runner, Cmd::new("/bin/umount").arg(MOUNT)).await
+        && !quiet(host, Cmd::new("/bin/umount").arg(MOUNT)).await
     {
         tracing::warn!("couldn't unmount the firmware image");
     }
@@ -307,21 +306,24 @@ pub(super) async fn unmount<R: Runner>(root: &Root, runner: &R) {
 
 /// The root's partition of a compressed disk image, written out. The
 /// commands are fixed text: no part of them comes from outside.
-async fn partition<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
+async fn partition<R: Runner>(host: &Host<R>) -> io::Result<()> {
+    let root = &host.root;
     let shell = |script: String| {
         Cmd::new("/bin/sh")
             .args(["-c".to_owned(), script])
             .timeout(TIMEOUT)
     };
     let unpack = format!("gzip -cd {IMAGE} 2>/dev/null");
-    let head = runner
+    let head = host
+        .runner
         .run(shell(format!("{unpack} | head -c 17408")))
         .await?
         .stdout;
     let start =
         second_partition(&head).ok_or_else(|| io::Error::other("no image this router knows"))?;
     let from = start.saturating_add(1);
-    let superblock = runner
+    let superblock = host
+        .runner
         .run(shell(format!("{unpack} | tail -c +{from} | head -c 96")))
         .await?
         .stdout;
@@ -330,7 +332,8 @@ async fn partition<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
     if !carry::fits(length, plan::sizes(root, &[])) {
         return Err(io::Error::other("no room to unpack the image's root"));
     }
-    let out = runner
+    let out = host
+        .runner
         .run(shell(format!(
             "{unpack} | tail -c +{from} | head -c {length} > {PARTITION}"
         )))
@@ -348,12 +351,9 @@ async fn partition<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
 ///
 /// # Errors
 /// It isn't an image this can read; it may still be one to install.
-pub(super) async fn open<R: Runner>(
-    root: &Root,
-    runner: &R,
-    kept: &[String],
-) -> io::Result<Contents> {
-    unmount(root, runner).await;
+pub(super) async fn open<R: Runner>(host: &Host<R>, kept: &[String]) -> io::Result<Contents> {
+    let root = &host.root;
+    unmount(host).await;
     for dir in [MOUNT, SCRATCH] {
         let dir = root.path(dir);
         if dir.exists() {
@@ -365,7 +365,7 @@ pub(super) async fn open<R: Runner>(
     let (file, offset) = if let Some(at) = at {
         (IMAGE, at)
     } else {
-        partition(root, runner).await?;
+        partition(host).await?;
         (PARTITION, 0)
     };
     let mount = Cmd::new("/bin/mount").args([
@@ -376,9 +376,9 @@ pub(super) async fn open<R: Runner>(
         file,
         MOUNT,
     ]);
-    let result = if quiet(runner, mount).await {
+    let result = if quiet(host, mount).await {
         let result = take(root, &apk_files(kept));
-        if !quiet(runner, Cmd::new("/bin/umount").arg(MOUNT)).await {
+        if !quiet(host, Cmd::new("/bin/umount").arg(MOUNT)).await {
             tracing::warn!("couldn't unmount the firmware image");
         }
         result
@@ -400,7 +400,7 @@ pub(super) async fn open<R: Runner>(
     reason = "tests"
 )]
 mod tests {
-    use super::super::pretend::{image, member};
+    use super::super::tests::pretend::{image, member};
     use super::*;
 
     fn tar(bytes: &[u8]) -> Option<u64> {
@@ -425,6 +425,8 @@ mod tests {
         let control = member("sysupgrade-x/CONTROL", b"BOARD=x");
         let mut endless = member("sysupgrade-x/CONTROL", b"");
         endless[124..135].copy_from_slice(b"77777777777");
+        let mut no_size = member("sysupgrade-x/CONTROL", b"");
+        no_size[124..135].copy_from_slice(b"99999999999");
         for bytes in [
             Vec::new(),
             b"\x1f\x8b\x08 a gzip".to_vec(),
@@ -436,6 +438,9 @@ mod tests {
             member("sysupgrade-x/root", b""),
             endless,
             image()[..900].to_vec(),
+            // a size that's no number, and members without end
+            no_size,
+            member("sysupgrade-x/CONTROL", b"x").repeat(20),
         ] {
             assert_eq!(tar(&bytes), None);
         }
@@ -476,6 +481,12 @@ mod tests {
         for rel in ["etc/file", "etc/dir/secret", "etc", "etc/none"] {
             assert!(read(&base, rel).is_err(), "{rel}");
         }
+        // nor is anything read that could fill the memory
+        let huge = File::create(base.join("etc/huge")).unwrap();
+        huge.set_len(MAX_FILE).unwrap();
+        assert!(read(&base, "etc/huge").is_err());
+        assert_eq!(files(&base, "etc"), ["dir", "file", "huge", "own"]);
+        assert_eq!(files(&base, "none"), Vec::<String>::new());
     }
 
     #[test]

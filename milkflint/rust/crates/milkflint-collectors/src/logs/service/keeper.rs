@@ -15,17 +15,21 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::append;
 use crate::logs::stations::StationSource;
+use crate::told::Told;
 use milkflint_core::ucjson;
-use milkflint_sys::{Clock, Cmd, Output, Root, Runner, Tz};
+use milkflint_sys::{Cmd, Host, Output, Runner, SystemRunner, Tz, wifi_quiet};
 use milkflint_ubus::{Bus, Notice};
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use super::super::model::debug::{Cake, Softnet, Wan};
+use super::super::model::cake::Cake;
+use super::super::model::debug::{Softnet, Wan};
 use super::super::model::dns::Dns;
 use super::super::model::fmt::{int_of, span};
 use super::super::model::lines::{
@@ -43,8 +47,6 @@ pub const STATE: &str = "/tmp/milkflint-logs/keeper.json";
 const RRM_PID: &str = "/tmp/milkflint-logs/rrm-subscribe.pid";
 /// Its replies' file.
 const RRM_EVENTS: &str = "/tmp/milkflint-logs/rrm-events";
-/// Until when (epoch s) nothing asks the Wi-Fi firmware.
-pub const QUIET_FILE: &str = "/tmp/milkflint/wifi-quiet";
 /// After a firmware-trouble line, no firmware queries for this long.
 pub const QUIET_S: i64 = 120;
 /// The Network Quality probe's file.
@@ -157,48 +159,37 @@ impl LogFile {
         }
     }
 
-    fn open(&self) -> Option<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&self.path)
-            .ok()
+    fn open(&mut self) {
+        self.fd = append::open(&self.path).ok();
+        self.size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
     }
 
-    /// Appends the line made of `parts`, with one write.
+    /// Appends the line made of `parts`, with one write. A line that can't
+    /// be written is lost, and the next one tries the file again.
     pub(crate) fn write(&mut self, parts: &[&[u8]]) {
-        if self.fd.is_none() {
-            self.fd = self.open();
-            if self.fd.is_none() {
-                return;
-            }
-            self.size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
-        }
-        let len = parts.iter().map(|p| p.len()).sum::<usize>();
-        let len = u64::try_from(len).unwrap_or(u64::MAX);
-        if self.size > 0 && self.size.saturating_add(len).saturating_add(1) > self.half {
-            self.fd = None;
-            let mut old = self.path.clone().into_os_string();
-            old.push(".old");
-            if std::fs::rename(&self.path, old).is_ok() {
-                self.size = 0;
-            }
-            self.fd = self.open();
-            if self.fd.is_none() {
-                return;
-            }
-        }
         self.buf.clear();
         for p in parts {
             self.buf.extend_from_slice(p);
         }
         self.buf.push(b'\n');
-        if let Some(fd) = self.fd.as_mut() {
-            if fd.write_all(&self.buf).is_ok() {
-                self.size = self.size.saturating_add(len).saturating_add(1);
-            } else {
-                self.fd = None;
+        let len = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
+        if self.fd.is_none() {
+            self.open();
+        }
+        if self.size > 0 && self.size.saturating_add(len) > self.half {
+            let mut old = self.path.clone().into_os_string();
+            old.push(".old");
+            if std::fs::rename(&self.path, old).is_err() {
+                // it can't be kept: the storage isn't filled with it
+                drop(std::fs::remove_file(&self.path));
             }
+            self.open();
+        }
+        let file = self.fd.as_mut();
+        if file.is_some_and(|f| f.write_all(&self.buf).is_ok()) {
+            self.size = self.size.saturating_add(len);
+        } else {
+            self.fd = None;
         }
     }
 }
@@ -220,25 +211,29 @@ pub(crate) struct Target {
 #[derive(Debug, Default)]
 pub(crate) struct Job {
     pub(crate) pending: Option<tokio::task::JoinHandle<HashMap<String, Output>>>,
-    /// Since when (epoch s) they haven't answered; 0 when they do.
-    pub(crate) stuck: i64,
+    /// Since when (by the steady clock) they haven't answered.
+    pub(crate) stuck: Option<i64>,
 }
 
 /// What the keeper needs from the system.
-#[derive(Debug, Clone)]
-pub struct Env<C, R> {
-    /// Files.
-    pub root: Root,
-    /// Time.
-    pub clock: C,
-    /// Programs.
-    pub runner: R,
+#[derive(Debug)]
+pub struct Env<R = SystemRunner> {
+    /// Files, programs and time.
+    pub host: Host<R>,
     /// ubus.
     pub bus: Bus,
     /// The Wi-Fi station table.
     pub stations: Arc<dyn StationSource>,
     /// A snapshot's load window (1 s).
     pub measure: Duration,
+}
+
+impl<R> Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.host
+    }
 }
 
 /// The counters at the last tick (the debug log).
@@ -258,7 +253,7 @@ pub(crate) struct Slow {
     pub(crate) carrier: Option<i64>,
     pub(crate) timeouts: Option<i64>,
     pub(crate) speed: Option<String>,
-    pub(crate) wan: Vec<(&'static str, Wan)>,
+    pub(crate) wan: Vec<(String, Wan)>,
     pub(crate) svc: Vec<(String, i64)>,
 }
 
@@ -275,8 +270,8 @@ pub(crate) struct Rrm {
 
 /// The keeper.
 #[derive(Debug)]
-pub struct Keeper<C: Clock, R: Runner + Clone + 'static> {
-    pub(crate) env: Env<C, R>,
+pub struct Keeper<R: Runner + 'static> {
+    pub(crate) env: Env<R>,
     pub(crate) args: Args,
     pub(crate) wan: String,
     pub(crate) ifb: String,
@@ -284,7 +279,8 @@ pub struct Keeper<C: Clock, R: Runner + Clone + 'static> {
     pub(crate) tz: Tz,
     state: Map<String, Value>,
     state_dirty: bool,
-    state_warned: bool,
+    /// (the warning is a line of the log it's keeping)
+    state_told: Told,
     state_saved: Duration,
     pub(crate) system: Option<Target>,
     pub(crate) wifi_log: Option<Target>,
@@ -317,7 +313,7 @@ pub struct Keeper<C: Clock, R: Runner + Clone + 'static> {
     dns_out: Vec<(&'static str, Vec<u8>)>,
 }
 
-impl<C: Clock, R: Runner + Clone + 'static> Drop for Keeper<C, R> {
+impl<R: Runner + 'static> Drop for Keeper<R> {
     fn drop(&mut self) {
         if let Some(h) = self.job.pending.take() {
             h.abort();
@@ -338,11 +334,11 @@ fn mark(state: &mut Map<String, Value>, target: Option<&Target>, ms: i64) {
 
 /// The WAN port (`ports wan`: eth1 on the GL-MT6000), whose link, queues
 /// and CAKE the debug counters follow; eth1 when it says nothing usable.
-async fn wan_port(runner: &impl Runner) -> String {
-    let out = runner
+async fn wan_port<R: Runner>(host: &Host<R>) -> String {
+    let out = host
         .run(Cmd::new(PORTS).arg("wan").timeout(Duration::from_secs(10)))
         .await
-        .map_or_else(|_| Vec::new(), |o| o.stdout);
+        .map_or_else(Vec::new, |o| o.stdout);
     let dev = super::super::model::fmt::trim(&out);
     if !dev.is_empty()
         && dev
@@ -355,7 +351,7 @@ async fn wan_port(runner: &impl Runner) -> String {
     }
 }
 
-impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
+impl<R: Runner + 'static> Keeper<R> {
     /// The time now, as logread writes it.
     pub(crate) fn stamp(&self) -> String {
         self.tz.local(self.now()).ctime()
@@ -363,7 +359,12 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
 
     /// Epoch seconds.
     pub(crate) fn now(&self) -> i64 {
-        i64::try_from(self.env.clock.unix_secs()).unwrap_or(i64::MAX)
+        self.env.now()
+    }
+
+    /// Epoch milliseconds, as the system log's lines have them.
+    fn now_ms(&self) -> i64 {
+        i64::try_from(self.env.clock.unix_millis()).unwrap_or(i64::MAX)
     }
 
     /// Monotonic seconds (ucode's `clock(true)`).
@@ -402,25 +403,13 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     }
 
     fn uptime(&self) -> String {
-        let up = self
-            .env
-            .root
-            .read_bytes("/proc/uptime")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let up = self.bytes_of("/proc/uptime");
         let first = up.split(|b| *b == b' ').next().unwrap_or_default();
         span(int_of(first).unwrap_or(0))
     }
 
     fn target(&mut self, path: String) -> Target {
-        let since = self.state.get(&path).and_then(|v| {
-            if v.is_i64() || v.is_u64() {
-                v.as_i64()
-            } else {
-                None
-            }
-        });
+        let since = self.state.get(&path).and_then(Value::as_i64);
         let fresh = since.is_none();
         if fresh {
             let _ = self.state.insert(path.clone(), Value::from(0));
@@ -436,15 +425,8 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     /// Writes the state file (`{ "<log path>": <ms of its last line> }`).
     pub(crate) fn save_state(&mut self) {
         let text = ucjson::to_string(&Value::Object(self.state.clone()));
-        match self.env.root.write_atomic(STATE, text.as_bytes(), 0o644) {
-            // said once: the warning is a line of the log it's keeping
-            Err(e) if !self.state_warned => {
-                warn!("{STATE}: {e}");
-                self.state_warned = true;
-            }
-            Err(_) => {}
-            Ok(()) => self.state_warned = false,
-        }
+        let saved = self.env.root.write_atomic(STATE, text.as_bytes(), 0o644);
+        self.state_told.say(STATE, saved);
         self.state_dirty = false;
         self.state_saved = self.env.clock.monotonic();
     }
@@ -470,7 +452,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                 .read_line(format!("/proc/{pid}/comm"))
                 .unwrap_or_default();
             if comm == "ubus" || comm == "awk" {
-                drop(self.env.runner.run(Cmd::new("/bin/kill").arg(pid)).await);
+                drop(self.env.run(Cmd::new("/bin/kill").arg(pid)).await);
             }
         }
         drop(std::fs::remove_file(self.env.root.path(RRM_PID)));
@@ -478,10 +460,10 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     }
 
     /// Starts: the logs' headers, the state file.
-    pub async fn start(env: Env<C, R>, args: Args) -> Self {
-        let wan = wan_port(&env.runner).await;
+    pub async fn start(env: Env<R>, args: Args) -> Self {
+        let wan = wan_port(&env).await;
         let ifb = format!("ifb4{wan}");
-        let now = i64::try_from(env.clock.unix_secs()).unwrap_or(0);
+        let now = env.now();
         drop(std::fs::create_dir_all(env.root.path(RAM)));
         if args.persist {
             drop(std::fs::create_dir_all(env.root.path(DISK)));
@@ -505,8 +487,8 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             tz,
             state,
             state_dirty: false,
-            state_warned: false,
-            state_saved: Duration::ZERO,
+            state_told: Told::default(),
+            state_saved: env.clock.monotonic(),
             system: None,
             wifi_log: None,
             debug_log: None,
@@ -552,16 +534,12 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         if args.dns {
             k.dns_log = Some(k.target(format!("{dir}/dns.log")));
         }
+        // (since the run before, whose lines' times are in the state)
+        k.clock_set_back(k.now_ms());
         k.save_state();
         k.headers();
+        let leases = k.bytes_of(LEASES);
         if let Some(d) = k.dns.as_mut() {
-            let leases = k
-                .env
-                .root
-                .read_bytes(LEASES)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
             d.read_hosts(&leases);
         }
         k.legacy_rrm().await;
@@ -642,9 +620,9 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         if let Err(e) = self
             .env
             .root
-            .write_atomic(QUIET_FILE, text.as_bytes(), 0o644)
+            .write_atomic(wifi_quiet::FILE, text.as_bytes(), 0o644)
         {
-            warn!("{QUIET_FILE}: {e}");
+            warn!("{}: {e}", wifi_quiet::FILE);
         }
         if !was {
             let stamp = self.stamp();
@@ -672,6 +650,11 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             .unwrap_or(0)
             .saturating_mul(1000)
             .saturating_add(int_of(m.frac).unwrap_or(0));
+        // from before this started, going by its time: the RAM buffer's, or
+        // the clock was set back and this is the first line since
+        if ms <= self.start_ms && self.now_ms() < self.start_ms {
+            self.clock_set_back(ms.saturating_sub(1));
+        }
         // only what happens from now on: the RAM buffer's lines are the past
         let now_on = ms > self.start_ms;
         if now_on && let Some((whole, group)) = fw_trouble(m.rest) {
@@ -778,33 +761,18 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         self.ticks = self.ticks.saturating_add(1);
         self.tz = Tz::load(&self.env.root);
         let now = self.now();
+        self.clock_set_back(self.now_ms());
         if let Some(dns) = self.dns.as_mut() {
             let mut out = std::mem::take(&mut self.dns_out);
-            let read_hosts = dns.tick(now, &mut out);
+            if dns.tick(now, &mut out) {
+                let leases = self.env.root.read_bytes(LEASES).ok().flatten();
+                dns.read_hosts(&leases.unwrap_or_default());
+            }
             self.dns_lines(&mut out);
             self.dns_out = out;
-            if read_hosts {
-                let leases = self
-                    .env
-                    .root
-                    .read_bytes(LEASES)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                if let Some(d) = self.dns.as_mut() {
-                    d.read_hosts(&leases);
-                }
-            }
         }
         if minute && (self.args.wifi || self.args.snapshot) {
-            let leases = self
-                .env
-                .root
-                .read_bytes(LEASES)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            self.names = super::super::model::wifi::names(&leases);
+            self.names = super::super::model::wifi::names(&self.bytes_of(LEASES));
         }
         let mut trouble: Vec<String> = Vec::new();
         if let Some(net) = self.net_rounds() {
@@ -855,6 +823,17 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         }
     }
 
+    /// If the clock was set back to `ms`: what comes now is still new, and
+    /// the firmware isn't left alone until the clock has caught up.
+    fn clock_set_back(&mut self, ms: i64) {
+        self.start_ms = self.start_ms.min(ms);
+        self.quiet_until = self.quiet_until.min((ms / 1000).saturating_add(QUIET_S));
+        let logs = [&mut self.system, &mut self.wifi_log, &mut self.dns_log];
+        for log in logs.into_iter().flatten() {
+            log.since = log.since.min(ms);
+        }
+    }
+
     /// The Network Quality probe's rounds since the last sample; the line
     /// when it's trouble.
     fn net_rounds(&mut self) -> Option<String> {
@@ -884,13 +863,10 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
 
 /// Runs the keeper with these arguments until logread stops (logd
 /// restarted: procd starts it again) or the process is stopped.
-pub async fn run<C: Clock, R: Runner + Clone + 'static>(
-    env: Env<C, R>,
-    command_line: &[String],
-) -> u8 {
+pub async fn run<R: Runner + 'static>(env: Env<R>, command_line: &[String]) -> u8 {
     let args = Args::parse(command_line);
     let bus = env.bus.clone();
-    let programs = env.runner.clone();
+    let programs = Arc::clone(&env.runner);
     let mut k = Keeper::start(env, args).await;
     // -t adds each line's time in ms; -l (more lines than logd holds)
     // prints the RAM buffer first, which -f alone doesn't, then it follows

@@ -8,26 +8,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use milkflint_sys::Clock;
+use milkflint_sys::icmp::checksum;
 use milkflint_sys::sock::Stamped;
 
 /// Fixed echo payload (`8`-byte header + `8`-byte payload = 16 bytes, matching
 /// `bench-prober`).
 const PAYLOAD: [u8; 8] = *b"milkflnt";
 const PACKET_LEN: usize = 8 + PAYLOAD.len();
-
-/// RFC 1071 16-bit ones'-complement ICMP checksum.
-pub fn checksum(p: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for pair in p.chunks(2) {
-        let hi = u32::from(pair.first().copied().unwrap_or(0));
-        let lo = u32::from(pair.get(1).copied().unwrap_or(0));
-        sum = sum.wrapping_add((hi << 8) | lo);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff).wrapping_add(sum >> 16);
-    }
-    u16::try_from(!sum & 0xffff).unwrap_or(0)
-}
 
 /// Builds an ICMP over IPv4 Echo Request packet with `id` and `seq` on the stack.
 pub fn echo_packet(id: u16, seq: u16) -> [u8; PACKET_LEN] {
@@ -88,7 +75,7 @@ fn round_ms(ms: f64) -> Option<f64> {
     clippy::cast_precision_loss,
     reason = "epoch microseconds fit cleanly in f64 milliseconds"
 )]
-fn clock_wall_ms(clock: &impl Clock) -> f64 {
+fn clock_wall_ms(clock: &dyn Clock) -> f64 {
     (clock.unix_micros() as f64) / 1000.0
 }
 
@@ -110,7 +97,7 @@ pub async fn ping_batch(
     targets: &[(Ipv4Addr, Duration)],
     id: u16,
     seq: &mut u16,
-    clock: &impl Clock,
+    clock: &dyn Clock,
 ) -> Option<Vec<Option<f64>>> {
     if targets.is_empty() {
         return Some(Vec::new());
@@ -121,7 +108,6 @@ pub async fn ping_batch(
     while sock.recv_into(&mut buf).is_some() {}
 
     let mut probes: Vec<Pending> = Vec::with_capacity(targets.len());
-    let mut remaining: usize = 0;
     for &(ip, timeout) in targets {
         *seq = seq.wrapping_add(1);
         let s = *seq;
@@ -130,7 +116,6 @@ pub async fn ping_batch(
         let sent_wall = clock_wall_ms(clock);
         let sent = sock.send_to(&pkt, SocketAddr::new(IpAddr::V4(ip), 0));
         let deadline = if sent {
-            remaining = remaining.saturating_add(1);
             sent_mono.checked_add(timeout).unwrap_or(sent_mono)
         } else {
             sent_mono
@@ -144,41 +129,33 @@ pub async fn ping_batch(
         });
     }
 
-    while remaining > 0 {
+    // until each has its answer or is past its deadline
+    loop {
         let now = Instant::now();
-        let mut furthest: Option<Instant> = None;
-        remaining = 0;
-        for p in &probes {
-            if p.rtt.is_none() && now < p.deadline {
-                remaining = remaining.saturating_add(1);
-                furthest = Some(furthest.map_or(p.deadline, |f| f.max(p.deadline)));
-            }
-        }
+        let waiting = probes.iter().filter(|p| p.rtt.is_none());
+        let furthest = waiting.map(|p| p.deadline).filter(|d| now < *d).max();
         let Some(until) = furthest else {
             break;
         };
         sock.wait(until.saturating_duration_since(now)).await;
         while let Some((n, at)) = sock.recv_into(&mut buf) {
-            let Some(raw) = buf.get(..n) else {
-                continue;
-            };
             // the id and sequence say which probe it answers (each probe of the
             // batch has its own); not where it came from: a gateway may answer
             // from another of its addresses, and busybox ping counts that too
-            let Some((_from, rseq)) = reply_match(raw, id) else {
+            let reply = buf.get(..n).and_then(|raw| reply_match(raw, id));
+            let Some((_from, rseq)) = reply else {
                 continue;
             };
             let recv_now = Instant::now();
-            if let Some(p) = probes.iter_mut().find(|p| p.rtt.is_none() && p.seq == rseq) {
-                if recv_now <= p.deadline {
-                    let mono_ms = p.sent_mono.elapsed().as_secs_f64() * 1000.0;
-                    // Prefer kernel SO_TIMESTAMP unless a wall-clock step moved it out of bounds.
-                    let ms = at
-                        .filter(|&ts| ts >= p.sent_wall && (ts - p.sent_wall) <= mono_ms + 5.0)
-                        .map_or(mono_ms, |ts| ts - p.sent_wall);
-                    p.rtt = round_ms(ms);
-                }
-                remaining = remaining.saturating_sub(1);
+            if let Some(p) = probes.iter_mut().find(|p| p.rtt.is_none() && p.seq == rseq)
+                && recv_now <= p.deadline
+            {
+                let mono_ms = p.sent_mono.elapsed().as_secs_f64() * 1000.0;
+                // Prefer kernel SO_TIMESTAMP unless a wall-clock step moved it out of bounds.
+                let ms = at
+                    .filter(|&ts| ts >= p.sent_wall && (ts - p.sent_wall) <= mono_ms + 5.0)
+                    .map_or(mono_ms, |ts| ts - p.sent_wall);
+                p.rtt = round_ms(ms);
             }
         }
     }
@@ -197,6 +174,7 @@ pub async fn ping_batch(
 )]
 mod tests {
     use super::*;
+    use milkflint_sys::{FakeClock, SystemClock};
     use proptest::prelude::*;
 
     fn fake_ipv4_reply(src: [u8; 4], id: u16, seq: u16, ihl_words: u8, icmp_type: u8) -> Vec<u8> {
@@ -240,6 +218,10 @@ mod tests {
         // Invalid IHL < 5
         let bad_ihl = fake_ipv4_reply([1, 1, 1, 1], 42, 9, 4, 0);
         assert_eq!(reply_match(&bad_ihl, 42), None);
+        // not IPv4
+        let mut v6 = ok;
+        v6[0] = 0x65;
+        assert_eq!(reply_match(&v6, 42), None);
     }
 
     #[test]
@@ -248,6 +230,77 @@ mod tests {
         assert_eq!(round_ms(9.9306), Some(9.931));
         assert_eq!(round_ms(-0.5), Some(0.0));
         assert_eq!(round_ms(f64::NAN), None);
+    }
+
+    /// Over the loopback, where the test may open a raw socket.
+    #[tokio::test]
+    async fn several_pinged_at_once() {
+        let lo = |n: u8, ms: u64| (Ipv4Addr::new(127, 0, 0, n), Duration::from_millis(ms));
+        let mut seq = u16::MAX;
+        assert_eq!(
+            ping_batch(&[], 7, &mut seq, &SystemClock).await,
+            Some(Vec::new())
+        );
+        // the last two have no time to answer in; the first is still waited for
+        let targets = [
+            lo(1, 2000),
+            lo(2, 2000),
+            lo(3, 0),
+            (Ipv4Addr::BROADCAST, Duration::ZERO),
+        ];
+        let got = ping_batch(&targets, 7, &mut seq, &SystemClock).await;
+        if Stamped::icmp().is_err() {
+            assert_eq!(got, None);
+            return;
+        }
+        let got = got.unwrap();
+        assert_eq!(seq, 3, "each has its own number, past 65535 too");
+        for ms in &got[..2] {
+            assert!(ms.is_some_and(|ms| ms < 2000.0), "{got:?}");
+        }
+        assert_eq!(got[2..], [None, None]);
+        // nobody in time at all
+        assert_eq!(
+            ping_batch(&targets[2..], 7, &mut seq, &SystemClock).await,
+            Some(vec![None, None])
+        );
+        // a clock that was stepped since: the time that passed counts
+        let stepped = ping_batch(&targets[..1], 7, &mut seq, &FakeClock::new(0)).await;
+        assert!(stepped.unwrap()[0].is_some_and(|ms| ms < 2000.0));
+    }
+
+    /// The gateway is waited for less long than the others. Its answer when
+    /// it's no longer waited for changes nothing for them.
+    #[tokio::test]
+    async fn a_late_answer_ends_no_other_wait() {
+        // an ICMP socket and the tests' link: only as root in their container
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        let nobody = Ipv4Addr::new(192, 0, 2, 77);
+        let targets = [
+            (nobody, Duration::from_millis(50)),
+            (nobody, Duration::from_secs(5)),
+            (nobody, Duration::from_secs(5)),
+        ];
+        let (id, mut seq) = (0x7a11, 100);
+        let answers = async {
+            let sock = Stamped::icmp().unwrap();
+            // the first one's comes between the others', and too late
+            for answered in [102, 101, 103] {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let mut answer = echo_packet(id, answered);
+                answer[0] = 0;
+                answer[2..4].fill(0);
+                let sum = checksum(&answer);
+                answer[2..4].copy_from_slice(&sum.to_be_bytes());
+                assert!(sock.send_to(&answer, SocketAddr::from(([127, 0, 0, 1], 0))));
+            }
+        };
+        let (rtts, ()) = tokio::join!(ping_batch(&targets, id, &mut seq, &SystemClock), answers);
+        let rtts = rtts.unwrap();
+        assert_eq!(rtts[0], None);
+        assert!(rtts[1].is_some() && rtts[2].is_some(), "{rtts:?}");
     }
 
     proptest! {

@@ -15,18 +15,19 @@
 //! (`null`: no reply within [`LOST_MS`]), and the last second's figures to
 //! `live-probes.json`. Exit 1 without a run to probe or a raw socket.
 
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use milkflint_core::{inet, ucjson};
+use milkflint_core::inet;
+use milkflint_sys::icmp::checksum;
+use milkflint_sys::resolv;
 use milkflint_sys::sock::Stamped;
-use milkflint_sys::uci::{Uci, UciValue};
+use milkflint_sys::uci::UciValue;
 use serde_json::{Map, Value, json};
 
-use crate::model::{REQUEST, RUNS};
-use crate::os;
-use crate::{dnswire, uv};
+use crate::model::dotted;
+use crate::os::{self, Lines, Sent, ToolEnv, ToolRun};
+use crate::uv;
 
 /// Pings a second to each target.
 pub const RATE: f64 = 5.0;
@@ -39,34 +40,11 @@ pub const FAR: [(&str, &str); 3] = [
     ("us", "nj-us-ping.vultr.com"),
 ];
 
-/// `/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/`.
-pub fn is_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// `/^[A-Za-z0-9.-]{1,253}$/`.
 pub fn host_name(s: &str) -> bool {
     (1..=253).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-}
-
-/// The ICMP checksum of `p`.
-pub fn checksum(p: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for pair in p.chunks(2) {
-        let hi = u32::from(pair.first().copied().unwrap_or(0));
-        let lo = u32::from(pair.get(1).copied().unwrap_or(0));
-        sum = sum.wrapping_add((hi << 8) | lo);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff).wrapping_add(sum >> 16);
-    }
-    u16::try_from(!sum & 0xffff).unwrap_or(0)
 }
 
 /// An echo request: `id`, `seq`, then `milkflnt`.
@@ -101,8 +79,7 @@ pub fn reply_seq(d: &[u8], id: u16) -> Option<u16> {
 struct Probe {
     key: String,
     n: i64,
-    sent: f64,
-    wall: f64,
+    sent: Sent,
 }
 
 /// `int(x)` as a value (`null` for NaN).
@@ -137,12 +114,11 @@ impl Book {
     }
 
     /// A probe sent as `seq`.
-    pub fn sent(&mut self, seq: u16, key: &str, n: i64, sent: f64, wall: f64) {
+    pub fn sent(&mut self, seq: u16, key: &str, n: i64, sent: Sent) {
         let p = Probe {
             key: key.to_owned(),
             n,
             sent,
-            wall,
         };
         if let Some(slot) = self.pending.iter_mut().find(|(s, _)| *s == seq) {
             slot.1 = p;
@@ -159,29 +135,15 @@ impl Book {
         }
     }
 
-    /// The reply to `seq`, received at `at` (wall clock, ms); `false` when
-    /// nothing is waiting for it.
-    pub fn answered(&mut self, seq: u16, at: f64) -> bool {
-        self.answered_at(seq, at, None)
-    }
-
-    /// Like [`Self::answered`], falling back to `now_mono` when an NTP step
-    /// makes the wall-clock receive timestamp earlier than the send timestamp.
-    pub fn answered_at(&mut self, seq: u16, at: f64, now_mono: Option<f64>) -> bool {
+    /// The reply to `seq`, stamped `stamp` (wall clock, ms) and read at `now`
+    /// (steady); `false` when nothing is waiting for it.
+    pub fn answered(&mut self, seq: u16, stamp: Option<f64>, now: f64) -> bool {
         let Some(i) = self.pending.iter().position(|(s, _)| *s == seq) else {
             return false;
         };
         let p = self.pending.remove(i).1;
-        let diff = if at >= p.wall {
-            at - p.wall
-        } else {
-            now_mono.map_or(0.0, |m| (m - p.sent).max(0.0))
-        };
-        // two roundings, as ucode's `(at - wall) * 100 + 0.5`
-        let scaled = diff * 100.0;
-        let shifted = scaled + 0.5;
-        let rtt = uv::trunc(shifted).map_or(Value::Null, |v| uv::double(uv::f(v) / 100.0));
-        self.push(&p.key, json!([p.n, int_v(p.sent), rtt]));
+        let rtt = os::rounded(p.sent.took(stamp, now), 100.0);
+        self.push(&p.key, json!([p.n, int_v(p.sent.at), rtt]));
         true
     }
 
@@ -189,10 +151,10 @@ impl Book {
     pub fn expire(&mut self, t: f64) {
         let (lost, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|(_, p)| t - p.sent >= LOST_MS);
+            .partition(|(_, p)| t - p.sent.at >= LOST_MS);
         self.pending = kept;
         for (_, p) in lost {
-            self.push(&p.key, json!([p.n, int_v(p.sent), null]));
+            self.push(&p.key, json!([p.n, int_v(p.sent.at), null]));
         }
     }
 
@@ -236,35 +198,30 @@ struct Target {
     n: i64,
 }
 
-/// What the prober runs on.
-pub type ProbeEnv = os::ToolEnv;
-
-impl ProbeEnv {
-    /// An IPv4 address for `host` (itself when it's one), as the prober
-    /// looked it up.
-    async fn resolve4(&self, host: Option<&str>) -> Option<String> {
-        let host = host?;
-        if is_ipv4(host) {
+impl ToolEnv {
+    /// An IPv4 address for `host` (itself when it's one), looked up in 2 s
+    /// at most; none when a filter gave its own
+    /// ([`resolv::is_another_host`]).
+    async fn resolve4(&self, host: &str) -> Option<String> {
+        if dotted(host) {
             return Some(host.to_owned());
         }
         if !host_name(host) {
             return None;
         }
-        let servers = dnswire::nameservers(&self.root.read_or_empty("/etc/resolv.conf"));
-        let id = self
-            .entropy
-            .bytes(2)
-            .and_then(|b| <[u8; 2]>::try_from(b).ok())
-            .map_or(0, u16::from_be_bytes);
-        let a = dnswire::resolve(&servers, host, id).await?;
-        Some(inet::ntop(&inet::Ip::V4(a.octets())))
+        let servers = resolv::nameservers(&self.host.root.read_or_empty("/etc/resolv.conf"));
+        let answers = resolv::query(&servers, &[host.to_owned()], Duration::from_secs(2)).await;
+        answers
+            .into_iter()
+            .flat_map(|(_, record)| record.a)
+            .find(|a| a.parse().is_ok_and(resolv::is_another_host))
     }
 
     /// Network Quality's ping target (`1.1.1.1` when none is set; a list
     /// is none).
     fn ping_target(&self) -> Option<String> {
-        let pkg = Uci::new(self.root.clone()).load("milkflint").ok().flatten();
-        match pkg
+        let settings = self.host.uci("milkflint");
+        match settings
             .as_ref()
             .and_then(|p| p.get("netquality", "ping_target"))
         {
@@ -288,12 +245,20 @@ fn v4(ip: &str) -> Option<SocketAddr> {
     }
 }
 
+/// The far host for the region the run asks for (the first when it asks for
+/// none of them).
+fn far_host(req: &Value) -> &'static str {
+    let region = uv::get(uv::get(req, "options"), "latency").as_str();
+    let far = FAR.iter().find(|(k, _)| Some(*k) == region);
+    far.map_or(FAR[0].1, |(_, host)| *host)
+}
+
 /// What to ping: the members (IPv4 only, for now), the WAN ping target and
 /// the far host.
-async fn targets(env: &ProbeEnv, req: &Value) -> Vec<Target> {
+async fn targets(env: &ToolEnv, req: &Value) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     for m in uv::list(uv::get(req, "members")) {
-        if let Some(ip) = uv::get(m, "ip").as_str().filter(|ip| is_ipv4(ip)) {
+        if let Some(ip) = uv::get(m, "ip").as_str().filter(|ip| dotted(ip)) {
             let key = uv::get(m, "id").clone();
             out.push(Target {
                 name: milkflint_core::uc::template(Some(&key)),
@@ -303,49 +268,37 @@ async fn targets(env: &ProbeEnv, req: &Value) -> Vec<Target> {
             });
         }
     }
-    if let Some(ip) = env.resolve4(env.ping_target().as_deref()).await {
-        out.push(Target {
-            key: json!("wan"),
-            name: "wan".to_owned(),
-            ip,
-            n: 0,
-        });
-    }
-    let latency = uv::get(uv::get(req, "options"), "latency").as_str();
-    let far = FAR
-        .iter()
-        .find(|(k, _)| Some(*k) == latency)
-        .map_or(FAR[0].1, |(_, h)| *h);
-    if let Some(ip) = env.resolve4(Some(far)).await {
-        out.push(Target {
-            key: json!("far"),
-            name: "far".to_owned(),
-            ip,
-            n: 0,
-        });
+    let far = far_host(req).to_owned();
+    for (name, host) in [("wan", env.ping_target()), ("far", Some(far))] {
+        let Some(host) = host else { continue };
+        if let Some(ip) = env.resolve4(&host).await {
+            out.push(Target {
+                key: json!(name),
+                name: name.to_owned(),
+                ip,
+                n: 0,
+            });
+        }
     }
     out
 }
 
 /// A run's pings: the socket, the book, the files.
 struct Pinger<'a> {
-    env: &'a ProbeEnv,
-    dir: String,
+    env: &'a ToolEnv,
+    run: ToolRun,
     sock: Stamped,
     id: u16,
     book: Book,
-    out: Option<std::fs::File>,
-    runner: Option<i64>,
-    end: f64,
+    out: Lines,
 }
 
 impl Pinger<'_> {
     /// The replies waiting.
     fn receive(&mut self) {
-        while let Some((d, at)) = self.sock.recv(256) {
+        while let Some((d, stamp)) = self.sock.recv(256) {
             if let Some(seq) = reply_seq(&d, self.id) {
-                let at = at.unwrap_or_else(|| self.env.clock.wall_ms());
-                let _ = self.book.answered_at(seq, at, Some(self.env.now()));
+                let _ = self.book.answered(seq, stamp, self.env.now());
             }
         }
     }
@@ -353,38 +306,21 @@ impl Pinger<'_> {
     /// The second's figures, to the files.
     fn flush(&mut self, t: f64) {
         let (second, figures) = self.book.flush(t);
-        if let Some(f) = self.out.as_mut() {
-            let mut text = ucjson::to_string(&second);
-            text.push('\n');
-            drop(f.write_all(text.as_bytes()));
-        }
+        self.out.push(&second);
         os::save_json(
-            &self.env.root,
-            &format!("{}/live-probes.json", self.dir),
+            &self.env.host.root,
+            &format!("{}/live-probes.json", self.run.dir),
             &figures,
         );
     }
 
-    /// The run is over: it ended, was stopped, or the runner is gone.
-    fn over(&self, t: f64) -> bool {
-        t >= self.end
-            || os::exists(&self.env.root, &format!("{}/end.json", self.dir))
-            || os::exists(&self.env.root, &format!("{}/stop", self.dir))
-            || !self
-                .runner
-                .is_some_and(|p| os::runner_alive(&self.env.root, p))
-    }
-
     /// Pings until the run is over, then waits for the replies on their
     /// way, `LOST_MS` at most.
-    async fn probe(&mut self, mut targets: Vec<Target>, t0: f64) {
+    async fn probe(&mut self, mut targets: Vec<Target>) {
         let env = self.env;
+        let t0 = uv::num(uv::get(&self.run.req, "t0"));
         let count = targets.len();
-        let gap = if count == 0 {
-            1000.0
-        } else {
-            1000.0 / RATE / uv::f(i64::try_from(count).unwrap_or(1))
-        };
+        let gap = 1000.0 / RATE / uv::f(i64::try_from(count).unwrap_or(1));
         let mut seq: u16 = 0;
         let mut next_send = uv::max(env.now(), t0);
         let mut turn: usize = 0;
@@ -393,11 +329,12 @@ impl Pinger<'_> {
         let mut next_check = 0.0;
         loop {
             let t = env.now();
-            // whether the run is over: four times a second is soon enough
+            // Poll the stop file and runner four times a second. The
+            // scheduled end can be sooner than the next poll.
             if drain_until.is_none() && t >= next_check {
-                next_check = t + 250.0;
-                if self.over(t) {
-                    drain_until = Some(t + LOST_MS);
+                next_check = uv::min(t + 250.0, self.run.end);
+                if env.over(&self.run, t) {
+                    drain_until = Some(uv::min(t, self.run.end) + LOST_MS);
                 }
             }
             if let Some(d) = drain_until
@@ -409,21 +346,24 @@ impl Pinger<'_> {
                 && t >= next_send
                 && let Some(x) = targets.get_mut(turn)
             {
+                let sent = Sent::now(env.host.clock.as_ref());
+                // A stop-file check or a deschedule can itself take us
+                // past the end. Don't count an extra ping as loss.
+                if sent.at >= self.run.end {
+                    continue;
+                }
                 seq = seq.wrapping_add(1);
                 let n = x.n;
                 x.n = x.n.saturating_add(1);
-                self.book
-                    .sent(seq, &x.name, n, env.now(), env.clock.wall_ms());
-                if let Some(to) = v4(&x.ip) {
-                    let _ = self.sock.send_to(&echo(self.id, seq), to);
-                }
+                self.book.sent(seq, &x.name, n, sent);
+                let _sent = v4(&x.ip).is_some_and(|to| self.sock.send_to(&echo(self.id, seq), to));
                 turn = turn.saturating_add(1).checked_rem(count).unwrap_or(0);
                 next_send += gap;
-                if next_send < t {
-                    next_send = t + gap;
+                if next_send < sent.at {
+                    next_send = sent.at + gap;
                 }
             }
-            let next_event = drain_until.unwrap_or(next_send);
+            let next_event = drain_until.unwrap_or_else(|| uv::min(next_send, next_check));
             let wait = uv::max(
                 1.0,
                 uv::trunc(uv::min(next_event, next_flush) - env.now()).map_or(1.0, uv::f),
@@ -447,30 +387,23 @@ impl Pinger<'_> {
 }
 
 /// Probes the run `request.json` names; the exit code.
-pub async fn run(env: &ProbeEnv) -> u8 {
-    let req = os::load_json(&env.root, REQUEST);
-    let Some(id) = uv::get(&req, "id")
-        .as_str()
-        .filter(|s| crate::model::valid_run_id(s))
-    else {
+pub async fn run(env: &ToolEnv) -> u8 {
+    let Some(run) = env.run("prober") else {
         return 1;
     };
-    let dir = format!("{RUNS}/{id}");
-    os::write(
-        &env.root,
-        &format!("{dir}/prober.pid"),
-        &env.pid.to_string(),
-    );
-    let targets = targets(env, &req).await;
+    let targets = targets(env, &run.req).await;
     let list: Vec<Value> = targets
         .iter()
         .map(|x| json!({ "key": x.key, "ip": x.ip }))
         .collect();
     os::save_json(
-        &env.root,
-        &format!("{dir}/probes-targets.json"),
+        &env.host.root,
+        &format!("{}/probes-targets.json", run.dir),
         &Value::Array(list),
     );
+    if targets.is_empty() {
+        return 0;
+    }
     let Ok(sock) = Stamped::icmp() else {
         return 1;
     };
@@ -481,22 +414,16 @@ pub async fn run(env: &ProbeEnv) -> u8 {
         sock,
         id: echo_id(env.pid),
         book: Book::new(targets.iter().map(|x| x.name.as_str())),
-        out: std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(env.root.path(format!("{dir}/probes.jsonl")))
-            .ok(),
-        runner: os::pid_file(&env.root, &format!("{dir}/runner.pid")),
-        end: uv::num(uv::get(&req, "end")),
-        dir,
+        out: Lines::open(&env.host.root, &format!("{}/probes.jsonl", run.dir)),
+        run,
     };
-    p.probe(targets, uv::num(uv::get(&req, "t0"))).await;
+    p.probe(targets).await;
     0
 }
 
 /// `bench-prober`.
 pub fn main() -> u8 {
-    os::block_on(async { run(&ProbeEnv::system()).await }).unwrap_or(1)
+    milkflint_sys::block_on(async { run(&ToolEnv::system()).await }).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -511,9 +438,10 @@ pub fn main() -> u8 {
 )]
 mod tests {
     use super::*;
-    use milkflint_sys::Root;
+    use crate::os::tests::{Jumping, Running, lines_of, router_with_run, tool_env};
+    use milkflint_core::ucjson;
+    use milkflint_sys::{Clock, Host, SystemClock, SystemRunner};
     use proptest::prelude::*;
-    use std::sync::Arc;
 
     #[test]
     fn echo_requests_and_replies() {
@@ -534,17 +462,18 @@ mod tests {
         assert_eq!(reply_seq(&reply, 0x1234), None);
         assert_eq!(reply_seq(&reply[..27], 0x1234), None);
         assert_eq!(reply_seq(&[], 0), None);
+        // a header shorter than there is
+        reply[20] = 0;
+        let short = [&[0x44; 16], &reply[20..]].concat();
+        assert_eq!(reply_seq(&short, 0x1234), None);
         assert_eq!(echo_id(0x1_2345), 0x2345);
     }
 
     #[test]
     fn addresses_and_names() {
-        assert!(is_ipv4("1.1.1.1") && is_ipv4("999.0.0.01"));
+        assert!(dotted("1.1.1.1") && dotted("999.0.0.01"));
         assert!(
-            !is_ipv4("1.1.1")
-                && !is_ipv4("1.1.1.1.")
-                && !is_ipv4("1.1.1.1234")
-                && !is_ipv4("a.b.c.d")
+            !dotted("1.1.1") && !dotted("1.1.1.1.") && !dotted("1.1.1.1234") && !dotted("a.b.c.d")
         );
         assert!(
             host_name("lon-gb-ping.vultr.com")
@@ -553,20 +482,38 @@ mod tests {
                 && !host_name(&"a".repeat(254))
         );
         assert!(
-            v4("192.168.1.2").is_some() && v4("999.0.0.1").is_none() && v4("01.2.3.4").is_none()
+            v4("192.168.1.2").is_some()
+                && v4("999.0.0.1").is_none()
+                && v4("01.2.3.4").is_none()
+                && v4("::1").is_none()
         );
+    }
+
+    #[test]
+    fn the_far_host_is_the_regions() {
+        for (region, host) in FAR {
+            assert_eq!(far_host(&json!({ "options": { "latency": region } })), host);
+        }
+        assert_eq!(far_host(&json!({})), FAR[0].1);
+    }
+
+    fn sent(at: f64, wall: f64) -> Sent {
+        Sent { at, wall }
     }
 
     #[test]
     fn a_second_of_probes() {
         let mut b = Book::new(["m1", "wan", "far"]);
-        b.sent(1, "m1", 0, 1000.4, 5000.0);
-        b.sent(2, "wan", 0, 1040.0, 5040.0);
-        b.sent(3, "far", 0, 1080.0, 5080.0);
-        b.sent(4, "m1", 1, 1120.0, 5120.0);
-        assert!(b.answered(2, 5052.345));
-        assert!(!b.answered(2, 5052.345));
-        assert!(b.answered(1, 5000.25));
+        b.sent(1, "m1", 0, sent(1000.4, 5000.0));
+        b.sent(2, "wan", 0, sent(1040.0, 5040.0));
+        b.sent(3, "far", 0, sent(1080.0, 5080.0));
+        b.sent(4, "m1", 1, sent(1120.0, 5120.0));
+        assert!(b.answered(2, Some(5052.345), 1060.0));
+        assert!(!b.answered(2, Some(5052.345), 1060.0));
+        assert!(b.answered(1, Some(5000.25), 1060.0));
+        // three seconds for a reply: the last one's aren't over
+        b.expire(4080.0);
+        assert!(!b.idle());
         b.expire(4130.0);
         let (second, figures) = b.flush(4100.9);
         assert_eq!(
@@ -590,19 +537,255 @@ mod tests {
         assert_eq!(median(vec![3.0, 1.0, 2.0]), Some(2.0));
     }
 
+    #[test]
+    fn the_wall_clock_set_before_a_reply() {
+        let mut b = Book::new(["wan", "wan"]);
+        b.sent(1, "wan", 0, sent(1000.0, 5000.0));
+        b.sent(1, "wan", 1, sent(1200.0, 5200.0));
+        b.sent(2, "new", 0, sent(1300.0, 5300.0));
+        // NTP set the clock back meanwhile: the steady one's time then
+        assert!(b.answered(1, Some(90.0), 1212.5));
+        // or an hour forward
+        assert!(b.answered(2, Some(3_605_300.0), 1307.0));
+        let (second, _) = b.flush(2000.0);
+        assert_eq!(
+            second["r"],
+            json!({ "wan": [[1, 1200, 12.5]], "new": [[0, 1300, 7.0]] })
+        );
+    }
+
+    #[test]
+    fn nothing_to_probe() {
+        // on the router itself, without a run
+        assert_eq!(main(), 1);
+    }
+
+    /// A name server at `addr` answering every question with `address`,
+    /// through an alias.
+    fn name_server(addr: &str, address: [u8; 4]) {
+        let sock = std::net::UdpSocket::bind(addr).unwrap();
+        drop(std::thread::spawn(move || {
+            let mut q = [0_u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut q) {
+                let mut a = q[..n].to_vec();
+                a[2] |= 0x80;
+                if q[n - 3] == 1 {
+                    a[7] = 2;
+                    a.extend_from_slice(b"\xc0\x0c\0\x05\0\x01\0\0\0\x3c\0\x04\x01a\x01b\0");
+                    a[n + 11] = 5;
+                    a.extend_from_slice(b"\x01a\x01b\0\0\x01\0\x01\0\0\0\x3c\0\x04");
+                    a.extend_from_slice(&address);
+                }
+                let _ = sock.send_to(&a, from);
+            }
+        }));
+    }
+
     #[tokio::test]
-    async fn no_run_no_probes() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = ProbeEnv {
-            root: Root::at(dir.path()),
-            clock: Arc::new(os::SystemBenchClock),
-            entropy: Arc::new(os::SystemEntropy),
-            pid: 77,
+    async fn a_run_is_probed() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        name_server("127.0.0.31:53", [127, 0, 0, 1]);
+        let now = ToolEnv::system().now();
+        let (_tmp, root, dir) = router_with_run(json!({
+            "t0": now, "end": now + 1500.0, "options": { "latency": "eu" },
+            "members": [{ "id": "m1", "ip": "127.0.0.2" }, { "id": "m2", "ip": "fe80::1" }],
+        }));
+        root.mkdir_all("/etc/config");
+        os::write(&root, "/etc/resolv.conf", "nameserver 127.0.0.31\n");
+        os::write(
+            &root,
+            "/etc/config/milkflint",
+            "config netquality 'netquality'\n\toption ping_target '127.0.0.3'\n",
+        );
+        let env = tool_env(&root);
+        assert_eq!(run(&env).await, 0);
+        // a filter's answer for the far host is no target
+        assert_eq!(
+            os::load_json(&root, &format!("{dir}/probes-targets.json")),
+            json!([{ "key": "m1", "ip": "127.0.0.2" }, { "key": "wan", "ip": "127.0.0.3" }])
+        );
+        let mut answered = [0, 0];
+        let seconds = lines_of(&root, &format!("{dir}/probes.jsonl"));
+        assert_eq!(seconds.len(), 2, "a line a second");
+        for second in seconds {
+            for (key, count) in ["m1", "wan"].iter().zip(&mut answered) {
+                for probe in uv::list(&second["r"][key]) {
+                    assert_eq!(probe[0], json!(*count), "{second}");
+                    assert!(probe[2].as_f64().is_some_and(|ms| ms < 1000.0), "{second}");
+                    *count += 1;
+                }
+            }
+        }
+        assert!((6..=8).contains(&answered[0]) && (6..=8).contains(&answered[1]));
+        let live = os::load_json(&root, &format!("{dir}/live-probes.json"));
+        assert_eq!(live["m1"][1], 0);
+    }
+
+    /// The router's clock, five seconds on from the twentieth look: the
+    /// prober was held up that long.
+    #[derive(Debug, Default)]
+    struct HeldUp(std::sync::atomic::AtomicU32);
+
+    impl Clock for HeldUp {
+        fn monotonic(&self) -> Duration {
+            let looks = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SystemClock.monotonic() + Duration::from_secs(if looks < 20 { 0 } else { 5 })
+        }
+        fn unix_micros(&self) -> u64 {
+            SystemClock.unix_micros()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prober_held_up_doesnt_send_what_it_missed() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        let now = ToolEnv::system().now();
+        let (_tmp, root, dir) = router_with_run(json!({
+            "t0": now, "end": now + 7000.0, "members": [{ "id": "m1", "ip": "127.0.0.2" }],
+        }));
+        root.mkdir_all("/etc/config");
+        let settings = "config netquality 'netquality'\n\tlist ping_target '127.0.0.3'\n";
+        os::write(&root, "/etc/config/milkflint", settings);
+        os::write(&root, "/etc/resolv.conf", "");
+        let env = ToolEnv {
+            host: Host::new(root.clone(), SystemRunner, HeldUp::default()),
+            ..tool_env(&root)
         };
-        assert_eq!(run(&env).await, 1);
-        std::fs::create_dir_all(env.root.path("/tmp/milkflint-bench")).unwrap();
-        std::fs::write(env.root.path(REQUEST), "{\"id\":\"../../etc\"}").unwrap();
-        assert_eq!(run(&env).await, 1);
+        assert_eq!(run(&env).await, 0);
+        let sent: usize = lines_of(&root, &format!("{dir}/probes.jsonl"))
+            .iter()
+            .map(|second| uv::list(&second["r"]["m1"]).len())
+            .sum();
+        // five a second, for the two it ran: not the 25 of the others too
+        assert!((6..=14).contains(&sent), "{sent}");
+    }
+
+    async fn unanswered(clock: impl Clock + 'static, end: u32) -> Vec<Value> {
+        let (_tmp, root, dir) = router_with_run(json!({ "t0": 0, "end": end }));
+        let env = ToolEnv {
+            host: Host::new(root.clone(), SystemRunner, clock),
+            ..tool_env(&root)
+        };
+        // The socket is only a timer. An empty IP records an unanswered
+        // probe without sending any packet.
+        let mut pinger = Pinger {
+            env: &env,
+            run: env.run("prober").unwrap(),
+            sock: Stamped::udp(false).unwrap(),
+            id: 1,
+            book: Book::new(["m1"]),
+            out: Lines::open(&root, &format!("{dir}/probes.jsonl")),
+        };
+        pinger
+            .probe(vec![Target {
+                name: "m1".to_owned(),
+                key: json!("m1"),
+                ip: String::new(),
+                n: 0,
+            }])
+            .await;
+        lines_of(&root, &format!("{dir}/probes.jsonl"))
+            .iter()
+            .flat_map(|s| uv::list(&s["r"]["m1"]))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_run_ends_between_two_checks_for_a_stop_file() {
+        // Only the first ping falls in the run. A second would be due
+        // at 1200, before the next check for a stop file at 1250.
+        let clock = Running::from(Duration::from_secs(1));
+        assert_eq!(unanswered(clock, 1150).await, [json!([0, 1000, null])]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_ready_in_time_but_stamped_at_the_end_is_not_sent() {
+        // The run is still live on the check at 120 ms, but the clock
+        // reaches its end by the time the ping would actually go out.
+        let clock = Jumping::by(Duration::from_millis(40), 0);
+        assert_eq!(unanswered(clock, 160).await, Vec::<Value>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_still_out_at_the_runs_end_is_waited_for() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        // nobody has this address on the devices' link
+        let (_tmp, root, dir) = router_with_run(json!({
+            "t0": 1000, "end": 1300, "members": [{ "id": "m1", "ip": "192.0.2.9" }],
+        }));
+        root.mkdir_all("/etc/config");
+        let settings = "config netquality 'netquality'\n\tlist ping_target '127.0.0.3'\n";
+        os::write(&root, "/etc/config/milkflint", settings);
+        os::write(&root, "/etc/resolv.conf", "");
+        // a clock that moves only while everything waits: the time it takes
+        // to get ready isn't the run's
+        let clock = Running::from(Duration::from_secs(1));
+        let env = ToolEnv {
+            host: Host::new(root.clone(), SystemRunner, clock),
+            ..tool_env(&root)
+        };
+        let run = tokio::time::timeout(Duration::from_secs(20), run(&env)).await;
+        assert_eq!(run, Ok(0));
+        // three seconds from the end
+        let ended = env.now();
+        assert!((4300.0..4310.0).contains(&ended), "{ended}");
+        // a line each second and one at the end, both pings in them
+        let seconds = lines_of(&root, &format!("{dir}/probes.jsonl"));
+        assert_eq!(seconds.len(), 4);
+        let pings = seconds.iter().flat_map(|s| uv::list(&s["r"]["m1"]));
+        let replies: Vec<&Value> = pings.map(|ping| &ping[2]).collect();
+        assert_eq!(replies, [&Value::Null; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_run_with_nothing_to_ping_is_left_at_once() {
+        // a member that joined over IPv6, and a ping target nobody knows
+        let (_tmp, root, dir) = router_with_run(json!({
+            "end": ToolEnv::system().now() + 60_000.0,
+            "members": [{ "id": "m1", "ip": "fe80::1" }],
+        }));
+        root.mkdir_all("/etc/config");
+        let settings = "config netquality 'netquality'\n\toption ping_target 'no host'\n";
+        os::write(&root, "/etc/config/milkflint", settings);
+        os::write(&root, "/etc/resolv.conf", "");
+        let env = tool_env(&root);
+        let left = tokio::time::timeout(Duration::from_secs(10), run(&env)).await;
+        assert_eq!(left, Ok(0));
+        let targets = os::load_json(&root, &format!("{dir}/probes-targets.json"));
+        assert_eq!(targets, json!([]));
+    }
+
+    #[tokio::test]
+    async fn addresses_looked_up() {
+        let (_tmp, root, _) = router_with_run(json!({}));
+        root.mkdir_all("/etc/config");
+        let env = tool_env(&root);
+        assert_eq!(
+            env.resolve4("192.0.2.1").await.as_deref(),
+            Some("192.0.2.1")
+        );
+        assert_eq!(env.resolve4("no name").await, None);
+        assert_eq!(env.resolve4("a.example").await, None);
+        assert_eq!(env.ping_target().as_deref(), Some("1.1.1.1"));
+        os::write(
+            &root,
+            "/etc/config/milkflint",
+            "config netquality 'netquality'\n\tlist ping_target '127.0.0.3'\n",
+        );
+        assert_eq!(env.ping_target(), None);
+        assert!(targets(&env, &json!({})).await.is_empty());
+        if std::env::var_os("MILKFLINT_LINUX").is_some() {
+            name_server("127.0.0.32:53", [192, 0, 2, 7]);
+            os::write(&root, "/etc/resolv.conf", "nameserver 127.0.0.32\n");
+            assert_eq!(targets(&env, &json!({})).await[0].ip, "192.0.2.7");
+        }
     }
 
     proptest! {

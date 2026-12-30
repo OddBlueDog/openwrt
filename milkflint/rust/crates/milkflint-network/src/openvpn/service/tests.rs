@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use milkflint_sys::{FakeClock, FakeRunner, Output};
+use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root};
 use milkflint_ubus::testing::FakeUbusd;
 use milkflint_ubus::{ArgType, HandlerError, Policy};
 
@@ -86,11 +86,11 @@ async fn setup(runner: FakeRunner, installed: bool, instances: Value) -> Setup {
         write(&root, OPENVPN, "#!/bin/sh\n", 0o755);
         write(&root, OPENSSL, "#!/bin/sh\n", 0o755);
     }
-    let env = Env {
+    let env = Env(Host {
         root: root.clone(),
         runner: Arc::new(runner.clone()),
         clock: Arc::new(FakeClock::new(NOW)),
-    };
+    });
     let fake = FakeUbusd::start().unwrap();
     let procd_bus = Bus::start_at(
         fake.path(),
@@ -453,6 +453,38 @@ async fn a_providers_file_stored() {
     );
 }
 
+#[tokio::test]
+async fn a_providers_file_without_a_login() {
+    let s = setup(FakeRunner::new(), true, json!({})).await;
+    let args = json!({ "tunnel": "ovpn_out", "config": "client\nremote a\n" });
+    let r = call(&s, "client_import", args).await;
+    assert_eq!(r["auth"], false);
+    assert_eq!((r.get("username"), r.get("password")), (None, None));
+}
+
+#[tokio::test]
+async fn nowhere_to_keep_the_files() {
+    let s = setup(FakeRunner::new(), true, json!({})).await;
+    drop(std::fs::remove_dir_all(s.root.path(names::ETC)));
+    s.root.mkdir_all("/etc");
+    std::fs::write(s.root.path(names::ETC), "a file, not a folder").unwrap();
+    for (method, args) in [
+        (
+            "client_import",
+            json!({ "tunnel": "ovpn_out", "config": "client\nremote a\n" }),
+        ),
+        ("server_setup", json!({ "server": "ovpn_in" })),
+    ] {
+        assert_eq!(
+            call(&s, method, args).await,
+            json!({ "error": "write-failed" }),
+            "{method}"
+        );
+    }
+    // nothing made that couldn't be kept
+    assert_eq!(s.runner.seen().len(), 0);
+}
+
 fn net(root: &Root, dev: &str, tun: bool, ovpn: bool, flags: &str) {
     let b = format!("/sys/class/net/{dev}");
     write(root, &format!("{b}/flags"), &format!("{flags}\n"), 0o644);
@@ -600,11 +632,11 @@ fn status_files_only_where_openvpn_writes_them() {
             &format!("config openvpn 'ovpn_in'\n\toption status '{status}'\n"),
             0o644,
         );
-        let env = Env {
+        let env = Env(Host {
             root,
             runner: Arc::new(FakeRunner::new()),
             clock: Arc::new(FakeClock::new(NOW)),
-        };
+        });
         status_file(&env.config("openvpn"), "ovpn_in")
     };
     assert_eq!(cfg("/tmp/x.status 5"), "/tmp/x.status");
@@ -613,4 +645,23 @@ fn status_files_only_where_openvpn_writes_them() {
         cfg("/var/run/../../etc/shadow"),
         "/var/run/openvpn.ovpn_in.status"
     );
+}
+
+#[tokio::test]
+async fn a_stopped_client_does_not_report_up_from_a_stale_state_file() {
+    let runner = FakeRunner::new().answer("/sbin/logread -t -e openvpn", Output::ok(""));
+    let instances = json!({
+        "ovpn_out": { "running": false },
+    });
+    let s = setup(runner, true, instances).await;
+    write(
+        &s.root,
+        "/var/run/milkflint/ovpn-ovpn_out.json",
+        r#"{"up":true,"since":100,"ipv4":"10.8.0.6","ipv6":null,"dns":["10.8.0.1"],"remote":"203.0.113.9"}"#,
+        0o644,
+    );
+    let st = call(&s, "status", json!({})).await;
+    let inst = &st["instances"]["ovpn_out"];
+    assert_eq!(inst["running"], json!(false));
+    assert_eq!(inst["client"]["up"], json!(false));
 }

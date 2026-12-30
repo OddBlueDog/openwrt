@@ -15,20 +15,20 @@
 pub mod model;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use milkflint_core::{uc, ucjson};
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
+use milkflint_core::uc;
+use milkflint_sys::nl80211::{IFTYPE_AP, IfaceInfo, format_mac};
+use milkflint_sys::{Cmd, Host, Root, Runner, SystemRunner};
 use milkflint_ubus::Bus;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 
 use self::model::{Reading, r3v};
-use crate::links::{Net, SystemNet};
+use crate::links::{self, Net, SystemNet};
 use crate::model::{HEARTBEAT, REQUEST, RUNS};
-use crate::os::{self, BenchClock, SystemBenchClock};
+use crate::os::{self, Lines};
 use crate::uv;
 
 pub const WATCHDOG: &str = "/usr/libexec/milkflint/bench-watchdog";
@@ -56,9 +56,7 @@ const BOUND: Duration = Duration::from_secs(2);
 /// What the runner runs on.
 #[derive(Debug)]
 pub struct RunEnv<R: Runner = SystemRunner> {
-    pub root: Root,
-    pub runner: Arc<R>,
-    pub clock: Arc<dyn BenchClock>,
+    pub host: Host<R>,
     pub net: Arc<dyn Net>,
     /// This process's id.
     pub pid: u32,
@@ -67,11 +65,10 @@ pub struct RunEnv<R: Runner = SystemRunner> {
 impl RunEnv<SystemRunner> {
     /// The router itself.
     pub fn system() -> Self {
+        let host = Host::system();
         Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemBenchClock),
-            net: Arc::new(SystemNet::new(Root::system())),
+            net: Arc::new(SystemNet::default()),
+            host,
             pid: std::process::id(),
         }
     }
@@ -79,7 +76,7 @@ impl RunEnv<SystemRunner> {
 
 /// `bench-runner`.
 pub fn main() -> u8 {
-    os::block_on(async {
+    milkflint_sys::block_on(async {
         let bus = Bus::start(Vec::new());
         let code = run(&RunEnv::system(), &bus).await;
         bus.stop();
@@ -115,8 +112,8 @@ struct Recorder<'a, R: Runner> {
     ct_next: f64,
     live_cake: Value,
     last_off: Value,
-    /// `router.jsonl`, open to append.
-    out: Option<std::fs::File>,
+    /// `router.jsonl`.
+    out: Lines,
 }
 
 impl<R: Runner> Drop for Recorder<'_, R> {
@@ -127,51 +124,35 @@ impl<R: Runner> Drop for Recorder<'_, R> {
     }
 }
 
-/// `sections()` of commands' outputs: a name twice keeps its first place
-/// and its last text.
-fn put(out: &mut Sections, name: &str, text: String) {
-    if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
-        slot.1 = text;
-    } else {
-        out.push((name.to_owned(), text));
-    }
-}
-
+/// The outputs of a job's commands, one for each of its devices.
 async fn job_output<R: Runner>(runner: Arc<R>, job: Job, wan: String, ifb: String) -> Sections {
-    let mut out = Sections::new();
-    let runs: Vec<(String, Cmd)> = match job {
-        Job::Tc => [wan, ifb]
-            .into_iter()
-            .map(|d| {
-                let cmd = Cmd::new(TC).args(["-s", "-j", "qdisc", "show", "dev", &d]);
-                (d, cmd)
-            })
-            .collect(),
-        Job::Eth => [wan, "eth0".to_owned()]
-            .into_iter()
-            .map(|d| {
-                let cmd = Cmd::new(ETHTOOL).args(["-S", &d]);
-                (d, cmd)
-            })
-            .collect(),
+    let devs = match job {
+        Job::Tc => vec![wan, ifb],
+        Job::Eth if wan == "eth0" => vec![wan],
+        Job::Eth => vec![wan, "eth0".to_owned()],
     };
-    for (name, cmd) in runs {
+    let mut out = Sections::new();
+    for dev in devs {
+        let cmd = match job {
+            Job::Tc => Cmd::new(TC).args(["-s", "-j", "qdisc", "show", "dev", &dev]),
+            Job::Eth => Cmd::new(ETHTOOL).args(["-S", &dev]),
+        };
         let text = runner
             .run(cmd.timeout(Duration::from_secs(600)).in_caller_group())
             .await
             .map_or_else(|_| String::new(), |o| o.stdout_text());
-        put(&mut out, &name, text);
+        out.push((dev, text));
     }
     out
 }
 
 impl<R: Runner + 'static> Recorder<'_, R> {
     fn now(&self) -> f64 {
-        self.env.clock.now_ms()
+        os::now_ms(self.env.host.clock.as_ref())
     }
 
     const fn root(&self) -> &Root {
-        &self.env.root
+        &self.env.host.root
     }
 
     async fn bounded(&mut self, job: Job) -> Option<Sections> {
@@ -182,19 +163,16 @@ impl<R: Runner + 'static> Recorder<'_, R> {
             self.job = None;
         }
         let mut handle = tokio::spawn(job_output(
-            Arc::clone(&self.env.runner),
+            Arc::clone(&self.env.host.runner),
             job,
             self.wan.clone(),
             self.ifb.clone(),
         ));
-        match tokio::time::timeout(BOUND, &mut handle).await {
-            Ok(Ok(sections)) => Some(sections),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                self.job = Some(handle);
-                None
-            }
+        if let Ok(done) = tokio::time::timeout(BOUND, &mut handle).await {
+            return done.ok();
         }
+        self.job = Some(handle);
+        None
     }
 
     /// The threads that move packets and the bench's way in: pid -> name,
@@ -250,33 +228,30 @@ impl<R: Runner + 'static> Recorder<'_, R> {
 
     /// Member hardware address -> member, from the neighbour table.
     fn member_macs(&self) -> HashMap<String, String> {
-        let mut by_ip: HashMap<String, String> = HashMap::new();
-        for n in self.env.net.neighbors() {
-            if !n.dst.is_empty() && !n.lladdr.is_empty() && n.lladdr != "00:00:00:00:00:00" {
-                drop(by_ip.insert(n.dst, n.lladdr.to_ascii_lowercase()));
-            }
-        }
+        let by_ip = links::resolved(self.env.net.as_ref());
         let mut out = HashMap::new();
         for m in uv::list(uv::get(&self.req, "members")) {
-            if let Some(mac) = uv::get(m, "ip").as_str().and_then(|ip| by_ip.get(ip)) {
+            if let Some((mac, _)) = uv::get(m, "ip").as_str().and_then(|ip| by_ip.get(ip)) {
                 drop(out.insert(mac.clone(), uc::template(Some(uv::get(m, "id")))));
             }
         }
         out
     }
 
-    /// Each AP's stations: the members' own, and every station's counters
-    /// summed.
+    /// Each AP's stations, and its VLANs' (only their own devices list
+    /// them): the members' own, and every station's counters summed.
     fn stations(&self) -> Value {
         let mut sta = Map::new();
         let mut ap = Map::new();
-        for i in self.env.net.wifi() {
-            if i.iftype != Some(milkflint_sys::nl80211::IFTYPE_AP) || i.ifname.is_empty() {
+        let ifaces = self.env.net.wifi();
+        for i in &ifaces {
+            let Some(dev) = i.ifname.as_deref().filter(|_| i.serves_devices()) else {
                 continue;
-            }
+            };
+            let joined = access_point(&ifaces, dev);
             let phy_text = self
                 .root()
-                .read_or_empty(format!("/sys/class/net/{}/phy80211/name", i.ifname));
+                .read_or_empty(format!("/sys/class/net/{dev}/phy80211/name"));
             let phy = uv::trim(&phy_text);
             let mut sums = [0_i64; 5];
             let list = i
@@ -284,46 +259,17 @@ impl<R: Runner + 'static> Recorder<'_, R> {
                 .and_then(|x| self.env.net.stations(x))
                 .unwrap_or_default();
             for s in list {
-                let mac = s
-                    .mac
-                    .map_or_else(String::new, milkflint_sys::nl80211::format_mac);
-                let base = format!("{DEBUGFS}/{phy}/netdev:{}/stations/{mac}", i.ifname);
+                let mac = s.mac.map_or_else(String::new, format_mac);
+                let base = format!("{DEBUGFS}/{phy}/netdev:{joined}/stations/{mac}");
                 let airtime = self.root().read_or_empty(format!("{base}/airtime"));
                 let aql = self.root().read(format!("{base}/aql")).ok().flatten();
-                let (air_rx, air_tx, aql) = model::station_debug(&airtime, aql.as_deref());
-                let u = |v: Option<u32>| i64::from(v.unwrap_or(0));
-                sums[0] = sums[0].saturating_add(1);
-                sums[1] = sums[1].saturating_add(u(s.tx_packets));
-                sums[2] = sums[2].saturating_add(u(s.tx_retries));
-                sums[3] = sums[3].saturating_add(u(s.tx_failed));
-                sums[4] = sums[4]
-                    .saturating_add(air_tx.unwrap_or(0))
-                    .saturating_add(air_rx.unwrap_or(0));
-                let Some(id) = self.macs.get(&mac) else {
-                    continue;
-                };
-                let mbit = |r: Option<&milkflint_sys::nl80211::RateInfo>| {
-                    r.and_then(|r| r.bitrate32.or_else(|| r.bitrate.map(u32::from)))
-                        .map_or(Value::Null, |b| uv::double(f64::from(b) / 10.0))
-                };
-                let opt = |v: Option<i64>| v.map_or(Value::Null, Value::from);
-                let bytes = |b64: Option<u64>, b32: Option<u32>| {
-                    b64.map_or_else(|| Value::from(b32.unwrap_or(0)), Value::from)
-                };
-                uv::set(
-                    &mut sta,
-                    id,
-                    json!({
-                        "dev": i.ifname, "signal": s.signal, "tx_mbit": mbit(s.tx_bitrate.as_ref()),
-                        "rx_mbit": mbit(s.rx_bitrate.as_ref()),
-                        "c": [u(s.tx_packets), u(s.tx_retries), u(s.tx_failed), u(s.rx_packets),
-                              bytes(s.tx_bytes64, s.tx_bytes), bytes(s.rx_bytes64, s.rx_bytes),
-                              opt(air_tx), opt(air_rx)],
-                        "aql": opt(aql),
-                    }),
-                );
+                let air = model::station_debug(&airtime, aql.as_deref());
+                model::add_station(&mut sums, &s, air);
+                if let Some(id) = self.macs.get(&mac) {
+                    uv::set(&mut sta, id, model::station(dev, &s, air));
+                }
             }
-            uv::set(&mut ap, &i.ifname, json!(sums));
+            uv::set(&mut ap, dev, json!(sums));
         }
         json!({ "sta": sta, "ap": ap })
     }
@@ -340,24 +286,6 @@ impl<R: Runner + 'static> Recorder<'_, R> {
             .collect()
     }
 
-    async fn dns_metrics(&self) -> Option<Value> {
-        let reply: Value = self
-            .bus
-            .call_with_timeout("dnsmasq", "metrics", &json!({}), BOUND)
-            .await
-            .ok()?;
-        let o = reply.as_object()?;
-        let mut out = Map::new();
-        for (k, v) in o {
-            if let Some(rest) = k.strip_prefix("dns_")
-                && !k.starts_with("dnssec")
-            {
-                uv::set(&mut out, rest, v.clone());
-            }
-        }
-        Some(Value::Object(out))
-    }
-
     async fn sample(&mut self, t: f64, n: u64) -> Map<String, Value> {
         self.find_watched(t);
         let cur = self.reading(t);
@@ -371,15 +299,8 @@ impl<R: Runner + 'static> Recorder<'_, R> {
         );
         let ct_text = self
             .root()
-            .read("/proc/sys/net/netfilter/nf_conntrack_count")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "0".to_owned());
-        uv::set(
-            &mut line,
-            "ct",
-            model::int(uv::trim(&ct_text)).map_or(Value::Null, Value::from),
-        );
+            .read_or_empty("/proc/sys/net/netfilter/nf_conntrack_count");
+        uv::set(&mut line, "ct", json!(model::int(&ct_text).unwrap_or(0)));
         if n == 0 {
             uv::set(&mut line, "wan", Value::from(self.wan.clone()));
         }
@@ -414,7 +335,7 @@ impl<R: Runner + 'static> Recorder<'_, R> {
         if n.is_multiple_of(5) {
             let eth = self.bounded(Job::Eth).await.unwrap_or_default();
             uv::set(&mut line, "eth", model::eth_counters(&eth));
-            if let Some(dns) = self.dns_metrics().await {
+            if let Some(dns) = dns_metrics(self.bus).await {
                 uv::set(&mut line, "dns", dns);
             }
         }
@@ -429,6 +350,37 @@ impl<R: Runner + 'static> Recorder<'_, R> {
         self.last_off = l.get("off").cloned().unwrap_or(Value::Null);
         Value::Object(l)
     }
+}
+
+/// The access point that `dev` is or belongs to. A VLAN's device is named
+/// after its own (`phy1-ap0-net1`), and debugfs keeps the VLAN's stations
+/// with the access point they joined.
+fn access_point<'a>(ifaces: &'a [IfaceInfo], dev: &'a str) -> &'a str {
+    ifaces
+        .iter()
+        .filter(|i| i.iftype == Some(IFTYPE_AP))
+        .filter_map(|i| i.ifname.as_deref())
+        .filter(|ap| {
+            dev.strip_prefix(ap)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .max_by_key(|ap| ap.len())
+        .unwrap_or(dev)
+}
+
+/// dnsmasq's counters of its lookups.
+async fn dns_metrics(bus: &Bus) -> Option<Value> {
+    let reply: Value = bus
+        .call_with_timeout("dnsmasq", "metrics", &json!({}), BOUND)
+        .await
+        .ok()?;
+    let mut out = Map::new();
+    for (k, v) in reply.as_object()? {
+        if let Some(rest) = k.strip_prefix("dns_") {
+            uv::set(&mut out, rest, v.clone());
+        }
+    }
+    Some(Value::Object(out))
 }
 
 /// The WAN port (`ports wan`), `eth1` when it names none.
@@ -464,7 +416,8 @@ fn watchdog_deadline(end: i64, started: f64) -> i64 {
 
 impl<R: Runner + 'static> Recorder<'_, R> {
     /// Why the run ends now, if it does: a member stopped it (the stop
-    /// file), the schedule is over, or no member has been heard from.
+    /// file), the schedule is over, no member has been heard from, or the
+    /// bench has given it up and said why.
     fn ended(&self, t: f64, end: f64, started: f64) -> Option<String> {
         let root = self.root();
         if let Some(stop) = root.read_bytes(format!("{}/stop", self.dir)).ok().flatten() {
@@ -475,15 +428,11 @@ impl<R: Runner + 'static> Recorder<'_, R> {
                 uc::substr(&text, 0, Some(80))
             });
         }
-        if t >= end {
+        // (given up: what the bench said stays, not this)
+        if t >= end || root.exists(format!("{}/end.json", self.dir)) {
             return Some("completed".to_owned());
         }
-        let heard_text = root
-            .read(HEARTBEAT)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "0".to_owned());
-        let heard = uc::to_number(&heard_text).as_f64();
+        let heard = uc::to_number(&root.read_or_empty(HEARTBEAT)).as_f64();
         let t0 = uv::num(uv::get(&self.req, "t0"));
         (t >= t0 && t - uv::max(heard, started) > HEARD_MS)
             .then(|| "no member has been heard from for 15 s".to_owned())
@@ -501,12 +450,8 @@ impl<R: Runner + 'static> Recorder<'_, R> {
             if t >= next && samples < MAX_SAMPLES {
                 let sample = self.sample(t, samples).await;
                 samples = samples.saturating_add(1);
-                if let Some(f) = self.out.as_mut() {
-                    let mut text = ucjson::to_string(&Value::Object(sample.clone()));
-                    text.push('\n');
-                    drop(f.write_all(text.as_bytes()));
-                }
                 let shown = self.live(&sample);
+                self.out.push(&Value::Object(sample));
                 os::save_json(self.root(), &format!("{}/live.json", self.dir), &shown);
                 next += SAMPLE_MS;
                 // fell behind (a slow tc): no catching up in a burst
@@ -525,24 +470,27 @@ impl<R: Runner + 'static> Recorder<'_, R> {
 
 /// Records the run `request.json` names; its exit code.
 pub async fn run<R: Runner + 'static>(env: &RunEnv<R>, bus: &Bus) -> u8 {
-    let req = os::load_json(&env.root, REQUEST);
+    let Host {
+        root,
+        runner,
+        clock,
+    } = &env.host;
+    let req = os::load_json(root, REQUEST);
     if !model::valid_request(&req) {
         return 1;
     }
     let id = uv::get(&req, "id").as_str().unwrap_or_default().to_owned();
     let dir = format!("{RUNS}/{id}");
-    let started = env.clock.now_ms();
-    if env.pid == 0 {
+    let end_file = format!("{dir}/end.json");
+    // the bench waits 10 s for a recorder, and then gives the run up
+    if root.exists(&end_file) {
         return 1;
     }
-    os::write(
-        &env.root,
-        &format!("{dir}/runner.pid"),
-        &env.pid.to_string(),
-    );
+    let started = os::now_ms(clock.as_ref());
+    os::write(root, &format!("{dir}/runner.pid"), &env.pid.to_string());
     let end = uv::int_of(uv::get(&req, "end")).unwrap_or(0);
     let deadline = watchdog_deadline(end, started);
-    drop(env.runner.start(Cmd::new(WATCHDOG).args([
+    drop(runner.start(Cmd::new(WATCHDOG).args([
         env.pid.to_string(),
         deadline.to_string(),
         id.clone(),
@@ -553,17 +501,13 @@ pub async fn run<R: Runner + 'static>(env: &RunEnv<R>, bus: &Bus) -> u8 {
         uv::get(uv::get(&req, "schedule"), "dry"),
         &Value::Bool(true),
     ) {
-        drop(env.runner.start(Cmd::new(PROBER).in_caller_group()));
-        drop(env.runner.start(Cmd::new(DNS).in_caller_group()));
+        drop(runner.start(Cmd::new(PROBER).in_caller_group()));
+        drop(runner.start(Cmd::new(DNS).in_caller_group()));
     }
-    let wan = wan_port(env.runner.as_ref()).await;
+    let wan = wan_port(runner.as_ref()).await;
     let ifb = format!("ifb4{wan}");
     let local: HashSet<String> = env.net.local_v4().into_iter().collect();
-    let out = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(env.root.path(format!("{dir}/router.jsonl")))
-        .ok();
+    let out = Lines::open(root, &format!("{dir}/router.jsonl"));
     let mut rec = Recorder {
         env,
         bus,
@@ -573,7 +517,7 @@ pub async fn run<R: Runner + 'static>(env: &RunEnv<R>, bus: &Bus) -> u8 {
         ifb,
         local,
         watched: Vec::new(),
-        watched_at: 0.0,
+        watched_at: f64::NEG_INFINITY,
         job: None,
         macs: HashMap::new(),
         prev: None,
@@ -583,13 +527,10 @@ pub async fn run<R: Runner + 'static>(env: &RunEnv<R>, bus: &Bus) -> u8 {
         out,
     };
     let reason = rec.record(uv::f(end), started).await;
-    drop(rec.out.take());
-    let at = env.clock.now_ms();
-    os::save_json(
-        &env.root,
-        &format!("{dir}/end.json"),
-        &json!({ "reason": reason, "at": uv::double(at) }),
-    );
+    if !root.exists(&end_file) {
+        let at = uv::double(os::now_ms(clock.as_ref()));
+        os::save_json(root, &end_file, &json!({ "reason": reason, "at": at }));
+    }
     0
 }
 
@@ -604,6 +545,331 @@ pub async fn run<R: Runner + 'static>(env: &RunEnv<R>, bus: &Bus) -> u8 {
 )]
 mod tests {
     use super::*;
+    use crate::links::tests::{FakeNet, vm_like};
+    use crate::os::tests::{Running, lines_of, router_with_run};
+    use milkflint_sys::nl80211::{IFTYPE_AP_VLAN, Station};
+    use milkflint_sys::{FakeRunner, Lines as ProgramLines, Output, RawLines};
+    use std::io;
+
+    const TC_JSON: &str = r#"[{"kind":"cake","handle":"8001:","root":true,"bytes":10,"packets":PKT,
+        "tins":[{"sent_bytes":PKT000,"peak_delay_us":900,"avg_delay_us":100}]}]"#;
+    const CONNECTION: &str = "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.110 dst=1.2.3.4 sport=1 dport=2 [OFFLOAD] mark=0\n";
+
+    /// A router recording a run of `ms` for the member behind `vm_like`'s
+    /// station, whose last word came at `heard`.
+    fn recording(ms: i64, dry: bool, heard: &str) -> (tempfile::TempDir, Root, String) {
+        let (tmp, root, dir) = router_with_run(json!({
+            "t0": 100_000, "end": 100_000 + ms, "schedule": { "dry": dry },
+            "members": [{ "id": "m1", "ip": "192.168.1.110" }, { "id": "m2", "ip": "192.168.1.99" }],
+        }));
+        let sta = "/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/stations/02:00:00:00:02:00";
+        for (path, text) in [
+            (HEARTBEAT, heard),
+            ("/proc/stat", "cpu0 5 0 5 50 0 0 0 0 0 0\n"),
+            ("/proc/softirqs", " NET_RX: 7\n"),
+            ("/proc/net/softnet_stat", "0000000a 00000000 00000001\n"),
+            (
+                "/proc/net/dev",
+                "eth5: 100 5 0 1 0 0 0 0 200 6 0 0 0 0 0 0\n",
+            ),
+            ("/proc/net/nf_conntrack", CONNECTION),
+            ("/proc/sys/net/netfilter/nf_conntrack_count", "12\n"),
+            ("/proc/9/comm", "dnsmasq\n"),
+            (
+                "/proc/9/stat",
+                "9 (dnsmasq) S 1 9 9 0 -1 0 0 0 0 0 3 4 0 0\n",
+            ),
+            ("/proc/10/comm", "sh\n"),
+            ("/sys/class/net/phy1-ap0/phy80211/name", "phy1\n"),
+            (&format!("{sta}/airtime"), "RX: 12 us\nTX: 5 us\n"),
+            (&format!("{dir}/prober.pid"), "9\n"),
+        ] {
+            root.mkdir_all(std::path::Path::new(path).parent().unwrap());
+            os::write(&root, path, text);
+        }
+        (tmp, root, dir)
+    }
+
+    /// Records the run on `runner` from 99 s of uptime, without waiting.
+    async fn record<R: Runner + 'static>(root: &Root, runner: &Arc<R>) {
+        let nobody = Bus::start_at(root.path("/none.sock"), Vec::new());
+        assert_eq!(run_on(root, runner, nobody).await, 0);
+    }
+
+    /// [`run`]'s exit code.
+    async fn run_on<R: Runner + 'static>(root: &Root, runner: &Arc<R>, bus: Bus) -> u8 {
+        run_with(root, runner, bus, vm_like()).await
+    }
+
+    async fn run_with<R: Runner + 'static>(
+        root: &Root,
+        runner: &Arc<R>,
+        bus: Bus,
+        net: FakeNet,
+    ) -> u8 {
+        let env = RunEnv {
+            host: Host {
+                root: root.clone(),
+                runner: Arc::clone(runner),
+                clock: Arc::new(Running::from(Duration::from_secs(99))),
+            },
+            net: Arc::new(net),
+            pid: 77,
+        };
+        let code = run(&env, &bus).await;
+        bus.stop();
+        code
+    }
+
+    /// Someone who joined with an extra password: hostapd has them on a
+    /// VLAN's device beside the access point's, and only that one lists them.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_on_an_access_points_vlan_is_recorded() {
+        let (_tmp, root, dir) = recording(2000, false, "100500");
+        let mut net = vm_like();
+        let wifi = |name: &str, ifindex: u32, iftype: u32| IfaceInfo {
+            ifname: Some(name.into()),
+            ifindex: Some(ifindex),
+            iftype: Some(iftype),
+            ..IfaceInfo::default()
+        };
+        // named like a VLAN, and an access point itself
+        net.wifi.push(wifi("phy1-ap0-1", 11, IFTYPE_AP));
+        net.wifi.push(wifi("phy1-ap0-net1", 12, IFTYPE_AP_VLAN));
+        net.wifi.push(wifi("phy1-ap0-1-net1", 13, IFTYPE_AP_VLAN));
+        let phone = net.stations.get_mut(&9).unwrap().remove(0);
+        drop(net.stations.insert(12, vec![phone.clone()]));
+        let other = "02:00:00:00:09:0a";
+        let its = Station {
+            mac: Some([2, 0, 0, 0, 9, 10]),
+            ..Station::default()
+        };
+        drop(net.stations.insert(13, vec![its]));
+        for dev in ["phy1-ap0-net1", "phy1-ap0-1-net1"] {
+            root.mkdir_all(format!("/sys/class/net/{dev}/phy80211"));
+            os::write(
+                &root,
+                &format!("/sys/class/net/{dev}/phy80211/name"),
+                "phy1\n",
+            );
+        }
+        let its_dir =
+            format!("/sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0-1/stations/{other}");
+        root.mkdir_all(&its_dir);
+        os::write(&root, &format!("{its_dir}/airtime"), "RX: 7 us\nTX: 3 us\n");
+        let nobody = Bus::start_at(root.path("/none.sock"), Vec::new());
+        let runner = Arc::new(FakeRunner::new());
+        assert_eq!(run_with(&root, &runner, nobody, net).await, 0);
+        let first = &lines_of(&root, &format!("{dir}/router.jsonl"))[0];
+        assert_eq!(
+            first["wifi"],
+            json!({
+                "sta": { "m1": { "dev": "phy1-ap0-net1", "signal": -27, "tx_mbit": 19.5, "rx_mbit": 13.0,
+                    "c": [0, 0, 0, 0, 0, 0, 5, 12], "aql": null } },
+                // everyone once, with the device that lists them
+                "ap": {
+                    "phy1-ap0": [1, 0, 0, 0, 0],
+                    "phy1-ap0-1": [0, 0, 0, 0, 0],
+                    "phy1-ap0-net1": [1, 0, 0, 0, 17],
+                    "phy1-ap0-1-net1": [1, 0, 0, 0, 10]
+                }
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_is_recorded() {
+        let (_tmp, root, dir) = recording(11_000, false, "110000");
+        let tc = |packets: &str| Output::ok(TC_JSON.replace("PKT", packets));
+        let runner = Arc::new(
+            FakeRunner::new()
+                .answer("/usr/libexec/milkflint/ports wan", Output::ok("eth5\n"))
+                .answer("/sbin/tc -s -j qdisc show dev ifb4eth5", tc("100"))
+                .answer("/sbin/tc -s -j qdisc show dev ifb4eth5", tc("900"))
+                .answer("/usr/sbin/ethtool -S eth5", Output::ok("  rx_drop: 3\n")),
+        );
+        let busy = async {
+            tokio::time::sleep(Duration::from_millis(4500)).await;
+            let stat = "9 (dnsmasq) S 1 9 9 0 -1 0 0 0 0 0 13 4 0 0\n";
+            os::write(&root, "/proc/9/stat", stat);
+        };
+        tokio::join!(record(&root, &runner), busy);
+
+        let started: Vec<String> = runner.seen().iter().take(4).map(Cmd::display).collect();
+        assert_eq!(
+            started,
+            [
+                "/usr/libexec/milkflint/bench-watchdog 77 132 0a1b2c3d4e5f",
+                PROBER,
+                DNS,
+                "/usr/libexec/milkflint/ports wan"
+            ]
+        );
+        let lines = lines_of(&root, &format!("{dir}/router.jsonl"));
+        // one a second, but for the 2 s each fifth one waits for dnsmasq's
+        // counters here (there's no ubusd)
+        let at: Vec<f64> = lines.iter().map(|l| uv::num(&l["t"]) / 1000.0).collect();
+        assert_eq!(at, [99.0, 102.0, 103.0, 104.0, 105.0, 106.0, 109.0, 110.0]);
+        let first = &lines[0];
+        assert_eq!(
+            (&first["wan"], &first["ct"], &first["eth"]),
+            (
+                &json!("eth5"),
+                &json!(12),
+                &json!({ "eth5": { "rx_drop": 3 } })
+            )
+        );
+        assert_eq!(
+            first["wifi"],
+            json!({
+                "sta": { "m1": { "dev": "phy1-ap0", "signal": -27, "tx_mbit": 19.5, "rx_mbit": 13.0,
+                    "c": [0, 0, 0, 0, 0, 0, 5, 12], "aql": null } },
+                "ap": { "phy1-ap0": [2, 0, 0, 0, 17] }
+            })
+        );
+        assert_eq!(
+            (&first["ct_scan"]["off"], &first["ct_scan"]["m"]["m1"]),
+            (&json!(1), &json!([1, 1, 1, 0, 1]))
+        );
+        // the tenth of a second it was busy (it's the prober here, too)
+        let busy_in = |of: &dyn Fn(&Value) -> bool| lines.iter().position(of);
+        assert_eq!(busy_in(&|l| l["self"][1] == 0.1), Some(3));
+        assert_eq!(busy_in(&|l| l["th"]["dnsmasq"] == 0.1), Some(3));
+        // the differences from the second one on; connections every 10 s
+        assert_eq!((&first["dt"], &lines[1]["dt"]), (&Value::Null, &json!(3.0)));
+        assert_eq!(lines[1]["cake"]["ifb4eth5 8001:"][1], 900);
+        let scans: Vec<usize> = (0..8).filter(|i| !lines[*i]["ct_scan"].is_null()).collect();
+        assert_eq!(scans, [0, 6]);
+        let live = os::load_json(&root, &format!("{dir}/live.json"));
+        assert_eq!(
+            (&live["t"], &live["off"]),
+            (&json!(110_000.0), &json!([1, 1]))
+        );
+        assert_eq!(
+            os::load_json(&root, &format!("{dir}/end.json")),
+            json!({ "reason": "completed", "at": 111_000.0 })
+        );
+    }
+
+    /// Programs that take so long each (the kernel's network lock is held).
+    #[derive(Debug)]
+    struct Stuck(FakeRunner, Duration);
+
+    impl Runner for Stuck {
+        async fn run(&self, cmd: Cmd) -> io::Result<Output> {
+            drop(self.0.run(cmd).await);
+            tokio::time::sleep(self.1).await;
+            Ok(Output::ok("[]"))
+        }
+        fn lines(&self, cmd: Cmd) -> io::Result<ProgramLines> {
+            self.0.lines(cmd)
+        }
+        fn raw_lines(&self, cmd: Cmd) -> io::Result<RawLines> {
+            self.0.raw_lines(cmd)
+        }
+        fn start(&self, cmd: Cmd) -> io::Result<()> {
+            self.0.start(cmd)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_programs_hold_up_no_sample_for_long_and_silence_ends_a_run() {
+        let (_tmp, root, dir) = recording(60_000, true, "0");
+        root.remove("/proc/net/nf_conntrack");
+        let runner = Arc::new(Stuck(FakeRunner::new(), Duration::from_secs(5)));
+        record(&root, &runner).await;
+        let seen: Vec<String> = runner.0.seen().iter().map(Cmd::display).collect();
+        // a rehearsal sends nothing; one stuck command at a time
+        assert!(!seen.contains(&PROBER.to_owned()) && !seen.contains(&DNS.to_owned()));
+        assert!(seen.len() < 8, "{seen:?}");
+        let lines = lines_of(&root, &format!("{dir}/router.jsonl"));
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0]["wan"], "eth1");
+        assert_eq!(lines[0]["ct_scan"], Value::Null);
+        assert!(lines.iter().all(|l| uv::num(&l["cost_ms"]) <= 4000.0));
+        let end = os::load_json(&root, &format!("{dir}/end.json"));
+        assert_eq!(end["reason"], "no member has been heard from for 15 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_was_only_slow_is_asked_again() {
+        let (_tmp, root, _) = recording(10_000, true, "105000");
+        let runner = Arc::new(Stuck(FakeRunner::new(), Duration::from_millis(1100)));
+        record(&root, &runner).await;
+        let seen: Vec<String> = runner.0.seen().iter().map(Cmd::display).collect();
+        let tc = "/sbin/tc -s -j qdisc show dev eth1";
+        let times = seen.iter().filter(|s| *s == tc).count();
+        assert!(times > 1, "{seen:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_was_given_up_is_left_alone() {
+        // the bench saw no recorder for 10 s: it said so, and another run
+        // may be on by now
+        let given_up = "{ \"reason\": \"the router's recorder didn't start\", \"at\": 101500.0 }";
+        let (_tmp, root, dir) = recording(60_000, false, "110000");
+        let end = format!("{dir}/end.json");
+        let runner = Arc::new(FakeRunner::new());
+        let bench = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            os::write(&root, &end, given_up);
+        };
+        tokio::join!(record(&root, &runner), bench);
+        assert_eq!(root.read_or_empty(&end), given_up);
+        let lines = lines_of(&root, &format!("{dir}/router.jsonl")).len();
+        assert!((1..=3).contains(&lines), "{lines}");
+
+        // one that starts late does nothing at all
+        let late = Arc::new(FakeRunner::new());
+        let nobody = Bus::start_at(root.path("/none.sock"), Vec::new());
+        assert_eq!(run_on(&root, &late, nobody).await, 1);
+        assert_eq!(late.seen().len(), 0);
+        assert_eq!(root.read_or_empty(&end), given_up);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_stops_a_run() {
+        for (text, why) in [("stopped by Mac", "stopped by Mac"), ("", "stopped")] {
+            let (_tmp, root, dir) = recording(60_000, true, "0");
+            os::write(&root, &format!("{dir}/stop"), text);
+            record(&root, &Arc::new(FakeRunner::new())).await;
+            let end = os::load_json(&root, &format!("{dir}/end.json"));
+            assert_eq!(end, json!({ "reason": why, "at": 99_000.0 }));
+        }
+        // and without a run there's nothing to record
+        assert_eq!(std::thread::spawn(main).join().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_jobs_commands() {
+        for (wan, devs) in [("eth0", &["eth0"][..]), ("eth1", &["eth1", "eth0"])] {
+            let runner = Arc::new(FakeRunner::new());
+            let out = job_output(Arc::clone(&runner), Job::Eth, wan.into(), String::new()).await;
+            let of: Vec<&str> = out.iter().map(|(dev, _)| dev.as_str()).collect();
+            assert_eq!(of, devs);
+            assert_eq!(runner.seen().len(), devs.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn dnsmasqs_counters() {
+        let dnsmasq = milkflint_ubus::Object::new("dnsmasq").method(
+            "metrics",
+            milkflint_ubus::NO_ARGS,
+            |_c, _a: Value| async {
+                Ok::<_, milkflint_ubus::HandlerError>(
+                    json!({ "dns_cache_inserted": 5, "leases_pruned_4": 1, "dnssec_max_sig_fail": 2 }),
+                )
+            },
+        );
+        let ubusd = milkflint_ubus::testing::FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(ubusd.path(), vec![dnsmasq]);
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let (_tmp, root, dir) = recording(0, true, "99000");
+        assert_eq!(run_on(&root, &Arc::new(FakeRunner::new()), bus).await, 0);
+        let lines = lines_of(&root, &format!("{dir}/router.jsonl"));
+        assert_eq!(lines[0]["dns"], json!({ "cache_inserted": 5 }));
+    }
 
     #[test]
     fn the_watchdogs_deadline() {

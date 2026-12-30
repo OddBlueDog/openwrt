@@ -102,6 +102,7 @@ mod tests {
         assert_eq!(meminfo(text), (985_404, 777_000));
         // a key with no number, or none at all, is 0; text after a NUL unread
         assert_eq!(meminfo("MemTotal: kB\n"), (0, 0));
+        assert_eq!(meminfo("MemTotal:5 kB\nMemTotal: 6 kB\n"), (6, 0));
         assert_eq!(meminfo(""), (0, 0));
         assert_eq!(meminfo("MemTotal:  5 kB\n\0MemAvailable: 4 kB"), (5, 0));
         // only a line that starts with the key

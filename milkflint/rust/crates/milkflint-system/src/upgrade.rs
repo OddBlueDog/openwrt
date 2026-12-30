@@ -21,21 +21,14 @@
 
 mod added;
 mod carry;
+mod check;
 mod image;
 pub mod install;
 mod plan;
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::too_many_lines,
-    clippy::shadow_unrelated,
-    clippy::single_match_else,
-    clippy::significant_drop_tightening,
-    reason = "tests"
-)]
-mod pretend;
 mod releases;
 mod restore;
+mod start;
+mod state;
 #[cfg(test)]
 #[allow(
     clippy::arithmetic_side_effects,
@@ -48,26 +41,22 @@ mod restore;
 mod tests;
 mod wire;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::collections::BTreeSet;
 use std::io;
+use std::ops::Deref;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use milkflint_core::lock;
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
+use milkflint_sys::{Cmd, Host, Runner};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
-use serde::Deserialize;
-use tokio::sync::oneshot;
 
-use carry::Parcel;
-use image::Contents;
 use releases::Found;
+use state::State;
 use wire::{
-    Change, Changes, CheckArgs, Chosen, Code, Done, Fate, FetchArgs, File, Firmware, Image, Later,
-    Load, NamesArgs, Plan, Problem, Progress, Reason, Releases, Stage, StartArgs, Started, Status,
-    Transfer,
+    Change, Changes, CheckArgs, Chosen, Code, Done, Fate, FetchArgs, File, Firmware, Load,
+    NamesArgs, Problem, Progress, Reason, Releases, Stage, StartArgs, Started, Status, Transfer,
 };
 
 /// Where cgi-io leaves an uploaded image: this page's, and LuCI's.
@@ -93,154 +82,10 @@ const LATER: Duration = Duration::from_secs(2);
 /// long after, it didn't.
 const GONE_BY: Duration = Duration::from_mins(3);
 
-/// sysupgrade's command for these arguments.
-fn sysupgrade(args: &StartArgs) -> Cmd {
-    let mut cmd = Cmd::new("/sbin/sysupgrade");
-    if args.keep == Some(false) {
-        cmd = cmd.arg("-n");
-    }
-    if args.force == Some(true) {
-        cmd = cmd.arg("-F");
-    }
-    cmd.arg(IMAGE)
-}
-
-/// OpenWrt's own check of an image (`validate_firmware_image`).
-#[derive(Debug, Default, Deserialize)]
-struct Validation {
-    #[serde(default)]
-    tests: BTreeMap<String, bool>,
-    #[serde(default)]
-    valid: bool,
-    #[serde(default)]
-    forceable: bool,
-    #[serde(default)]
-    allow_backup: bool,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    stage: Stage,
-    image: Option<Image>,
-    contents: Option<Contents>,
-    plan: Option<Plan>,
-    transfer: Option<Transfer>,
-    problem: Option<Problem>,
-    /// The packages downloaded, and the SHA-256 of each file they take.
-    sums: BTreeMap<String, String>,
-    /// Packages that failed to download and were then left out.
-    skipped: BTreeMap<String, Option<Reason>>,
-    /// Packages the user doesn't want back (`forget`): the next firmware
-    /// doesn't hear of them. It outlives the image, as `found` does.
-    dropped: BTreeSet<String>,
-    /// The newest release, as last looked up.
-    found: Option<Found>,
-    /// Counts the steps: one that was stopped can't write over the next.
-    turn: u64,
-    job: Option<tokio::task::AbortHandle>,
-}
-
-impl State {
-    /// A step is running.
-    const fn busy(&self) -> bool {
-        matches!(
-            self.stage,
-            Stage::Fetching | Stage::Checking | Stage::Downloading | Stage::Starting
-        )
-    }
-
-    /// Runs a step on its own.
-    fn run<F: Future<Output = ()> + Send + 'static>(&mut self, work: F) {
-        self.job = Some(tokio::spawn(work).abort_handle());
-    }
-
-    /// The plan arrives. What was taken off the list while the feeds were
-    /// asked is taken off it too, and what can come along after all is a
-    /// choice again.
-    fn take_in(&mut self, arrived: Option<Plan>) {
-        self.plan = arrived;
-        let Some(plan) = &mut self.plan else {
-            return;
-        };
-        let dropped = &mut self.dropped;
-        plan.packages
-            .retain(|p| p.now.is_some() || !dropped.contains(&p.name));
-        dropped.retain(|name| {
-            plan.packages
-                .iter()
-                .any(|p| p.name == *name && p.stays_behind())
-        });
-    }
-
-    /// Whether a step that's running, or sysupgrade, has one of `names`.
-    fn has_in_hand(&self, names: &BTreeSet<String>) -> bool {
-        match self.stage {
-            Stage::Starting => true,
-            Stage::Downloading => self.chosen(names),
-            _ => false,
-        }
-    }
-
-    /// Whether one of `names` was chosen to download.
-    fn chosen(&self, names: &BTreeSet<String>) -> bool {
-        self.transfer
-            .iter()
-            .flat_map(|t| &t.packages)
-            .any(|p| names.contains(&p.name))
-    }
-
-    /// `names` aren't wanted back. Those left behind earlier are gone from
-    /// the plan; those installed now stay on it until the upgrade.
-    fn forget(&mut self, names: &BTreeSet<String>) {
-        let Some(plan) = &mut self.plan else {
-            // it's on its way, with what was on the list before
-            if self.busy() {
-                self.dropped.extend(names.iter().cloned());
-            }
-            return;
-        };
-        let rows = || plan.packages.iter().filter(|p| names.contains(&p.name));
-        let kept = rows().filter(|p| p.now.is_some() && p.stays_behind());
-        self.dropped.extend(kept.map(|p| p.name.clone()));
-        let gone: BTreeSet<String> = rows()
-            .filter(|p| p.now.is_none())
-            .map(|p| p.name.clone())
-            .collect();
-        // `Plan::files` stays as it is: the other packages count on its order
-        plan.packages.retain(|p| !gone.contains(&p.name));
-        self.skipped.retain(|name, _| !gone.contains(name));
-        if self.chosen(&gone) {
-            // the others are still here, but no longer add up to the choice
-            self.stage = Stage::Ready;
-            self.sums.clear();
-            if let Some(t) = &mut self.transfer {
-                t.packages.retain(|p| !gone.contains(&p.name));
-            }
-            self.transfer = self.transfer.take().filter(|t| !t.packages.is_empty());
-        }
-    }
-
-    /// The files `names` take between them, each once.
-    fn files<'a>(&self, names: impl Iterator<Item = &'a str>) -> Vec<&File> {
-        let Some(plan) = &self.plan else {
-            return Vec::new();
-        };
-        let places: BTreeSet<usize> = names
-            .filter_map(|n| plan.packages.iter().find(|p| p.name == n))
-            .flat_map(|p| p.needs.iter().copied())
-            .collect();
-        places
-            .into_iter()
-            .filter_map(|i| plan.files.get(i))
-            .collect()
-    }
-}
-
 /// The feature.
 #[derive(Debug)]
 struct Upgrade<R> {
-    root: Root,
-    runner: Arc<R>,
+    host: Host<R>,
     later: Duration,
     now: OnceLock<Firmware>,
     state: Mutex<State>,
@@ -249,11 +94,18 @@ struct Upgrade<R> {
     restore: Mutex<Progress>,
 }
 
+impl<R> Deref for Upgrade<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.host
+    }
+}
+
 impl<R: Runner + 'static> Upgrade<R> {
-    fn new(root: Root, runner: R, later: Duration) -> Arc<Self> {
+    fn new(host: Host<R>, later: Duration) -> Arc<Self> {
         Arc::new(Self {
-            root,
-            runner: Arc::new(runner),
+            host,
             later,
             now: OnceLock::new(),
             state: Mutex::default(),
@@ -263,8 +115,8 @@ impl<R: Runner + 'static> Upgrade<R> {
 
     /// An empty [`WORK`] of root's own, whatever was there.
     async fn workspace(&self) -> io::Result<()> {
-        carry::hide(&self.root, &*self.runner).await;
-        image::unmount(&self.root, &*self.runner).await;
+        carry::hide(&self.host).await;
+        image::unmount(&self.host).await;
         let work = self.root.path(WORK);
         if std::fs::symlink_metadata(&work).is_ok_and(|m| !m.is_dir()) {
             std::fs::remove_file(&work)?;
@@ -415,42 +267,6 @@ impl<R: Runner + 'static> Upgrade<R> {
         Changes { packages }
     }
 
-    /// Looks at the image that was uploaded or, without a name for it, again
-    /// at the one that's here.
-    fn check(self: &Arc<Self>, args: CheckArgs) -> Started {
-        let Some(_quiet) = self.quiet() else {
-            return Started::no(Code::Busy);
-        };
-        let mut state = lock(&self.state);
-        if state.busy() {
-            return Started::no(Code::Busy);
-        }
-        let again = args.name.is_none();
-        if self.size(if again { IMAGE } else { UPLOAD }).is_none() {
-            return Started::no(Code::NoImage);
-        }
-        let before = again.then(|| state.image.take()).flatten();
-        let name = args
-            .name
-            .or_else(|| before.as_ref().map(|i| i.name.clone()))
-            .unwrap_or_default();
-        let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
-        let turn = Self::begin(&mut state, Stage::Checking);
-        let up = Arc::clone(self);
-        state.run(async move {
-            if !again && let Err(problem) = up.receive().await {
-                up.with(turn, |s| {
-                    s.stage = Stage::Empty;
-                    s.problem = Some(problem);
-                });
-                return;
-            }
-            let published = before.filter(|i| i.published).map(|i| i.sha256);
-            up.look(turn, name, published).await;
-        });
-        Started::YES
-    }
-
     /// A new step in `stage`, with nothing of the last image left.
     fn begin(old: &mut State, stage: Stage) -> u64 {
         let turn = old.turn.saturating_add(1);
@@ -462,125 +278,6 @@ impl<R: Runner + 'static> Upgrade<R> {
             ..State::default()
         };
         turn
-    }
-
-    /// The checks, the contents, then the packages: the page shows each as
-    /// it's known. `published`: the SHA-256 the image is known to have been
-    /// published with.
-    async fn look(&self, turn: u64, name: String, published: Option<String>) {
-        carry::hide(&self.root, &*self.runner).await;
-        // looked at again, the feeds are read again too
-        std::fs::remove_dir_all(self.root.path(carry::CARRY)).unwrap_or(());
-        let path = self.root.path(IMAGE);
-        let sha256 = tokio::task::spawn_blocking(move || carry::sha256(&path))
-            .await
-            .ok()
-            .and_then(Result::ok);
-        let (Some(sha256), Some(size)) = (sha256, self.size(IMAGE)) else {
-            self.with(turn, |s| {
-                s.stage = Stage::Empty;
-                s.problem = Some(Problem::new(Code::NoImage));
-            });
-            return;
-        };
-        let long = Duration::from_secs(60);
-        let validation: Validation = self
-            .runner
-            .run(
-                Cmd::new("/usr/libexec/validate_firmware_image")
-                    .arg(IMAGE)
-                    .timeout(long),
-            )
-            .await
-            .ok()
-            .and_then(|o| serde_json::from_slice(&o.stdout).ok())
-            .unwrap_or_default();
-        let output = self
-            .said(
-                Cmd::new("/sbin/sysupgrade")
-                    .args(["--test", IMAGE])
-                    .timeout(long),
-            )
-            .await;
-        let kept = self.kept().await;
-        let contents = match image::open(&self.root, &*self.runner, &kept).await {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::info!("couldn't look into the image: {e}");
-                None
-            }
-        };
-        let now = self.now();
-        let carries = contents
-            .as_ref()
-            .is_some_and(|c| c.carries == Some(carry::FORMAT));
-        let image = Image {
-            name,
-            size,
-            published: published.as_ref() == Some(&sha256),
-            sha256,
-            valid: validation.valid,
-            forceable: validation.forceable,
-            allow_backup: validation.allow_backup,
-            failed: validation
-                .tests
-                .into_iter()
-                .filter(|(_, passed)| !passed)
-                .map(|(test, _)| test)
-                .collect(),
-            output: output.trim().to_owned(),
-            direction: contents
-                .as_ref()
-                .map_or_default(|c| releases::direction(&now, &c.firmware)),
-            firmware: contents.as_ref().map(|c| c.firmware.clone()),
-            carries,
-        };
-        let packages = contents.as_ref().map_or_default(|c| c.packages.clone());
-        // none go along with an image that failed its checks: no need to ask
-        let asks = carries && image.valid;
-        self.with(turn, |s| {
-            s.image = Some(image);
-            s.contents = contents;
-        });
-        let (plan, problem) = self.plan(&packages, &kept, asks).await;
-        self.with(turn, |s| {
-            s.take_in(plan);
-            s.problem = problem;
-            s.stage = Stage::Ready;
-        });
-    }
-
-    /// The added packages against the image's: those installed, and those
-    /// earlier upgrades couldn't bring. `asks`: ask the image's feeds.
-    async fn plan(
-        &self,
-        included: &BTreeMap<String, added::Installed>,
-        kept: &[String],
-        asks: bool,
-    ) -> (Option<Plan>, Option<Problem>) {
-        let list = match added::additions(&self.root)
-            .and_then(|here| restore::with_unmet(&self.root, here))
-        {
-            Ok(list) => list,
-            Err(e) => {
-                return (None, Some(Problem::said(Code::Database, &e.to_string())));
-            }
-        };
-        let room = plan::room(plan::sizes(&self.root, kept));
-        let all_included = list.iter().all(|a| included.contains_key(&a.name));
-        if !asks || all_included {
-            return (Some(plan::unknown(&list, included, room, None)), None);
-        }
-        match plan::refresh(&self.root, &*self.runner).await {
-            Ok(unread) => (
-                Some(plan::make(&*self.runner, &list, included, unread, room).await),
-                None,
-            ),
-            Err(e) => (
-                Some(plan::unknown(&list, included, room, Some(Reason::Feed))),
-                Some(Problem::said(Code::Feed, &e.to_string())),
-            ),
-        }
     }
 
     /// Asks GitHub for MilkFlint's releases; only ever because the user asked.
@@ -710,12 +407,7 @@ impl<R: Runner + 'static> Upgrade<R> {
                 Problem::new(if got == 0 { Code::Offline } else { Code::Cut })
             }));
         }
-        let path = self.root.path(PART);
-        let real = tokio::task::spawn_blocking(move || carry::sha256(&path))
-            .await
-            .map_err(|e| Problem::said(Code::Cut, &e.to_string()))?
-            .map_err(failed)?;
-        if real != sum {
+        if carry::sha256_of(self.root.path(PART)).await.as_ref() != Some(&sum) {
             return Err(Problem::new(Code::Checksum));
         }
         std::fs::rename(self.root.path(PART), self.root.path(IMAGE)).map_err(failed)?;
@@ -782,7 +474,9 @@ impl<R: Runner + 'static> Upgrade<R> {
         state.problem = None;
         state.sums.clear();
         Self::give_up(&mut state);
+        // wanted after all, whatever was said of them before
         state.skipped.retain(|name, _| !names.contains(name));
+        state.dropped.retain(|name| !names.contains(name));
         state.transfer = Some(Transfer {
             total,
             packages: names
@@ -832,7 +526,7 @@ impl<R: Runner + 'static> Upgrade<R> {
             });
         };
         if !carry::indexed(&self.root)
-            && let Err(e) = plan::refresh(&self.root, &*self.runner).await
+            && let Err(e) = plan::refresh(&self.host).await
         {
             // each package then fails, with apk's own words
             tracing::warn!("couldn't read the package feeds again: {e}");
@@ -846,7 +540,7 @@ impl<R: Runner + 'static> Upgrade<R> {
                 .cloned()
                 .collect();
             let files: Vec<&File> = files.iter().collect();
-            match carry::fetch(&self.root, &*self.runner, name, &files).await {
+            match carry::fetch(&self.host, name, &files).await {
                 Ok(()) => {
                     mark(name, Load::Done, None);
                     good.push(name.clone());
@@ -934,188 +628,12 @@ impl<R: Runner + 'static> Upgrade<R> {
             drop(state);
             turn
         };
-        image::unmount(&self.root, &*self.runner).await;
+        image::unmount(&self.host).await;
         // the next image may have come meanwhile: then this is its folder
         self.with(turn, |_| {
             std::fs::remove_dir_all(self.root.path(WORK)).unwrap_or(());
         });
         Done { done: true }
-    }
-
-    /// Hands the image to sysupgrade, with the downloaded packages when
-    /// `packages` says so. Everything that can stop it is checked first.
-    ///
-    /// The work is a job of its own, and the answer waits for its first
-    /// half: a caller that stops waiting leaves no step half done.
-    async fn start(self: &Arc<Self>, args: StartArgs) -> Started {
-        let (tell, told) = oneshot::channel();
-        if let Err(code) = self.hand_over(args, tell) {
-            return Started::no(code);
-        }
-        told.await.unwrap_or(Started::no(Code::Flash))
-    }
-
-    fn hand_over(
-        self: &Arc<Self>,
-        args: StartArgs,
-        tell: oneshot::Sender<Started>,
-    ) -> Result<(), Code> {
-        let keep = args.keep != Some(false);
-        let force = args.force == Some(true);
-        let brings = args.packages == Some(true);
-        let _quiet = self.quiet().ok_or(Code::Busy)?;
-        let mut state = lock(&self.state);
-        if state.busy() {
-            return Err(Code::Busy);
-        }
-        let image = state
-            .image
-            .as_ref()
-            .filter(|i| self.size(IMAGE) == Some(i.size))
-            .ok_or(Code::NoImage)?;
-        if !(image.valid || (force && image.forceable)) || (keep && !image.allow_backup) {
-            return Err(Code::Image);
-        }
-        let takes = keep && !force && image.carries;
-        if brings && !(takes && state.stage == Stage::Downloaded) {
-            return Err(Code::Packages);
-        }
-        // nothing to say to the new firmware: no parcel
-        let parcel = takes
-            .then(|| self.parcel(&state, brings))
-            .filter(|p| !p.packages.is_empty() || !p.later.is_empty());
-        let (before, sums) = if brings {
-            (Stage::Downloaded, state.sums.clone())
-        } else {
-            // the parcel is only a list now: downloads left behind are gone
-            Self::give_up(&mut state);
-            state.transfer = None;
-            state.sums.clear();
-            (Stage::Ready, BTreeMap::new())
-        };
-        state.turn = state.turn.saturating_add(1);
-        state.stage = Stage::Starting;
-        state.problem = None;
-        let (turn, up) = (state.turn, Arc::clone(self));
-        state.run(async move {
-            let mut cmd = sysupgrade(&args);
-            match up.pack(parcel, sums).await {
-                Ok(true) => cmd = cmd.env(carry::TAKE, "1"),
-                Ok(false) => {}
-                Err(problem) => {
-                    let code = problem.code;
-                    up.with(turn, |s| {
-                        s.stage = before;
-                        s.problem = Some(problem);
-                    });
-                    tell.send(Started::no(code)).unwrap_or(());
-                    return;
-                }
-            }
-            tell.send(Started::YES).unwrap_or(());
-            up.flash(turn, before, cmd).await;
-        });
-        drop(state);
-        Ok(())
-    }
-
-    /// Makes the parcel up. Gives whether there's one for sysupgrade to take.
-    async fn pack(
-        &self,
-        parcel: Option<Parcel>,
-        sums: BTreeMap<String, String>,
-    ) -> Result<bool, Problem> {
-        let Some(parcel) = parcel else {
-            return Ok(false);
-        };
-        match self.wrap(&parcel, sums).await {
-            Ok(()) => Ok(true),
-            // the list of what to offer again isn't worth stopping for
-            Err(e) if parcel.packages.is_empty() => {
-                tracing::warn!("couldn't bring the package list: {e:?}");
-                Ok(false)
-            }
-            Err(problem) => Err(problem),
-        }
-    }
-
-    /// What the new firmware hears about the packages.
-    fn parcel(&self, state: &State, brings: bool) -> Parcel {
-        let chosen = || state.transfer.iter().flat_map(|t| &t.packages);
-        let packages: Vec<String> = chosen()
-            .filter(|p| brings && p.state == Load::Done)
-            .map(|p| p.name.clone())
-            .collect();
-        let couldnt: BTreeMap<String, Option<Reason>> = state.plan.as_ref().map_or_else(
-            // the router's own packages couldn't be read: the list goes on
-            || restore::left_behind(&self.root),
-            |plan| {
-                let behind = plan.packages.iter().filter(|p| p.stays_behind());
-                behind.map(|p| (p.name.clone(), p.reason)).collect()
-            },
-        );
-        let failed = chosen()
-            .filter(|p| p.state == Load::Failed)
-            .map(|p| (p.name.clone(), p.reason));
-        let skipped = state.skipped.iter().map(|(n, r)| (n.clone(), *r));
-        Parcel {
-            format: carry::FORMAT,
-            from: self.now().version,
-            later: couldnt
-                .into_iter()
-                .chain(failed)
-                .chain(skipped)
-                .filter(|(name, _)| !state.dropped.contains(name))
-                .map(|(name, reason)| Later { name, reason })
-                .collect(),
-            off: added::services_off(&self.root)
-                .into_iter()
-                .chain(restore::still_off(&self.root))
-                .collect(),
-            packages,
-        }
-    }
-
-    async fn wrap(&self, parcel: &Parcel, sums: BTreeMap<String, String>) -> Result<(), Problem> {
-        carry::hide(&self.root, &*self.runner).await;
-        install::turn_on(&self.root, &*self.runner).await;
-        let sizes = plan::sizes(&self.root, &self.kept().await);
-        let (root, list) = (self.root.clone(), parcel.clone());
-        tokio::task::spawn_blocking(move || carry::pack(&root, &list, &sums, sizes))
-            .await
-            .map_err(|e| Problem::said(Code::Packages, &e.to_string()))??;
-        carry::show(&self.root, &*self.runner).await
-    }
-
-    /// sysupgrade itself: it makes the settings' archive, and only then has
-    /// the router's programs ended and the image written. Still being here
-    /// means it never got that far.
-    async fn flash(&self, turn: u64, before: Stage, cmd: Cmd) {
-        tokio::time::sleep(self.later).await;
-        let out = self
-            .runner
-            .run(
-                cmd.timeout(Duration::from_mins(15))
-                    .merge_stderr()
-                    .keep_on_drop(),
-            )
-            .await;
-        let said = match out {
-            Ok(o) if o.success() => {
-                tokio::time::sleep(GONE_BY).await;
-                o.stdout_text()
-            }
-            Ok(o) => o.stdout_text(),
-            Err(e) => e.to_string(),
-        };
-        tracing::error!("the upgrade didn't start: {said}");
-        carry::hide(&self.root, &*self.runner).await;
-        // it's in memory, and as big as the packages
-        std::fs::remove_file(self.root.path(ARCHIVE)).unwrap_or(());
-        self.with(turn, |s| {
-            s.stage = before;
-            s.problem = Some(Problem::said(Code::Flash, &said));
-        });
     }
 }
 
@@ -1127,8 +645,8 @@ fn fetch(url: &str, to: &str) -> Cmd {
 }
 
 /// `milkflint.upgrade`.
-fn objects_on<R: Runner + 'static>(root: Root, runner: R, later: Duration) -> Vec<Object> {
-    let up = Upgrade::new(root, runner, later);
+fn objects_with<R: Runner + 'static>(host: Host<R>, later: Duration) -> Vec<Object> {
+    let up = Upgrade::new(host, later);
     let long = Duration::from_secs(60);
     vec![
         Object::new("milkflint.upgrade")
@@ -1216,5 +734,5 @@ fn objects_on<R: Runner + 'static>(root: Root, runner: R, later: Duration) -> Ve
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_on(Root::system(), SystemRunner, LATER)
+    objects_with(Host::system(), LATER)
 }

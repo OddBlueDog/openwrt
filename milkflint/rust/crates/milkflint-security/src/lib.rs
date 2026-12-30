@@ -2,13 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod adguardhome;
+pub mod apps;
 pub mod banip;
+pub mod crontab;
 pub mod device_control;
 pub mod dns;
 pub mod dnsfilter;
+pub mod firewall_cut;
 pub mod https;
+pub mod pkg_hook;
 pub mod redirect;
 
 #[cfg(test)]
-use tempfile as _;
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests;

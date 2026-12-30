@@ -102,6 +102,11 @@ pub enum Outcome {
     Paused,
     /// Passed on, and no answer came back in time.
     Failed,
+    /// Asked for under another name, for safe results, and answered.
+    Rewritten,
+    /// Answered as blocked for being an app's. Its bits are apps, not
+    /// lists.
+    App,
 }
 
 /// One finished lookup, as it is recorded.
@@ -121,6 +126,8 @@ pub struct Lookup<'a> {
     pub lists: u64,
     /// How long it took to answer.
     pub took: Duration,
+    /// Whom it was decided for, as the router's side names them.
+    pub profile: u32,
 }
 
 /// What is counted whatever the switches say.
@@ -144,39 +151,70 @@ pub enum Top {
     Devices,
 }
 
-/// The top lists: for each, the half day in progress and the one before.
+/// One half day of the top lists.
+struct Generation {
+    blocked: Table<NAME_KEY>,
+    allowed: Table<NAME_KEY>,
+    devices: Table<16>,
+}
+
+impl Generation {
+    fn new(seed: u64) -> Self {
+        Self {
+            blocked: Table::new(NAME_SLOTS, seed),
+            allowed: Table::new(NAME_SLOTS, seed),
+            devices: Table::new(DEVICE_SLOTS, seed),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.blocked.clear();
+        self.allowed.clear();
+        self.devices.clear();
+    }
+
+    fn record(&mut self, lookup: &Lookup<'_>) {
+        let blocked = match lookup.outcome {
+            Outcome::Blocked | Outcome::Observed | Outcome::App => {
+                self.blocked.add(lookup.name, 0);
+                1
+            }
+            Outcome::Allowed | Outcome::Forwarded | Outcome::Paused | Outcome::Rewritten => {
+                self.allowed.add(lookup.name, 0);
+                0
+            }
+            Outcome::Special | Outcome::Failed => 0,
+        };
+        self.devices.add(&lookup.device, blocked);
+    }
+
+    const fn heap_bytes(&self) -> usize {
+        self.blocked
+            .heap_bytes()
+            .saturating_add(self.allowed.heap_bytes())
+            .saturating_add(self.devices.heap_bytes())
+    }
+}
+
+/// The top lists: the half day in progress and the one before.
 struct Tops {
     /// The half day in progress: half days since the front started.
     half_day: u64,
-    blocked: [Table<NAME_KEY>; 2],
-    allowed: [Table<NAME_KEY>; 2],
-    devices: [Table<16>; 2],
+    generations: [Generation; 2],
 }
 
 impl Tops {
     fn new(seed: u64) -> Self {
-        let names = || [Table::new(NAME_SLOTS, seed), Table::new(NAME_SLOTS, seed)];
         Self {
             half_day: 0,
-            blocked: names(),
-            allowed: names(),
-            devices: [
-                Table::new(DEVICE_SLOTS, seed),
-                Table::new(DEVICE_SLOTS, seed),
-            ],
+            generations: [Generation::new(seed), Generation::new(seed)],
         }
     }
 
-    /// Clears the generation at `which` in every table.
+    /// Empties the generation at `which`.
     fn clear(&mut self, which: usize) {
-        if let Some(table) = self.blocked.get_mut(which) {
-            table.clear();
-        }
-        if let Some(table) = self.allowed.get_mut(which) {
-            table.clear();
-        }
-        if let Some(table) = self.devices.get_mut(which) {
-            table.clear();
+        if let Some(generation) = self.generations.get_mut(which) {
+            generation.clear();
         }
     }
 
@@ -204,28 +242,13 @@ impl Tops {
     fn record(&mut self, lookup: &Lookup<'_>) {
         self.turn_to(lookup.at);
         let current = Self::generation(self.half_day);
-        let blocked = matches!(lookup.outcome, Outcome::Blocked | Outcome::Observed);
-        let names = match lookup.outcome {
-            Outcome::Blocked | Outcome::Observed => Some(&mut self.blocked),
-            Outcome::Allowed | Outcome::Forwarded | Outcome::Paused => Some(&mut self.allowed),
-            Outcome::Special | Outcome::Failed => None,
-        };
-        if let Some(table) = names.and_then(|tables| tables.get_mut(current)) {
-            table.add(lookup.name, 0);
-        }
-        if let Some(table) = self.devices.get_mut(current) {
-            table.add(&lookup.device, u32::from(blocked));
+        if let Some(generation) = self.generations.get_mut(current) {
+            generation.record(lookup);
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        let names = self
-            .blocked
-            .iter()
-            .chain(&self.allowed)
-            .map(Table::heap_bytes)
-            .sum::<usize>();
-        names.saturating_add(self.devices.iter().map(Table::heap_bytes).sum())
+        self.generations.iter().map(Generation::heap_bytes).sum()
     }
 }
 
@@ -298,7 +321,7 @@ impl Stats {
     /// Records one finished lookup.
     pub fn record(&mut self, lookup: &Lookup<'_>) {
         self.totals.asked = self.totals.asked.saturating_add(1);
-        if lookup.outcome == Outcome::Blocked {
+        if matches!(lookup.outcome, Outcome::Blocked | Outcome::App) {
             self.totals.blocked = self.totals.blocked.saturating_add(1);
         }
         if let Some(hours) = &mut self.hours {
@@ -355,11 +378,12 @@ impl Stats {
             generations
                 .into_iter()
                 .flatten()
+                .filter_map(|at| tops.generations.get(at))
                 .flat_map(move |generation| {
                     let (names, devices) = match which {
-                        Top::BlockedNames => (tops.blocked.get(generation), None),
-                        Top::AllowedNames => (tops.allowed.get(generation), None),
-                        Top::Devices => (None, tops.devices.get(generation)),
+                        Top::BlockedNames => (Some(&generation.blocked), None),
+                        Top::AllowedNames => (Some(&generation.allowed), None),
+                        Top::Devices => (None, Some(&generation.devices)),
                     };
                     names
                         .into_iter()

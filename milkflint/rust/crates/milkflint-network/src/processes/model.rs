@@ -124,6 +124,9 @@ mod tests {
     #[test]
     fn signals_and_starts() {
         assert_eq!(signal(Some("TERM")), Ok(Signal::Term));
+        assert_eq!(signal(Some("HUP")), Ok(Signal::Hup));
+        assert_eq!(signal(Some("KILL")), Ok(Signal::Kill));
+        assert_eq!(signal(None), Err(refusal::SIGNAL));
         assert_eq!(signal(Some("term")), Err(refusal::SIGNAL));
         assert_eq!(signal(Some("STOP")), Err(refusal::SIGNAL));
         assert_eq!(start(Some("555")).as_deref(), Ok("555"));
@@ -140,6 +143,8 @@ mod tests {
         assert_eq!(check_stat(STAT, "556"), Err(refusal::REUSED));
         let kthread = "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0";
         assert_eq!(check_stat(kthread, ""), Err(refusal::KERNEL));
-        assert_eq!(check_stat("", ""), Err(refusal::ENDED));
+        for cut in ["", "1234 (sh", "1234 )sh(", "1234 (sh) S 1 1234"] {
+            assert_eq!(check_stat(cut, ""), Err(refusal::ENDED), "{cut}");
+        }
     }
 }

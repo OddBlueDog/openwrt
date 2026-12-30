@@ -80,6 +80,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_security::https::objects,
     },
     Feature {
+        name: "language",
+        objects: milkflint_system::language::objects,
+    },
+    Feature {
         name: "logs",
         objects: milkflint_collectors::logs::objects,
     },
@@ -144,6 +148,10 @@ pub(crate) const ALL: &[Feature] = &[
         objects: milkflint_network::vpn::objects,
     },
     Feature {
+        name: "usb-internet",
+        objects: milkflint_system::usb_internet::objects,
+    },
+    Feature {
         name: "wifi-scan",
         objects: milkflint_wireless::scan::objects,
     },
@@ -154,6 +162,20 @@ pub(crate) const ALL: &[Feature] = &[
     Feature {
         name: "wifi-roaming",
         objects: milkflint_wireless::roaming::objects,
+    },
+];
+
+/// Served by a daemon of their own, only on a router that has what they're
+/// for: here for the schema.
+#[cfg(feature = "schema")]
+pub(crate) const ON_DEMAND: &[Feature] = &[
+    Feature {
+        name: "autorate",
+        objects: milkflint_network::autorate::objects,
+    },
+    Feature {
+        name: "ups",
+        objects: milkflint_system::ups::objects,
     },
 ];
 

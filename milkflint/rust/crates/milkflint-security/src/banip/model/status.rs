@@ -1,6 +1,7 @@
 //! banIP's state as its own files give it (its runtime file, its report,
 //! apk's database, `/proc`), and what a selection of lists costs in memory.
 
+use milkflint_core::names;
 use milkflint_core::uc::{self, Num};
 use milkflint_sys::memory::{self, Reserve};
 use serde_json::{Map, Value, json};
@@ -79,8 +80,7 @@ pub fn seconds(d: Option<&Value>) -> Value {
     let parse = || -> Option<Value> {
         let (m, rest) = d.split_once("m ")?;
         let s = rest.strip_suffix('s')?;
-        let digits = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
-        if !digits(m) || !digits(s) {
+        if !names::digits(m) || !names::digits(s) {
             return None;
         }
         let m = uc::to_number(m).as_i64()?;
@@ -262,10 +262,8 @@ fn meta_num(m: &Value, path: &[&str], default: i64) -> i64 {
     for k in path {
         v = get(v, k);
     }
-    match v {
-        None | Some(Value::Null) => default,
-        Some(x) => plus(Some(x)).as_i64().unwrap_or(0),
-    }
+    v.filter(|x| !x.is_null())
+        .map_or(default, |x| plus(Some(x)).as_i64().unwrap_or(0))
 }
 
 /// `estimate(sel, known)`: `known` is entries per set from banIP's report.
@@ -414,7 +412,6 @@ pub fn add(a: Num, b: Num) -> Num {
         (Num::Int(x), Num::Int(y)) => x
             .checked_add(y)
             .map_or_else(|| Num::Double(a.as_f64() + b.as_f64()), Num::Int),
-        (Num::NaN, _) | (_, Num::NaN) => Num::NaN,
         _ => Num::Double(a.as_f64() + b.as_f64()),
     }
 }
@@ -559,6 +556,89 @@ mod tests {
         assert_eq!(sum(Some(&json!([1, 2, 3, 4])), 2), json!(7));
         assert_eq!(sum(Some(&json!([1, 2.5])), 12), json!(3.5));
         assert_eq!(sum(None, 12), json!(0));
+    }
+
+    #[test]
+    fn a_runtime_file_with_other_things_in_it() {
+        assert_eq!(pairs(None), Map::new());
+        for not in [
+            json!(5),
+            json!("65s"),
+            json!("1m x"),
+            json!("1m xs"),
+            json!("m 5s"),
+        ] {
+            assert_eq!(seconds(Some(&not)), Value::Null, "{not}");
+        }
+        let rt = json!({
+            "active_feeds": "debl.v4", "element_count": 5,
+            "last_run": "mode: reload, duration: 0m 7s, odd",
+        });
+        let info = runtime_info(Some(&rt));
+        assert_eq!(info["sets"], Value::Null);
+        assert_eq!(info["devices"], json!([]));
+        assert_eq!(info["counts"], Value::Null);
+        assert_eq!(
+            info["last"],
+            json!({ "mode": "reload", "at": null, "duration": 7, "memory": null })
+        );
+        assert_eq!(entries(Some(&rt)), 5);
+        assert_eq!(sum(Some(&json!([1, []])), 5), Value::Null);
+    }
+
+    /// Countries, networks and one family alone; what's known of a list
+    /// counts before what the catalogue says.
+    #[test]
+    fn what_each_kind_of_list_costs() {
+        let meta = json!({
+            "bytes": { "kept": 100, "copy": 0, "counter_base": 10, "counter_per_cpu": 5,
+                "load": 1, "load_base": 0, "run": 1024 },
+            "feeds": { "a": { "v4": 1000 } },
+            "countries": { "de": { "v4": 10, "v6": 4 }, "fr": { "v4": 5 } },
+            "asn_entries": 7,
+        });
+        let sel = |feeds: &[&str], v4: bool, v6: bool| Selection {
+            feeds: feeds.iter().map(|f| (*f).to_owned()).collect(),
+            countries: vec!["de".into(), "fr".into(), "xx".into()],
+            asns: 2,
+            counters: false,
+            split: Num::Int(0),
+            cores: None,
+            v4,
+            v6,
+        };
+        let of = |sel: &Selection| estimate(&meta, 2, sel, &Map::new());
+        for (feeds, v4, v6, entries) in [
+            (&["country"][..], true, true, 19),
+            (&["country"], true, false, 15),
+            (&["country"], false, true, 4),
+            (&["asn"], true, true, 28),
+            (&["asn"], false, true, 14),
+            (&["asn"], false, false, 0),
+            (&["a"], true, true, 1000),
+            (&["a"], false, true, 0),
+        ] {
+            assert_eq!(
+                of(&sel(feeds, v4, v6)).entries,
+                entries,
+                "{feeds:?} {v4} {v6}"
+            );
+        }
+        // a counter an entry, and lists loaded in pieces, two at a time
+        let counted = Selection {
+            counters: true,
+            split: Num::Int(600),
+            ..sel(&["a", "country"], true, true)
+        };
+        let e = of(&counted);
+        assert_eq!(e.per_entry, 100 + 10 + 2 * 5);
+        assert_eq!(e.load_kb, (600 + 15 + 1024) / 1024);
+        let one = Selection {
+            cores: Some(Num::Int(1)),
+            split: Num::Int(511),
+            ..counted
+        };
+        assert_eq!(of(&one).load_kb, (1000 + 1024) / 1024);
     }
 
     proptest! {

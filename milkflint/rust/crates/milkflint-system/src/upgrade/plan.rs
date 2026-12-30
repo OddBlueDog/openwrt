@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::time::Duration;
 
-use milkflint_sys::{Cmd, Root, Runner};
+use milkflint_sys::{Cmd, Host, Root, Runner};
 use serde::Deserialize;
 
 use super::added::{Added, Installed, valid_name};
@@ -87,7 +87,8 @@ fn unread(output: &str) -> Vec<String> {
 ///
 /// # Errors
 /// None could be read, or they weren't all tried in time.
-pub(super) async fn refresh<R: Runner>(root: &Root, runner: &R) -> io::Result<Vec<String>> {
+pub(super) async fn refresh<R: Runner>(host: &Host<R>) -> io::Result<Vec<String>> {
+    let root = &host.root;
     std::fs::create_dir_all(root.path(CACHE))?;
     // a feed on this router's own disk won't be there after the upgrade
     let web = filter_feeds(root, |url| {
@@ -96,7 +97,8 @@ pub(super) async fn refresh<R: Runner>(root: &Root, runner: &R) -> io::Result<Ve
     if web == 0 {
         return Err(io::Error::other("the new firmware has no package feeds"));
     }
-    let out = runner
+    let out = host
+        .runner
         .run(
             apk()
                 .arg("update")

@@ -13,23 +13,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::logs::stations::SystemStations;
-use milkflint_sys::{Root, SystemClock, SystemRunner};
+use milkflint_sys::Host;
 use milkflint_ubus::{Bus, Object};
 
 pub use service::keeper::{Args, Env, Keeper};
 
 /// The feature's objects.
 pub fn objects() -> Vec<Object> {
-    service::objects(Root::system(), SystemRunner)
+    service::objects_with(Host::system())
 }
 
 /// `logs-keeper <name=value>...`: runs until logread stops (exit 1, as the
 /// ucode keeper: procd starts it again) or the process is stopped.
 pub async fn keeper(bus: Bus, args: &[String]) -> u8 {
     let env = Env {
-        root: Root::system(),
-        clock: SystemClock,
-        runner: SystemRunner,
+        host: Host::system(),
         bus,
         stations: Arc::new(SystemStations::default()),
         measure: Duration::from_secs(1),

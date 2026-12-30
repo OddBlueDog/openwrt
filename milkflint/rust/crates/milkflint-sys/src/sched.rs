@@ -111,8 +111,7 @@ mod imp {
         // through its pointer; `param` is a live, aligned, writable c_int.
         let ret = unsafe { libc::syscall(SYS_sched_getparam, c_long::from(pid), &raw mut param) };
         let _: c_long = check(ret)?;
-        let policy = i32::try_from(policy).map_err(|_| io::Error::other("policy out of range"))?;
-        Ok((policy, param))
+        Ok((i32::try_from(policy).unwrap_or(-1), param))
     }
 }
 
@@ -150,5 +149,34 @@ mod tests {
             assert_eq!(Policy::from_number(p.number()), Some(p));
         }
         assert_eq!(Policy::from_number(3), None);
+        let names = [Policy::Other, Policy::Fifo, Policy::RoundRobin].map(Policy::name);
+        assert_eq!(names, ["other", "fifo", "rr"]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_process_is_made_real_time_and_back() -> std::io::Result<()> {
+        let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn()?;
+        let pid = i32::try_from(child.id()).unwrap_or_default();
+        assert_eq!(super::get(pid)?, (0, 0));
+        let changed = super::set(pid, Policy::RoundRobin, 10);
+        // (a kernel with real-time groups may give a container none)
+        if changed.is_ok() {
+            assert_eq!(super::get(pid)?, (2, 10));
+            super::set(pid, Policy::Other, 0)?;
+        }
+        let out_of_range = super::set(pid, Policy::Fifo, 100).map_err(|e| e.kind());
+        assert_eq!(out_of_range, Err(std::io::ErrorKind::InvalidInput));
+        child.kill()?;
+        let _ = child.wait()?;
+        let gone = super::get(pid).map_err(|e| e.raw_os_error());
+        assert_eq!(gone, Err(Some(rustix::io::Errno::SRCH.raw_os_error())));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn elsewhere_there_are_none() {
+        assert!(super::get(1).is_err() && super::set(1, Policy::Other, 0).is_err());
     }
 }

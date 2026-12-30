@@ -1,0 +1,3 @@
+# Mutation testing (cargo mutants) leaves Test Bench out: it's a side feature,
+# and its ordinary tests are enough. Don't run it there with other settings.
+exclude_globs = ["crates/milkflint-bench/**"]

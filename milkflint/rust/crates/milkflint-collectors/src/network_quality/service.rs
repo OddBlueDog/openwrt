@@ -3,58 +3,34 @@
 use std::sync::Arc;
 
 use milkflint_core::uc;
-use milkflint_sys::uci::{Section, Uci, UciValue};
-use milkflint_sys::{Clock, Root};
-use milkflint_ubus::{Call, HandlerError, Object};
+use milkflint_sys::uci::{Section, UciValue};
+use milkflint_sys::{Host, Root, Runner};
+use milkflint_ubus::{HandlerError, Object};
 use serde_json::Value;
 
 use super::model;
-use super::probe::{HISTORY, HISTORY_RAM, STATE};
+use super::probe::{HISTORY, HISTORY_RAM, STATE, has_days, on_storage};
 use super::wire::{self, History, HistoryArgs, Status, StatusArgs, UcInt};
 use crate::ucode;
 
-#[derive(Debug)]
-struct State<C> {
-    root: Root,
-    clock: C,
+/// `milkflint.netquality` (`get_all`), `None` when there is none.
+fn settings<R>(host: &Host<R>) -> Option<Section> {
+    host.uci("milkflint")?.section("netquality").cloned()
 }
 
-impl<C: Clock> State<C> {
-    /// `milkflint.netquality` (`get_all`), `None` when there is none.
-    fn settings(&self) -> Option<Section> {
-        Uci::new(self.root.clone())
-            .load("milkflint")
-            .ok()
-            .flatten()?
-            .section("netquality")
-            .cloned()
-    }
-
-    /// Where the day files are: on the router's storage while the Logs page
-    /// keeps them after a restart, else in RAM; the other place's until the
-    /// probe moves them there, at its next minute after the switch.
-    fn history_dir(&self) -> &'static str {
-        let (want, other) = if milkflint_sys::kept::chosen_since(&self.root, "persist_netquality") {
-            (HISTORY, HISTORY_RAM)
-        } else {
-            (HISTORY_RAM, HISTORY)
-        };
-        let days = |dir: &str| {
-            self.root.list(dir).iter().any(|n| {
-                std::path::Path::new(n)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-            })
-        };
-        if days(want) || !days(other) {
-            want
-        } else {
-            other
-        }
-    }
-
-    fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
+/// Where the day files are: on the router's storage while the Logs page
+/// keeps them after a restart, else in RAM; the other place's until the
+/// probe moves them there, at its next minute after the switch.
+fn history_dir(root: &Root) -> &'static str {
+    let (want, other) = if on_storage(root) {
+        (HISTORY, HISTORY_RAM)
+    } else {
+        (HISTORY_RAM, HISTORY)
+    };
+    if has_days(root, want) || !has_days(root, other) {
+        want
+    } else {
+        other
     }
 }
 
@@ -65,9 +41,9 @@ fn thrown(what: &str) -> HandlerError {
     ))
 }
 
-fn status<C: Clock>(state: &State<C>, args: &StatusArgs) -> Result<Status, HandlerError> {
-    let stored: Value = state.root.read_json(STATE).unwrap_or(Value::Null);
-    let s = state.settings();
+fn status<R>(host: &Host<R>, args: &StatusArgs) -> Result<Status, HandlerError> {
+    let stored: Value = host.root.read_json(STATE).unwrap_or(Value::Null);
+    let s = settings(host);
     let field = |name: &str| {
         uc::prop(Some(&stored), name)
             .cloned()
@@ -77,7 +53,7 @@ fn status<C: Clock>(state: &State<C>, args: &StatusArgs) -> Result<Status, Handl
         .map_err(|_| thrown("status"))?;
     Ok(Status {
         enabled: s.as_ref().and_then(|s| s.get_str("enabled")) == Some("1"),
-        now: state.clock.unix_secs(),
+        now: host.clock.unix_secs(),
         interval: field("interval"),
         targets: field("targets"),
         gateway_answers: field("gateway_answers"),
@@ -85,15 +61,18 @@ fn status<C: Clock>(state: &State<C>, args: &StatusArgs) -> Result<Status, Handl
     })
 }
 
-fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> Result<History, HandlerError> {
+fn history<R>(host: &Host<R>, args: &HistoryArgs) -> Result<History, HandlerError> {
     let (span, step) = model::span_step(args.span, args.step);
-    let now = state.now();
+    let now = host.now();
     let start = now.saturating_sub(span);
-    let s = state.settings();
-    let root = &state.root;
-    let dir = state.history_dir();
-    let mut read =
-        |name: &str| model::day_lines(&root.read_or_empty(format!("{dir}/{name}.jsonl")));
+    let s = settings(host);
+    let root = &host.root;
+    let dir = history_dir(root);
+    // (a power cut can leave any bytes at the end of a file)
+    let mut read = |name: &str| {
+        let text = root.read_lossy(format!("{dir}/{name}.jsonl"));
+        model::day_lines(&text.unwrap_or_default())
+    };
     let buckets = model::history(start, step, now, &mut read).map_err(|_| thrown("history"))?;
     let days = s
         .as_ref()
@@ -109,17 +88,16 @@ fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> Result<History, Ha
     })
 }
 
-/// The objects, reading under `root`, telling time by `clock`.
-pub fn objects<C: Clock + 'static>(root: Root, clock: C) -> Vec<Object> {
-    let state = Arc::new(State { root, clock });
-    let (s1, s2) = (Arc::clone(&state), state);
+/// The feature's object, on this host.
+pub fn objects_with<R: Runner + 'static>(host: Host<R>) -> Vec<Object> {
+    let host = Arc::new(host);
     vec![
         Object::new("milkflint.netquality")
-            .method("status", wire::STATUS, move |_: Call, args| {
-                std::future::ready(status(&s1, &args))
+            .method_on(&host, "status", wire::STATUS, |h, _, args| async move {
+                status(&h, &args)
             })
-            .method("history", wire::HISTORY, move |_: Call, args| {
-                std::future::ready(history(&s2, &args))
+            .method_on(&host, "history", wire::HISTORY, |h, _, args| async move {
+                history(&h, &args)
             }),
     ]
 }
@@ -136,7 +114,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use milkflint_sys::{FakeClock, tz};
+    use milkflint_sys::{FakeClock, FakeRunner, tz};
     use milkflint_ubus::testing::FakeUbusd;
     use milkflint_ubus::{Bus, Status as UbusStatus};
     use serde_json::json;
@@ -150,7 +128,8 @@ mod tests {
             std::fs::create_dir_all(root.path(d)).unwrap();
         }
         let fake = FakeUbusd::start().unwrap();
-        let server = Bus::start_at(fake.path(), objects(root.clone(), FakeClock::new(NOW)));
+        let host = Host::new(root.clone(), FakeRunner::new(), FakeClock::new(NOW));
+        let server = Bus::start_at(fake.path(), objects_with(host));
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(fake.path(), Vec::new());
         client.connected(Duration::from_secs(5)).await.unwrap();
@@ -205,6 +184,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bytes_a_power_cut_left_hide_only_their_line() {
+        let (_dir, root, _fake, _server, client) = setup().await;
+        let now = i64::try_from(NOW).unwrap();
+        let mut text = format!("{{\"t\":{},\"internet\":[9.0,10.0,0,12]}}\n", now - 300);
+        text.push_str("{\"t\":\0\0");
+        let mut bytes = text.into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        std::fs::write(
+            root.path(format!("{HISTORY_RAM}/{}.jsonl", tz::day_name(now))),
+            bytes,
+        )
+        .unwrap();
+        let got: Value = client
+            .call("milkflint.netquality", "history", &json!({ "span": 3600 }))
+            .await
+            .unwrap();
+        assert_eq!(got["buckets"][0]["internet"], json!([9.0, 10.0, 0, 12]));
+    }
+
+    #[tokio::test]
     async fn history_buckets_the_day_files() {
         let (_dir, root, _fake, _server, client) = setup().await;
         let now = i64::try_from(NOW).unwrap();
@@ -246,6 +245,26 @@ mod tests {
             (d["days"].clone(), d["step"].clone()),
             (json!(3), json!(120))
         );
+        // a setting that isn't a number
+        std::fs::write(
+            root.path("/etc/config/milkflint"),
+            "config netquality 'netquality'\n\toption history_days 'week'\n",
+        )
+        .unwrap();
+        let d: Value = client
+            .call("milkflint.netquality", "history", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(d["days"], json!(null));
+        // a minute that isn't a list: ucode's exception
+        let file = root.path(format!("{HISTORY_RAM}/{day}.jsonl"));
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, format!("{{\"t\":{now},\"internet\":5}}\n")).unwrap();
+        let bad: Result<Value, _> = client
+            .call("milkflint.netquality", "history", &json!({}))
+            .await;
+        assert_eq!(bad, Err(UbusStatus::UnknownError));
+        std::fs::write(&file, good).unwrap();
         // kept after a restart: RAM's day files until the probe moves them,
         // then the storage's
         std::fs::write(

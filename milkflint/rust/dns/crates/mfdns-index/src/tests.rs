@@ -732,23 +732,34 @@ fn any_rules(walk: Walk) -> impl Strategy<Value = Vec<(String, Scope, u8)>> {
 }
 
 /// The rules that block `name`, by going through all of them: for each
-/// suffix that some rule covers `name` from, the lists that have one.
-fn by_hand(rules: &[(String, Scope, u8)], name: Domain<'_>) -> Vec<(String, u64)> {
+/// suffix that some rule covers `name` from, the lists that have one, and
+/// which lists cover the suffix itself and what is under it.
+fn by_hand(rules: &[(String, Scope, u8)], name: Domain<'_>) -> Vec<(String, u64, u64)> {
     let mut hits = Vec::new();
     for suffix in name.suffixes() {
         let mut lists = 0_u64;
+        let (mut itself, mut under) = (0_u64, 0_u64);
         for (rule_name, scope, list) in rules {
             let reaches = match scope {
                 Scope::Host => suffix == name,
                 Scope::Descendants => suffix != name,
                 Scope::Subtree => true,
             };
-            if rule_name.as_bytes() == suffix.as_bytes() && reaches {
+            if rule_name.as_bytes() != suffix.as_bytes() {
+                continue;
+            }
+            if reaches {
                 lists |= 1 << list;
+            }
+            if *scope != Scope::Descendants {
+                itself |= 1 << list;
+            }
+            if *scope != Scope::Host {
+                under |= 1 << list;
             }
         }
         if lists != 0 {
-            hits.push((suffix.to_string(), lists));
+            hits.push((suffix.to_string(), lists, itself & under));
         }
     }
     hits
@@ -778,8 +789,10 @@ proptest! {
         for name in &asked {
             let name = domain(name);
             let mut hits = index.hits(name);
-            let found: Vec<(String, u64)> =
-                hits.by_ref().map(|hit| (hit.suffix.to_string(), hit.lists.bits())).collect();
+            let found: Vec<(String, u64, u64)> = hits
+                .by_ref()
+                .map(|hit| (hit.suffix.to_string(), hit.lists.bits(), hit.subtree.bits()))
+                .collect();
             prop_assert_eq!(&found, &by_hand(&sample.rules, name), "{}", name);
             // the budget: never more probes than the deepest rule has labels
             prop_assert!(hits.probes() <= deepest, "{} probes for {}", hits.probes(), name);
@@ -855,6 +868,9 @@ fn a_bad_checksum_precedes_structure_and_unreachable_exceptions_are_refused() {
     assert_eq!(view.checksum(), owner.checksum());
     let mut hit = view.hits(domain("cdn.tracker.net"));
     assert!(!hit.saw_exact());
+    // Checking for exceptions before any ordinary hit must also walk
+    // the remaining suffixes.
+    assert!(hit.clone().may_have_exact());
     assert!(hit.next().is_some() && hit.saw_exact());
     assert!(hit.may_have_exact());
     assert!(!view.hits(domain("unrelated.example")).may_have_exact());

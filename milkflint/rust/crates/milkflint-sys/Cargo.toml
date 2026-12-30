@@ -20,10 +20,15 @@ schemars = { workspace = true, optional = true }
 
 [features]
 schema = ["dep:schemars"]
+testing = []
 
 # raw sched_* syscalls (sched.rs): Linux only
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+# a file of its own where there is no memfd (process.rs)
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tempfile.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

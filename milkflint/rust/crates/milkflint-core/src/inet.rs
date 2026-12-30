@@ -380,6 +380,9 @@ mod tests {
             "01.2.3.4",
             "1.2.3",
             "1.2.3.4 ",
+            "1.2.3.4.",
+            "1:2:3:4:5:6:7::8",
+            "1:2:3:4:5:6:7:8:9",
             ":1::2",
             "1::2::3",
             "12345::",
@@ -422,6 +425,7 @@ mod tests {
             ("::", "::"),
             ("1::", "1::"),
             ("fe80::", "fe80::"),
+            ("FE80::ABCD:EF01", "fe80::abcd:ef01"),
             (
                 "2001:0db8:0000:0001:0001:0001:0001:0001",
                 "2001:db8:0:1:1:1:1:1",
@@ -434,6 +438,8 @@ mod tests {
         }
         assert_eq!(canonical("nonsense"), "nonsense");
         assert_eq!(Ip::from_bytes(&[1, 2, 3]), None);
+        assert_eq!(Ip::from_bytes(&[1, 2, 3, 4]), Some(Ip::V4([1, 2, 3, 4])));
+        assert_eq!(Ip::from_bytes(&[0; 16]), Some(Ip::V6([0; 16])));
     }
 
     proptest! {
@@ -608,9 +614,17 @@ mod tests {
             "0.0.0.0/0"
         );
         assert_eq!(
+            coalesce_intervals(["10.0.0.7/32", "10.0.0.9/33"], false),
+            "10.0.0.7"
+        );
+        assert_eq!(
             coalesce_intervals(["::/128", "::1/128", "fe80::1", "fe80::/10"], true),
             "::/127, fe80::/10"
         );
         assert_eq!(coalesce_intervals(["::/1", "8000::/1"], true), "::/0");
+        assert_eq!(
+            coalesce_intervals(["2001:db8:1::/48", "2001:db8:2::/48", "::1/129"], true),
+            "2001:db8:1::-2001:db8:2:ffff:ffff:ffff:ffff:ffff"
+        );
     }
 }

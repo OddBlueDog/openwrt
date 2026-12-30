@@ -26,7 +26,8 @@ mod support;
 use core::time::Duration;
 
 use mfdns_front::{ANSWER_WAIT, Delivery, Effects, Front, IN_FLIGHT_PER_DEVICE, Input, Peer};
-use mfdns_policy::Policy;
+use mfdns_index::ListSet;
+use mfdns_policy::{AppDomain, Client, Policy, Profile, Subnet, Switch};
 use mfdns_wire::set_id;
 use proptest as _;
 use support::{A, ALL, World, answer, framed, id_and_rest, peer, query, secs};
@@ -192,6 +193,7 @@ impl Run<'_> {
             Input::TcpOpened {
                 connection,
                 device: peer(device).device,
+                interface: 0,
             },
         );
         self.handle(
@@ -275,5 +277,187 @@ fn check_allocations(world: &World) {
     );
     assert_eq!(front.stats().totals().asked, rounds * (5 + share + 3));
     assert_eq!(front.stats().recent().count(), 2000);
+    assert_eq!(allocated, 0, "allocations in {ROUNDS} rounds of lookups");
+}
+
+/// A device bound by its address (number 1) and every other by a subnet,
+/// both to a profile that skips a list and asks for safe results.
+fn bound_world() -> World {
+    let mut world = World::new();
+    let safe = Profile {
+        tag: 1,
+        skip: ListSet::from_bits(0b01),
+        safe_search: Switch::On,
+        ..Profile::EVERYONE
+    };
+    world.profiles = vec![Profile::EVERYONE, safe];
+    world.clients = vec![Client {
+        address: peer(1).device,
+        profile: 1,
+    }];
+    world.subnets = vec![Subnet {
+        address: [0; 16],
+        bits: 0,
+        interface: 0,
+        profile: 1,
+    }];
+    world
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "thousands of lookups recorded: minutes under an interpreter, and the same code as the tests beside it"
+)]
+fn no_lookup_under_a_profile_allocates() {
+    const ROUNDS: u16 = 3000;
+    let world = bound_world();
+    let search = query(1, "www.google.com", A);
+    let found = answer(1, "forcesafesearch.google.com", A, &[]);
+    let skipped = query(1, "x.ads.example.com", A);
+    let search_tcp = framed(&search);
+    let found_tcp = framed(&found);
+    let mut run = Run {
+        front: Front::new(ALL, 7),
+        net: Net::default(),
+        policy: world.policy(),
+    };
+
+    let before = allocations();
+    for round in 0..ROUNDS {
+        let now = secs(u64::from(round));
+        let device = u8::try_from(round % 200).unwrap();
+        run.send(now, device, &search, round);
+        run.send(now, device, &found, run.net.passed_as);
+        run.send(now, device, &skipped, round);
+        let connection = u8::try_from(round % 32).unwrap();
+        run.handle(
+            now,
+            Input::TcpOpened {
+                connection,
+                device: peer(device).device,
+                interface: 0,
+            },
+        );
+        run.handle(
+            now,
+            Input::TcpFromDevice {
+                connection,
+                bytes: &search_tcp,
+            },
+        );
+        let mut back = [0_u8; 128];
+        let back = &mut back[..found_tcp.len()];
+        back.copy_from_slice(&found_tcp);
+        set_id(&mut back[2..], 1);
+        run.handle(
+            now,
+            Input::TcpFromResolver {
+                connection,
+                bytes: back,
+            },
+        );
+        run.handle(now, Input::TcpClosed { connection });
+    }
+    run.handle(secs(1_000_000), Input::Tick);
+    let allocated = allocations() - before;
+
+    let Run { front, net, .. } = run;
+    let rounds = u64::from(ROUNDS);
+    // the search's answer, restored; the skipped list's name, passed on
+    assert_eq!((net.to_device, net.to_resolver), (rounds, rounds * 2));
+    assert_eq!((net.tcp_to_device, net.tcp_to_resolver), (rounds, rounds));
+    assert_eq!(front.dropped().stray_answers, 0);
+    assert_eq!(allocated, 0, "allocations in {ROUNDS} rounds of lookups");
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "thousands of lookups recorded: minutes under an interpreter, and the same code as the tests beside it"
+)]
+fn no_lookup_of_an_app_allocates() {
+    const ROUNDS: u16 = 3000;
+    const APPS: [AppDomain<'static>; 2] = [
+        AppDomain {
+            domain: b"social.example",
+            apps: 0b01,
+        },
+        AppDomain {
+            domain: b"video.example",
+            apps: 0b10,
+        },
+    ];
+    // one app blocked, the other about to be, for the device that asks
+    let mut world = World::new();
+    world.apps = &APPS;
+    world.profiles = vec![
+        Profile::EVERYONE,
+        Profile {
+            tag: 1,
+            apps: 0b01,
+            soon: 0b10,
+            soon_at: secs(100_000),
+            ..Profile::EVERYONE
+        },
+    ];
+    world.subnets = vec![Subnet {
+        address: [0; 16],
+        bits: 0,
+        interface: 0,
+        profile: 1,
+    }];
+    let blocked = query(1, "a.social.example", A);
+    let soon = query(1, "a.video.example", A);
+    let found = answer(1, "a.video.example", A, &["edge.video.example"]);
+    let soon_tcp = framed(&soon);
+    let found_tcp = framed(&found);
+    let mut run = Run {
+        front: Front::new(ALL, 7),
+        net: Net::default(),
+        policy: world.policy(),
+    };
+
+    let before = allocations();
+    for round in 0..ROUNDS {
+        // near enough that every answer's lifetime is cut
+        let now = secs(99_500 + u64::from(round) / 20);
+        let device = u8::try_from(round % 200).unwrap();
+        run.send(now, device, &blocked, round);
+        run.send(now, device, &soon, round);
+        run.send(now, device, &found, run.net.passed_as);
+        let connection = u8::try_from(round % 32).unwrap();
+        run.handle(
+            now,
+            Input::TcpOpened {
+                connection,
+                device: peer(device).device,
+                interface: 0,
+            },
+        );
+        run.handle(
+            now,
+            Input::TcpFromDevice {
+                connection,
+                bytes: &soon_tcp,
+            },
+        );
+        run.handle(
+            now,
+            Input::TcpFromResolver {
+                connection,
+                bytes: &found_tcp,
+            },
+        );
+        run.handle(now, Input::TcpClosed { connection });
+    }
+    run.handle(secs(1_000_000), Input::Tick);
+    let allocated = allocations() - before;
+
+    let Run { front, net, .. } = run;
+    let rounds = u64::from(ROUNDS);
+    assert_eq!((net.to_device, net.to_resolver), (rounds * 2, rounds));
+    assert_eq!((net.tcp_to_device, net.tcp_to_resolver), (rounds, rounds));
+    assert_eq!(front.stats().totals().blocked, rounds);
     assert_eq!(allocated, 0, "allocations in {ROUNDS} rounds of lookups");
 }

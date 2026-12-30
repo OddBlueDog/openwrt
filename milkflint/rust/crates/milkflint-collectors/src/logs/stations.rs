@@ -3,9 +3,9 @@
 //! ([`milkflint_sys::nl80211::Nl80211`]), or a test's list.
 
 use std::io;
-use std::sync::Mutex;
 
 use milkflint_sys::nl80211::{self, Nl80211, RateInfo};
+use tokio::sync::Mutex;
 
 /// One station as the keeper's lines use it; `None` where the kernel didn't
 /// say.
@@ -70,7 +70,8 @@ pub trait StationSource: Send + Sync + std::fmt::Debug {
     fn stations(&self, ifindex: u32) -> io::Result<Vec<Station>>;
 }
 
-/// The kernel's, through one nl80211 connection kept open.
+/// The kernel's, through one nl80211 connection kept open, one dump at a
+/// time.
 #[derive(Debug, Default)]
 pub struct SystemStations {
     conn: Mutex<Nl80211>,
@@ -78,10 +79,10 @@ pub struct SystemStations {
 
 impl StationSource for SystemStations {
     fn stations(&self, ifindex: u32) -> io::Result<Vec<Station>> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (the keeper gave up on the last dump; its thread hasn't)
+        let Ok(mut conn) = self.conn.try_lock() else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
         let list = conn.stations(ifindex)?;
         drop(conn);
         Ok(list.iter().filter_map(Station::from_nl80211).collect())
@@ -125,5 +126,30 @@ mod tests {
         assert_eq!((got.tx_bitrate, got.rx_bitrate), (Some(1201), Some(65)));
         assert_eq!((got.signal, got.inactive_time), (Some(-40), Some(10)));
         assert_eq!(Station::from_nl80211(&nl80211::Station::default()), None);
+    }
+
+    /// A dump the kernel never finishes holds the connection: the next is
+    /// refused rather than left waiting for it, a thread each time.
+    #[test]
+    fn one_dump_at_a_time() {
+        let source = std::sync::Arc::new(SystemStations::default());
+        let (said, says) = std::sync::mpsc::channel();
+        let stuck = source.conn.try_lock().unwrap();
+        let next = std::sync::Arc::clone(&source);
+        drop(std::thread::spawn(move || {
+            said.send(next.stations(1).unwrap_err().kind())
+        }));
+        let answer = says.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(answer, Ok(io::ErrorKind::WouldBlock));
+        drop(stuck);
+    }
+
+    #[test]
+    fn an_interface_the_kernel_doesnt_have() {
+        let source = SystemStations::default();
+        // the lock isn't held by a call that failed
+        for _ in 0..2 {
+            assert!(source.stations(u32::MAX).is_err());
+        }
     }
 }

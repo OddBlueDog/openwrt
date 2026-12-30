@@ -10,7 +10,8 @@ use mfdns_wire::RecordType;
 pub(crate) const USAGE: &str = "\
 usage: milkflint-dns build <index> [--protect <name>]... [--lists <file>] [--fetcher <program>] <list>...
        milkflint-dns build --dry-run [same options and lists]\n       milkflint-dns explain <index> <name> [<type>]
-       milkflint-dns front --settings <file> --rules <file> --index <file> --control <socket>
+       milkflint-dns front --settings <file> --policies <file> --rules <file> --index <file>
+                          --control <socket>
 
 build reads the lists and writes the index of what they block.
   --dry-run  print counts without writing an index\n  <list>     <role>[,subtree][,tlds]:<name>=<source>
@@ -29,6 +30,8 @@ explain says what the filter does with a lookup of <name>, and why.
 
 front answers the devices' lookups (on the router, on Linux).
   --settings  the settings file the router's side writes
+  --policies  who is filtered how, from the same side; no file is everyone
+              alike
   --rules     your own rules, one a line; no file is no rules
   --index     the index to use, and where a new one is loaded from;
               no file is no index until one is loaded
@@ -57,6 +60,8 @@ pub(crate) struct ListArg {
 pub(crate) struct FrontFiles {
     /// The settings, as the router's side writes them.
     pub(crate) settings: PathBuf,
+    /// Who is filtered how, as the router's side writes it.
+    pub(crate) policies: PathBuf,
     /// The user's own rules.
     pub(crate) rules: PathBuf,
     /// The index.
@@ -171,8 +176,14 @@ fn kind(argument: &str) -> Result<RecordType, Usage> {
 /// Reads the front's `--option <file>` pairs, each exactly once, in any
 /// order.
 fn front<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<FrontFiles, Usage> {
-    const OPTIONS: [&str; 4] = ["--settings", "--rules", "--index", "--control"];
-    let mut given: [Option<PathBuf>; 4] = Default::default();
+    const OPTIONS: [&str; 5] = [
+        "--settings",
+        "--policies",
+        "--rules",
+        "--index",
+        "--control",
+    ];
+    let mut given: [Option<PathBuf>; 5] = Default::default();
     while let Some(option) = rest.next() {
         let Some(slot) = OPTIONS
             .iter()
@@ -198,9 +209,17 @@ fn front<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<FrontFiles, Usag
         .filter(|(_, file)| file.is_none())
         .map(|(option, _)| *option)
         .collect();
-    if let [Some(settings), Some(rules), Some(index), Some(control)] = given {
+    if let [
+        Some(settings),
+        Some(policies),
+        Some(rules),
+        Some(index),
+        Some(control),
+    ] = given
+    {
         Ok(FrontFiles {
             settings,
+            policies,
             rules,
             index,
             control,
@@ -416,6 +435,7 @@ mod tests {
     fn the_fronts_files_in_any_order() {
         let files = FrontFiles {
             settings: PathBuf::from("/var/run/s"),
+            policies: PathBuf::from("/var/run/p"),
             rules: PathBuf::from("/etc/rules"),
             index: PathBuf::from("/tmp/index"),
             control: PathBuf::from("/var/run/c.sock"),
@@ -425,6 +445,8 @@ mod tests {
                 "front",
                 "--settings",
                 "/var/run/s",
+                "--policies",
+                "/var/run/p",
                 "--rules",
                 "/etc/rules",
                 "--index",
@@ -444,11 +466,14 @@ mod tests {
             "r",
             "--settings",
             "s",
+            "--policies",
+            "p",
         ]);
         assert_eq!(
             reordered,
             Ok(Command::Front(FrontFiles {
                 settings: PathBuf::from("s"),
+                policies: PathBuf::from("p"),
                 rules: PathBuf::from("r"),
                 index: PathBuf::from("i"),
                 control: PathBuf::from("c"),
@@ -461,11 +486,11 @@ mod tests {
         let cases: [(&[&str], &str); 5] = [
             (
                 &["front"],
-                "front: --settings, --rules, --index, --control missing",
+                "front: --settings, --policies, --rules, --index, --control missing",
             ),
             (
                 &["front", "--settings", "s", "--index", "i"],
-                "front: --rules, --control missing",
+                "front: --policies, --rules, --control missing",
             ),
             (
                 &["front", "--settings", "s", "--settings", "t"],
@@ -474,7 +499,7 @@ mod tests {
             (&["front", "--rules"], "front: --rules needs a file"),
             (
                 &["front", "--port", "53"],
-                "front: --port is not one of --settings, --rules, --index, --control",
+                "front: --port is not one of --settings, --policies, --rules, --index, --control",
             ),
         ];
         for (arguments, expected) in cases {

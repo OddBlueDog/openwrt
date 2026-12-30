@@ -1,19 +1,15 @@
 //! The debug log's counters and snapshots.
 //!
-//! `/proc`'s numbers read and compared between two reads, CAKE's from `tc
-//! -s -j`, the services and the WAN from procd and netifd, written as the
-//! ucode keeper wrote them.
+//! `/proc`'s numbers read and compared between two reads, the services and
+//! the WAN from procd and netifd, written as the ucode keeper wrote them.
+//! (CAKE's lines: [`super::cake`].)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::fmt::{
-    add, bits, dbl, fixed, hex, int, int_of, kb, lines_of, ms_of_us, num, number, s_arg, trim,
-};
+use super::fmt::{add, dbl, fixed, hex, int, int_of, kb, lines_of, num, number, trim};
 use super::lines::{find, has};
-use milkflint_core::names::speed_limit_mac;
-use milkflint_core::uc::{self, truthy};
 use milkflint_core::uc_sort::sort_by;
 
 /// Bytes as text (what's read is the router's own ASCII).
@@ -48,6 +44,27 @@ pub fn split_spaces(s: &[u8]) -> Vec<&[u8]> {
 /// `int(x)` of a field, a missing one being `null` (0 in arithmetic).
 fn field(f: &[&[u8]], i: usize) -> i64 {
     f.get(i).and_then(|x| int_of(x)).unwrap_or(0)
+}
+
+/// How far one of the kernel's 32-bit counters (or a sum of them) went from
+/// `was` to `is`.
+///
+/// Past its end it begins at 0 again, after days of packets. One that fell
+/// further than that has started over (its driver was loaded again), and
+/// has counted `is` since.
+const fn moved(was: i64, is: i64) -> i64 {
+    const RANGE: i64 = 1 << 32;
+    // more than any CPU gets through in the longest interval (5 minutes)
+    const MOST: i64 = RANGE / 4;
+    if is >= was {
+        return is.saturating_sub(was);
+    }
+    let past_its_end = is.saturating_sub(was).rem_euclid(RANGE);
+    if past_its_end < MOST {
+        past_its_end
+    } else {
+        is
+    }
 }
 
 /// One CPU's jiffies.
@@ -97,12 +114,11 @@ fn by_cpu_number(x: &String, y: &String) -> i32 {
 /// softirq and irq shares when there are any.
 pub fn cpu_text(was: &[(String, Cpu)], is: &[(String, Cpu)]) -> String {
     let before: HashMap<&str, &Cpu> = was.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let mut keys: Vec<String> = is.iter().map(|(k, _)| k.clone()).collect();
-    sort_by(&mut keys, |x, y| by_cpu_number(x, y).cmp(&0));
-    let now: HashMap<&str, &Cpu> = is.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut cpus: Vec<&(String, Cpu)> = is.iter().collect();
+    sort_by(&mut cpus, |x, y| by_cpu_number(&x.0, &y.0).cmp(&0));
     let mut parts = Vec::new();
-    for cpu in &keys {
-        let (Some(q), Some(p)) = (now.get(cpu.as_str()), before.get(cpu.as_str())) else {
+    for (cpu, q) in cpus {
+        let Some(p) = before.get(cpu.as_str()) else {
             continue;
         };
         let all = q.all.saturating_sub(p.all);
@@ -170,16 +186,37 @@ pub fn softnet_text(a: &[Softnet], b: &[Softnet]) -> String {
         let Some(p) = a.get(i).filter(|p| p.cpu == q.cpu) else {
             continue;
         };
-        for (k, qv, pv) in [
-            ("dropped", q.dropped, p.dropped),
-            ("squeezed", q.squeezed, p.squeezed),
+        for (k, n) in [
+            ("dropped", moved(p.dropped, q.dropped)),
+            ("squeezed", moved(p.squeezed, q.squeezed)),
         ] {
-            if qv > pv {
-                parts.push(format!("cpu{} {k} +{}", q.cpu, qv.saturating_sub(pv)));
+            if n > 0 {
+                parts.push(format!("cpu{} {k} +{n}", q.cpu));
             }
         }
     }
     parts.join(", ")
+}
+
+/// "cpu0 812/s, dropped 4, squeezed 0, backlog 0": each CPU's packets per
+/// second since `a`, and the rest as it is.
+pub fn softnet_now(a: &[Softnet], b: &[Softnet], secs: f64) -> String {
+    b.iter()
+        .map(|q| {
+            // ucode's a.sn[s.cpu]: the CPU's number as the list's place
+            let was = usize::try_from(q.cpu).ok().and_then(|i| a.get(i));
+            let done = was.map_or(0, |p| moved(p.done, q.done));
+            format!(
+                "cpu{} {}/s, dropped {}, squeezed {}, backlog {}",
+                q.cpu,
+                num(dbl(done) / secs),
+                q.dropped,
+                q.squeezed,
+                q.backlog
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The threads that move packets: ksoftirqd, the NAPI threads, mt76's
@@ -279,11 +316,7 @@ pub fn irq_counts(interrupts: &[u8]) -> Vec<(String, Irq)> {
         } else {
             last
         };
-        let irq = Irq { name: st(name), n };
-        match out.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = irq,
-            None => out.push((key, irq)),
-        }
+        out.push((key, Irq { name: st(name), n }));
     }
     out
 }
@@ -298,7 +331,7 @@ pub fn irq_text(a: &[(String, Irq)], b: &[(String, Irq)], secs: f64) -> String {
         let Some(p) = before.get(k.as_str()) else {
             continue;
         };
-        let v = num(dbl(q.n.saturating_sub(p.n)) / secs);
+        let v = num(dbl(moved(p.n, q.n)) / secs);
         match order.iter_mut().find(|(n, _)| *n == q.name) {
             Some(slot) => slot.1.push(v),
             None => order.push((q.name.as_str(), vec![v])),
@@ -361,11 +394,7 @@ pub fn if_counts(dev: &[u8], wan: &str, ifb: &str) -> Vec<(String, Hop)> {
             tx_err: field(&f, 10),
             tx_drop: field(&f, 11),
         };
-        let key = st(name);
-        match out.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = hop,
-            None => out.push((key, hop)),
-        }
+        out.push((st(name), hop));
     }
     out
 }
@@ -401,6 +430,12 @@ pub fn if_text(
     for (name, q) in order {
         let Some(p) = before.get(name.as_str()) else {
             continue;
+        };
+        // made again (a radio's restart, SQM's): its counts began at 0
+        let p = if q.rx < p.rx || q.tx < p.tx {
+            Hop::default()
+        } else {
+            **p
         };
         let rx = q.rx.saturating_sub(p.rx);
         let tx = q.tx.saturating_sub(p.tx);
@@ -444,227 +479,6 @@ pub fn bql_text(queues: &[Bql]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// A CAKE qdisc's counters.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct CakeQ {
-    bytes: f64,
-    pkts: f64,
-    drops: f64,
-    backlog: f64,
-    qlen: f64,
-    mem: f64,
-    limit: f64,
-    av: f64,
-    pk: f64,
-    marks: f64,
-}
-
-/// Interfaces with CAKE, plus detailed counters and root qdiscs for the
-/// WAN port and its ifb.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Cake {
-    interfaces: Vec<String>,
-    limited_devices: usize,
-    q: Vec<(String, CakeQ)>,
-    root: HashMap<String, String>,
-    /// When it was read (monotonic s).
-    t: f64,
-}
-
-impl Cake {
-    fn status(&self) -> String {
-        let n = self.limited_devices;
-        let limits = || format!("{n} device speed limit{}", if n == 1 { "" } else { "s" });
-        match (self.interfaces.is_empty(), n) {
-            (true, 0) => "inactive on all interfaces".to_owned(),
-            (true, _) => format!("enabled only for {}", limits()),
-            (false, 0) => format!("enabled on {}", self.interfaces.join(", ")),
-            (false, _) => format!("enabled on {}; {}", self.interfaces.join(", "), limits()),
-        }
-    }
-
-    /// When it was read (monotonic s).
-    pub const fn t(&self) -> f64 {
-        self.t
-    }
-
-    /// Says when it was read.
-    pub const fn set_t(&mut self, t: f64) {
-        self.t = t;
-    }
-
-    /// What `dev`'s root qdisc is (`cake 8001:`).
-    pub fn root(&self, dev: &str) -> Option<&str> {
-        self.root.get(dev).map(String::as_str)
-    }
-}
-
-/// ucode's `max(a, b)`: `b` only when it is bigger.
-fn umax(a: f64, b: f64) -> f64 {
-    if b > a { b } else { a }
-}
-
-/// A `tc -s -j qdisc show` section's list (`json(trim(x) || '[]')`), empty
-/// when it isn't JSON or isn't a list.
-pub fn qdiscs(section: Option<&[u8]>) -> Vec<Value> {
-    let t = trim(section.unwrap_or_default());
-    let t = if t.is_empty() { &b"[]"[..] } else { t };
-    match serde_json::from_slice(t) {
-        Ok(Value::Array(list)) => list,
-        _ => Vec::new(),
-    }
-}
-
-/// Read the same router-wide queue list as Smart Queue. A failed or
-/// incomplete read cannot tell us that CAKE is off.
-pub fn cake_now(tc: &[u8], devs: [&str; 2]) -> Option<Cake> {
-    let rows = serde_json::from_slice::<Vec<Value>>(tc).ok()?;
-    let mut out = Cake::default();
-    let mut limited = HashSet::new();
-    for q in &rows {
-        let dev = q.get("dev")?.as_str()?.trim();
-        let kind = q.get("kind")?.as_str()?;
-        if dev.is_empty() || kind.is_empty() {
-            return None;
-        }
-        if matches!(kind, "cake" | "cake_mq") {
-            // Both directions embed the same client's MAC. Count the device
-            // once and keep that identifier out of the periodic log.
-            if let Some(mac) = speed_limit_mac(dev) {
-                let _ = limited.insert(mac);
-                continue;
-            }
-            if !out.interfaces.iter().any(|d| d == dev) {
-                out.interfaces.push(dev.to_owned());
-            }
-        }
-        // Guest networks and per-device limits can add many queues.
-        // Only the WAN pair needs per-queue deltas in the debug log.
-        if !devs.contains(&dev) {
-            continue;
-        }
-        if truthy(q.get("root")) {
-            drop(out.root.insert(
-                dev.to_owned(),
-                format!(
-                    "{} {}",
-                    uc::template(q.get("kind")),
-                    uc::template(q.get("handle"))
-                ),
-            ));
-        }
-        if kind != "cake" {
-            continue;
-        }
-        let (mut av, mut pk, mut marks) = (0.0, 0.0, 0.0);
-        if let Some(tins) = q.get("tins").and_then(Value::as_array) {
-            for t in tins {
-                av = umax(av, number(t.get("avg_delay_us")));
-                pk = umax(pk, number(t.get("peak_delay_us")));
-                marks += number(t.get("ecn_mark"));
-            }
-        }
-        let at = if truthy(q.get("root")) {
-            "handle"
-        } else {
-            "parent"
-        };
-        let key = format!("{dev} {}", uc::template(q.get(at)));
-        let n = |k: &str| number(q.get(k));
-        let cq = CakeQ {
-            bytes: n("bytes"),
-            pkts: n("packets"),
-            drops: n("drops"),
-            backlog: n("backlog"),
-            qlen: n("qlen"),
-            mem: n("memory_used"),
-            limit: n("memory_limit"),
-            av,
-            pk,
-            marks,
-        };
-        match out.q.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = cq,
-            None => out.q.push((key, cq)),
-        }
-    }
-    out.limited_devices = limited.len();
-    Some(out)
-}
-
-/// A number as ucode's template strings write it.
-pub fn num_text(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 9.0e15 {
-        format!("{}", int(x))
-    } else if x.is_nan() {
-        "NaN".to_owned()
-    } else {
-        milkflint_core::ucjson::g14(x)
-    }
-}
-
-/// The CAKE qdiscs that moved: rate, drops, backlog, memory and delays.
-pub fn cake_text(a: Option<&Cake>, b: &Cake, secs: f64) -> String {
-    let status = b.status();
-    let mut keys: Vec<&(String, CakeQ)> = b.q.iter().collect();
-    sort_by(&mut keys, |x, y| x.0.cmp(&y.0));
-    let mut parts = Vec::new();
-    for (k, q) in keys {
-        let prev = a.and_then(|a| a.q.iter().find(|(pk, _)| pk == k).map(|(_, v)| v));
-        // A replacement can reuse a handle, including across a failed read.
-        let p = prev.filter(|p| q.bytes >= p.bytes && q.pkts >= p.pkts && q.drops >= p.drops);
-        let reset = prev.is_some() && p.is_none();
-        let before = p.copied().unwrap_or_default();
-        #[allow(clippy::float_cmp, reason = "ucode's ==: exact, on counters")]
-        let still = q.bytes == before.bytes
-            && q.pkts == before.pkts
-            && q.drops == before.drops
-            && q.marks == before.marks
-            && q.backlog == 0.0
-            && q.qlen == 0.0;
-        if still && !reset {
-            continue;
-        }
-        let mut t = k.clone();
-        match p {
-            Some(p) => add(
-                &mut t,
-                format_args!(
-                    " {} {} pkt/s, drops +{}",
-                    bits((q.bytes - p.bytes) * 8.0 / secs),
-                    num((q.pkts - p.pkts) / secs),
-                    int(q.drops - p.drops)
-                ),
-            ),
-            None if reset => t.push_str(" (counters reset)"),
-            None => t.push_str(" (first sample)"),
-        }
-        if let Some(p) = p.filter(|p| q.marks > p.marks) {
-            add(&mut t, format_args!(", marks +{}", int(q.marks - p.marks)));
-        }
-        add(
-            &mut t,
-            format_args!(
-                ", backlog {} {}p, mem {} of {}, delay av {} pk {}",
-                kb(q.backlog),
-                num_text(q.qlen),
-                kb(q.mem),
-                kb(q.limit),
-                ms_of_us(q.av),
-                ms_of_us(q.pk)
-            ),
-        );
-        parts.push(t);
-    }
-    if !parts.is_empty() {
-        format!("{status}; {}", parts.join("; "))
-    } else if !b.q.is_empty() {
-        format!("{status}; WAN queues idle")
-    } else {
-        status
-    }
 }
 
 /// The ceilings: conntrack and memory; `warn` near them.
@@ -730,13 +544,14 @@ pub fn wan_of(status: &Value) -> Wan {
 }
 
 /// "wan up 1h 05m, wan6 down".
-pub fn wan_text(wan: &[(&'static str, Wan)]) -> String {
+pub fn wan_text<S: AsRef<str>>(wan: &[(S, Wan)]) -> String {
     wan.iter()
         .map(|(w, s)| {
+            let name = w.as_ref();
             if s.up {
-                format!("{w} up {}", super::fmt::span(s.uptime))
+                format!("{name} up {}", super::fmt::span(s.uptime))
             } else {
-                format!("{w} down")
+                format!("{name} down")
             }
         })
         .collect::<Vec<_>>()
@@ -798,11 +613,7 @@ pub fn softirqs(text_: &[u8]) -> Vec<(String, Vec<i64>)> {
             .iter()
             .map(|x| int_of(x).unwrap_or(0))
             .collect();
-        let key = st(r.get(..n).unwrap_or_default());
-        match out.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = v,
-            None => out.push((key, v)),
-        }
+        out.push((st(r.get(..n).unwrap_or_default()), v));
     }
     out
 }
@@ -824,7 +635,7 @@ pub fn softirq_text(a: &[(String, Vec<i64>)], b: &[(String, Vec<i64>)], secs: f6
                 if was != Some(x) {
                     any = true;
                 }
-                num(dbl(x.saturating_sub(*was.unwrap_or(x))) / secs)
+                num(dbl(moved(*was.unwrap_or(x), *x)) / secs)
             })
             .collect();
         if any {
@@ -961,9 +772,6 @@ pub fn pairs(t: &[u8], sep: &[u8], class: impl Fn(u8) -> bool) -> Vec<(String, V
     let mut out = Vec::new();
     let mut last_end = 0_usize;
     for i in memchr::memmem::find_iter(t, sep) {
-        if i < last_end {
-            continue;
-        }
         let head = t.get(..i).unwrap_or_default();
         let run = head.iter().rev().take_while(|b| class(**b)).count();
         let name_from = i.saturating_sub(run).max(last_end);
@@ -992,74 +800,6 @@ pub fn ethtool_nonzero(t: &[u8]) -> String {
     } else {
         nz.join(", ")
     }
-}
-
-/// A qdisc's line in a snapshot, or `None` for an empty CAKE queue below
-/// the root (counted instead).
-pub fn tc_line(dev: &str, q: &Value) -> Option<String> {
-    let field_of = |k: &str| q.get(k);
-    let g = field_of;
-    if !truthy(g("root"))
-        && g("kind").and_then(Value::as_str) == Some("cake")
-        && !truthy(g("packets"))
-        && !truthy(g("backlog"))
-    {
-        return None;
-    }
-    let val = |k: &str| number(g(k));
-    let parent = if truthy(g("parent")) {
-        format!("parent {}", uc::template(g("parent")))
-    } else {
-        "root".to_owned()
-    };
-    let mut line = format!(
-        "tc {dev} {} {} {parent}, sent {} {} pkts, dropped {}, overlimits {}, requeues {}, backlog {} {}p",
-        s_arg(g("kind")),
-        s_arg(g("handle")),
-        kb(val("bytes")),
-        int(val("packets")),
-        int(val("drops")),
-        int(val("overlimits")),
-        int(val("requeues")),
-        kb(val("backlog")),
-        int(val("qlen"))
-    );
-    if g("memory_used").is_some_and(|v| !v.is_null()) {
-        add(
-            &mut line,
-            format_args!(
-                ", memory {} of {}",
-                kb(val("memory_used")),
-                kb(val("memory_limit"))
-            ),
-        );
-    }
-    if truthy(g("capacity_estimate")) {
-        add(
-            &mut line,
-            format_args!(", capacity {}", bits(val("capacity_estimate") * 8.0)),
-        );
-    }
-    if let Some(tins) = g("tins").and_then(Value::as_array) {
-        for (i, tin) in tins.iter().enumerate() {
-            let tv = |k: &str| number(tin.get(k));
-            add(
-                &mut line,
-                format_args!(
-                    "; tin {i}: delay pk {} av {} sp {}, drops {}, marks {}, flows sparse {} bulk {} unresponsive {}",
-                    ms_of_us(tv("peak_delay_us")),
-                    ms_of_us(tv("avg_delay_us")),
-                    ms_of_us(tv("base_delay_us")),
-                    int(tv("drops")),
-                    int(tv("ecn_mark")),
-                    int(tv("sparse_flows")),
-                    int(tv("bulk_flows")),
-                    int(tv("unresponsive_flows"))
-                ),
-            );
-        }
-    }
-    Some(line)
 }
 
 #[cfg(test)]
@@ -1104,6 +844,76 @@ mod tests {
         assert_eq!(busiest(&a, &b, 10.0, 1).matches('%').count(), 1);
     }
 
+    /// They're 32 bits wide: a CPU at 50000 packets a second is past their
+    /// end within a day.
+    #[test]
+    fn counters_past_their_end_go_on() {
+        let sn = |done: u32, squeezed: u32| {
+            softnet(format!("{done:08x} 00000000 {squeezed:08x} 0 0 0 0 0 0 0 0 0 0\n").as_bytes())
+        };
+        let (a, b) = (sn(u32::MAX - 99, u32::MAX), sn(400, 2));
+        assert_eq!(
+            softnet_now(&a, &b, 10.0),
+            "cpu0 50/s, dropped 0, squeezed 2, backlog 0"
+        );
+        assert_eq!(softnet_text(&a, &b), "cpu0 squeezed +3");
+        // one of two CPUs' counters, which are added up
+        let irq = |cpu0: u32, cpu1: u32| {
+            let row = format!("CPU0 CPU1\n130: {cpu0} {cpu1} GICv3 244 Level mt7915e\n");
+            irq_counts(row.as_bytes())
+        };
+        let a = irq(u32::MAX, 5_000_000);
+        assert_eq!(irq_text(&a, &irq(99, 5_000_100), 10.0), "mt7915e 20");
+        let si = |n: u32| softirqs(format!("  NET_RX: {n} 7\n").as_bytes());
+        assert_eq!(softirq_text(&si(u32::MAX), &si(99), 1.0), "NET_RX 100 0");
+        // the driver was loaded again
+        assert_eq!(irq_text(&a, &irq(300, 200), 10.0), "mt7915e 50");
+    }
+
+    #[test]
+    fn an_interface_made_again_counts_from_nothing() {
+        let hops = |n: i64, drop: i64| {
+            let row = format!("phy1-ap0: 0 {n} 0 0 0 0 0 0 0 {} 0 {drop}\n", n * 2);
+            if_counts(row.as_bytes(), "eth1", "ifb4eth1")
+        };
+        let text = |a: &[_], b: &[_]| if_text(a, b, 10.0, "eth1", "ifb4eth1");
+        assert_eq!(
+            text(&hops(9000, 7), &hops(300, 2)),
+            "phy1-ap0 rx 30 tx 60 (tx drop +2)"
+        );
+        assert_eq!(text(&hops(9000, 7), &hops(9000, 7)), "", "it didn't move");
+    }
+
+    /// What wasn't there at the last look has nothing to count from.
+    #[test]
+    fn what_came_since_the_last_look_is_left_out() {
+        let one = cpu_times(b"cpu0 100 0 100 700 100 0 0 0 0 0\n");
+        let two = cpu_times(b"cpu1 9 0 0 9 0 0 0 0 0 0\ncpu0 150 0 150 800 100 0 0 0 0 0\n");
+        assert_eq!(cpu_text(&one, &two), "cpu0 50%");
+        // a line that isn't a CPU's, and one CPU where another was
+        let cpu1 = b"1 2\n10 1 2 0 0 0 0 0 0 0 0 0 1\n";
+        assert_eq!(softnet(cpu1).len(), 1);
+        assert_eq!(
+            softnet_text(&softnet(b"0 0 0 0 0 0 0 0 0 0 0 0 0\n"), &softnet(cpu1)),
+            ""
+        );
+        let since = vec![("9".to_owned(), ("new".to_owned(), 900))];
+        assert_eq!(busiest(&[], &since, 1.0, 8), "");
+        let irqs = irq_counts(b"CPU0\n120:  100  GICv3 229 Level  mt7915e\n");
+        assert_eq!(irqs.len(), 1);
+        assert_eq!(irq_text(&[], &irqs, 1.0), "");
+        let hops = if_counts(
+            b"br-lan: 1 1 0 0 0 0 0 0 1 1 0\neth1: 1 1\n",
+            "eth1",
+            "ifb4eth1",
+        );
+        assert_eq!(hops.len(), 2);
+        assert_eq!(if_text(&[], &hops, 1.0, "eth1", "ifb4eth1"), "");
+        let kinds = softirqs(b"HI:0\n  NET_RX:  5\n");
+        assert_eq!(kinds, [("NET_RX".to_owned(), vec![5])]);
+        assert_eq!(softirq_text(&[], &kinds, 1.0), "");
+    }
+
     /// Lists of `[key, id]` sorted by key alone in the VM (ucode's
     /// `sort()` with the busiest-first comparator): the shared port leaves
     /// ties as ucode did.
@@ -1140,92 +950,16 @@ mod tests {
             if_text(&d1, &d2, 10.0, "eth1", "ifb4eth1"),
             "eth1 rx 10 tx 20 (rx err +1, tx drop +3), br-lan rx 0 tx 0"
         );
-    }
-
-    #[test]
-    fn device_limits_count_once_without_logging_mac_addresses() {
-        let wan = ["eth1", "ifb4eth1"];
-        let mut rows = vec![
-            json!({"dev":"sld020000000001","kind":"cake","root":true}),
-            json!({"dev":"slu020000000001","kind":"cake","root":true}),
-        ];
-        let line = |rows: &[Value]| {
-            let c = cake_now(&serde_json::to_vec(rows).unwrap(), wan).unwrap();
-            cake_text(None, &c, 10.0)
+        // as a download takes them: the port, its ifb, the bridge, the radio
+        let all = |n: i64| {
+            let row = |dev: &str| format!("{dev}: 0 {n} 0 0 0 0 0 0 0 {n} 0 0\n");
+            let text = ["phy1-ap0", "br-lan", "ifb4eth1", "eth1"].map(row).concat();
+            if_counts(text.as_bytes(), "eth1", "ifb4eth1")
         };
-        assert_eq!(line(&rows), "enabled only for 1 device speed limit");
-        rows.push(json!({"dev":"sld020000000002","kind":"cake","root":true}));
-        rows.push(json!({"dev":"pppoe-wan","kind":"cake","root":true}));
-        assert_eq!(line(&rows), "enabled on pppoe-wan; 2 device speed limits");
-    }
-
-    #[test]
-    fn new_and_reset_queues_keep_backlogs_and_never_subtract_old_counters() {
-        let sample = |bytes: u64, drops: u64, backlog: u64| {
-            let rows = json!([
-                {"dev":"eth1","kind":"cake","root":true,"handle":"1:","bytes":0},
-                {"dev":"ifb4eth1","kind":"cake_mq","root":true,"handle":"2:"},
-                {"dev":"ifb4eth1","kind":"cake","parent":"2:1","handle":"0:",
-                 "bytes":bytes,"drops":drops,"backlog":backlog}
-            ]);
-            cake_now(&serde_json::to_vec(&rows).unwrap(), ["eth1", "ifb4eth1"]).unwrap()
-        };
-        let queued = sample(0, 0, 512);
-        assert!(
-            cake_text(None, &queued, 10.0).starts_with(
-                "enabled on eth1, ifb4eth1; ifb4eth1 2:1 (first sample), backlog 512 B"
-            )
-        );
-        let busy = sample(10000, 5, 0);
-        let reset = sample(0, 0, 0);
-        let line = cake_text(Some(&busy), &reset, 10.0);
-        assert!(line.contains("ifb4eth1 2:1 (counters reset)"), "{line}");
-        assert!(
-            !line.contains("pkt/s") && !line.contains("drops +"),
-            "{line}"
-        );
-        assert!(cake_text(Some(&reset), &busy, 10.0).contains("8 kbit/s 0 pkt/s, drops +5"));
-    }
-
-    #[test]
-    fn cake_lines() {
-        let tc1 = json!([
-            {"dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 1000, "packets": 10, "drops": 0, "backlog": 0, "qlen": 0, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 100, "peak_delay_us": 900, "ecn_mark": 1}, {"avg_delay_us": 300, "peak_delay_us": 200, "ecn_mark": 2}]}
-        ]);
-        let a = cake_now(tc1.to_string().as_bytes(), ["eth1", "ifb4eth1"]).unwrap();
-        assert_eq!(a.root("eth1"), Some("cake 8001:"));
         assert_eq!(
-            cake_text(None, &a, 10.0),
-            "enabled on eth1; eth1 8001: (first sample), backlog 0 B 0p, mem 2 KB of 4.0 MB, delay av 300 us pk 900 us"
+            if_text(&all(0), &all(300), 10.0, "eth1", "ifb4eth1"),
+            "eth1 rx 30 tx 30, ifb4eth1 rx 30 tx 30, br-lan rx 30 tx 30, phy1-ap0 rx 30 tx 30"
         );
-        let tc2 = json!([
-            {"dev": "eth1", "kind": "cake", "handle": "8001:", "root": true, "bytes": 1_251_000, "packets": 1010, "drops": 3, "backlog": 1514, "qlen": 1, "memory_used": 2048, "memory_limit": 4_194_304, "tins": [{"avg_delay_us": 1500, "peak_delay_us": 900, "ecn_mark": 5}]}
-        ]);
-        let b = cake_now(tc2.to_string().as_bytes(), ["eth1", "ifb4eth1"]).unwrap();
-        assert_eq!(
-            cake_text(Some(&a), &b, 10.0),
-            "enabled on eth1; eth1 8001: 1.0 Mbit/s 100 pkt/s, drops +3, marks +2, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
-        );
-        assert_eq!(
-            cake_text(Some(&b), &b, 10.0),
-            "enabled on eth1; eth1 8001: 0 kbit/s 0 pkt/s, drops +0, backlog 1 KB 1p, mem 2 KB of 4.0 MB, delay av 1.5 ms pk 900 us"
-        );
-        assert_eq!(
-            cake_text(Some(&a), &a, 10.0),
-            "enabled on eth1; WAN queues idle"
-        );
-        assert_eq!(
-            tc_line("eth1", &json!({"kind": "cake", "handle": "8001:", "root": true, "bytes": 5, "packets": 1, "capacity_estimate": 125_000, "memory_used": 10, "tins": [{"drops": 2}]})).unwrap(),
-            "tc eth1 cake 8001: root, sent 5 B 1 pkts, dropped 0, overlimits 0, requeues 0, backlog 0 B 0p, memory 10 B of 0 B, capacity 1.0 Mbit/s; tin 0: delay pk 0 us av 0 us sp 0 us, drops 2, marks 0, flows sparse 0 bulk 0 unresponsive 0"
-        );
-        assert_eq!(
-            tc_line(
-                "eth1",
-                &json!({"kind": "cake", "handle": "0:", "parent": "1:1"})
-            ),
-            None
-        );
-        assert_eq!(qdiscs(Some(b"not json")), Vec::<Value>::new());
     }
 
     #[test]
@@ -1252,6 +986,10 @@ mod tests {
             .as_deref(),
             Some("1000Mb/s Full")
         );
+        assert_eq!(
+            link_speed(Some(b"Speed: Unknown!\n")).as_deref(),
+            Some("Unknown!")
+        );
         assert_eq!(link_speed(None), None);
         let route = b"Iface\tDestination\tGateway \tFlags\nbr-lan\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\neth1\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0   \n";
         let arp = b"IP address       HW type     Flags       HW address            Mask     Device\n10.0.2.2         0x1         0x2         52:55:0a:00:02:02     *        eth1\n";
@@ -1263,7 +1001,24 @@ mod tests {
             gateway_text(route, b""),
             "gateway 10.0.2.2, not in the ARP table"
         );
+        assert_eq!(
+            gateway_text(route, b"10.0.2.2 0x1 0x0 00:00:00:00:00:00 * eth1\n"),
+            "gateway 10.0.2.2 via eth1, ARP incomplete (no answer)"
+        );
         assert_eq!(gateway_text(b"", b""), "no default route");
+        assert_eq!(
+            wan_of(&json!({ "up": true, "uptime": 3700 })),
+            Wan {
+                up: true,
+                uptime: 3700
+            }
+        );
+        let down = Wan {
+            up: false,
+            uptime: 0,
+        };
+        assert_eq!(wan_of(&json!({ "up": false })), down);
+        assert_eq!(wan_of(&Value::Null), down);
         assert_eq!(
             wan_text(&[
                 (
@@ -1337,9 +1092,6 @@ mod tests {
             let _ = xmit_queues(&bytes);
             let _ = aql_parts(&bytes);
             let _ = ethtool_nonzero(&bytes);
-            if let Some(cake) = cake_now(&bytes, ["eth1", "x"]) {
-                let _ = cake_text(None, &cake, 0.0);
-            }
         }
     }
 }

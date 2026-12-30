@@ -61,7 +61,7 @@ impl core::error::Error for QueryError {
 /// here needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edns {
-    dnssec_ok: bool,
+    pub(crate) dnssec_ok: bool,
 }
 
 impl Edns {

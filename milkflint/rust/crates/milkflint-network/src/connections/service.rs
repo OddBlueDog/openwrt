@@ -61,20 +61,12 @@ fn cpu_ms(root: &Root) -> i64 {
 /// The router's addresses (the kernel's, `fe80::` ones too), canonical:
 /// the local end of a point-to-point link, else the address.
 fn router_addresses() -> HashSet<String> {
-    let mut out = HashSet::new();
-    for family in [netlink::AF_INET, netlink::AF_INET6] {
-        for a in netlink::addresses(family).unwrap_or_default() {
-            if let Some(ip) = a
-                .local
-                .or(a.address)
-                .as_deref()
-                .and_then(inet::Ip::from_bytes)
-            {
-                let _: bool = out.insert(inet::ntop(&ip));
-            }
-        }
-    }
-    out
+    [netlink::AF_INET, netlink::AF_INET6]
+        .into_iter()
+        .flat_map(|family| netlink::addresses(family).unwrap_or_default())
+        .filter_map(|a| inet::Ip::from_bytes(&a.local.or(a.address)?))
+        .map(|ip| inet::ntop(&ip))
+        .collect()
 }
 
 /// The prefixes of the networks whose zone doesn't masquerade, and
@@ -197,9 +189,12 @@ async fn list(call: Call, root: Arc<Root>, args: ListArgs) -> Result<Value, Hand
     })
     .await
     .map_err(|e| HandlerError::unknown(format!("reading the table: {e}")))?;
-    if let Some(cost) = reply.get_mut("cost_ms") {
-        *cost = Value::from(cpu_ms(&root).saturating_sub(t0));
-    }
+    let cost = Value::from(cpu_ms(&root).saturating_sub(t0));
+    drop(
+        reply
+            .as_object_mut()
+            .map(|o| o.insert("cost_ms".to_owned(), cost)),
+    );
     Ok(reply)
 }
 
@@ -372,6 +367,62 @@ mod tests {
         let v = answer(&root, &place(), &Ask::from(search));
         assert_eq!(v["rows"].as_array().unwrap().len(), 1);
         assert_eq!(v["rows"][0]["rport"], 443);
+    }
+
+    #[tokio::test]
+    async fn the_page_gets_the_table_with_who_is_who() {
+        let table = FIXTURE.replace("198.51.100.2", "127.0.0.1");
+        let (_dir, root) = root_with(&table);
+        for (config, text) in [
+            (
+                "firewall",
+                "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\
+                 config zone\n\toption name 'wan'\n\toption masq '1'\n\tlist network 'wan'\n",
+            ),
+            ("dhcp", "config dhcp 'lan'\n\toption interface 'lan'\n"),
+        ] {
+            crate::tests::write(&root, &format!("/etc/config/{config}"), text);
+        }
+        let dump = json!({ "interface": [
+            { "interface": "lan", "ipv4-address": [ { "address": "192.168.1.1", "mask": 24 } ] },
+            { "interface": "wan", "ipv4-address": [ { "address": "198.51.100.7", "mask": 24 } ] },
+        ] });
+        let netifd = crate::tests::says(
+            Object::new("network.interface"),
+            "dump",
+            milkflint_ubus::NO_ARGS,
+            dump,
+        );
+        let mut all = objects(root);
+        all.push(netifd);
+        let served = milkflint_ubus::testing::Served::new(all).await.unwrap();
+        let reply = served
+            .call(
+                "milkflint.connections",
+                "list",
+                json!({ "addrs": [ "192.168.1.37" ] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["total"], 12);
+        let rows = reply["rows"].as_array().unwrap();
+        assert!(
+            rows.iter().all(|r| r["owner"] == "192.168.1.37"),
+            "{rows:?}"
+        );
+        assert_eq!(rows.len(), 6);
+        assert_eq!(reply["cost_ms"], 0, "its stat file stands still");
+    }
+
+    #[test]
+    fn a_table_past_the_limit_is_read_in_part() {
+        let line = FIXTURE.lines().next().unwrap();
+        let (_dir, root) = root_with(&format!("{line}\n").repeat(model::MAX_LINES + 5));
+        let v = answer(&root, &place(), &Ask::from(ListArgs::default()));
+        assert_eq!(
+            (&v["partial"], &v["total"]),
+            (&json!(true), &json!(model::MAX_LINES))
+        );
     }
 
     #[test]

@@ -178,6 +178,13 @@ impl<'a> Response<'a> {
         Echo { flags, edns: None }
     }
 
+    /// The records of the answer section, in order.
+    pub(crate) fn answers(&self) -> impl Iterator<Item = Record> + use<'a> {
+        let mut reader = Reader::new(self.packet, self.question_end);
+        // `parse` read these same records: none is left to fail
+        (0..self.header.answers).map_while(move |_| reader.record().ok())
+    }
+
     /// The target of every CNAME record in the answer section, in order.
     pub const fn aliases(&self) -> Aliases<'a> {
         let (start, left) = match self.first_cname {
@@ -189,6 +196,29 @@ impl<'a> Response<'a> {
             reader: Reader::new(self.packet, start),
             left,
         }
+    }
+}
+
+/// Cuts how long each record of `packet`'s answer section may be kept to
+/// `most` seconds, where it says longer. A packet that is not an answer
+/// [`Response::parse`] accepts is left as it is.
+pub fn cap_ttls(packet: &mut [u8], most: u32) {
+    let Ok(response) = Response::parse(packet) else {
+        return;
+    };
+    let (answers, mut at) = (response.header.answers, response.question_end);
+    for _ in 0..answers {
+        let Ok(record) = Reader::new(packet, at).record() else {
+            return;
+        };
+        // the time to live, then the data's length, then the data
+        let field = record.data.saturating_sub(6)..record.data.saturating_sub(2);
+        if record.ttl > most
+            && let Some(field) = packet.get_mut(field)
+        {
+            field.copy_from_slice(&most.to_be_bytes());
+        }
+        at = record.data_end;
     }
 }
 

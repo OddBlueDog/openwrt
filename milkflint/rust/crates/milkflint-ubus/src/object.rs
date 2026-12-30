@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::bus::Bus;
-use crate::policy::{ArgType, Policy};
+use crate::policy::Policy;
 #[cfg(feature = "schema")]
 use crate::schema::MethodSchema;
 use crate::schema::WireSchema;
@@ -43,11 +43,6 @@ impl HandlerError {
         Self::new(Status::InvalidArgument, message)
     }
 
-    /// [`Status::NotFound`].
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(Status::NotFound, message)
-    }
-
     /// [`Status::UnknownError`].
     pub fn unknown(message: impl Into<String>) -> Self {
         Self::new(Status::UnknownError, message)
@@ -56,11 +51,6 @@ impl HandlerError {
     /// What the caller gets.
     pub const fn status(&self) -> Status {
         self.status
-    }
-
-    /// What the log says.
-    pub fn message(&self) -> &str {
-        &self.message
     }
 }
 
@@ -165,8 +155,8 @@ impl Object {
         &self.name
     }
 
-    /// The same object under another name (`rust/dev/parity` serves a
-    /// feature beside its ucode plugin as `<name>-rs`).
+    /// The same object under another name, to serve it beside its current
+    /// owner.
     #[must_use]
     pub fn renamed(mut self, name: impl Into<String>) -> Self {
         self.name = Arc::from(name.into());
@@ -176,14 +166,6 @@ impl Object {
     /// The names of its methods.
     pub fn method_names(&self) -> impl Iterator<Item = &str> {
         self.methods.iter().map(|m| &*m.name)
-    }
-
-    /// A method's policy, by name.
-    pub fn policy(&self, method: &str) -> Option<&'static [(&'static str, ArgType)]> {
-        self.methods
-            .iter()
-            .find(|m| &*m.name == method)
-            .map(|m| m.policy)
     }
 
     /// Adds a method, answered within [`DEFAULT_TIMEOUT`]. Its arguments
@@ -278,5 +260,80 @@ impl Object {
             schema: MethodSchema::of::<A, R>(),
         });
         self
+    }
+}
+
+// FakeUbusd needs Unix-domain sockets, which Miri cannot open.
+#[cfg(test)]
+#[cfg(not(miri))]
+mod tests {
+    use std::future::ready;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::policy::ArgType;
+    use crate::testing::Served;
+
+    #[tokio::test]
+    async fn a_handler_knows_who_calls_what_and_can_call_others() {
+        let who = Object::new("who")
+            .method("am_i", &[("n", ArgType::Int32)], |call, args: Value| {
+                ready(Ok::<_, HandlerError>(json!({
+                    "object": call.object(),
+                    "method": call.method(),
+                    "session": call.session(),
+                    "args": args,
+                })))
+            })
+            .method("asks", NO_ARGS, |call, (): ()| async move {
+                let args = json!({"n": 1});
+                let reply: Value = call.bus().call("who", "am_i", &args).await?;
+                Ok::<_, HandlerError>(reply)
+            })
+            .renamed("who.else");
+        assert_eq!(who.name(), "who.else");
+        assert_eq!(who.method_names().collect::<Vec<_>>(), ["am_i", "asks"]);
+        let shown = format!("{who:?}");
+        assert!(shown.contains("am_i") && shown.contains("30s"), "{shown}");
+        let served = Served::new(vec![who.renamed("who")]).await.unwrap();
+        let reply = served
+            .call("who", "am_i", json!({"n": 2, "ubus_rpc_session": "s1"}))
+            .await;
+        assert_eq!(
+            reply,
+            Ok(json!({"object": "who", "method": "am_i", "session": "s1", "args": {"n": 2}}))
+        );
+        let through = served.call("who", "asks", json!({})).await.unwrap();
+        assert_eq!(through["args"], json!({"n": 1}));
+        assert_eq!(through["session"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn arguments_the_handler_cant_use_and_replies_that_are_no_table() {
+        #[derive(serde::Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        struct Small {
+            n: u8,
+        }
+        let odd = Object::new("odd").method("n", &[("n", ArgType::Int32)], |_, args: Small| {
+            ready(Ok::<_, HandlerError>(json!(args.n)))
+        });
+        let served = Served::new(vec![odd]).await.unwrap();
+        let too_big = served.call("odd", "n", json!({"n": 300})).await;
+        assert_eq!(too_big, Err(Status::InvalidArgument));
+        let no_table = served.call("odd", "n", json!({"n": 3})).await;
+        assert_eq!(no_table, Err(Status::UnknownError));
+    }
+
+    #[test]
+    fn the_log_gets_the_reason_with_the_status() {
+        let why = HandlerError::new(Status::NotSupported, "no radio");
+        assert_eq!(why.to_string(), "operation not supported: no radio");
+        assert_eq!(why.status(), Status::NotSupported);
+        assert_eq!(
+            HandlerError::from(Status::NotFound).to_string(),
+            "not found"
+        );
     }
 }

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Seed corpora for the fuzz targets (fuzz/corpus/<target>/): valid blobmsg
-tables of every type, ubus messages as ubusd sends them, and JSON as the
-state files and ucode's lenient reader have it. libFuzzer grows from these.
+tables of every type, ubus messages as ubusd sends them, JSON as the state
+files and ucode's lenient reader have it, and one or more of what each other
+reader is for. libFuzzer grows from these.
   fuzz/make-seeds
 """
-import json, pathlib, struct
+import base64, json, pathlib, struct
 
 here = pathlib.Path(__file__).resolve().parent
 
@@ -119,8 +120,151 @@ INET_INTERVALS = [
     "",
 ]
 
+# a beacon after its radio's frequency, address, signal and capabilities
+BEACONS = [
+    bytes([4, 0, 0, i, 60, 0x11]) + b"".join(
+        bytes([e["type"], len(d)]) + d
+        for e in b["information_elements"] for d in [base64.b64decode(e["data"])])
+    for i, b in enumerate(json.loads(
+        (here.parent / "crates/milkflint-wireless/tests/data/wifi-scan-bss.json").read_text()))
+]
+
+DNS_QUESTION = b"\x03www\x07example\x03com\0\0\x01\0\x01"
+DNS_A = b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x01\x02\x03\x04"
+DNS_REPLIES = [
+    b"\x12\x34\x81\x80\0\x01\0\x02\0\0\0\0" + DNS_QUESTION + DNS_A * 2,
+    b"\x12\x34\x81\x83\0\x01\0\0\0\0\0\0" + DNS_QUESTION,
+]
+
+UCI = [
+    "\0config dhcp 'lan'\n\toption interface 'lan'\n\tlist dns \"1.1.1.1\"\n"
+    "\x01t.lan.start='100'\n-t.lan.dns\n|t.lan.dns='x'\n",
+    "\x01it's a \"value\"\nwith two lines \\",
+]
+
+OVPN = [
+    "client\ndev tun\nproto udp\nremote vpn.example 1194\ncipher AES-256-GCM\nup /bin/sh\n"
+    "<connection>\nremote b.example 443 tcp\n</connection>\n"
+    "<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n"
+    "<auth-user-pass>\nme\npw\n</auth-user-pass>\nsetenv opt x\nverb 3\n",
+]
+
+YAML = [
+    "http:\n  address: 192.168.1.1:3000\nusers: []\ndns:\n  port: 53\n  upstream_dns:\n    - 1.1.1.1\n"
+    "tls:\n  certificate_chain: |\n    -----BEGIN CERTIFICATE-----\n    MIIB\n    -----END CERTIFICATE-----\n"
+    "schema_version: 29\n",
+    bytes([0, 0, 10, 3, 6, 9, 4, 22, 28, 0, 5, 11, 1, 2, 3, 0]),
+]
+
+LISTS = [
+    "\0^(a|b)*[[:digit:]]{1,3}\\.x$\nab123.x",
+    "\x0110.0.0.0/8 # home\n10.1.2.3\nfe80::/10\n02:00:00:00:00:01",
+]
+
+CELLULAR = [
+    '{"pin1_status":"not_verified","pin1_verify_tries":3}',
+    '{"card_application_state":"ready","pin1_status":"disabled"}',
+    '{"registration":"registered","plmn_description":"EE","roaming":false}',
+    '[{"type":"lte","rsrp":-92,"rsrq":-9,"snr":12.4},{"type":"5gnr","rsrp":-101}]',
+    '{"primary":{"channel":1300,"band":3}}',
+    "required pin: 2 - pin1\nremaining attempts: 3\n",
+    "  registerstate: 0003 - home\n  availabledataclasses: 0020 - lte\n  provider_name: Vodafone\n",
+    "accepted\n1234\n",
+]
+
+# by the first byte: text_readers.rs has the readers in this order
+TEXTS = [bytes([i]) + t.encode() for i, t in enumerate([
+    "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.8.2 dst=1.1.1.1 sport=5 dport=443 packets=1 bytes=2 "
+    "src=1.1.1.1 dst=10.0.0.2 sport=443 dport=5 packets=1 bytes=9 [ASSURED] mark=0 use=1\n",
+    "CET-1CEST,M3.5.0,M10.5.0/3",
+    "5500 radar 1700000000\n",
+    '{"t": 1}',
+    "Tue Jan  2 03:04:05 2026 kern.info kernel: [1.0] banIP/inp-wan/drop/x: IN=eth1 SRC=1.2.3.4\n",
+    "cpu  1 2 3 4 5 6 7 8\nMemTotal: 100 kB\nMemAvailable: 50 kB\n",
+    "cpu0 1 2 3 4 5 6 7 8\n0-3,5\nCpus_allowed_list:\t0-3\n",
+    "HEADER,CLIENT_LIST,Common Name\nCLIENT_LIST,a,1.2.3.4:5,10.0.0.2,,1,2,x,1700000000\n",
+    "TCP:80:192.168.8.2:80:0:web\n",
+    "RGDB\0\0\0\x14",
+    "Station 02:00:00:00:00:01 (on phy0)\n\tsignal: -50 dBm\n",
+    "[1700000000.123] daemon.info dnsmasq[1]: query[A] a.example from 192.168.8.2\n",
+])]
+
 write("ubus_blobmsg", [table(t) for t in TABLES])
 write("ubus_message", MESSAGES)
 write("json_parse", JSONS)
 write("nft_reply", NFT_REPLIES)
 write("inet_intervals", INET_INTERVALS)
+# a UPS: its report's length, the report, its report descriptor (a battery's
+# percent and seconds left in report 12, its flags in report 22)
+UPS_DESCRIPTOR = bytes.fromhex(
+    "05840904a1010924a1000585150026ff00850c750895010966b10275100968b102"
+    "85162501750195090944094509d009d109420943094b09460947810295178103c0c0")
+UPS = [bytes([len(r)]) + r + UPS_DESCRIPTOR
+       for r in (b"\x0c\x64\x08\x07", b"\x16\x0c\x01", b"\x16\x0a", b"")]
+
+# replies to Smart Queue's probes: an echo's and a timestamp's, from 10.0.0.1
+# with identifier 1 and sequence 1, sent at 1000 ms
+def ping_reply(kind, times=()):
+    body = struct.pack(">BBHHH", kind, 0, 0, 1, 1) + b"".join(struct.pack(">I", t) for t in times)
+    total = sum(struct.unpack(f">{len(body) // 2}H", body))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    body = body[:2] + struct.pack(">H", ~total & 0xFFFF) + body[4:]
+    header = struct.pack(">BBHIBBH4s4s", 0x45, 0, 20 + len(body), 0, 64, 1, 0,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    return header + body
+
+
+write("icmp_reply", [ping_reply(0), ping_reply(14, (1000, 1005, 1006))])
+
+# a dump's answer with a CAKE at a device's root
+def nlattr(kind, data):
+    return struct.pack("<HH", 4 + len(data), kind) + data + b"\0" * (-len(data) % 4)
+
+
+QDISC = struct.pack("<IiII I", 0, 3, 0x80010000, 0xFFFFFFFF, 2) + nlattr(1, b"cake\0") + nlattr(
+    2, nlattr(2, struct.pack("<Q", 2500000)))
+QDISC = struct.pack("<IHHII", 16 + len(QDISC), 36, 2, 1, 0) + QDISC
+
+write("wifi_beacon", BEACONS)
+write("kernel_msgs", [bytes([0]) + nlmsg_err(1, 0), bytes([1]) + nlmsg_err(1, -2), bytes([0]) + QDISC])
+write("dns_replies", DNS_REPLIES)
+write("uci_text", UCI)
+write("ovpn_import", OVPN)
+write("yaml_edit", YAML)
+write("ere_lists", LISTS)
+write("hid_ups", UPS)
+
+def dns_name(text):
+    return b"".join(bytes([len(l)]) + l.encode() for l in text.split(".")) + b"\0"
+
+def rr(name, type_, data):
+    return dns_name(name) + struct.pack(">HHIH", type_, 1, 120, len(data)) + data
+
+def mdns(flags, questions=(), records=()):
+    head = struct.pack(">6H", 0, flags, len(questions), len(records), 0, 0)
+    asked = b"".join(dns_name(n) + struct.pack(">HH", t, 1) for n, t in questions)
+    return head + asked + b"".join(records)
+
+def two(first, second):
+    return struct.pack(">H", len(first)) + first + second
+
+PRINTER = "printer._ipp._tcp.local"
+OFFER = mdns(0x8400, records=[
+    rr("_ipp._tcp.local", 12, dns_name(PRINTER)),
+    rr(PRINTER, 33, struct.pack(">3H", 0, 0, 631) + dns_name("printer.local")),
+    rr(PRINTER, 16, b"\x04fn=x"),
+    rr("printer.local", 1, bytes([192, 168, 2, 9])),
+    rr("printer.local", 1, bytes([169, 254, 1, 1])),
+    rr("printer.local", 28, bytes([0xfe, 0x80]) + bytes(13) + b"\x01"),
+])
+# the second name is a pointer to the header's end: the first question's
+COMPRESSED = struct.pack(">6H", 0, 0, 2, 0, 0, 0) + dns_name("_ipp._tcp.local") + struct.pack(
+    ">HH", 12, 1) + b"\xc0\x0c" + struct.pack(">HH", 255, 0x8001)
+write("mdns_packet", [
+    two(OFFER, mdns(0, [("printer.local", 1), ("_services._dns-sd._udp.local", 12)])),
+    two(COMPRESSED, OFFER),
+    two(mdns(0x8400, records=[rr("_services._dns-sd._udp.local", 12, dns_name("_ssh._tcp.local"))]), OFFER),
+])
+write("cellular", CELLULAR)
+write("text_readers", TEXTS)

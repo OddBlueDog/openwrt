@@ -1,12 +1,12 @@
-//! Netlink replies (`milkflint_sys::nft::parse_reply`) and atomic batch
+//! Netlink replies (`milkflint_sys::nft::acknowledged`) and atomic batch
 //! encoding (`replace_batch` / `update_batch`). Arbitrary kernel reply bytes
-//! must never panic or report both a commit ACK and an error, and arbitrary
+//! must never panic or acknowledge what they are too short for, and arbitrary
 //! batch inputs must either fail cleanly or produce aligned netlink framing
 //! with `NLM_F_ACK` only on `NFNL_MSG_BATCH_END`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use milkflint_sys::nft::{Element, SetDelta, SetUpdate, parse_reply, replace_batch, update_batch};
+use milkflint_sys::nft::{Element, SetDelta, SetUpdate, acknowledged, replace_batch, update_batch};
 
 const NLMSG_HDRLEN: usize = 16;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
@@ -81,25 +81,16 @@ fn next_bytes<'a>(cur: &mut &'a [u8]) -> &'a [u8] {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Reply parser: never panics, never reports both acked and error, and
-    // never accepts an ACK shorter than a full 36-byte nlmsgerr.
+    // 1. Replies: never a panic, and no ACK in fewer bytes than a full
+    // 36-byte nlmsgerr. The fixed number lets short inputs hit every header
+    // boundary cleanly.
     let ack_seq = u32_at(data, 0).unwrap_or(1);
     let body = data.get(4..).unwrap_or(data);
-    let reply = parse_reply(body, ack_seq);
-    assert!(
-        !(reply.acked && reply.error.is_some()),
-        "reply cannot be both acked and errored"
-    );
-    if reply.acked {
-        assert!(
-            body.len() >= 2 * NLMSG_HDRLEN + 4,
-            "truncated buffer must never ack"
-        );
+    for (reply, seq) in [(body, ack_seq), (data, 1)] {
+        if acknowledged(reply, seq).is_ok_and(|acked| acked) {
+            assert!(reply.len() >= 2 * NLMSG_HDRLEN + 4, "a cut reply's ACK");
+        }
     }
-    // Also exercise raw slice directly with a fixed ack_seq so short inputs hit
-    // every header boundary cleanly.
-    let direct = parse_reply(data, 1);
-    assert!(!(direct.acked && direct.error.is_some()));
 
     // 2. Batch encoders: arbitrary table/set names, element keys and timeouts
     // must either fail with Err or produce valid netlink framing.

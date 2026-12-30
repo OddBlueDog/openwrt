@@ -1,6 +1,7 @@
 //! What `status` reads, as pure functions: a server's status file (the
 //! devices connected) and an instance's newest problem in the system log.
 
+use milkflint_core::names::digits;
 use serde_json::{Value, json};
 
 /// A device connected to a server, from its status file.
@@ -128,11 +129,7 @@ pub fn is_instance_tag(tag: &str, instance: &str) -> bool {
 /// or a stranger's knock, not the server's.
 fn per_device(msg: &str) -> bool {
     let first = msg.split(' ').next().unwrap_or_default();
-    let prefixed = first.contains(':')
-        && first
-            .rsplit(':')
-            .next()
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let prefixed = first.rsplit_once(':').is_some_and(|(_, port)| digits(port));
     prefixed || msg.contains(" from [AF_INET")
 }
 
@@ -245,6 +242,19 @@ pub fn connection(log: &str, instance: &str) -> Option<(bool, i64)> {
         }
     }
     last
+}
+
+/// How long an instance waits before its next try, in seconds, when that's
+/// the last thing it logged (`logread -t` output).
+///
+/// OpenVPN doubles the wait after 5 tries of each server, up to 5 minutes.
+pub fn pause(log: &str, instance: &str) -> Option<i64> {
+    let (_, _, msg) = log
+        .lines()
+        .filter_map(log_line)
+        .rfind(|(_, tag, _)| is_instance_tag(tag, instance))?;
+    let (wait, _) = msg.strip_prefix("Restart pause, ")?.split_once(' ')?;
+    wait.parse().ok()
 }
 
 /// The longest log line a problem carries.
@@ -419,6 +429,7 @@ END
     fn a_problem_only_after_the_last_success() {
         let t = "openvpn(ovpn_out)[7]";
         let mut log = l(1, t, "TLS Error: TLS handshake failed");
+        log += "a line that isn't logread's: AUTH_FAILED\n";
         log += &l(2, t, "Initialization Sequence Completed");
         log += &l(
             3,
@@ -458,9 +469,23 @@ END
         );
         assert_eq!(connection(&log, "ovpn_out"), Some((false, 3)));
         log += &l(4, t, "Initialization Sequence Completed");
+        log += "a line that isn't logread's: received, process exiting\n";
         assert_eq!(connection(&log, "ovpn_out"), Some((true, 4)));
         log += &l(5, t, "SIGTERM[hard,] received, process exiting");
         assert_eq!(connection(&log, "ovpn_out"), Some((false, 5)));
+    }
+
+    #[test]
+    fn a_wait_is_the_last_thing_said() {
+        let t = "openvpn(ovpn_out)[7]";
+        assert_eq!(pause("", "ovpn_out"), None);
+        let mut log = l(1, t, "Restart pause, 64 second(s)");
+        log += &l(2, "openvpn(ovpn_out2)[8]", "Restart pause, 128 second(s)");
+        assert_eq!(pause(&log, "ovpn_out"), Some(64));
+        assert_eq!(pause(&log, "ovpn_out2"), Some(128));
+        assert_eq!(pause(&log, "ovpn_in"), None);
+        log += &l(66, t, "UDPv4 link local: (not bound)");
+        assert_eq!(pause(&log, "ovpn_out"), None);
     }
 
     #[test]

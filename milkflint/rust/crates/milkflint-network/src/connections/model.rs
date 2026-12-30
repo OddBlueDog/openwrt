@@ -994,6 +994,34 @@ mod tests {
             .collect();
         let t = search_terms(Some(&json!([{ "text": "z", "owners": repeats }]))).unwrap();
         assert_eq!(t[0].owners.len(), 1, "repeats count toward the 64");
+        let some = json!([{ "text": "z", "owners": ["nobody", 5, "10.0.0.1"] }]);
+        let t = search_terms(Some(&some)).unwrap();
+        assert_eq!(t[0].owners, ["10.0.0.1".to_owned()].into());
+    }
+
+    #[test]
+    fn who_relays_ipv6_and_from_where() {
+        let of = |text: &str| relay_masters(Package::parse("dhcp", text).ok().as_ref());
+        let (masters, relay) = of(
+            "config dhcp 'wan6'\n\toption interface 'wan6'\n\toption master '1'\n\
+             \toption ra 'relay'\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption ndp 'relay'\n",
+        );
+        assert_eq!((masters, relay), (["wan6".to_owned()].into(), true));
+        // a master that names its networks as a list names none, but relays
+        // for nobody by itself either
+        let (masters, relay) = of(
+            "config dhcp 'wan6'\n\tlist interface 'wan6'\n\toption master '1'\n\
+             \toption ra 'relay'\n",
+        );
+        assert_eq!((masters.len(), relay), (0, false));
+        // one of no network is no master
+        for interface in ["", "\toption interface ''\n"] {
+            let text =
+                format!("config dhcp 'x'\n{interface}\toption master '1'\n\toption ra 'relay'\n");
+            let (masters, relay) = of(&text);
+            assert_eq!((masters.len(), relay), (0, true), "{interface}");
+        }
+        assert!(!relay_masters(None).1);
     }
 
     #[test]

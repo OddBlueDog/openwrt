@@ -5,8 +5,6 @@
 //! and writes its state and its runs' files as the plugin did. Checked in
 //! the QEMU VM (ucode 2026.01.16).
 
-use std::cmp::Ordering;
-
 use milkflint_core::uc;
 pub use milkflint_core::uc::{double, f64_of as f, trim, trunc, truthy};
 use serde_json::{Map, Value};
@@ -43,37 +41,10 @@ pub fn int_of(v: &Value) -> Option<i64> {
     }
 }
 
-/// The text of `v`, when it is text.
-pub fn str_of(v: &Value) -> Option<&str> {
-    v.as_str()
-}
-
 /// `+v` as arithmetic and comparisons take it: numbers as they are,
 /// `null` and `false` 0, `true` 1, text by its number, anything else NaN.
 pub fn num(v: &Value) -> f64 {
     uc::plus(Some(v)).as_f64()
-}
-
-/// ucode's `<`, `>` and friends: integers exactly, anything else as doubles
-/// (`None`: NaN on a side, which every comparison takes as false).
-pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
-    if let (Some(x), Some(y)) = (int_of(a), int_of(b)) {
-        return Some(x.cmp(&y));
-    }
-    if let (Value::String(x), Value::String(y)) = (a, b) {
-        return Some(x.as_bytes().cmp(y.as_bytes()));
-    }
-    num(a).partial_cmp(&num(b))
-}
-
-/// `a < b`.
-pub fn lt(a: &Value, b: &Value) -> bool {
-    compare(a, b) == Some(Ordering::Less)
-}
-
-/// `a <= b`.
-pub fn le(a: &Value, b: &Value) -> bool {
-    matches!(compare(a, b), Some(Ordering::Less | Ordering::Equal))
 }
 
 /// `a == b`: `null` only equals `null`, text equals text, arrays and
@@ -86,13 +57,10 @@ pub fn eq(a: &Value, b: &Value) -> bool {
         (Value::Array(_) | Value::Object(_), _) | (_, Value::Array(_) | Value::Object(_)) => {
             std::ptr::eq(a, b)
         }
-        _ => {
-            if let (Some(x), Some(y)) = (int_of(a), int_of(b)) {
-                return x == y;
-            }
-            let (x, y) = (num(a), num(b));
-            x == y
-        }
+        _ => match (int_of(a), int_of(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => num(a) == num(b),
+        },
     }
 }
 
@@ -131,9 +99,19 @@ pub fn set(o: &mut Map<String, Value>, k: &str, v: Value) {
     drop(o.insert(k.to_owned(), v));
 }
 
-/// `delete o[k]`, the others kept in their order.
-pub fn delete(o: &mut Map<String, Value>, k: &str) {
-    drop(o.shift_remove(k));
+/// [`set`] where there's an object to set it in.
+pub fn put(o: Option<&mut Map<String, Value>>, k: &str, v: Value) {
+    if let Some(o) = o {
+        set(o, k, v);
+    }
+}
+
+/// `v + 1`: an integer's stays one.
+pub fn plus_one(v: &Value) -> Value {
+    int_of(v).map_or_else(
+        || double(num(v) + 1.0),
+        |i| Value::from(i.saturating_add(1)),
+    )
 }
 
 /// ucode's `min(a, b)`: the first unless the second is smaller.
@@ -171,19 +149,13 @@ mod tests {
 
     #[test]
     fn comparisons_as_ucode_makes_them() {
-        assert!(lt(&json!(null), &json!(1)));
-        assert!(le(
-            &json!(9_007_199_254_740_993_i64),
-            &json!(9_007_199_254_740_993_i64)
-        ));
-        assert!(!le(
-            &json!(9_007_199_254_740_993_i64),
-            &json!(9_007_199_254_740_992_i64)
-        ));
+        // integers exactly, past what a double holds
+        let big = 9_007_199_254_740_993_i64;
+        assert!(eq(&json!(big), &json!(big)) && !eq(&json!(big), &json!(big - 1)));
+        assert!(eq(&NULL, &NULL) && eq(&json!(1), &json!(1.0)));
         assert!(eq(&json!(1), &json!(true)) && eq(&json!("1"), &json!(1)));
         assert!(!eq(&json!(null), &json!(0)) && !eq(&json!("a"), &json!("b")));
         assert!(!eq(&json!([1]), &json!([1])));
-        assert!(!lt(&json!("x"), &json!(1)) && !lt(&json!(1), &json!("x")));
     }
 
     #[test]
@@ -192,11 +164,19 @@ mod tests {
         set(&mut o, "a", json!(1));
         set(&mut o, "b", json!(2));
         set(&mut o, "c", json!(3));
-        delete(&mut o, "a");
-        set(&mut o, "b", json!(5));
-        assert_eq!(Value::Object(o).to_string(), r#"{"b":5,"c":3}"#);
+        put(Some(&mut o), "b", json!(5));
+        put(None, "b", json!(6));
+        assert_eq!(Value::Object(o).to_string(), r#"{"a":1,"b":5,"c":3}"#);
         assert_eq!(trunc(-2.7), Some(-2));
         assert!(max(f64::NAN, 3.0).is_nan());
         assert_eq!(trim(" \tx\r\n"), "x");
+        assert_eq!(
+            (plus_one(&json!(4)), plus_one(&json!(1.5))),
+            (json!(5), json!(2.5))
+        );
+        let mut o = Map::new();
+        set(&mut o, "a", json!([1]));
+        assert_eq!(obj_mut(&mut o, "a"), Some(&mut Map::new()));
+        assert!(obj(&json!([1])).is_empty());
     }
 }

@@ -14,12 +14,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use milkflint_core::fs::FileLock;
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner, pkgdb::APK_INSTALLED};
+use milkflint_sys::{Cmd, Host, Root, Runner};
 
-use super::added::{WORLD, installed, service_scripts, valid_service, world_name};
+use super::added::{WORLD, installed, owned_scripts, valid_service, world_name};
 use super::carry::{CARRIED, MANIFEST, Parcel, reason};
 use super::wire::{Carried, Outcome, Reason, Record, tail};
-use crate::pkg_update::{RUN, updater::LOCK};
+use crate::pkg_update::{LOCK, RUN, locked};
 
 /// How the last upgrade's packages got on. Beside the parcel, not in `/etc`:
 /// no backup and no later upgrade takes it along.
@@ -40,9 +40,9 @@ pub(super) fn save(root: &Root, record: &Record) -> io::Result<()> {
     root.write_json(RECORD, &serde_json::to_value(record)?, 0o600)
 }
 
-/// Beside a script while [`STAND_IN`] is in its place, when it isn't the
-/// package's: the user's own version of it, kept over the upgrade.
-const ASIDE: &str = "milkflint-aside";
+/// Ends a script's name while [`STAND_IN`] is in its place, when it isn't
+/// the package's: the user's own version of it, kept over the upgrade.
+const ASIDE: &str = ".milkflint-aside";
 
 /// Whether the stand-in is in `script`'s place.
 pub(super) fn held(script: &Path) -> bool {
@@ -54,8 +54,7 @@ pub(super) fn held(script: &Path) -> bool {
 /// package's own script beside it (`.apk-new`), so what the package's setup
 /// turns on and starts is the stand-in: the service never runs.
 pub(super) fn hold(root: &Root, off: &BTreeSet<String>) {
-    let database = root.read_or_empty(APK_INSTALLED);
-    let owned = service_scripts(&database);
+    let owned = owned_scripts(root);
     for name in off.iter().filter(|n| valid_service(n)) {
         if owned.contains(name.as_str()) {
             continue;
@@ -64,7 +63,7 @@ pub(super) fn hold(root: &Root, off: &BTreeSet<String>) {
         if held(&script) {
             continue;
         }
-        let aside = root.path(format!("/etc/init.d/{name}.{ASIDE}"));
+        let aside = root.path(format!("/etc/init.d/{name}{ASIDE}"));
         let placed = match std::fs::rename(&script, aside) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => std::os::unix::fs::symlink(STAND_IN, &script),
@@ -77,36 +76,42 @@ pub(super) fn hold(root: &Root, off: &BTreeSet<String>) {
 
 /// The scripts themselves in place of the stand-ins, turned off. Whatever
 /// was cut off, the next start does this first (its init script looks for
-/// a stand-in as well as for a parcel).
+/// a stand-in and for a script moved aside, as well as for a parcel).
 pub(super) fn release(root: &Root) {
-    for name in root.list("/etc/init.d") {
-        let script = root.path(format!("/etc/init.d/{name}"));
-        if !held(&script) {
-            continue;
-        }
-        let beside = |ending: &str| root.path(format!("/etc/init.d/{name}.{ending}"));
-        let own = [beside(ASIDE), beside("apk-new")]
-            .into_iter()
-            .find(|p| std::fs::symlink_metadata(p).is_ok());
-        let done = own.map_or_else(
-            || std::fs::remove_file(&script),
-            |own| std::fs::rename(own, &script),
-        );
+    let init = |name: &str| root.path(format!("/etc/init.d/{name}"));
+    let check = |name: &str, done: io::Result<()>| {
         if let Err(e) = done {
             tracing::warn!("couldn't put {name}'s own script back: {e}");
+        }
+    };
+    // the user's own versions, whatever is in their place: a power cut or a
+    // full storage may have kept the stand-in from getting there
+    for aside in root.list("/etc/init.d") {
+        if let Some(name) = aside.strip_suffix(ASIDE) {
+            check(name, std::fs::rename(init(&aside), init(name)));
+        }
+    }
+    for name in root.list("/etc/init.d") {
+        let script = init(&name);
+        if held(&script) {
+            let done = match std::fs::rename(init(&format!("{name}.apk-new")), &script) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::remove_file(&script),
+                done => done,
+            };
+            check(&name, done);
         }
     }
 }
 
 /// Takes a request that wasn't met out of apk's world, where it would be
 /// tried again with every later install.
-async fn withdraw<R: Runner>(root: &Root, runner: &R, name: &str, offline: &[&str]) {
-    if root.read_or_empty(WORLD).lines().any(|s| s == name) {
+async fn withdraw<R: Runner>(host: &Host<R>, name: &str, offline: &[&str]) {
+    if host.root.read_or_empty(WORLD).lines().any(|s| s == name) {
         let cmd = Cmd::new(APK)
             .args(offline)
             .args(["del", name])
             .timeout(Duration::from_mins(1));
-        if !runner.run(cmd).await.is_ok_and(|o| o.success()) {
+        if !host.succeeds(cmd).await {
             tracing::warn!("couldn't withdraw the request for {name}");
         }
     }
@@ -123,14 +128,13 @@ const OFFLINE: &[&str] = &[
 ///
 /// `Ok`: it's installed (with what went wrong in its setup, if something did).
 pub(super) async fn install_one<R: Runner>(
-    root: &Root,
-    runner: &R,
+    host: &Host<R>,
     name: &str,
     parcel: bool,
 ) -> Result<Option<Reason>, Reason> {
-    let world = root.read(WORLD).ok().flatten().ok_or(Reason::Apk)?;
+    let world = host.root.read(WORLD).ok().flatten().ok_or(Reason::Apk)?;
     let here = || {
-        installed(root)
+        installed(&host.root)
             .map(|db| db.contains_key(name))
             .map_err(|_| Reason::Apk)
     };
@@ -146,7 +150,8 @@ pub(super) async fn install_one<R: Runner>(
         return Err(Reason::Conflict);
     }
     let offline = if parcel { OFFLINE } else { &[] };
-    let out = runner
+    let out = host
+        .runner
         .run(
             Cmd::new(APK)
                 .args(offline)
@@ -162,11 +167,9 @@ pub(super) async fn install_one<R: Runner>(
     if here()? {
         return Ok((!ok).then_some(Reason::Setup));
     }
-    tracing::warn!(
-        "couldn't install {name}: {}",
-        tail(&said).unwrap_or_default()
-    );
-    withdraw(root, runner, name, offline).await;
+    let last_words = tail(&said).unwrap_or_default();
+    tracing::warn!("couldn't install {name}: {last_words}");
+    withdraw(host, name, offline).await;
     let otherwise = if parcel {
         Reason::Apk
     } else {
@@ -237,7 +240,8 @@ pub(super) fn waiting(root: &Root) -> bool {
 ///
 /// # Errors
 /// The record can't be written even then, or the parcel can't be removed.
-pub(super) async fn run<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
+pub(super) async fn run<R: Runner>(host: &Host<R>) -> io::Result<()> {
+    let root = &host.root;
     release(root);
     if !waiting(root) {
         return Ok(());
@@ -253,7 +257,7 @@ pub(super) async fn run<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
     if log.finished {
         return clear(root);
     }
-    let done = work(root, runner, &parcel, &mut log).await;
+    let done = work(host, &parcel, &mut log).await;
     release(root);
     log.finished = true;
     if let Err(e) = done.and_then(|()| save(root, &log)) {
@@ -270,12 +274,8 @@ pub(super) async fn run<R: Runner>(root: &Root, runner: &R) -> io::Result<()> {
 }
 
 /// Installs what isn't yet, each noted before and after.
-async fn work<R: Runner>(
-    root: &Root,
-    runner: &R,
-    parcel: &Parcel,
-    log: &mut Record,
-) -> io::Result<()> {
+async fn work<R: Runner>(host: &Host<R>, parcel: &Parcel, log: &mut Record) -> io::Result<()> {
+    let root = &host.root;
     log.runs = log.runs.saturating_add(1);
     let give_up = log.runs > RUNS;
     for p in &mut log.packages {
@@ -292,7 +292,7 @@ async fn work<R: Runner>(
     save(root, log)?;
     for p in &log.packages {
         if p.reason == Some(Reason::Interrupted) {
-            withdraw(root, runner, &p.name, OFFLINE).await;
+            withdraw(host, &p.name, OFFLINE).await;
         }
     }
     // those not tried yet first, so one that stops the router can't keep the
@@ -314,7 +314,7 @@ async fn work<R: Runner>(
             continue;
         };
         save(root, log)?;
-        let result = install_one(root, runner, &name, true).await;
+        let result = install_one(host, &name, true).await;
         if let Some(p) = log.packages.get_mut(i) {
             (p.state, p.reason) = match result {
                 Ok(problem) => (Outcome::Installed, problem),
@@ -331,8 +331,9 @@ const SERVICE: &str = "milkflint-upgrade";
 
 /// Turns the first start's install on if someone turned it off: sysupgrade
 /// turns off in the new firmware what's off in this one.
-pub(super) async fn turn_on<R: Runner>(root: &Root, runner: &R) {
-    let on = root
+pub(super) async fn turn_on<R: Runner>(host: &Host<R>) {
+    let on = host
+        .root
         .list("/etc/rc.d")
         .iter()
         .any(|link| link.starts_with('S') && link.get(3..) == Some(SERVICE));
@@ -340,7 +341,7 @@ pub(super) async fn turn_on<R: Runner>(root: &Root, runner: &R) {
         return;
     }
     let cmd = Cmd::new(format!("/etc/init.d/{SERVICE}")).arg("enable");
-    if !runner.run(cmd).await.is_ok_and(|o| o.success()) {
+    if !host.succeeds(cmd).await {
         tracing::warn!("couldn't turn {SERVICE} on");
     }
 }
@@ -354,26 +355,16 @@ pub(super) fn running(root: &Root) -> bool {
     FileLock::held(&root.path(RUNNING))
 }
 
-/// Waits for a lock, without keeping the process from being stopped.
-async fn locked(root: &Root, path: &str) -> io::Result<FileLock> {
-    loop {
-        if let Some(guard) = FileLock::try_acquire(&root.path(path))? {
-            return Ok(guard);
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-/// `/usr/libexec/milkflint/upgrade-packages`: one start's work, once no
-/// other package install is running. Gives its exit status.
-pub async fn start() -> u8 {
-    let root = Root::system();
+/// One start's work, once no other package install is running. Gives its
+/// exit status.
+pub(super) async fn start_on<R: Runner>(host: &Host<R>) -> u8 {
+    let root = &host.root;
     let work = async {
         std::fs::create_dir_all(root.path(RUN))?;
-        let _running = locked(&root, RUNNING).await?;
+        let _running = locked(root, RUNNING).await?;
         // one apk at a time: the package updater and the Packages page wait
-        let _apk = locked(&root, LOCK).await?;
-        run(&root, &SystemRunner).await
+        let _apk = locked(root, LOCK).await?;
+        run(host).await
     };
     match work.await {
         Ok(()) => 0,
@@ -382,4 +373,9 @@ pub async fn start() -> u8 {
             1
         }
     }
+}
+
+/// `/usr/libexec/milkflint/upgrade-packages`.
+pub async fn start() -> u8 {
+    start_on(&Host::system()).await
 }

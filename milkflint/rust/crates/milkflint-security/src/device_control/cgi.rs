@@ -8,16 +8,9 @@ use std::net::IpAddr;
 
 use milkflint_core::cgi;
 use milkflint_sys::netlink;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::model::is_mac;
-
-/// Strips IPv4-mapped IPv6 prefix (`::ffff:192.168.1.5` -> `192.168.1.5`).
-pub fn normalize_remote_addr(raw: &str) -> &str {
-    raw.strip_prefix("::ffff:")
-        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-        .unwrap_or(raw)
-}
 
 /// Looks up the lower-case MAC of `ip` in a neighbour dump, as the ucode
 /// read `ip neigh show IP`: the first entry it lists with a hardware
@@ -31,88 +24,75 @@ pub fn mac_for_ip(ip: &str, neighbors: &[netlink::Neighbor]) -> Option<String> {
     is_mac(&mac).then_some(mac)
 }
 
-/// Pure CGI handler taking environment values and neighbour entries (for tests).
-pub fn handle(
-    method: &str,
-    content_type: &str,
-    remote_addr: &str,
-    neighbors: &[netlink::Neighbor],
-    out: &mut impl Write,
-) {
-    if method != "POST" {
-        cgi::write_reply(
-            out,
-            "405 Method Not Allowed",
-            &json!({ "error": "POST only" }),
-            None,
-        );
-        return;
+/// The status and body for `req`, with the neighbour table.
+fn answer(req: &cgi::Request, neighbors: &[netlink::Neighbor]) -> (&'static str, Value) {
+    if let Err(refused) = cgi::check_post_json(req.method.as_deref(), req.content_type.as_deref()) {
+        return refused;
     }
-    if !cgi::is_json_type(content_type) {
-        cgi::write_reply(
-            out,
-            "415 Unsupported Media Type",
-            &json!({ "error": "application/json only" }),
-            None,
-        );
-        return;
-    }
-    let ip = normalize_remote_addr(remote_addr);
+    let ip = cgi::client_ip(req.remote_addr.as_deref().unwrap_or_default());
     let valid_ip = !ip.is_empty()
         && ip
             .bytes()
             .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-    if !valid_ip {
-        cgi::write_reply(out, "200 OK", &json!({}), None);
-        return;
-    }
-    let body = mac_for_ip(ip, neighbors).map_or_else(
-        || json!({ "ip": ip }),
-        |mac| json!({ "ip": ip, "mac": mac }),
-    );
-    cgi::write_reply(out, "200 OK", &body, None);
+    let body = if !valid_ip {
+        json!({})
+    } else if let Some(mac) = mac_for_ip(ip, neighbors) {
+        json!({ "ip": ip, "mac": mac })
+    } else {
+        json!({ "ip": ip })
+    };
+    ("200 OK", body)
 }
 
 /// Live CGI entrypoint invoked via `/www/cgi-bin/milkflint-device-control`.
 pub fn main(out: &mut impl Write) -> u8 {
-    let method = std::env::var("REQUEST_METHOD").unwrap_or_default();
-    let content_type = std::env::var("CONTENT_TYPE").unwrap_or_default();
-    let remote_addr = std::env::var("REMOTE_ADDR").unwrap_or_default();
-    let mut neighs = netlink::neighbors(netlink::AF_INET).unwrap_or_default();
-    neighs.extend(netlink::neighbors(netlink::AF_INET6).unwrap_or_default());
-    handle(&method, &content_type, &remote_addr, &neighs, out);
+    let (status, body) = answer(&cgi::Request::from_env(), &netlink::all_neighbors());
+    cgi::write_reply(out, status, &body, None);
     0
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use super::*;
 
+    fn post(from: &str) -> cgi::Request {
+        cgi::Request {
+            method: Some("POST".to_owned()),
+            content_type: Some("application/json; charset=utf-8".to_owned()),
+            remote_addr: Some(from.to_owned()),
+            ..cgi::Request::default()
+        }
+    }
+
     #[test]
     fn enforces_post_and_json_content_type() {
-        let mut get_buf = Vec::new();
-        handle("GET", "application/json", "192.168.1.5", &[], &mut get_buf);
-        assert!(
-            String::from_utf8(get_buf)
-                .unwrap()
-                .starts_with("Status: 405")
+        let get = cgi::Request {
+            method: Some("GET".to_owned()),
+            ..post("192.168.1.5")
+        };
+        assert_eq!(
+            answer(&get, &[]),
+            ("405 Method Not Allowed", json!({ "error": "POST only" }))
         );
-
-        let mut ct_buf = Vec::new();
-        handle("POST", "text/plain", "192.168.1.5", &[], &mut ct_buf);
-        assert!(
-            String::from_utf8(ct_buf)
-                .unwrap()
-                .starts_with("Status: 415")
+        let text = cgi::Request {
+            content_type: Some("text/plain".to_owned()),
+            ..post("192.168.1.5")
+        };
+        assert_eq!(
+            answer(&text, &[]),
+            (
+                "415 Unsupported Media Type",
+                json!({ "error": "application/json only" })
+            )
         );
     }
 
     #[test]
     fn returns_normalized_ip_and_mac_from_neighbors() {
-        let neighs = vec![netlink::Neighbor {
+        let neighs = [netlink::Neighbor {
             family: netlink::AF_INET,
             ifindex: 2,
             state: 2,
@@ -120,17 +100,19 @@ mod tests {
             lladdr: Some(vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]),
             confirmed: Some(50),
         }];
-        let mut buf = Vec::new();
-        handle(
-            "POST",
-            "application/json; charset=utf-8",
-            "::ffff:192.168.1.50",
-            &neighs,
-            &mut buf,
-        );
-        let text = String::from_utf8(buf).unwrap();
-        assert!(text.contains("Status: 200 OK"));
-        assert!(text.contains("\"ip\": \"192.168.1.50\""));
-        assert!(text.contains("\"mac\": \"aa:bb:cc:dd:ee:01\""));
+        for (from, body) in [
+            (
+                "::ffff:192.168.1.50",
+                json!({ "ip": "192.168.1.50", "mac": "aa:bb:cc:dd:ee:01" }),
+            ),
+            // not in the table; no address at all; not one
+            ("192.168.1.51", json!({ "ip": "192.168.1.51" })),
+            ("", json!({})),
+            ("192.168.1.50 or so", json!({})),
+            // made of an address's characters, but none
+            ("dead.beef", json!({ "ip": "dead.beef" })),
+        ] {
+            assert_eq!(answer(&post(from), &neighs), ("200 OK", body), "{from}");
+        }
     }
 }

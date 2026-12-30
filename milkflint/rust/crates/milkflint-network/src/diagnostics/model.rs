@@ -65,11 +65,6 @@ pub fn record_type(raw: &str) -> Option<String> {
     .then_some(t)
 }
 
-/// Whether an IPv4 neighbour is multicast or above (224.0.0.0 up).
-pub fn ipv4_multicast(dst: &str) -> bool {
-    milkflint_core::uc::to_number(dst.split('.').next().unwrap_or_default()).as_f64() >= 224.0
-}
-
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,
@@ -123,8 +118,6 @@ mod tests {
         assert_eq!(record_type("AXFR"), None);
         assert_eq!(int(None, 1, 10, 5), Some(5));
         assert_eq!(int(Some(11), 1, 10, 5), None);
-        assert!(ipv4_multicast("239.255.255.250"));
-        assert!(!ipv4_multicast("192.168.1.1"));
     }
 
     proptest! {

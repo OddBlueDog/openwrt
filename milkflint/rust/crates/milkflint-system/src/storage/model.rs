@@ -32,13 +32,6 @@ pub struct Dev {
     pub part: Option<String>,
 }
 
-impl Dev {
-    /// The name as given: the partition's, or the disk's.
-    pub fn name(&self) -> &str {
-        self.part.as_deref().unwrap_or(&self.disk)
-    }
-}
-
 /// `sda`, `sdab`, `sdb1`, `sdc12`; `None` for anything else.
 pub fn parse_dev(name: &str) -> Option<Dev> {
     let rest = name.strip_prefix("sd")?;

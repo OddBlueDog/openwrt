@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_sys::uci::{Uci, UciValue};
-use milkflint_sys::{Cmd, Root, Runner, Tz, kept};
+use milkflint_sys::{Cmd, Host, Root, Runner, Tz, kept};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 
 use super::model::lines::{dnsmasq_lookup_line, has, without_epoch};
-use super::model::read::{self, KFENCE};
+use super::model::read::{self, Reports};
 use super::wire::{self, Lines, ReadArgs, Status};
 
 /// The logs on the router's storage (`milkflint.logs.persist`).
@@ -105,13 +105,9 @@ fn tail_file(path: &Path, n: usize) -> Option<Vec<u8>> {
     while pos > 0 && lines < n {
         let step = pos.min(CHUNK);
         pos = pos.saturating_sub(step);
-        if f.seek(SeekFrom::Start(pos)).is_err() {
-            return None;
-        }
+        let _ = f.seek(SeekFrom::Start(pos)).ok()?;
         let mut chunk = vec![0_u8; usize::try_from(step).unwrap_or(0)];
-        if f.read_exact(&mut chunk).is_err() {
-            return None;
-        }
+        f.read_exact(&mut chunk).ok()?;
         let count_slice = if chunks.is_empty() {
             chunk.strip_suffix(b"\n").unwrap_or(&chunk)
         } else {
@@ -182,16 +178,16 @@ fn grep_saved(root: &Root, path: &str, needle: &[u8], n: usize) -> Vec<Vec<u8>> 
 
 /// The last `n` non-empty lines of a program's output (`<cmd> | tail -n
 /// <n>`), the lines `keep` says yes to.
-async fn tail_of(
-    runner: &impl Runner,
+async fn tail_of<R: Runner>(
+    host: &Host<R>,
     cmd: Cmd,
     n: usize,
     keep: impl Fn(&[u8]) -> bool,
 ) -> Vec<Vec<u8>> {
-    let out = runner
+    let out = host
         .run(cmd.max_stdout(MAX_OUTPUT).timeout(Duration::from_secs(20)))
         .await
-        .map_or_else(|_| Vec::new(), |o| o.stdout);
+        .map_or_else(Vec::new, |o| o.stdout);
     let kept: Vec<&[u8]> = out.split(|b| *b == b'\n').filter(|l| keep(l)).collect();
     // tail's lines: a final newline doesn't make one more
     let total = if out.ends_with(b"\n") || out.is_empty() {
@@ -218,45 +214,43 @@ fn lossy(lines: Vec<Vec<u8>>) -> Vec<String> {
         .collect()
 }
 
-/// The kernel log KFENCE's reports are in: the saved copy with the logs
-/// kept (back past the last restart), otherwise the kernel's own buffer.
-async fn kernel_log(root: &Root, runner: &impl Runner, s: &Settings, mut each: impl FnMut(&[u8])) {
+/// The memory errors KFENCE reported, the last `keep` lines about them: in
+/// the saved system log with the logs kept (back past the last restart),
+/// otherwise in the kernel's own buffer.
+async fn memory_errors<R: Runner>(host: &Host<R>, s: &Settings, keep: usize) -> Reports {
+    let found = |from: &str| {
+        let heading = format!(
+            "---- a memory error KFENCE caught (the kernel kept running), from {from} ----"
+        );
+        Reports::new(heading, keep)
+    };
     let saved = format!("{DISK}/system.log");
-    if s.persist && root.exists(&saved) {
-        each_saved_line(root, &saved, |l| {
-            if has(l, b" kernel: ") {
-                each(l);
-            }
-        });
-        return;
-    }
-    let out = runner
-        .run(Cmd::new(DMESG).max_stdout(MAX_OUTPUT))
+    if s.persist && host.root.exists(&saved) {
+        let mut reports = found("the saved kernel log");
+        let root = host.root.clone();
+        return tokio::task::spawn_blocking(move || {
+            each_saved_line(&root, &saved, |l| {
+                if has(l, b" kernel: ") {
+                    reports.line(l);
+                }
+            });
+            reports
+        })
         .await
-        .map_or_else(|_| Vec::new(), |o| o.stdout);
-    let body = out.strip_suffix(b"\n").unwrap_or(&out);
-    if !out.is_empty() {
-        for l in body.split(|b| *b == b'\n') {
-            each(l);
-        }
+        .unwrap_or_default();
     }
-}
-
-/// How many memory errors KFENCE reported (`grep -c`).
-async fn memory_reports(root: &Root, runner: &impl Runner, s: &Settings) -> usize {
-    let mut n = 0_usize;
-    kernel_log(root, runner, s, |l| {
-        if has(l, KFENCE) {
-            n = n.saturating_add(1);
-        }
-    })
-    .await;
-    n
+    let mut reports = found("the kernel log since the last restart");
+    let dmesg = host.run(Cmd::new(DMESG).max_stdout(MAX_OUTPUT)).await;
+    for l in read::nonempty(&dmesg.unwrap_or_default().stdout) {
+        reports.line(l);
+    }
+    reports
 }
 
 /// The crash reports, each under a line saying what it is and when the
 /// kernel wrote it, and KFENCE's reports; the last `n` lines of them all.
-async fn crash_lines(root: &Root, runner: &impl Runner, s: &Settings, n: usize) -> Vec<Vec<u8>> {
+async fn crash_lines<R: Runner>(host: &Host<R>, s: &Settings, n: usize) -> Vec<Vec<u8>> {
+    let root = &host.root;
     let mut out: Vec<Vec<u8>> = Vec::new();
     let tz = Tz::load(root);
     for f in read::crash_files(&root.list(PSTORE)) {
@@ -270,42 +264,14 @@ async fn crash_lines(root: &Root, runner: &impl Runner, s: &Settings, n: usize) 
         let text = std::fs::read(&path).unwrap_or_default();
         out.extend(read::nonempty(&text).map(<[u8]>::to_vec));
     }
-    let from = if s.persist {
-        "the saved kernel log"
-    } else {
-        "the kernel log since the last restart"
-    };
-    let heading =
-        format!("---- a memory error KFENCE caught (the kernel kept running), from {from} ----");
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut count = 0_usize;
-    kernel_log(root, runner, s, |l| {
-        if has(l, KFENCE) {
-            count = count.saturating_add(1);
-        }
-        lines.push(l.to_vec());
-    })
-    .await;
-    if count > 0 {
-        out.extend(read::kfence_reports(
-            lines.iter().map(Vec::as_slice),
-            &heading,
-        ));
-    }
+    out.extend(memory_errors(host, s, n).await.into_lines());
     let skip = out.len().saturating_sub(n);
     out.into_iter().skip(skip).collect()
 }
 
-#[derive(Debug)]
-struct State<R> {
-    root: Root,
-    runner: R,
-}
-
-async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, HandlerError> {
+async fn read<R: Runner>(host: &Host<R>, args: ReadArgs) -> Lines {
     let n = read::wanted(args.lines);
-    let root = &state.root;
-    let runner = &state.runner;
+    let root = &host.root;
     let s = Settings::load(root);
     let kind = args.kind.as_deref().unwrap_or_default();
     let saved = format!("{DISK}/system.log");
@@ -331,7 +297,7 @@ async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, 
             .await
             .unwrap_or_default()
         }
-        "crash" => crash_lines(root, runner, &s, n).await,
+        "crash" => crash_lines(host, &s, n).await,
         // banIP's own lines (its runs); its drops are on its page
         "banip" if persisted => {
             let root = root.clone();
@@ -339,12 +305,7 @@ async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, 
                 .await
                 .unwrap_or_default()
         }
-        "banip" => {
-            tail_of(runner, Cmd::new(LOGREAD).args(["-e", "banIP-"]), n, |_| {
-                true
-            })
-            .await
-        }
+        "banip" => tail_of(host, Cmd::new(LOGREAD).args(["-e", "banIP-"]), n, |_| true).await,
         "kernel" if persisted => {
             let root = root.clone();
             tokio::task::spawn_blocking(move || grep_saved(&root, &saved, b" kernel: ", n))
@@ -357,13 +318,13 @@ async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, 
                 .await
                 .unwrap_or_default()
         }
-        "kernel" => tail_of(runner, Cmd::new(DMESG), n, |_| true).await,
+        "kernel" => tail_of(host, Cmd::new(DMESG), n, |_| true).await,
         // with the DNS log on, dnsmasq logs every lookup: the keeper keeps
         // those out of system.log, and they're left out here
-        _ if s.dns => tail_of(runner, Cmd::new(LOGREAD), n, |l| !dnsmasq_lookup_line(l)).await,
+        _ if s.dns => tail_of(host, Cmd::new(LOGREAD), n, |l| !dnsmasq_lookup_line(l)).await,
         _ => {
             tail_of(
-                runner,
+                host,
                 Cmd::new(LOGREAD).args(["-l".to_owned(), n.to_string()]),
                 usize::MAX,
                 |_| true,
@@ -372,7 +333,7 @@ async fn read<R: Runner>(state: Arc<State<R>>, args: ReadArgs) -> Result<Lines, 
         }
     };
     let (lines, truncated) = read::newest(lossy(lines));
-    Ok(Lines { lines, truncated })
+    Lines { lines, truncated }
 }
 
 /// Whether KFENCE watches allocations now; `None` when the kernel has
@@ -392,8 +353,8 @@ fn bytes(root: &Root, path: &str) -> u64 {
     size(path).saturating_add(size(&format!("{path}.old")))
 }
 
-async fn status<R: Runner>(state: Arc<State<R>>, call: Call) -> Result<Status, HandlerError> {
-    let root = &state.root;
+async fn status<R: Runner>(host: &Host<R>, call: Call) -> Status {
+    let root = &host.root;
     let s = Settings::load(root);
     let svc: Option<Value> = call
         .bus()
@@ -414,7 +375,7 @@ async fn status<R: Runner>(state: Arc<State<R>>, call: Call) -> Result<Status, H
         .iter()
         .filter(|f| f.starts_with("dmesg"))
         .count();
-    Ok(Status {
+    Status {
         persist: s.persist,
         wifi: s.wifi,
         channel: s.channel,
@@ -437,21 +398,20 @@ async fn status<R: Runner>(state: Arc<State<R>>, call: Call) -> Result<Status, H
         debug_bytes: (s.counters || s.snapshot).then(|| bytes(root, &format!("{dir}/debug.log"))),
         dns_bytes: s.dns.then(|| bytes(root, &format!("{dir}/dns.log"))),
         crash_reports,
-        memory_reports: memory_reports(root, &state.runner, &s).await,
-    })
+        memory_reports: memory_errors(host, &s, 0).await.count(),
+    }
 }
 
-/// The objects, reading under `root`, running programs with `runner`.
-pub fn objects<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
-    let state = Arc::new(State { root, runner });
-    let (s1, s2) = (Arc::clone(&state), state);
+/// The feature's object, on this host.
+pub fn objects_with<R: Runner + 'static>(host: Host<R>) -> Vec<Object> {
+    let host = Arc::new(host);
     vec![
         Object::new("milkflint.logs")
-            .method("read", wire::READ, move |_: Call, args| {
-                read(Arc::clone(&s1), args)
+            .method_on(&host, "read", wire::READ, |h, _, args| async move {
+                Ok::<_, HandlerError>(read(&h, args).await)
             })
-            .method("status", NO_ARGS, move |call: Call, (): ()| {
-                status(Arc::clone(&s2), call)
+            .method_on(&host, "status", NO_ARGS, |h, call, (): ()| async move {
+                Ok::<_, HandlerError>(status(&h, call).await)
             }),
     ]
 }
@@ -467,15 +427,16 @@ pub fn objects<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
 )]
 mod tests {
     use super::*;
-    use milkflint_sys::{FakeRunner, Output};
-    use milkflint_ubus::Bus;
+    use milkflint_sys::{FakeClock, FakeRunner, Output};
     use milkflint_ubus::testing::FakeUbusd;
+    use milkflint_ubus::{ArgType, Bus};
 
     async fn setup(runner: FakeRunner) -> (tempfile::TempDir, Root, FakeUbusd, Bus, Bus) {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
         let fake = FakeUbusd::start().unwrap();
-        let server = Bus::start_at(fake.path(), objects(root.clone(), runner));
+        let host = Host::new(root.clone(), runner, FakeClock::new(0));
+        let server = Bus::start_at(fake.path(), objects_with(host));
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(fake.path(), Vec::new());
         client.connected(Duration::from_secs(5)).await.unwrap();
@@ -573,6 +534,26 @@ mod tests {
         );
     }
 
+    /// Its last lines, from the RAM log and from a kept one that has no
+    /// older half yet; bytes that aren't UTF-8 don't lose the line.
+    #[tokio::test]
+    async fn the_last_of_banips_lines() {
+        let said = b"x banIP-1[2]: a\nx banIP-1[2]: b\nx banIP-1[2]: \xff cut".to_vec();
+        let runner = FakeRunner::new().answer("/sbin/logread -e banIP-", Output::ok(said.clone()));
+        let (_d, root, _f, _s, client) = setup(runner).await;
+        let want = json!(["x banIP-1[2]: b", "x banIP-1[2]: \u{fffd} cut"]);
+        let ask = json!({"kind": "banip", "lines": 2});
+        assert_eq!(call(&client, ask.clone()).await["lines"], want);
+        write(
+            &root,
+            "/etc/config/milkflint",
+            "config logs 'logs'\n\toption persist '1'\n",
+        );
+        std::fs::create_dir_all(root.path(DISK)).unwrap();
+        std::fs::write(root.path(format!("{DISK}/system.log")), said).unwrap();
+        assert_eq!(call(&client, ask).await["lines"], want);
+    }
+
     #[tokio::test]
     async fn radar_lines_without_their_epoch() {
         let (_d, root, _f, _s, client) = setup(FakeRunner::new()).await;
@@ -616,12 +597,24 @@ mod tests {
 
     #[tokio::test]
     async fn crashes_and_status() {
+        const NAME: &[(&str, ArgType)] = &[("name", ArgType::String)];
         let runner = FakeRunner::new()
             .answer("/bin/dmesg", Output::ok("[ 1.0] BUG: KFENCE: use-after-free read in f\n[ 1.0] at x\n[ 1.0] ==================================================================\n"))
             .answer("/bin/dmesg", Output::ok("[ 1.0] BUG: KFENCE: use-after-free read in f\n"));
-        let (_d, root, _f, _s, client) = setup(runner).await;
+        let (_d, root, fake, _s, client) = setup(runner).await;
         write(&root, "/etc/TZ", "UTC0\n");
         write(&root, "/sys/fs/pstore/dmesg-ramoops-0", "Oops\n\npanic\n");
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let procd = Arc::clone(&running);
+        let list = move |_: Call, asked: Value| {
+            assert_eq!(asked, json!({ "name": "milkflint-logs" }));
+            let on = procd.load(std::sync::atomic::Ordering::Relaxed);
+            let reply = json!({ "milkflint-logs": { "instances": { "main": { "running": on } } } });
+            std::future::ready(Ok::<_, HandlerError>(reply))
+        };
+        let service = Object::new("service").method("list", NAME, list);
+        let procd = Bus::start_at(fake.path(), vec![service]);
+        procd.connected(Duration::from_secs(5)).await.unwrap();
         let got = call(&client, json!({"kind": "crash", "lines": 20})).await;
         let lines: Vec<String> = serde_json::from_value(got["lines"].clone()).unwrap();
         assert!(
@@ -646,6 +639,50 @@ mod tests {
         assert_eq!(st["system_bytes"], Value::Null);
         assert_eq!(st["wifi_bytes"], 0);
         assert_eq!(st["debug_bytes"], Value::Null);
+        running.store(true, std::sync::atomic::Ordering::Relaxed);
+        let st: Value = client
+            .call("milkflint.logs", "status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st["recording"], true);
+    }
+
+    #[tokio::test]
+    async fn memory_errors_from_before_the_last_restart() {
+        // (no dmesg: nothing is asked of the kernel's own buffer)
+        let (_d, root, _f, _s, client) = setup(FakeRunner::new()).await;
+        write(
+            &root,
+            "/etc/config/milkflint",
+            "config logs 'logs'\n\toption persist '1'\n",
+        );
+        write(
+            &root,
+            "/root/milkflint-logs/system.log.old",
+            "Sun kern.err kernel: BUG: KFENCE: out-of-bounds write in g\nSun user.info x: BUG: KFENCE: not the kernel's\n",
+        );
+        write(
+            &root,
+            "/root/milkflint-logs/system.log",
+            "Sun kern.err kernel: at g+0x1\nSun kern.err kernel: ====================\nSun kern.info kernel: after\n",
+        );
+        let got = call(&client, json!({"kind": "crash"})).await;
+        assert_eq!(
+            got["lines"],
+            json!([
+                "---- a memory error KFENCE caught (the kernel kept running), from the saved kernel log ----",
+                "Sun kern.err kernel: BUG: KFENCE: out-of-bounds write in g",
+                "Sun kern.err kernel: at g+0x1",
+                "Sun kern.err kernel: ===================="
+            ])
+        );
+        let st: Value = client
+            .call("milkflint.logs", "status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st["memory_reports"], 1);
+        assert_eq!(st["dir"], DISK);
+        assert!(st["system_bytes"].as_u64() > Some(200));
     }
 
     #[test]

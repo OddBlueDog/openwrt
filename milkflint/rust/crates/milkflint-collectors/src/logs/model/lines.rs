@@ -681,6 +681,19 @@ mod tests {
             b"Interface 'wan6x' is now down",
             b"eth1"
         ));
+        let agh = b"2026/11/29 [info] starting adguard home, version v0.107";
+        for (tag, msg) in [
+            (&b"AdGuardHome"[..], &agh[..]),
+            (b"milkflint-adguardhome", b"lookups go to dnsproxy"),
+            (b"dnsmasq", b"started, version 2.91"),
+            (b"dnsproxy", b"dnsproxy starting version=0.75"),
+            (b"hostapd", b"phy1-ap0: AP-DISABLED"),
+        ] {
+            let tag_text = String::from_utf8_lossy(tag);
+            assert!(notable(tag, msg, b"eth1"), "{tag_text}");
+            assert!(!notable(tag, b"", b"eth1") || tag == b"milkflint-adguardhome");
+            assert!(!notable(b"dropbear", msg, b"eth1"), "{tag_text}");
+        }
         assert!(dns_service(b"info", b"procd", b"Instance dnsmasq::x crash"));
         assert!(dns_service(b"info", b"procd", b"crash loop of adguardhome"));
         assert!(!dns_service(b"info", b"procd", b"dnsmasq Instance x"));
@@ -691,6 +704,38 @@ mod tests {
             b"2026/11/29 [error] x ERROR y"
         ));
         assert!(!dns_service(b"info", b"dnsproxy", b"ERROR y"));
+        for (level, tag, msg) in [
+            (&b"err"[..], &b"dnsmasq"[..], &b"anything"[..]),
+            (b"info", b"dnsmasq", b"started, version 2.91"),
+            (b"info", b"dnsmasq", b"exiting on receipt of SIGTERM"),
+            (b"info", b"AdGuardHome", b"2026/11/29 [12] [error] x"),
+            (b"info", b"AdGuardHome", b"2026/11/29 [12] [warn] x"),
+            (b"info", b"AdGuardHome", b"2026/11/29 [12] [warning] x"),
+            (b"info", b"AdGuardHome", agh),
+            (b"info", b"milkflint-adguardhome", b"x"),
+        ] {
+            let what = String::from_utf8_lossy(msg);
+            assert!(dns_service(level, tag, msg), "{what}");
+            assert!(!dns_service(level, b"hostapd", msg), "{what}");
+        }
+        assert!(!dns_service(b"info", b"dnsmasq", b"read /etc/hosts"));
+        assert!(!dns_service(b"info", b"AdGuardHome", b"[info] x"));
+    }
+
+    #[test]
+    fn the_first_trouble_a_line_names() {
+        let restart = &b"Hardware restart was requested"[..];
+        assert_eq!(
+            fw_trouble(b"phy1: Hardware restart was requested mt7915e 0:1: L1 SER"),
+            Some((restart, None))
+        );
+        assert_eq!(
+            fw_trouble(b"mt7915e 0:1: L1 SER; Hardware restart was requested"),
+            Some((&b"mt7915e 0:1: L1 SER"[..], Some(&b"L1 SER"[..])))
+        );
+        // a line about banIP isn't one of its drops
+        assert!(banip_drop(b"kern.warn kernel: [ 1.0] banIP/x: IN=eth1"));
+        assert!(!banip_drop(b"kern.warn kernel: set banIP/x is full"));
     }
 
     #[test]
@@ -703,6 +748,7 @@ mod tests {
         assert!(!dnsmasq_lookup_line(b"x dnsmasq[1]: 2 a/12"));
         assert!(!dnsmasq_lookup_line(b"x dnsmasq[1]: started, version 2.91"));
         assert!(!dnsmasq_lookup_line(b"x dnsmasq-dhcp[1]: 2 a/12 x"));
+        assert!(!dnsmasq_lookup_line(b"x dnsmasq[a]: 2 a/12 x"));
         assert_eq!(
             &*without_epoch(b"Sun Nov 29 18:52:01 2026 [1795978321.057] phy1-ap0: DFS-CAC-START"),
             b"Sun Nov 29 18:52:01 2026 phy1-ap0: DFS-CAC-START"

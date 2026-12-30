@@ -1,26 +1,18 @@
-//! banIP's update schedule (`milkflint.banip`: schedule, time, day) as a
-//! crontab line, the next time it runs, and the marked block of root's
-//! crontab it lives in.
+//! banIP's update schedule (`milkflint.banip`: schedule, time, day): its
+//! next time, and its marked block of root's crontab.
 
 use milkflint_sys::schedule::Block;
 pub use milkflint_sys::schedule::{cron_spec, next_update};
 
-/// The block's first line.
-pub const BEGIN: &str = "# milkflint-banip begin (managed by the web interface)";
-/// Its last.
-pub const END: &str = "# milkflint-banip end";
-
 /// banIP's block of root's crontab.
-const BLOCK: Block = Block {
-    begin: BEGIN,
-    end: END,
+pub const BLOCK: Block = Block {
+    begin: "# milkflint-banip begin (managed by the web interface)",
+    end: "# milkflint-banip end",
 };
 
-/// Root's crontab with the block for `spec` (none: the block taken out),
-/// as banip-sync writes it.
-pub fn crontab(old: &str, spec: Option<&str>) -> String {
-    let line = spec.map(|s| format!("{s} /usr/libexec/milkflint/banip-action reload"));
-    BLOCK.crontab(old, line.as_deref())
+/// The block's line for `spec`.
+pub fn line(spec: &str) -> String {
+    format!("{spec} /usr/libexec/milkflint/banip-action reload")
 }
 
 #[cfg(test)]
@@ -31,6 +23,7 @@ mod tests {
     #[test]
     fn the_crontab_block() {
         let old = "0 1 * * * x\n# milkflint-banip begin (managed by the web interface)\nold\n# milkflint-banip end\n\n";
+        let crontab = |was: &str, spec: Option<&str>| BLOCK.crontab(was, spec.map(line).as_deref());
         assert_eq!(crontab(old, None), "0 1 * * * x\n");
         assert_eq!(
             crontab(old, Some("5 4 * * *")),

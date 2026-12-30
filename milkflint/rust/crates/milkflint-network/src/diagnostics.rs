@@ -10,10 +10,10 @@
 pub mod model;
 pub mod service;
 
-use milkflint_sys::{Root, SystemRunner};
+use milkflint_sys::Host;
 use milkflint_ubus::Object;
 
 /// The feature's objects.
 pub fn objects() -> Vec<Object> {
-    service::objects(Root::system(), SystemRunner)
+    service::objects(Host::system())
 }

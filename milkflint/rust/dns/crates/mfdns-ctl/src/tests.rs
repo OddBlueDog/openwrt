@@ -1,14 +1,16 @@
 //! Every message there and back, and every way bytes fail to be one.
 
 use std::string::{String, ToString};
+use std::vec;
 use std::vec::Vec;
 
 use proptest::prelude::*;
 
 use crate::{
-    Action, BlockedWith, Cause, Config, CtlError, Dropped, Explained, FiveMinutes, Flag, Hour,
-    Listener, MAX_FRAME, Mode, Outcome, Refusal, Request, Response, Row, Status, TopEntry, TopList,
-    Verdict, body, frame_len,
+    APP_DOMAINS_MAX, Action, AppDomain, BlockedWith, CLIENTS_MAX, Cause, Client, Config, CtlError,
+    Dropped, Explained, FiveMinutes, Flag, Hour, Listener, MAX_FRAME, Mode, Outcome,
+    PROFILE_LISTS_MAX, PROFILES_MAX, Policies, Profile, Refusal, Request, Response, Restrict, Row,
+    SUBNETS_MAX, Status, Subnet, TopEntry, TopList, Verdict, Whom, body, frame_len,
 };
 
 fn any_flag() -> impl Strategy<Value = Flag> {
@@ -29,13 +31,23 @@ fn any_request() -> impl Strategy<Value = Request> {
         Just(Request::Ping),
         any::<u64>().prop_map(|checksum| Request::Load { checksum }),
         Just(Request::Reload),
+        Just(Request::ReloadPolicies),
         any::<u32>().prop_map(|seconds| Request::Pause { seconds }),
         Just(Request::Hours),
         Just(Request::FiveMinutes),
         top.prop_map(Request::Top),
         any::<u32>().prop_map(|skip| Request::Recent { skip }),
         Just(Request::Clear),
-        (any_bytes(300), any::<u16>()).prop_map(|(name, kind)| Request::Explain { name, kind }),
+        (any_bytes(300), any::<u16>(), any_whom())
+            .prop_map(|(name, kind, whom)| Request::Explain { name, kind, whom }),
+    ]
+}
+
+fn any_whom() -> impl Strategy<Value = Whom> {
+    prop_oneof![
+        Just(Whom::Everyone),
+        any::<u32>().prop_map(Whom::Profile),
+        any::<[u8; 16]>().prop_map(Whom::Address),
     ]
 }
 
@@ -68,6 +80,8 @@ fn any_row() -> impl Strategy<Value = Row> {
         Just(Outcome::Forwarded),
         Just(Outcome::Paused),
         Just(Outcome::Failed),
+        Just(Outcome::Rewritten),
+        Just(Outcome::App),
     ];
     (
         any::<u32>(),
@@ -77,9 +91,10 @@ fn any_row() -> impl Strategy<Value = Row> {
         outcome,
         any::<u64>(),
         any::<u32>(),
+        any::<u32>(),
     )
         .prop_map(
-            |(at_secs, device, name, kind, outcome, lists, took_micros)| Row {
+            |(at_secs, device, name, kind, outcome, lists, took_micros, profile)| Row {
                 at_secs,
                 device,
                 name,
@@ -87,6 +102,7 @@ fn any_row() -> impl Strategy<Value = Row> {
                 outcome,
                 lists,
                 took_micros,
+                profile,
             },
         )
 }
@@ -99,8 +115,14 @@ fn any_explained() -> impl Strategy<Value = Explained> {
         Just(Verdict::Allowed),
         Just(Verdict::Unlisted),
         Just(Verdict::Paused),
+        Just(Verdict::Rewritten),
     ];
-    let cause = prop_oneof![Just(Cause::None), Just(Cause::OwnRule), Just(Cause::Lists)];
+    let cause = prop_oneof![
+        Just(Cause::None),
+        Just(Cause::OwnRule),
+        Just(Cause::Lists),
+        Just(Cause::App)
+    ];
     let action = prop_oneof![
         Just(Action::Answer),
         Just(Action::Forward),
@@ -112,14 +134,20 @@ fn any_explained() -> impl Strategy<Value = Explained> {
         proptest::collection::vec(any_bytes(40), 0..4),
         any::<u8>(),
         action,
+        any_bytes(40),
+        any::<u64>(),
     )
-        .prop_map(|(verdict, cause, lists, labels, action)| Explained {
-            verdict,
-            cause,
-            lists,
-            labels,
-            action,
-        })
+        .prop_map(
+            |(verdict, cause, lists, labels, action, instead, apps)| Explained {
+                verdict,
+                cause,
+                lists,
+                labels,
+                action,
+                instead,
+                apps,
+            },
+        )
 }
 
 fn any_response() -> impl Strategy<Value = Response> {
@@ -245,36 +273,39 @@ fn opened(frame: &[u8]) -> &[u8] {
 
 #[test]
 fn frames_octet_by_octet() {
-    assert_eq!(Request::Ping.encode(), [2, 0, 0, 0, 3, 1]);
+    assert_eq!(Request::Ping.encode(), [2, 0, 0, 0, 5, 1]);
     assert_eq!(
         Request::Load {
             checksum: 0x0102_0304_0506_0708
         }
         .encode(),
-        [10, 0, 0, 0, 3, 2, 8, 7, 6, 5, 4, 3, 2, 1]
+        [10, 0, 0, 0, 5, 2, 8, 7, 6, 5, 4, 3, 2, 1]
     );
     assert_eq!(
         Request::Pause { seconds: 600 }.encode(),
-        [6, 0, 0, 0, 3, 4, 0x58, 2, 0, 0]
+        [6, 0, 0, 0, 5, 4, 0x58, 2, 0, 0]
     );
     assert_eq!(
         Request::Top(TopList::Devices).encode(),
-        [3, 0, 0, 0, 3, 6, 2]
+        [3, 0, 0, 0, 5, 6, 2]
     );
     assert_eq!(
         Request::Explain {
             name: b"a.b".to_vec(),
-            kind: 28
+            kind: 28,
+            whom: Whom::Profile(5),
         }
         .encode(),
-        [9, 0, 0, 0, 3, 9, 3, 0, b'a', b'.', b'b', 28, 0]
+        [
+            14, 0, 0, 0, 5, 9, 3, 0, b'a', b'.', b'b', 28, 0, 1, 5, 0, 0, 0
+        ]
     );
-    assert_eq!(Response::Done.encode(), [2, 0, 0, 0, 3, 130]);
+    assert_eq!(Response::Done.encode(), [2, 0, 0, 0, 5, 130]);
     assert_eq!(
         Response::Refused(Refusal::Quarantined).encode(),
-        [3, 0, 0, 0, 3, 131, 3]
+        [3, 0, 0, 0, 5, 131, 3]
     );
-    assert_eq!(Request::FiveMinutes.encode(), [2, 0, 0, 0, 3, 10]);
+    assert_eq!(Request::FiveMinutes.encode(), [2, 0, 0, 0, 5, 10]);
     let counted = |asked, blocked| FiveMinutes { asked, blocked };
     assert_eq!(
         Response::FiveMinutes {
@@ -285,7 +316,7 @@ fn frames_octet_by_octet() {
         }
         .encode(),
         [
-            48, 0, 0, 0, 3, 136, 0x8A, 2, 0, 0, 0, 0, 0, 0, 0x2C, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            48, 0, 0, 0, 5, 136, 0x8A, 2, 0, 0, 0, 0, 0, 0, 0x2C, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             3, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ]
     );
@@ -305,7 +336,7 @@ fn a_frame_has_a_length_within_bounds() {
         );
     }
     let frame = Request::Reload.encode();
-    assert_eq!(body(&frame), Ok(&[3_u8, 3][..]));
+    assert_eq!(body(&frame), Ok(&[5_u8, 3][..]));
     assert_eq!(body(&frame[..5]), Err(CtlError::Truncated));
     assert_eq!(body(&frame[..3]), Err(CtlError::Truncated));
     assert_eq!(body(&[]), Err(CtlError::Truncated));
@@ -321,23 +352,23 @@ fn what_is_not_a_message() {
     // another version, and kinds that are another direction's or nobody's
     assert_eq!(Request::decode(&[1, 1]), Err(CtlError::Version(1)));
     // the version before this one, as a front not yet replaced speaks it
-    assert_eq!(Request::decode(&[2, 1]), Err(CtlError::Version(2)));
-    assert_eq!(Response::decode(&[2, 130]), Err(CtlError::Version(2)));
+    assert_eq!(Request::decode(&[4, 1]), Err(CtlError::Version(4)));
+    assert_eq!(Response::decode(&[4, 130]), Err(CtlError::Version(4)));
     assert_eq!(Response::decode(&[0, 130]), Err(CtlError::Version(0)));
-    assert_eq!(Request::decode(&[3, 130]), Err(CtlError::Kind(130)));
-    assert_eq!(Response::decode(&[3, 1]), Err(CtlError::Kind(1)));
-    assert_eq!(Request::decode(&[3, 0]), Err(CtlError::Kind(0)));
-    assert_eq!(Request::decode(&[3, 64]), Err(CtlError::Kind(64)));
-    assert_eq!(Config::decode(&[3, 1]), Err(CtlError::Kind(1)));
+    assert_eq!(Request::decode(&[5, 130]), Err(CtlError::Kind(130)));
+    assert_eq!(Response::decode(&[5, 1]), Err(CtlError::Kind(1)));
+    assert_eq!(Request::decode(&[5, 0]), Err(CtlError::Kind(0)));
+    assert_eq!(Request::decode(&[5, 64]), Err(CtlError::Kind(64)));
+    assert_eq!(Config::decode(&[5, 1]), Err(CtlError::Kind(1)));
     assert_eq!(Request::decode(&[]), Err(CtlError::Truncated));
-    assert_eq!(Request::decode(&[3]), Err(CtlError::Truncated));
+    assert_eq!(Request::decode(&[5]), Err(CtlError::Truncated));
     // an octet too many, and values that mean nothing
-    assert_eq!(Request::decode(&[3, 1, 0]), Err(CtlError::Trailing));
-    assert_eq!(Request::decode(&[3, 6, 3]), Err(CtlError::Value));
-    assert_eq!(Response::decode(&[3, 131, 6]), Err(CtlError::Value));
+    assert_eq!(Request::decode(&[5, 1, 0]), Err(CtlError::Trailing));
+    assert_eq!(Request::decode(&[5, 6, 3]), Err(CtlError::Value));
+    assert_eq!(Response::decode(&[5, 131, 7]), Err(CtlError::Value));
     // a list that says it has more items than there are bytes
     assert_eq!(
-        Response::decode(&[3, 133, 0xFF, 0xFF]),
+        Response::decode(&[5, 133, 0xFF, 0xFF]),
         Err(CtlError::Truncated)
     );
     // "no index" with a checksum all the same, and a flag that is neither
@@ -381,7 +412,7 @@ fn errors_say_what_is_wrong() {
     ];
     let said: std::collections::BTreeSet<String> = all.iter().map(ToString::to_string).collect();
     assert_eq!(said.len(), all.len(), "each its own sentence");
-    assert!(said.contains("protocol version 9, not 3"));
+    assert!(said.contains("protocol version 9, not 5"));
     assert!(said.contains("a frame of 7 bytes"));
     assert!(said.contains("message kind 200 is not read here"));
 }
@@ -447,5 +478,176 @@ proptest! {
             let again = config.encode();
             prop_assert_eq!(opened(&again), bytes.as_slice());
         }
+    }
+}
+
+fn any_policies() -> impl Strategy<Value = Policies> {
+    let restrict = prop_oneof![
+        Just(Restrict::Off),
+        Just(Restrict::Moderate),
+        Just(Restrict::Strict)
+    ];
+    let flag = prop_oneof![Just(Flag::Off), Just(Flag::On)];
+    let profile = (
+        any::<u32>(),
+        flag.clone(),
+        any::<u64>(),
+        flag.clone(),
+        flag,
+        restrict,
+        any::<[u64; 4]>(),
+    )
+        .prop_map(
+            |(
+                tag,
+                own_filtering,
+                skip,
+                blocking,
+                safe_search,
+                youtube,
+                [apps, allowed, soon, soon_at],
+            )| Profile {
+                tag,
+                own_filtering,
+                skip,
+                blocking,
+                safe_search,
+                youtube,
+                apps,
+                allowed,
+                soon,
+                soon_at,
+            },
+        );
+    (
+        proptest::collection::vec(any_bytes(20), 0..4),
+        proptest::collection::vec(profile, 1..4),
+        proptest::collection::vec(any::<([u8; 16], u8)>(), 0..4),
+        proptest::collection::vec(
+            (any::<[u8; 16]>(), 0_u8..=128, any::<u32>(), any::<u8>()),
+            0..4,
+        ),
+        proptest::collection::vec((any_bytes(20), any::<u64>()), 0..4),
+    )
+        .prop_map(|(lists, profiles, clients, subnets, apps)| {
+            let count = u8::try_from(profiles.len()).unwrap();
+            Policies {
+                lists,
+                clients: clients
+                    .into_iter()
+                    .map(|(address, place)| Client {
+                        address,
+                        profile: place.checked_rem(count).unwrap(),
+                    })
+                    .collect(),
+                subnets: subnets
+                    .into_iter()
+                    .map(|(address, bits, interface, place)| Subnet {
+                        address,
+                        bits,
+                        interface,
+                        profile: place.checked_rem(count).unwrap(),
+                    })
+                    .collect(),
+                profiles,
+                apps: apps
+                    .into_iter()
+                    .map(|(domain, apps)| AppDomain { domain, apps })
+                    .collect(),
+            }
+        })
+}
+
+/// What the front would make of `policies` written out.
+fn read(policies: &Policies) -> Result<Policies, CtlError> {
+    Policies::decode(opened(&policies.encode()))
+}
+
+#[test]
+fn policies_past_their_bounds_are_refused() {
+    let profile = Profile {
+        tag: 0,
+        own_filtering: Flag::On,
+        skip: 0,
+        blocking: Flag::On,
+        safe_search: Flag::Off,
+        youtube: Restrict::Off,
+        apps: 0,
+        allowed: 0,
+        soon: 0,
+        soon_at: 0,
+    };
+    let client = Client {
+        address: [1; 16],
+        profile: 0,
+    };
+    let subnet = Subnet {
+        address: [1; 16],
+        bits: 128,
+        interface: 0,
+        profile: 0,
+    };
+    let app = AppDomain {
+        domain: b"a.example".to_vec(),
+        apps: 1,
+    };
+    let full = Policies {
+        lists: std::vec![b"a".to_vec(); PROFILE_LISTS_MAX],
+        profiles: std::vec![profile; PROFILES_MAX],
+        clients: std::vec![client; CLIENTS_MAX],
+        subnets: std::vec![subnet; SUBNETS_MAX],
+        apps: std::vec![app.clone(); APP_DOMAINS_MAX],
+    };
+    assert_eq!(read(&full).as_ref(), Ok(&full));
+    let mut cases = std::vec![full; 5];
+    cases[0].lists.push(b"a".to_vec());
+    cases[1].profiles.push(profile);
+    cases[2].clients.push(client);
+    cases[3].subnets.push(subnet);
+    cases[4].apps.push(app);
+    for over in &cases {
+        assert_eq!(read(over), Err(CtlError::Value));
+    }
+    // a binding to a profile there is not, and a prefix longer than an
+    // address
+    let one = Policies {
+        profiles: std::vec![profile],
+        ..Policies::default()
+    };
+    let unknown = Policies {
+        clients: std::vec![Client {
+            profile: 1,
+            ..client
+        }],
+        ..one.clone()
+    };
+    assert_eq!(read(&unknown), Err(CtlError::Value));
+    let elsewhere = Policies {
+        subnets: std::vec![Subnet {
+            profile: 1,
+            ..subnet
+        }],
+        ..one.clone()
+    };
+    assert_eq!(read(&elsewhere), Err(CtlError::Value));
+    let long = Policies {
+        subnets: std::vec![Subnet {
+            bits: 129,
+            ..subnet
+        }],
+        ..one
+    };
+    assert_eq!(read(&long), Err(CtlError::Value));
+}
+
+proptest! {
+    #[test]
+    fn policies_read_back(policies in any_policies()) {
+        let frame = policies.encode();
+        prop_assert_eq!(Policies::decode(opened(&frame)), Ok(policies));
+        // and are no request, response or settings
+        prop_assert!(Request::decode(opened(&frame)).is_err());
+        prop_assert!(Response::decode(opened(&frame)).is_err());
+        prop_assert!(Config::decode(opened(&frame)).is_err());
     }
 }

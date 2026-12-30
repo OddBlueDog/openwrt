@@ -17,10 +17,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use milkflint_core::names::digits;
 use milkflint_core::uc::{self, truthy};
 use milkflint_sys::uci::UciValue;
 pub use milkflint_sys::vpn::split_macs;
 use milkflint_sys::vpn::{DNSMASQ_LOCAL, IFACE, Tunnel, as_list, tailnet_endings};
+use milkflint_sys::zones;
 use serde_json::Value;
 
 pub use milkflint_sys::vpn::{
@@ -42,11 +44,6 @@ fn name_ok(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-}
-
-/// `/^[0-9]+$/`.
-fn digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// An option as a template writes it (`${v}`): a list as `%J`.
@@ -187,19 +184,6 @@ pub fn dnsmasq_args(cfg: &Configs, t: &Tunnel, mode: Mode) -> Option<Vec<String>
     Some(out)
 }
 
-/// `/^milkflint_dns_intercept(_[a-z0-9_]+)?$/`.
-fn is_intercept(name: &str) -> bool {
-    name.strip_prefix("milkflint_dns_intercept")
-        .is_some_and(|rest| {
-            rest.is_empty()
-                || rest.strip_prefix('_').is_some_and(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                })
-        })
-}
-
 /// A network's device, from netifd's `network.interface dump` (its l3
 /// device, else its device), falling back to UCI's `device` (or `ifname`)
 /// for one that isn't up yet.
@@ -239,7 +223,7 @@ pub fn zone_devs(
 ) -> (BTreeMap<String, Vec<Value>>, Vec<Value>) {
     let mut by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut inside: Vec<Value> = Vec::new();
-    for (_, z) in cfg.firewall.iter().flat_map(|p| p.of_type("zone")) {
+    for z in zones::active(cfg.firewall.as_ref()) {
         let mut devs: Vec<Value> = as_list(z.get("device"))
             .into_iter()
             .map(Value::String)
@@ -249,7 +233,7 @@ pub fn zone_devs(
                 devs.push(d.clone());
             }
         }
-        if z.get_str("masq") != Some("1") && z.get_str("enabled") != Some("0") {
+        if !zones::masquerades(z) {
             for d in &devs {
                 if !inside.contains(d) {
                     inside.push(d.clone());
@@ -257,7 +241,12 @@ pub fn zone_devs(
             }
         }
         let name = uc::template(z.get("name").map(UciValue::to_ucode).as_ref());
-        drop(by_name.insert(name, devs));
+        let devices = by_name.entry(name).or_default();
+        for d in devs {
+            if !devices.contains(&d) {
+                devices.push(d);
+            }
+        }
     }
     (by_name, inside)
 }
@@ -275,7 +264,7 @@ pub fn zone_devices(cfg: &Configs, l3: &BTreeMap<String, Value>) -> (Vec<Value>,
     let (by_name, mut inside) = zone_devs(cfg, l3);
     let mut caught: Vec<Value> = Vec::new();
     for (_, r) in cfg.firewall.iter().flat_map(|p| p.of_type("redirect")) {
-        if !is_intercept(&r.name) || r.get_str("enabled") == Some("0") {
+        if !zones::dns_intercept(r) {
             continue;
         }
         let src = uc::template(r.get("src").map(UciValue::to_ucode).as_ref());
@@ -312,13 +301,21 @@ fn nft_set(t: &mut String, name: &str, elems: &[Value]) {
 /// The forwarders' table: each running forwarder's port takes its tunnel's
 /// marked devices' lookups.
 ///
-/// Those to the router, and those the DNS page's intercept catches. A
-/// forwarder's own lookups need no mark: dnsmasq binds them to the
-/// tunnel's device.
+/// Includes lookups to the router and those the DNS page intercepts.
+/// dnsmasq selects the tunnel with @device. A subsequent route lookup
+/// triggered by mwan3's OUTPUT mark can lose that device constraint. Stamp
+/// the slot before mangle, while the original output device is still known.
 pub fn ruleset(tunnels: &[Tunnel], home: &[Value], intercept: &[Value]) -> String {
     let mut t = format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
     nft_set(&mut t, "home", home);
     nft_set(&mut t, "intercept", intercept);
+    t.push_str(
+        "\tchain upstream {\n\t\ttype filter hook output priority mangle - 1; policy accept;\n",
+    );
+    for tun in tunnels {
+        writeln!(t, "\t\toifname \"{}\" meta l4proto {{ tcp, udp }} th dport 53 meta mark set meta mark & 0x0fffffff | {} counter", tun.name, tun.mark_hex()).unwrap_or(());
+    }
+    t.push_str("\t}\n");
     t.push_str(
         "\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat - 2; policy accept;\n",
     );

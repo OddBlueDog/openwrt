@@ -67,5 +67,14 @@ mod tests {
         let s = SecretString::new("hunter2".into());
         assert_eq!(format!("{s:?}"), "[REDACTED]");
         assert_eq!(s.expose(), "hunter2");
+        assert!((s.len(), s.is_empty()) == (7, false) && SecretString::default().is_empty());
+    }
+
+    #[test]
+    fn made_from_text_and_json() {
+        assert_eq!(SecretString::from("a b".to_owned()).expose(), "a b");
+        let read: SecretString = serde_json::from_str("\"a\\u0020b\"").unwrap_or_default();
+        assert_eq!(read.expose(), "a b");
+        assert!(serde_json::from_str::<SecretString>("7").is_err());
     }
 }

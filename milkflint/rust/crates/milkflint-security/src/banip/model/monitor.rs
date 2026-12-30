@@ -7,11 +7,10 @@
 //! The state is kept as the JSON it's written as, its keys in the order
 //! ucode's object had them, so the file is the plugin's byte for byte.
 
-use milkflint_core::uc::{self, Num};
+use milkflint_core::uc;
 use serde_json::{Map, Value, json};
 
-use super::status::add;
-use super::uc::{c_str, get, idiv, num, plus, template, truthy};
+use super::uc::{c_str, get, idiv, plus, truthy};
 
 /// A slot's length, seconds.
 pub const STEP: i64 = 300;
@@ -38,6 +37,11 @@ pub struct Monitor {
     pub urgent: bool,
     /// When it was last written.
     pub saved: i64,
+    /// When the rules' counters were last read.
+    pub sampled: i64,
+    /// `logread` gives the log from its beginning, and a monitor before
+    /// this one saw it up to here (ms): until a line is newer.
+    pub seen: Option<i64>,
 }
 
 fn obj<'a>(m: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
@@ -62,117 +66,68 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-/// A run of characters from `at` that `ok` takes, and where it ends.
-fn run(s: &str, at: usize, ok: impl Fn(u8) -> bool) -> (usize, &str) {
-    let rest = s.get(at..).unwrap_or_default();
-    let n = rest.bytes().take_while(|c| ok(*c)).count();
-    (at.saturating_add(n), rest.get(..n).unwrap_or_default())
+/// Whether `s` has characters, and only ones `ok` takes.
+fn all(s: &str, ok: impl Fn(u8) -> bool) -> bool {
+    !s.is_empty() && s.bytes().all(ok)
+}
+
+const fn digit(c: u8) -> bool {
+    c.is_ascii_digit()
+}
+
+const fn lower(c: u8) -> bool {
+    c.is_ascii_lowercase()
 }
 
 /// `^(.{24}) \[([0-9]+)\.([0-9]+)\] ([a-z0-9]+)\.([a-z]+) ([^:]+): (.*)$`:
 /// `logread -t`'s line as (seconds, milliseconds' digits, level, tag,
 /// message).
 pub fn log_line(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
-    let l = c_str(line);
-    if l.as_bytes().get(24..26) != Some(b" [") || !l.is_char_boundary(24) {
-        return None;
-    }
-    let (at, secs) = run(l, 26, |c| c.is_ascii_digit());
-    if secs.is_empty() || l.as_bytes().get(at) != Some(&b'.') {
-        return None;
-    }
-    let (at, ms) = run(l, at.saturating_add(1), |c| c.is_ascii_digit());
-    if ms.is_empty() || l.as_bytes().get(at..at.saturating_add(2)) != Some(b"] ") {
-        return None;
-    }
-    let (at, facility) = run(l, at.saturating_add(2), |c| {
-        c.is_ascii_lowercase() || c.is_ascii_digit()
-    });
-    if facility.is_empty() || l.as_bytes().get(at) != Some(&b'.') {
-        return None;
-    }
-    let (at, level) = run(l, at.saturating_add(1), |c| c.is_ascii_lowercase());
-    if level.is_empty() || l.as_bytes().get(at) != Some(&b' ') {
-        return None;
-    }
-    let (at, tag) = run(l, at.saturating_add(1), |c| c != b':');
-    if tag.is_empty() || l.as_bytes().get(at..at.saturating_add(2)) != Some(b": ") {
-        return None;
-    }
-    Some((
-        secs,
-        ms,
-        level,
-        tag,
-        l.get(at.saturating_add(2)..).unwrap_or_default(),
-    ))
+    let rest = c_str(line).get(24..)?.strip_prefix(" [")?;
+    let (secs, rest) = rest.split_once('.')?;
+    let (ms, rest) = rest.split_once("] ")?;
+    let (facility, rest) = rest.split_once('.')?;
+    let (level, rest) = rest.split_once(' ')?;
+    let (tag, msg) = rest.split_once(':')?;
+    let msg = msg.strip_prefix(' ')?;
+    let ok = all(secs, digit)
+        && all(ms, digit)
+        && all(facility, |c| lower(c) || digit(c))
+        && all(level, lower)
+        && !tag.is_empty();
+    ok.then_some((secs, ms, level, tag, msg))
 }
 
 /// `^banIP-[^ ]*\[[0-9]+\]$`: banIP's own tag.
 pub fn banip_tag(tag: &str) -> bool {
-    let Some(rest) = tag.strip_prefix("banIP-") else {
-        return false;
-    };
-    let Some(body) = rest.strip_suffix(']') else {
-        return false;
-    };
-    let Some(open) = body.rfind('[') else {
-        return false;
-    };
-    let digits = body.get(open.saturating_add(1)..).unwrap_or_default();
-    !digits.is_empty()
-        && digits.bytes().all(|c| c.is_ascii_digit())
-        && !body.get(..open).unwrap_or_default().contains(' ')
+    tag.strip_prefix("banIP-")
+        .and_then(|t| t.strip_suffix(']')?.rsplit_once('['))
+        .is_some_and(|(name, pid)| !name.contains(' ') && all(pid, digit))
 }
 
 /// A drop's line: `banIP/<chain>/<policy>[/<set>]: <netfilter's fields>`.
 fn drop_parts(msg: &str) -> Option<(&str, &str, Option<&str>, &str)> {
-    let m = c_str(msg);
-    let mut from = 0;
-    while let Some(i) = m.get(from..).and_then(|r| r.find("banIP/")) {
-        let start = from.saturating_add(i).saturating_add(6);
-        from = from.saturating_add(i).saturating_add(1);
-        let (at, chain) = run(m, start, |c| c.is_ascii_lowercase() || c == b'-');
-        if chain.is_empty() || m.as_bytes().get(at) != Some(&b'/') {
-            continue;
-        }
-        let (at, policy) = run(m, at.saturating_add(1), |c| c.is_ascii_lowercase());
-        if policy.is_empty() {
-            continue;
-        }
-        let (at, set) = if m.as_bytes().get(at) == Some(&b'/') {
-            let (end, set) = run(m, at.saturating_add(1), |c| {
-                c.is_ascii_alphanumeric() || c == b'_' || c == b'.'
-            });
-            if set.is_empty() {
-                continue;
-            }
-            (end, Some(set))
-        } else {
-            (at, None)
-        };
-        if m.as_bytes().get(at..at.saturating_add(2)) != Some(b": ") {
-            continue;
-        }
-        return Some((
-            chain,
-            policy,
-            set,
-            m.get(at.saturating_add(2)..).unwrap_or_default(),
-        ));
-    }
-    None
+    let msg = c_str(msg);
+    msg.match_indices("banIP/").find_map(|(at, prefix)| {
+        let rest = msg.get(at..)?.strip_prefix(prefix)?;
+        let (head, fields) = rest.split_once(": ")?;
+        let mut parts = head.split('/');
+        let (chain, policy, set) = (parts.next()?, parts.next()?, parts.next());
+        let ok = parts.next().is_none()
+            && all(chain, |c| lower(c) || c == b'-')
+            && all(policy, lower)
+            && set
+                .is_none_or(|s| all(s, |c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')));
+        ok.then_some((chain, policy, set, fields))
+    })
 }
 
 /// `'<x>'` right after `prefix` at the start: the x (one or more of
 /// anything but a quote), and the rest after its closing quote.
 fn quoted<'a>(msg: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
-    let rest = msg.strip_prefix(prefix)?;
-    let end = rest.find('\'')?;
-    if end == 0 {
-        return None;
-    }
-    Some((rest.get(..end)?, rest.get(end.saturating_add(1)..)?))
+    msg.strip_prefix(prefix)?
+        .split_once('\'')
+        .filter(|(x, _)| !x.is_empty())
 }
 
 /// `^can't load (initial|split) file .*nfset '([^']+)'`: the set.
@@ -181,57 +136,39 @@ fn cant_load(msg: &str) -> Option<&str> {
         .strip_prefix("can't load initial file ")
         .or_else(|| msg.strip_prefix("can't load split file "))?;
     // the longest match: the last "nfset '<x>'" there is
-    let mut best: Option<&str> = None;
-    let mut from = 0;
-    while let Some(i) = rest.get(from..).and_then(|r| r.find("nfset '")) {
-        let at = from.saturating_add(i);
-        if let Some((name, _)) = quoted(rest.get(at..).unwrap_or_default(), "nfset '") {
-            best = Some(name);
-        }
-        from = at.saturating_add(1);
-    }
-    best
+    rest.rmatch_indices("nfset '")
+        .find_map(|(at, prefix)| quoted(rest.get(at..)?, prefix))
+        .map(|(name, _)| name)
 }
 
 /// `^add IP( range)? '([^']+)' \((.*)\) to (blocklist\.v[46])`: whether
 /// it's a range, the address, the detail, the set.
 fn add_ip(msg: &str) -> Option<(bool, &str, &str, &str)> {
-    let rest = msg.strip_prefix("add IP")?;
-    let (range, rest) = match rest.strip_prefix(" range") {
-        Some(r) if r.starts_with(" '") => (true, r),
-        _ => (false, rest),
-    };
-    let (addr, after) = quoted(rest, " '")?;
-    let inner = after.strip_prefix(" (")?;
+    let after = msg.strip_prefix("add IP")?;
+    let (range, quote) = after
+        .strip_prefix(" range")
+        .map_or((false, after), |r| (true, r));
+    let (addr, tail) = quoted(quote, " '")?;
+    let inner = tail.strip_prefix(" (")?;
     // the longest match: the last ") to blocklist.v4|6"
-    let mut best: Option<(&str, &str)> = None;
-    let mut from = 0;
-    while let Some(i) = inner.get(from..).and_then(|r| r.find(") to blocklist.v")) {
-        let at = from.saturating_add(i);
-        let fam = inner.as_bytes().get(at.saturating_add(16)).copied();
-        if matches!(fam, Some(b'4' | b'6')) {
-            let set = inner
-                .get(at.saturating_add(5)..at.saturating_add(17))
-                .unwrap_or_default();
-            best = Some((inner.get(..at).unwrap_or_default(), set));
-        }
-        from = at.saturating_add(1);
-    }
-    let (detail, set) = best?;
+    let (detail, set) = inner.rmatch_indices(") to ").find_map(|(at, to)| {
+        let (detail, rest) = (inner.get(..at)?, inner.get(at..)?);
+        let set = rest.strip_prefix(to)?.get(..12)?;
+        matches!(set, "blocklist.v4" | "blocklist.v6").then_some((detail, set))
+    })?;
     Some((range, addr, detail, set))
+}
+
+/// A count, 0 when there is none.
+fn int(v: Option<&Value>) -> i64 {
+    plus(v).as_i64().unwrap_or(0)
 }
 
 impl Monitor {
     /// The state read at the start (`read`: the file's JSON).
     pub fn start(read: Option<Value>, now: i64) -> Self {
         let mut state = match read {
-            // `state.version != 1`: ucode compares a string as a number
-            Some(Value::Object(o))
-                if matches!(o.get("version"), Some(Value::Number(_) | Value::String(_)))
-                    && (plus(o.get("version")).as_f64() - 1.0).abs() < f64::EPSILON =>
-            {
-                o
-            }
+            Some(Value::Object(o)) if int(o.get("version")) == 1 => o,
             _ => {
                 let mut o = Map::new();
                 drop(o.insert("version".into(), json!(1)));
@@ -253,11 +190,14 @@ impl Monitor {
         if missing(&state, "events") {
             drop(state.insert("events".into(), json!({ "autoblocked": 0, "remote": 0 })));
         }
+        let seen = Some(int(state.get("last_ms")));
         Self {
             state,
             dirty: true,
             urgent: true,
             saved: 0,
+            sampled: 0,
+            seen,
         }
     }
 
@@ -278,84 +218,70 @@ impl Monitor {
         self.saved = now;
     }
 
+    /// The clock was set back to `now`: what was noted at a time still to
+    /// come is noted now, or nothing would be until then.
+    pub fn set_back(&mut self, now: i64) {
+        self.saved = self.saved.min(now);
+        self.sampled = self.sampled.min(now);
+        self.seen = self.seen.map(|ms| ms.min(now.saturating_mul(1000)));
+        if int(self.state.get("report_at")) > now {
+            drop(self.state.insert("report_at".into(), json!(now)));
+        }
+        if let Some(s) = obj(&mut self.state, "series")
+            && int(s.get("end")) > now
+        {
+            drop(s.insert("end".into(), json!(slot_of(now))));
+        }
+    }
+
     /// `state.<key>`.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.state.get(key)
     }
 
-    fn series_get(&self, key: &str) -> Option<&Value> {
-        get(self.state.get("series"), key)
-    }
-
     /// `advance(t)`: the series moved on to `t`'s slot.
     pub fn advance(&mut self, t: i64) {
         let now = slot_of(t);
-        let end_v = self.series_get("end").cloned();
         let Some(s) = obj(&mut self.state, "series") else {
             return;
         };
-        let end = plus(end_v.as_ref());
-        // `s.end == 0` (a string compares as a number)
-        let is_zero = matches!(end_v, Some(Value::Number(_) | Value::String(_)))
-            && end.as_f64().abs() < f64::MIN_POSITIVE;
-        if is_zero {
-            drop(s.insert("end".into(), json!(now)));
-            for k in ["counted", "logged", "flood"] {
-                drop(s.insert(k.into(), json!([0])));
-            }
+        let end = int(s.get("end"));
+        // the first time: this slot alone
+        let new = match end {
+            0 => 1,
+            _ => idiv(now.saturating_sub(end), STEP),
+        };
+        let new = usize::try_from(new).unwrap_or(0).min(SLOTS);
+        if new == 0 {
             return;
         }
-        #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
-        let now_f = now as f64;
-        if now_f <= end.as_f64() {
-            return;
-        }
-        #[allow(clippy::cast_possible_truncation, reason = "int() of a count of slots")]
-        let n = ((now_f - end.as_f64()) / 300.0).trunc() as i64;
-        let n = usize::try_from(n).unwrap_or(0).min(SLOTS);
-        for k in ["counted", "logged", "flood"] {
-            if let Some(Value::Array(a)) = s.get_mut(k) {
-                a.extend(std::iter::repeat_n(json!(0), n));
-            }
-        }
-        loop {
-            let long = matches!(s.get("counted"), Some(Value::Array(a)) if a.len() > SLOTS);
-            if !long {
-                break;
-            }
-            for k in ["counted", "logged", "flood"] {
-                if let Some(Value::Array(a)) = s.get_mut(k)
-                    && !a.is_empty()
-                {
-                    drop(a.remove(0));
-                }
-            }
+        for kind in ["counted", "logged", "flood"] {
+            let slots = s.get(kind).and_then(Value::as_array);
+            let mut slots = slots.cloned().unwrap_or_default();
+            slots.extend(std::iter::repeat_n(json!(0), new));
+            let old = slots.len().saturating_sub(SLOTS);
+            drop(s.insert(kind.into(), slots.split_off(old).into()));
         }
         drop(s.insert("end".into(), json!(now)));
     }
 
     /// `count(kind, n, t)`: `n` more in `t`'s slot.
-    pub fn count(&mut self, kind: &str, n: &Value, t: i64) {
+    pub fn count(&mut self, kind: &str, n: i64, t: i64) {
         self.advance(t);
-        let end = plus(self.series_get("end")).as_i64().unwrap_or(0);
-        let back = idiv(end.saturating_sub(slot_of(t)), STEP);
-        if let Some(Value::Array(a)) = obj(&mut self.state, "series").and_then(|s| s.get_mut(kind))
-        {
-            let len = i64::try_from(a.len()).unwrap_or(0);
-            let i = len.saturating_sub(1).saturating_sub(back);
-            if let Some(slot) = usize::try_from(i).ok().and_then(|i| a.get_mut(i)) {
-                *slot = num(add(plus(Some(slot)), plus(Some(n))));
-            }
+        let slot = obj(&mut self.state, "series").and_then(|s| {
+            let back = idiv(int(s.get("end")).saturating_sub(slot_of(t)), STEP);
+            let slots = s.get_mut(kind)?.as_array_mut()?;
+            let last = slots.len().checked_sub(1)?;
+            slots.get_mut(last.checked_sub(usize::try_from(back).ok()?)?)
+        });
+        if let Some(slot) = slot {
+            *slot = json!(int(Some(slot)).saturating_add(n));
         }
         self.dirty = true;
     }
 
-    fn run_mut(&mut self) -> Option<&mut Map<String, Value>> {
-        obj(&mut self.state, "run")
-    }
-
     fn stage(&mut self, s: &str) {
-        if let Some(r) = self.run_mut() {
+        if let Some(r) = obj(&mut self.state, "run") {
             drop(r.insert("stage".into(), json!(s)));
             self.dirty = true;
             self.urgent = true;
@@ -363,26 +289,22 @@ impl Monitor {
     }
 
     fn result(&mut self, set: &str, what: &Value) {
-        if let Some(r) = self.run_mut() {
-            if r.get("results").is_none_or(Value::is_null) {
-                drop(r.insert("results".into(), json!({})));
-            }
-            if let Some(Value::Object(res)) = r.get_mut("results") {
-                drop(res.insert(set.to_owned(), what.clone()));
-            }
+        if let Some(results) =
+            obj(&mut self.state, "run").and_then(|run| run.get_mut("results")?.as_object_mut())
+        {
+            drop(results.insert(set.to_owned(), what.clone()));
             self.dirty = true;
         }
     }
 
     fn finish(&mut self, t: i64, ok: bool, error: Option<&str>) {
-        let mut r = if let Some(Value::Object(o)) = self.state.get("run") {
-            o.clone()
-        } else {
-            let mut o = Map::new();
-            drop(o.insert("action".into(), Value::Null));
-            drop(o.insert("started".into(), Value::Null));
-            o
-        };
+        // a run whose start wasn't seen: nothing is known of it
+        let mut r = obj(&mut self.state, "run").cloned().unwrap_or_else(|| {
+            ["action", "started"]
+                .into_iter()
+                .map(|k| (k.to_owned(), Value::Null))
+                .collect()
+        });
         drop(r.insert("finished".into(), json!(t)));
         drop(r.insert("ok".into(), json!(ok)));
         if let Some(e) = error.filter(|e| !e.is_empty()) {
@@ -402,7 +324,7 @@ impl Monitor {
 
     fn bump_event(&mut self, key: &str) {
         if let Some(e) = obj(&mut self.state, "events") {
-            let v = num(add(plus(e.get(key)), Num::Int(1)));
+            let v = json!(int(e.get(key)).saturating_add(1));
             drop(e.insert(key.to_owned(), v));
         }
         self.dirty = true;
@@ -469,7 +391,7 @@ impl Monitor {
         ]
         .join("\t");
         out.push(Append::Drop(line));
-        self.count("logged", &json!(1), t);
+        self.count("logged", 1, t);
     }
 
     fn on_banip(&mut self, t: i64, level: &str, msg: &str, out: &mut Vec<Append>) {
@@ -571,23 +493,16 @@ impl Monitor {
         let Some((secs, ms, level, tag, msg)) = log_line(line) else {
             return out;
         };
-        let s = uc::to_number(secs);
-        let ms_total = add(
-            match s {
-                Num::Int(i) => i
-                    .checked_mul(1000)
-                    .map_or(Num::Double(s.as_f64() * 1000.0), Num::Int),
-                other => Num::Double(other.as_f64() * 1000.0),
-            },
-            uc::to_number(ms),
-        );
-        // the log's buffer again (a restart of the monitor): only what's new
-        let last = plus(self.state.get("last_ms"));
-        if ms_total.as_f64() <= last.as_f64() {
+        let number = |digits: &str| digits.parse::<i64>().unwrap_or(0);
+        let t = number(secs);
+        let at_ms = t.saturating_mul(1000).saturating_add(number(ms));
+        if self.seen.is_some_and(|seen| at_ms <= seen) {
             return out;
         }
-        drop(self.state.insert("last_ms".into(), num(ms_total)));
-        let t = s.as_i64().unwrap_or(0);
+        // new, and so is all that follows, of the same moment or (the clock
+        // was set back) of one before it
+        self.seen = None;
+        drop(self.state.insert("last_ms".into(), json!(at_ms)));
         if tag == "kernel" && msg.contains("banIP/") {
             self.on_drop(t, msg, &mut out);
         } else if banip_tag(tag) {
@@ -598,36 +513,28 @@ impl Monitor {
 
     /// `sample(t)` with the counters read now: the drops since the last
     /// sample (a rule made again counts from 0) and the floods.
-    pub fn sample(&mut self, t: i64, rules: &[(String, Value)], flood: &Value) {
-        let was = self.state.get("counters").cloned().unwrap_or(Value::Null);
-        let was_at = truthy(get(Some(&was), "at"));
-        let mut dropped = Num::Int(0);
-        for (k, v) in rules {
-            let before = get(get(Some(&was), "rules"), k).filter(|b| !b.is_null());
-            let vn = plus(Some(v));
-            let d = match before {
-                Some(b) if vn.as_f64() >= plus(Some(b)).as_f64() => num_sub(vn, plus(Some(b))),
-                None if was_at => vn,
-                _ => Num::Int(0),
+    pub fn sample(&mut self, t: i64, rules: &Map<String, Value>, flood: i64) {
+        let was = self.state.get("counters");
+        if truthy(get(was, "at")) {
+            // what one counted since: all of it when it's new, none known
+            // when it's less than before
+            let since = |now: i64, before: Option<&Value>, new: i64| {
+                before.map_or(Some(new), |b| {
+                    now.checked_sub(int(Some(b))).filter(|d| *d >= 0)
+                })
             };
-            dropped = add(dropped, d);
+            let old = get(was, "rules");
+            let dropped = rules
+                .iter()
+                .filter_map(|(k, v)| since(int(Some(v)), get(old, k), int(Some(v))))
+                .fold(0, i64::saturating_add);
+            let floods = since(flood, get(was, "flood"), 0).unwrap_or(0);
+            self.count("counted", dropped, t);
+            self.count("flood", floods, t);
         }
-        let was_flood = get(Some(&was), "flood").filter(|f| !f.is_null());
-        let floods = match was_flood {
-            Some(w) if plus(Some(flood)).as_f64() >= plus(Some(w)).as_f64() => {
-                num_sub(plus(Some(flood)), plus(Some(w)))
-            }
-            _ => Num::Int(0),
-        };
-        if was_at {
-            self.count("counted", &num(dropped), t);
-            self.count("flood", &num(floods), t);
-        }
-        let rules_obj: Map<String, Value> =
-            rules.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         drop(self.state.insert(
             "counters".into(),
-            json!({ "at": t, "rules": rules_obj, "flood": flood }),
+            json!({ "at": t, "rules": rules, "flood": flood }),
         ));
         self.dirty = true;
     }
@@ -656,46 +563,21 @@ impl Monitor {
         stale: impl FnOnce() -> bool,
         watched_at: impl FnOnce() -> Option<i64>,
     ) -> bool {
-        let due = self.state.get("report_due").filter(|d| truthy(*d));
-        #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
-        let now_f = now as f64;
-        if let Some(d) = due
-            && now_f >= plus(Some(d)).as_f64()
-        {
+        let due = int(self.state.get("report_due"));
+        if due != 0 && now >= due {
             return true;
         }
-        let running = truthy(self.state.get("run"));
-        if !running && truthy(self.state.get("nft")) && stale() {
+        if truthy(self.state.get("run")) {
+            return false;
+        }
+        if truthy(self.state.get("nft")) && stale() {
             return true;
         }
-        let at = get(self.state.get("counters"), "at");
-        let report_at = plus(self.state.get("report_at").filter(|v| !v.is_null())).as_f64();
-        let since = now_f - report_at;
-        !running
-            && truthy(at)
-            && since >= 1800.0
+        let at = int(self.state.get("report_at"));
+        truthy(get(self.state.get("counters"), "at"))
+            && now.saturating_sub(at) >= 1800
             && truthy(get(self.state.get("last"), "ok"))
-            && watched_at().is_some_and(|w| {
-                #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
-                let w_f = w as f64;
-                w_f > report_at
-            })
-    }
-
-    /// `template` of a value (for logs and tests).
-    pub fn show(v: Option<&Value>) -> String {
-        template(v)
-    }
-}
-
-/// `a - b` as ucode subtracts numbers.
-fn num_sub(a: Num, b: Num) -> Num {
-    match (a, b) {
-        (Num::Int(x), Num::Int(y)) => x
-            .checked_sub(y)
-            .map_or(Num::Double(a.as_f64() - b.as_f64()), Num::Int),
-        (Num::NaN, _) | (_, Num::NaN) => Num::NaN,
-        _ => Num::Double(a.as_f64() - b.as_f64()),
+            && watched_at().is_some_and(|watched| watched > at)
     }
 }
 
@@ -716,6 +598,10 @@ mod tests {
 
     fn line(secs: u64, ms: &str, rest: &str) -> String {
         format!("{T} [{secs}.{ms}] {rest}")
+    }
+
+    fn rules(v: Value) -> Map<String, Value> {
+        serde_json::from_value(v).unwrap()
     }
 
     #[test]
@@ -811,11 +697,6 @@ mod tests {
                 "{t}\tpre\ticmp\tdrop\t\teth1\t\t\t\ticmp\t8\t0\t"
             ))]
         );
-        assert!(
-            m.on_line(&line(t, "107", "kern.warn kernel: banIP/inbound/drop: x=1"))
-                .is_empty(),
-            "not newer"
-        );
         let ev = m.on_line(&line(
             t,
             "108",
@@ -836,6 +717,47 @@ mod tests {
         assert_eq!(m.get("report_due"), Some(&json!(t + 5)));
         assert_eq!(m.get("events").unwrap()["autoblocked"], 1);
         assert_eq!(&m.get("series").unwrap()["logged"], &json!([2]));
+    }
+
+    const DROP: &str = "kern.warn kernel: banIP/inbound/drop/debl.v4: IN=eth1 OUT= SRC=1.2.3.4 \
+                        DST=10.0.0.1 PROTO=TCP SPT=1234 DPT=22";
+
+    /// The log's time is when it read a line: a burst of drops, and what
+    /// banIP says meanwhile, have the same.
+    #[test]
+    fn lines_of_one_moment_all_count() {
+        let mut m = Monitor::start(None, 1_000_000);
+        let tag = "user.notice banIP-1.9.2-r1001[9]";
+        let t = 1_795_985_021_u64;
+        let _ = m.on_line(&line(t, "100", &format!("{tag}: start banIP processing")));
+        for _ in 0..3 {
+            assert_eq!(m.on_line(&line(t, "106", DROP)).len(), 1);
+        }
+        let _ = m.on_line(&line(t, "106", &format!("{tag}: finish banIP processing")));
+        assert_eq!(&m.get("series").unwrap()["logged"], &json!([3]));
+        assert_eq!(m.get("run"), Some(&Value::Null), "the run has ended");
+    }
+
+    /// The monitor started again reads the log from its beginning: what it
+    /// has seen counts once.
+    #[test]
+    fn after_a_restart_only_what_is_new_counts() {
+        let t = 1_795_985_021_u64;
+        let log: Vec<String> = ["106", "106", "109"]
+            .iter()
+            .map(|ms| line(t, ms, DROP))
+            .collect();
+        let new = [line(t, "110", DROP), line(t, "110", DROP)];
+        let mut m = Monitor::start(None, 1_000_000);
+        let took =
+            |m: &mut Monitor, lines: &[String]| lines.iter().map(|l| m.on_line(l).len()).sum();
+        let first: usize = took(&mut m, &log);
+        assert_eq!(first, 3);
+        let mut m = Monitor::start(serde_json::from_str(&m.text()).ok(), 1_000_000);
+        let again: usize = took(&mut m, &log);
+        let later: usize = took(&mut m, &new);
+        assert_eq!((again, later), (0, 2));
+        assert_eq!(&m.get("series").unwrap()["logged"], &json!([5]));
     }
 
     #[test]
@@ -878,7 +800,7 @@ mod tests {
             SLOTS
         );
         let now = 1_000_000 + 10_000 * 300;
-        m.sample(now, &[("_inbound/debl.v4/7".into(), json!(10))], &json!(3));
+        m.sample(now, &rules(json!({ "_inbound/debl.v4/7": 10 })), 3);
         assert_eq!(
             m.get("series").unwrap()["counted"][SLOTS - 1],
             0,
@@ -886,26 +808,19 @@ mod tests {
         );
         m.sample(
             now + 300,
-            &[
-                ("_inbound/debl.v4/7".into(), json!(15)),
-                ("_inbound/x/8".into(), json!(2)),
-            ],
-            &json!(4),
+            &rules(json!({ "_inbound/debl.v4/7": 15, "_inbound/x/8": 2 })),
+            4,
         );
         let series = m.get("series").unwrap();
         assert_eq!(series["counted"][SLOTS - 1], 7);
         assert_eq!(series["flood"][SLOTS - 1], 1);
         // a rule made again starts from 0: no negative counts
-        m.sample(
-            now + 600,
-            &[("_inbound/debl.v4/7".into(), json!(1))],
-            &json!(0),
-        );
+        m.sample(now + 600, &rules(json!({ "_inbound/debl.v4/7": 1 })), 0);
         assert_eq!(m.get("series").unwrap()["counted"][SLOTS - 1], 0);
         // an old line goes in its own slot, a too old one nowhere
-        m.count("logged", &json!(1), now + 600 - 300);
+        m.count("logged", 1, now + 600 - 300);
         assert_eq!(m.get("series").unwrap()["logged"][SLOTS - 2], 1);
-        m.count("logged", &json!(1), 1);
+        m.count("logged", 1, 1);
         assert!(m.due(now));
         m.written(now);
         assert!(!m.due(now));
@@ -950,6 +865,152 @@ mod tests {
         m.reported(Some(1900));
         assert!(!m.report_wanted(3700, || false, || Some(1500)));
         assert!(m.report_wanted(3700, || false, || Some(2000)));
+    }
+
+    #[test]
+    fn lines_that_are_not_the_logs() {
+        for rest in [
+            "x",
+            " [a.1] user.err t: m",
+            " [1.x] user.err t: m",
+            " [1.2]user.err t: m",
+            " [1.2] USER.err t: m",
+            " [1.2] user t: m",
+            " [1.2] user.3 t: m",
+            " [1.2] user.err : m",
+            " [1.2] user.err t",
+        ] {
+            assert_eq!(log_line(&format!("{T}{rest}")), None, "{rest}");
+        }
+        assert!(!banip_tag("banIP-x[1") && !banip_tag("banIP-x]") && !banip_tag("banIP-x[]"));
+    }
+
+    /// Only banIP's own prefix is a drop: a text that starts like one isn't.
+    #[test]
+    fn what_a_drop_starts_with() {
+        for (msg, parts) in [
+            (
+                "banIP/inbound/drop: a",
+                Some(("inbound", "drop", None, "a")),
+            ),
+            (
+                "banIP/x banIP/pre-ct/drop/a_b.v4: ",
+                Some(("pre-ct", "drop", Some("a_b.v4"), "")),
+            ),
+            ("banIP/inbound: a", None),
+            ("banIP//drop: a", None),
+            ("banIP/inbound/: a", None),
+            ("banIP/inbound/drop/: a", None),
+            ("banIP/inbound/drop/a/b: a", None),
+            ("banIP/inbound/drop:a", None),
+        ] {
+            assert_eq!(drop_parts(msg), parts, "{msg}");
+        }
+    }
+
+    /// Every way a list of a run fails, as the page names it.
+    #[test]
+    fn what_became_of_each_list() {
+        let mut m = Monitor::start(None, 0);
+        let at = std::cell::Cell::new(0);
+        let say = |m: &mut Monitor, msg: &str| {
+            at.set(at.get() + 1);
+            m.on_line(&line(
+                1000 + at.get(),
+                "0",
+                &format!("user.notice banIP-1[9]: {msg}"),
+            ))
+        };
+        // no run was seen to start: its end is kept, its lists' ends aren't
+        let _ = say(&mut m, "skip empty feed 'a'");
+        let _ = say(&mut m, "start banIP domain lookup");
+        assert_eq!(m.get("run"), None);
+        let _ = say(&mut m, "finish banIP processing");
+        assert_eq!(
+            m.get("last"),
+            Some(&json!({ "action": null, "started": null, "finished": 1003, "ok": true }))
+        );
+        for msg in [
+            "start banIP processing (reload)",
+            "start banIP domain lookup",
+            "processing for feed 'a.v4' failed",
+            "skip empty feed 'b'",
+            "skip incomplete feed 'c'",
+            "remove unknown feed 'd'",
+            "skip feed 'e' in allowlistonly mode",
+            "can't load split file to nfset 'f.v6'",
+            "skip feed 'g' for now",
+            "can't load initial file",
+            "download for feed '' failed",
+            "add IP '1.2.3.4' to nowhere",
+        ] {
+            assert_eq!(say(&mut m, msg), Vec::new(), "{msg}");
+        }
+        assert_eq!(m.get("run").unwrap()["stage"], "domains");
+        assert_eq!(
+            m.get("run").unwrap()["results"],
+            json!({
+                "a.v4": "failed", "b": "empty", "c": "incomplete", "d": "unknown",
+                "e": "skipped", "f.v6": "load",
+            })
+        );
+        assert_eq!(
+            say(&mut m, "received a suspicious remote IP '9.9.9\t9'"),
+            [Append::Event("1016\tremote\t9.9.9 9\t\t".to_owned())]
+        );
+        assert_eq!(
+            say(
+                &mut m,
+                "add IP '1.2.3.4' (a) to blocklist.v5 (b) to blocklist.v6x"
+            ),
+            [Append::Event(
+                "1017\tmonitor\t1.2.3.4\tblocklist.v6\ta) to blocklist.v5 (b".to_owned()
+            )]
+        );
+        let events = m.get("events").unwrap();
+        assert_eq!(*events, json!({ "autoblocked": 1, "remote": 1 }));
+        // a device's own connection dropped on its way out; not banIP's line
+        let out = m.on_line(&line(
+            2000,
+            "0",
+            "kern.warn kernel: banIP/outbound/reject/debl.v4: SRC=192.168.1.2 =x SRC=1.1.1.1",
+        ));
+        assert_eq!(
+            out,
+            [Append::Drop(
+                "2000\tout\t\treject\tdebl.v4\t\t\t192.168.1.2\t\t\t\t\t".to_owned()
+            )]
+        );
+        assert_eq!(m.on_line(&line(2001, "0", "kern.warn kernel: banIP/x")), []);
+        assert_eq!(
+            m.on_line(&line(2002, "0", "user.err other: banIP/ broke")),
+            []
+        );
+        assert_eq!(m.get("error"), Some(&Value::Null));
+    }
+
+    /// Its own file, broken: nothing is counted, and the log goes on.
+    #[test]
+    fn a_state_with_other_things_in_it() {
+        let broken = json!({ "version": "1", "series": 5, "events": 5, "run": { "results": 5 } });
+        let mut m = Monitor::start(Some(broken.clone()), 7);
+        let tag = "user.notice banIP-1[9]";
+        for (at, rest) in [
+            (1000, "kern.warn kernel: banIP/inbound/drop: x=1".to_owned()),
+            (
+                1001,
+                format!("{tag}: received a suspicious remote IP '9.9.9.9'"),
+            ),
+            (1002, format!("{tag}: skip empty feed 'a'")),
+        ] {
+            let _ = m.on_line(&line(at, "0", &rest));
+        }
+        for key in ["series", "events", "run"] {
+            assert_eq!(m.get(key), broken.get(key), "{key}");
+        }
+        m.sample(1300, &rules(json!({ "a": 1 })), 0);
+        m.sample(1600, &rules(json!({ "a": 2 })), 0);
+        assert_eq!(m.get("counters").unwrap()["at"], 1600);
     }
 
     proptest! {

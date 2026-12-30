@@ -60,8 +60,12 @@ pub struct Event {
     pub tunnel: String,
     /// Its IPv4 address.
     pub ipv4: Option<String>,
+    /// Its IPv4 prefix length (from `ifconfig_netmask`).
+    pub ipv4_bits: Option<u8>,
     /// Its IPv6 address.
     pub ipv6: Option<String>,
+    /// Its IPv6 prefix length (from `ifconfig_ipv6_netbits`).
+    pub ipv6_bits: Option<u8>,
     /// The DNS servers pushed, in order, each once.
     pub dns: Vec<String>,
     /// The domains pushed, in order, each once.
@@ -150,6 +154,15 @@ fn domains(vars: &[(String, String)]) -> Vec<String> {
     out
 }
 
+/// Dotted IPv4 netmask (`255.255.255.0`) to CIDR prefix length (`24`).
+fn netmask_to_bits(mask: &str) -> Option<u8> {
+    let m = u32::from(mask.parse::<Ipv4Addr>().ok()?);
+    let ones = m.leading_ones();
+    (ones.saturating_add(m.trailing_zeros()) == 32 && ones > 0)
+        .then(|| u8::try_from(ones).ok())
+        .flatten()
+}
+
 /// The event in OpenVPN's environment, when it's one for a client
 /// tunnel's state.
 pub fn from_vars(vars: &[(String, String)]) -> Option<Event> {
@@ -159,9 +172,13 @@ pub fn from_vars(vars: &[(String, String)]) -> Option<Event> {
     let ipv4 = get("ifconfig_local")
         .and_then(|a| a.parse::<Ipv4Addr>().ok())
         .map(|a| a.to_string());
+    let ipv4_bits = get("ifconfig_netmask").and_then(netmask_to_bits);
     let ipv6 = get("ifconfig_ipv6_local")
         .and_then(|a| a.parse::<Ipv6Addr>().ok())
         .map(|a| a.to_string());
+    let ipv6_bits = get("ifconfig_ipv6_netbits")
+        .and_then(|b| b.parse::<u8>().ok())
+        .filter(|b| (1..=128).contains(b));
     let remote = get("trusted_ip")
         .or_else(|| get("trusted_ip6"))
         .and_then(|a| a.parse::<IpAddr>().ok())
@@ -170,7 +187,9 @@ pub fn from_vars(vars: &[(String, String)]) -> Option<Event> {
         action: action.to_owned(),
         tunnel: tunnel.to_owned(),
         ipv4,
+        ipv4_bits,
         ipv6,
+        ipv6_bits,
         dns: dns_servers(vars),
         domains: domains(vars),
         remote,
@@ -229,7 +248,9 @@ pub fn next_state(prev: Option<&Value>, ev: &Event, now: i64, mtu_auto: Option<u
         _ => now,
     };
     json!({
-        "up": true, "since": since, "ipv4": ev.ipv4, "ipv6": ev.ipv6,
+        "up": true, "since": since,
+        "ipv4": ev.ipv4, "ipv4_bits": ev.ipv4_bits,
+        "ipv6": ev.ipv6, "ipv6_bits": ev.ipv6_bits,
         "dns": ev.dns, "domains": ev.domains, "remote": ev.remote,
         "mtu_auto": mtu_auto,
     })
@@ -442,6 +463,163 @@ pub fn no_ipv6(ev: &Event, table: u32) -> Cmd {
     Cmd::new(IP).args(vpn::no_ipv6_route(verb, table))
 }
 
+/// Whether `dev` currently has an address in `family` (`-4` or `-6` global).
+async fn has_addr<R: Runner>(env: &Env<R>, dev: &str, v6: bool) -> bool {
+    let mut args = vec![
+        if v6 { "-6" } else { "-4" },
+        "-o",
+        "addr",
+        "show",
+        "dev",
+        dev,
+    ];
+    if v6 {
+        args.extend(["scope", "global"]);
+    }
+    !env.output(Cmd::new(IP).args(args)).await.trim().is_empty()
+}
+
+/// Server IPv4 address (`<network + 1>/<bits>`) parsed from OpenVPN's
+/// `server '<network> <mask> [nopool]'`.
+fn server_cidr(value: &str) -> Option<String> {
+    let mut w = value.split_whitespace();
+    let net: Ipv4Addr = w.next()?.parse().ok()?;
+    let bits = netmask_to_bits(w.next()?)?;
+    if bits > 30 {
+        return None;
+    }
+    let mask = u32::MAX.checked_shl(u32::from(32u8.saturating_sub(bits)))?;
+    let base = u32::from(net) & mask;
+    let host = Ipv4Addr::from(base.saturating_add(1));
+    Some(format!("{host}/{bits}"))
+}
+
+/// Restores a client tunnel's (`ovpn_out*`) IPv4/IPv6 addresses, MTU and
+/// no-IPv6 route from its state file when `netifd` flushed them on `ifup`.
+async fn restore_client<R: Runner>(env: &Env<R>, iface: &str) -> bool {
+    let Some(state) = env.root.read_json(names::client_state(iface)) else {
+        return false;
+    };
+    if state.get("up").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let mut restored = if let Some(ip4) = state
+        .get("ipv4")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        && !has_addr(env, iface, false).await
+    {
+        let bits = state
+            .get("ipv4_bits")
+            .and_then(Value::as_u64)
+            .and_then(|b| u8::try_from(b).ok())
+            .filter(|b| (1..=32).contains(b))
+            .unwrap_or(32);
+        drop(
+            env.runner
+                .run(Cmd::new(IP).args([
+                    "addr".to_owned(),
+                    "replace".to_owned(),
+                    format!("{ip4}/{bits}"),
+                    "dev".to_owned(),
+                    iface.to_owned(),
+                ]))
+                .await,
+        );
+        true
+    } else {
+        false
+    };
+    let ip6 = state
+        .get("ipv6")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Ipv6Addr>().ok());
+    if let Some(ip6) = ip6
+        && !has_addr(env, iface, true).await
+    {
+        let bits = state
+            .get("ipv6_bits")
+            .and_then(Value::as_u64)
+            .and_then(|b| u8::try_from(b).ok())
+            .filter(|b| (1..=128).contains(b))
+            .unwrap_or(128);
+        drop(
+            env.runner
+                .run(Cmd::new(IP).args([
+                    "-6".to_owned(),
+                    "addr".to_owned(),
+                    "replace".to_owned(),
+                    format!("{ip6}/{bits}"),
+                    "dev".to_owned(),
+                    iface.to_owned(),
+                    "nodad".to_owned(),
+                ]))
+                .await,
+        );
+        restored = true;
+    }
+    let cfg = vpn::Configs::load(&env.root);
+    if let Some(t) = cfg.tunnel(iface) {
+        let _set = keep_mtu(env, &cfg, &t);
+        if ip6.is_none() {
+            drop(
+                env.runner
+                    .start(Cmd::new(IP).args(vpn::no_ipv6_route("replace", t.table()))),
+            );
+        }
+    }
+    restored
+}
+
+/// Restores a Remote Access server's (`ovpn_in`) IPv4 address from UCI when
+/// `netifd` flushed it on `ifup`.
+async fn restore_server<R: Runner>(env: &Env<R>, iface: &str) -> bool {
+    if has_addr(env, iface, false).await {
+        return false;
+    }
+    let cfg = env.config("openvpn");
+    if !super::service::section_on(&cfg, iface) {
+        return false;
+    }
+    let Some(cidr) = cfg.get_str(iface, "server").and_then(server_cidr) else {
+        return false;
+    };
+    drop(
+        env.runner
+            .run(Cmd::new(IP).args([
+                "addr".to_owned(),
+                "replace".to_owned(),
+                cidr,
+                "dev".to_owned(),
+                iface.to_owned(),
+            ]))
+            .await,
+    );
+    true
+}
+
+/// Restores OpenVPN's IPv4/IPv6 addresses (and client MTU / no-IPv6 route)
+/// if `netifd` wiped them when claiming a `proto 'none'` interface on `ifup`.
+///
+/// OpenWrt's `netifd` runs `system_if_clear_state` when claiming an existing
+/// device on `ifup`. If OpenVPN opened `ovpn_out*` or `ovpn_in` and assigned
+/// its tunnel address moments before `netifd` claimed the interface, that
+/// flush leaves the device UP with no IPv4 address. Called from
+/// `/etc/hotplug.d/iface/35-milkflint-vpn` on `ifup` — `ip addr replace` does
+/// not bounce the link or re-trigger `ifup`.
+pub async fn restore<R: Runner>(env: &Env<R>, iface: &str) -> bool {
+    if !env.root.exists(format!("/sys/class/net/{iface}")) {
+        return false;
+    }
+    if names::is_tunnel(iface) {
+        return restore_client(env, iface).await;
+    }
+    if names::is_server(iface) {
+        return restore_server(env, iface).await;
+    }
+    false
+}
+
 /// iproute2.
 const IP: &str = "/sbin/ip";
 
@@ -458,7 +636,7 @@ const IP: &str = "/sbin/ip";
 mod tests {
     use std::sync::Arc;
 
-    use milkflint_sys::{FakeClock, FakeRunner, Root};
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Root};
 
     use super::*;
 
@@ -550,11 +728,11 @@ mod tests {
     }
 
     fn env(dir: &tempfile::TempDir, runner: FakeRunner) -> Env<FakeRunner> {
-        Env {
+        Env(Host {
             root: Root::at(dir.path()),
             runner: Arc::new(runner),
             clock: Arc::new(FakeClock::new(1_800_000_000)),
-        }
+        })
     }
 
     #[tokio::test]
@@ -989,5 +1167,199 @@ mod tests {
         assert!(!keep_mtu(&e, &cfg, &t));
         std::fs::remove_file(e.root.path("/sys/class/net/ovpn_out2/mtu")).unwrap();
         assert!(!keep_mtu(&e, &cfg, &t));
+    }
+
+    #[test]
+    fn netmask_and_server_cidr_parsing() {
+        assert_eq!(netmask_to_bits("255.255.255.0"), Some(24));
+        assert_eq!(netmask_to_bits("255.255.0.0"), Some(16));
+        assert_eq!(netmask_to_bits("255.255.255.255"), Some(32));
+        assert_eq!(netmask_to_bits("0.0.0.0"), None);
+        assert_eq!(netmask_to_bits("255.0.255.0"), None);
+        assert_eq!(netmask_to_bits("not-a-mask"), None);
+
+        assert_eq!(
+            server_cidr("10.18.89.0 255.255.255.0").as_deref(),
+            Some("10.18.89.1/24")
+        );
+        assert_eq!(
+            server_cidr("10.18.89.5 255.255.255.0 nopool").as_deref(),
+            Some("10.18.89.1/24")
+        );
+        assert_eq!(server_cidr("10.18.89.0 255.255.255.254"), None);
+        assert_eq!(server_cidr("bad"), None);
+    }
+
+    #[tokio::test]
+    async fn the_smaller_of_the_devices_mtu_and_the_routes() {
+        let server: IpAddr = "203.0.113.9".parse().unwrap();
+        for (route, mtu) in [("mtu 1400", 1400), ("mtu lock 9000", 1492), ("", 1492)] {
+            let dir = tempfile::tempdir().unwrap();
+            let answer = Output::ok(format!("203.0.113.9 dev pppoe-wan \n    cache {route}\n"));
+            let e = env(
+                &dir,
+                FakeRunner::new().answer("/sbin/ip route get 203.0.113.9", answer),
+            );
+            crate::tests::write(&e.root, "/sys/class/net/pppoe-wan/mtu", "1492\n");
+            assert_eq!(line_mtu(&e, server).await, Some(mtu), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_to_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(&dir, FakeRunner::new());
+        let write = |path: &str, text: &str| crate::tests::write(&e.root, path, text);
+        for dev in ["ovpn_out2", "ovpn_in", "wan"] {
+            e.root.mkdir_all(format!("/sys/class/net/{dev}"));
+        }
+        // never connected, another's device, or gone down since
+        assert!(!restore(&e, "ovpn_out2").await);
+        assert!(!restore(&e, "wan").await);
+        let state = names::client_state("ovpn_out2");
+        write(&state, r#"{ "up": false, "ipv4": "10.67.0.2" }"#);
+        assert!(!restore(&e, "ovpn_out2").await);
+        assert_eq!(e.runner.seen().len(), 0);
+        // a server without the network its address comes from
+        write(
+            "/etc/config/openvpn",
+            "config openvpn 'ovpn_in'\n\toption enabled '1'\n",
+        );
+        assert!(!restore(&e, "ovpn_in").await);
+        // up, but its settings are gone: its address, and no more
+        write(&state, r#"{ "up": true, "ipv4": "10.67.0.2" }"#);
+        assert!(restore(&e, "ovpn_out2").await);
+        let changes: Vec<String> = crate::tests::ran(&e.runner)
+            .into_iter()
+            .filter(|c| !c.contains("addr show"))
+            .collect();
+        assert_eq!(
+            changes,
+            ["/sbin/ip addr replace 10.67.0.2/32 dev ovpn_out2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_with_its_address_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let has = "9: ovpn_in    inet 10.18.89.1/24 scope global ovpn_in\n";
+        let runner =
+            FakeRunner::new().answer("/sbin/ip -4 -o addr show dev ovpn_in", Output::ok(has));
+        let e = env(&dir, runner);
+        e.root.mkdir_all("/sys/class/net/ovpn_in");
+        assert!(!restore(&e, "ovpn_in").await);
+        assert_eq!(e.runner.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_reapplies_client_addresses_after_netifd_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        // Device exists, state file says up with IPv4/24 (and no IPv6), kernel has no IPv4 (flushed by netifd)
+        let runner =
+            FakeRunner::new().answer("/sbin/ip -4 -o addr show dev ovpn_out2", Output::ok(""));
+        let e = env(&dir, runner.clone());
+        std::fs::create_dir_all(e.root.path("/sys/class/net/ovpn_out2")).unwrap();
+        std::fs::write(e.root.path("/sys/class/net/ovpn_out2/mtu"), "1500\n").unwrap();
+        write_mtu_config(&e, Some("1420"));
+        let up = vars(&[
+            ("ACTION", "up"),
+            ("INSTANCE", "ovpn_out2"),
+            ("ifconfig_local", "10.67.0.2"),
+            ("ifconfig_netmask", "255.255.255.0"),
+        ]);
+        assert!(handle(&e, &up).await);
+
+        assert!(restore(&e, "ovpn_out2").await);
+        let cmds: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| c == "/sbin/ip addr replace 10.67.0.2/24 dev ovpn_out2"),
+            "missing IPv4 restore: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c == "/sbin/ip -6 route replace unreachable default table 2101 metric 1"),
+            "missing no_ipv6 reapply: {cmds:?}"
+        );
+
+        // When IPv4 is already present on the device, restore is a no-op (does not replace)
+        let dir2 = tempfile::tempdir().unwrap();
+        let runner2 = FakeRunner::new().answer(
+            "/sbin/ip -4 -o addr show dev ovpn_out2",
+            Output::ok("12: ovpn_out2    inet 10.67.0.2/24 scope global ovpn_out2\n"),
+        );
+        let e2 = env(&dir2, runner2.clone());
+        std::fs::create_dir_all(e2.root.path("/sys/class/net/ovpn_out2")).unwrap();
+        assert!(handle(&e2, &up).await);
+        assert!(!restore(&e2, "ovpn_out2").await);
+        assert!(
+            !runner2
+                .seen()
+                .iter()
+                .any(|c| c.display().contains("addr replace"))
+        );
+
+        // Dual-stack client restores IPv6 too when wiped
+        let dir3 = tempfile::tempdir().unwrap();
+        let runner3 = FakeRunner::new()
+            .answer("/sbin/ip -4 -o addr show dev ovpn_out2", Output::ok(""))
+            .answer(
+                "/sbin/ip -6 -o addr show dev ovpn_out2 scope global",
+                Output::ok(""),
+            );
+        let e3 = env(&dir3, runner3.clone());
+        std::fs::create_dir_all(e3.root.path("/sys/class/net/ovpn_out2")).unwrap();
+        let up6 = vars(&[
+            ("ACTION", "up"),
+            ("INSTANCE", "ovpn_out2"),
+            ("ifconfig_local", "10.67.0.2"),
+            ("ifconfig_netmask", "255.255.255.0"),
+            ("ifconfig_ipv6_local", "fd67::2"),
+            ("ifconfig_ipv6_netbits", "64"),
+        ]);
+        write_mtu_config(&e3, None);
+        assert!(handle(&e3, &up6).await);
+        let before = runner3.seen().len();
+        assert!(restore(&e3, "ovpn_out2").await);
+        let cmds3: Vec<String> = runner3.seen().iter().map(Cmd::display).collect();
+        assert!(
+            cmds3
+                .iter()
+                .any(|c| c == "/sbin/ip -6 addr replace fd67::2/64 dev ovpn_out2 nodad"),
+            "missing IPv6 restore: {cmds3:?}"
+        );
+        // its devices' IPv6 goes through it
+        assert!(!cmds3[before..].iter().any(|c| c.contains("unreachable")));
+    }
+
+    #[tokio::test]
+    async fn restore_reapplies_server_address_after_netifd_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner =
+            FakeRunner::new().answer("/sbin/ip -4 -o addr show dev ovpn_in", Output::ok(""));
+        let e = env(&dir, runner.clone());
+        std::fs::create_dir_all(e.root.path("/sys/class/net/ovpn_in")).unwrap();
+        std::fs::create_dir_all(e.root.path("/etc/config")).unwrap();
+        std::fs::write(
+            e.root.path("/etc/config/openvpn"),
+            "config openvpn 'ovpn_in'\n\toption enabled '1'\n\toption server '10.18.89.0 255.255.255.0'\n",
+        )
+        .unwrap();
+        assert!(restore(&e, "ovpn_in").await);
+        assert!(
+            runner
+                .seen()
+                .iter()
+                .any(|c| c.display() == "/sbin/ip addr replace 10.18.89.1/24 dev ovpn_in")
+        );
+
+        // Disabled server or missing sysfs device: no-op
+        std::fs::write(
+            e.root.path("/etc/config/openvpn"),
+            "config openvpn 'ovpn_in'\n\toption enabled '0'\n\toption server '10.18.89.0 255.255.255.0'\n",
+        )
+        .unwrap();
+        assert!(!restore(&e, "ovpn_in").await);
+        assert!(!restore(&e, "ovpn_in_missing").await);
     }
 }

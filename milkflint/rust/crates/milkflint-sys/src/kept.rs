@@ -14,7 +14,8 @@
 //! write `'0'`.
 //!
 //! Turning one on or off moves what's there to the other place
-//! ([`move_files`]), so nothing is lost by the switch itself.
+//! ([`move_files`]), so nothing is lost by the switch itself. While the
+//! settings can't be read, each stays where it is.
 
 use std::io;
 
@@ -29,21 +30,31 @@ pub const RADAR_LOG: &str = "/root/milkflint-wifi/radar.log";
 pub const RADAR_LOG_RAM: &str = "/tmp/milkflint-wifi/radar.log";
 
 /// Where the radar log is: on the router's storage while the logs are kept
-/// after a restart (`persist`), else in RAM.
+/// after a restart (`persist`), else in RAM; where it is now while the
+/// settings can't be read.
 pub fn radar_log(root: &Root) -> &'static str {
-    if chosen(root, "persist") {
+    let on = |milkflint: Option<&Package>| {
+        let logs = milkflint.and_then(|p| p.section("logs"));
+        logs.and_then(|s| s.get_str("persist")) == Some("1")
+    };
+    if on_or_there(root, on, || root.exists(RADAR_LOG)) {
         RADAR_LOG
     } else {
         RADAR_LOG_RAM
     }
 }
 
-/// Whether `milkflint.logs.<option>` is on (`'1'`).
-pub fn chosen(root: &Root, option: &str) -> bool {
-    Uci::new(root.clone())
-        .get_str("milkflint", "logs", option)
-        .as_deref()
-        == Some("1")
+/// Whether the router's `milkflint` has a switch `on`. Settings that can't
+/// be read don't say that it's off, which would move what is on the storage
+/// to RAM, and a restart would lose it: `there`, whether it's on the storage
+/// now, decides then.
+fn on_or_there(
+    root: &Root,
+    on: impl FnOnce(Option<&Package>) -> bool,
+    there: impl FnOnce() -> bool,
+) -> bool {
+    let milkflint = Uci::new(root.clone()).load("milkflint");
+    milkflint.map_or_else(|_| there(), |p| on(p.as_ref()))
 }
 
 /// Whether a switch added after the `logs` section was is on in
@@ -57,16 +68,10 @@ pub fn chosen_in(milkflint: Option<&Package>, option: &str) -> bool {
 }
 
 /// [`chosen_in`] of the router's `milkflint`: `persist_netquality` and
-/// `persist_seen`.
-pub fn chosen_since(root: &Root, option: &str) -> bool {
-    chosen_in(
-        Uci::new(root.clone())
-            .load("milkflint")
-            .ok()
-            .flatten()
-            .as_ref(),
-        option,
-    )
+/// `persist_seen`. While it can't be read, whether what the switch keeps is
+/// `there`, on the storage, now.
+pub fn chosen_since(root: &Root, option: &str, there: impl FnOnce() -> bool) -> bool {
+    on_or_there(root, |milkflint| chosen_in(milkflint, option), there)
 }
 
 /// Whether a folder is on the router's storage: anywhere but `/tmp` and
@@ -109,6 +114,10 @@ pub fn move_files(root: &Root, from: &str, to: &str) -> io::Result<usize> {
         match std::fs::read(&dst) {
             Ok(theirs) => {
                 let mut both = std::fs::read(&src)?;
+                // a line a power cut left half written is one of its own
+                if both.last().is_some_and(|b| *b != b'\n') {
+                    both.push(b'\n');
+                }
                 both.extend_from_slice(&theirs);
                 milkflint_core::fs::atomic_write(&dst, &both, 0o644)?;
             }
@@ -144,19 +153,21 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_is_on_only_as_1() {
+    fn the_logs_switch_is_on_only_as_1() {
         let (_d, root) = root();
-        assert!(!chosen(&root, "persist"));
-        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
-        std::fs::write(
-            root.path("/etc/config/milkflint"),
-            "config logs 'logs'\n\toption persist '1'\n\toption persist_seen '0'\n\toption persist_netquality 'yes'\n",
-        )
-        .unwrap();
-        assert!(chosen(&root, "persist"));
-        assert!(!chosen(&root, "persist_seen"));
-        assert!(!chosen(&root, "persist_netquality"));
-        assert!(!chosen(&root, "persist_other"));
+        assert_eq!(radar_log(&root), RADAR_LOG_RAM);
+        root.mkdir_all("/etc/config");
+        for (switch, log) in [
+            ("option persist '1'", RADAR_LOG),
+            ("option persist '0'", RADAR_LOG_RAM),
+            ("option persist 'yes'", RADAR_LOG_RAM),
+            // (the two added later are on when they are missing: not this one)
+            ("option persist_seen '1'", RADAR_LOG_RAM),
+        ] {
+            let text = format!("config logs 'logs'\n\t{switch}\n");
+            std::fs::write(root.path("/etc/config/milkflint"), text).unwrap();
+            assert_eq!(radar_log(&root), log, "{switch}");
+        }
     }
 
     #[test]
@@ -217,6 +228,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_left_half_written_stays_one_of_its_own() {
+        let (_d, root) = root();
+        for (dir, text) in [("/root/a", "1\n2 ha"), ("/tmp/b", "3\n")] {
+            root.mkdir_all(dir);
+            std::fs::write(root.path(format!("{dir}/log")), text).unwrap();
+        }
+        assert_eq!(move_files(&root, "/root/a", "/tmp/b").unwrap(), 1);
+        let log = root.read("/tmp/b/log").unwrap();
+        assert_eq!(log.as_deref(), Some("1\n2 ha\n3\n"));
+    }
+
+    #[test]
     fn a_folder_isnt_moved_into_itself() {
         let (_d, root) = root();
         std::fs::create_dir_all(root.path("/tmp/a")).unwrap();
@@ -226,9 +249,66 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cant_be_replaced_stops_the_move() {
+        let (_d, root) = root();
+        for dir in ["/root/a", "/tmp/b/one"] {
+            root.mkdir_all(dir);
+        }
+        std::fs::write(root.path("/root/a/one"), "1\n").unwrap();
+        // a folder is where the file would go
+        assert!(move_files(&root, "/root/a", "/tmp/b").is_err());
+        assert_eq!(root.read("/root/a/one").unwrap().as_deref(), Some("1\n"));
+        // or something is there that can't be read: it isn't replaced
+        std::fs::remove_dir(root.path("/tmp/b/one")).unwrap();
+        std::os::unix::fs::symlink("one", root.path("/tmp/b/one")).unwrap();
+        assert!(move_files(&root, "/root/a", "/tmp/b").is_err());
+        assert_eq!(root.read("/root/a/one").unwrap().as_deref(), Some("1\n"));
+    }
+
+    #[test]
+    fn where_the_radar_log_is() {
+        let (_d, root) = root();
+        assert_eq!(radar_log(&root), RADAR_LOG_RAM);
+        assert!(!chosen_since(&root, "persist_seen", || true));
+        root.mkdir_all("/etc/config");
+        let config = root.path("/etc/config/milkflint");
+        std::fs::write(&config, "config logs 'logs'\n\toption persist '1'\n").unwrap();
+        assert_eq!(radar_log(&root), RADAR_LOG);
+        assert!(chosen_since(&root, "persist_seen", || false));
+        // broken by hand: it says neither, and what is there stays there
+        std::fs::write(&config, "config logs 'logs\n").unwrap();
+        assert_eq!(radar_log(&root), RADAR_LOG_RAM);
+        root.mkdir_all("/root/milkflint-wifi");
+        std::fs::write(root.path(RADAR_LOG), "").unwrap();
+        assert_eq!(radar_log(&root), RADAR_LOG);
+        for there in [true, false] {
+            assert_eq!(chosen_since(&root, "persist_seen", || there), there);
+        }
+    }
+
+    #[test]
     fn nothing_to_move_makes_nothing() {
         let (_d, root) = root();
         assert_eq!(move_files(&root, "/root/none", "/tmp/b").unwrap(), 0);
         assert!(!root.exists("/tmp/b"));
+    }
+
+    /// From storage to RAM: a copy and a delete, as a move can't be.
+    #[test]
+    fn between_two_filesystems() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        let (dir, ram) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir_in("/dev/shm").unwrap(),
+        );
+        let root = Root::at(dir.path());
+        std::fs::create_dir(root.path("/kept")).unwrap();
+        std::fs::write(root.path("/kept/a"), "one").unwrap();
+        std::os::unix::fs::symlink(ram.path(), root.path("/ram")).unwrap();
+        assert_eq!(move_files(&root, "/kept", "/ram").unwrap(), 1);
+        assert_eq!(std::fs::read(ram.path().join("a")).unwrap(), b"one");
+        assert!(!root.exists("/kept"));
     }
 }

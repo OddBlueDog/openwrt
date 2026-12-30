@@ -11,35 +11,33 @@
 //!   the older version's snapshot only when unchanged since install (preserving
 //!   `ban_enabled` and `ban_allowflag`). When banIP was on, waits for apk's
 //!   own post-upgrade run to finish, drops the allowlist backup so page edits
-//!   stick, restarts banIP, waits for it to settle, and verifies it is running
-//!   in procd.
+//!   stick, restarts banIP, waits for it to settle, and verifies its firewall
+//!   rules are loaded.
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::Duration;
 
+use milkflint_core::names;
 use milkflint_sys::uci::{Batch, UciValue};
-use milkflint_sys::{Cmd, Root, Runner, SystemClock, SystemRunner};
-use milkflint_ubus::Bus;
-use serde_json::{Value, json};
+use milkflint_sys::{Cmd, Host, Root, Runner, block_on};
 
 use super::{Banip, Conf, INIT};
 use crate::banip::model::uc;
+use crate::pkg_hook::{self, Asked};
 
 /// Per-version settings snapshots.
 pub const SNAPSHOTS: &str = "/etc/milkflint/banip-snapshots";
 /// Settings as the installed version left them (for downgrade diffing).
 pub const INSTALLED: &str = "/etc/milkflint/banip-installed";
-/// Number of older snapshots to keep (including the one just made).
-const KEEP: usize = 2;
 /// Whether banIP was running before the install began (`"1"` / `"0"`).
 pub const WAS: &str = "/var/run/milkflint/pkg-update-banip.enabled";
 /// Whether settings matched `INSTALLED` before a downgrade (`"1"` / `"0"`).
 pub const UNCHANGED: &str = "/var/run/milkflint/pkg-update-banip.unchanged";
 const LOCK: &str = "/var/run/banIP/banIP.lock";
 const PIDFILE: &str = "/var/run/banIP/banIP.pid";
+const NOT_WRITTEN: &str = "banIP's settings could not all be written";
 const MANAGED_OPTS: [&str; 2] = ["ban_enabled", "ban_allowflag"];
 
 /// Timeouts and poll interval (injectable so unit tests run immediately).
@@ -49,7 +47,7 @@ pub struct Timing {
     pub first_run: u32,
     /// Seconds to wait for our own restart's run.
     pub wait: u32,
-    /// Seconds to wait after restart before checking procd.
+    /// Seconds to wait after restart before checking the firewall.
     pub settle: Duration,
     /// Poll interval while waiting for banIP's lock to clear.
     pub poll: Duration,
@@ -66,10 +64,8 @@ impl Default for Timing {
     }
 }
 
-/// A version's snapshot directory path; rejects anything path-like or with NUL.
-pub fn dir_for(ver: Option<&str>) -> Option<String> {
-    let ver = ver.filter(|v| !v.is_empty() && !v.contains(['/', '\0']) && !v.contains(".."))?;
-    Some(format!("{SNAPSHOTS}/{ver}"))
+fn dir_for(ver: Option<&str>) -> Option<String> {
+    pkg_hook::kept_in(SNAPSHOTS, ver)
 }
 
 fn kept_name(path: &str) -> String {
@@ -83,20 +79,16 @@ fn kept_name(path: &str) -> String {
 /// `/etc/config/banip`, `/etc/banip/*.json`, and `/etc/banip/*.feeds`.
 fn settings_files(root: &Root) -> Vec<String> {
     let mut out = vec!["/etc/config/banip".to_owned()];
-    let mut extra = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root.path("/etc/banip")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if std::path::Path::new(&name)
-                .extension()
-                .is_some_and(|e| e == "json" || e == "feeds")
-            {
-                extra.push(format!("/etc/banip/{name}"));
-            }
-        }
-    }
-    extra.sort();
-    out.extend(extra);
+    out.extend(
+        root.list("/etc/banip")
+            .into_iter()
+            .filter(|n| {
+                Path::new(n)
+                    .extension()
+                    .is_some_and(|e| e == "json" || e == "feeds")
+            })
+            .map(|n| format!("/etc/banip/{n}")),
+    );
     out
 }
 
@@ -107,85 +99,46 @@ fn copy_atomic(root: &Root, from: &str, to: &str) -> bool {
     root.write_atomic(to, &bytes, 0o600).is_ok()
 }
 
-fn mkdir_mode(root: &Root, path: &str, mode: u32) {
-    let full = root.path(path);
-    drop(std::fs::DirBuilder::new().mode(mode).create(&full));
-}
-
 fn remove_dir_contents(root: &Root, dir: &str) {
-    let full = root.path(dir);
-    if let Ok(entries) = std::fs::read_dir(&full) {
-        for entry in entries.flatten() {
-            drop(std::fs::remove_file(entry.path()));
-        }
+    for name in root.list(dir) {
+        root.remove(format!("{dir}/{name}"));
     }
-    drop(std::fs::remove_dir(&full));
+    drop(std::fs::remove_dir(root.path(dir)));
 }
 
-/// Saves current banIP settings atomically into `dir` (via `{dir}.new` + rename).
-fn save_to(root: &Root, dir: &str, extra: &[(&str, String)]) {
+/// Saves current banIP settings in `dir`, whole (made beside it, then
+/// renamed) or not at all.
+fn save_to(root: &Root, dir: &str, extra: &[(&str, String)]) -> bool {
     let tmp = format!("{dir}.new");
     remove_dir_contents(root, &tmp);
-    mkdir_mode(root, &tmp, 0o755);
-    for f in settings_files(root) {
-        let _ = copy_atomic(root, &f, &format!("{tmp}/{}", kept_name(&f)));
-    }
-    for (name, text) in extra {
-        drop(root.write_atomic(format!("{tmp}/{name}"), text.as_bytes(), 0o644));
-    }
+    root.mkdir(&tmp, 0o755);
+    let whole = settings_files(root)
+        .iter()
+        .all(|f| !root.exists(f) || copy_atomic(root, f, &format!("{tmp}/{}", kept_name(f))))
+        && extra.iter().all(|(name, text)| {
+            root.write_atomic(format!("{tmp}/{name}"), text.as_bytes(), 0o644)
+                .is_ok()
+        });
+    // one from an earlier update holds older settings
     remove_dir_contents(root, dir);
-    drop(std::fs::rename(root.path(&tmp), root.path(dir)));
+    let saved = whole && std::fs::rename(root.path(&tmp), root.path(dir)).is_ok();
+    if !saved {
+        remove_dir_contents(root, &tmp);
+    }
+    saved
 }
 
 /// Whether two snapshot directories hold the exact same `:`-named files.
 fn same(root: &Root, a: &str, b: &str) -> bool {
-    let list = |dir: &str| -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(root.path(dir)) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.find(':').is_some_and(|i| i > 0))
+    let files = |dir: &str| -> Vec<_> {
+        root.list(dir)
+            .into_iter()
+            .filter(|n| n.contains(':'))
+            .map(|n| (root.read_bytes(format!("{dir}/{n}")).ok(), n))
             .collect()
     };
-    let na = list(a);
-    let nb = list(b);
-    if na.is_empty() || na.len() != nb.len() {
-        return false;
-    }
-    for name in &na {
-        let ba = root.read_bytes(format!("{a}/{name}")).ok().flatten();
-        let bb = root.read_bytes(format!("{b}/{name}")).ok().flatten();
-        if ba != bb {
-            return false;
-        }
-    }
-    true
-}
-
-/// Prunes the oldest snapshots, keeping `KEEP - 1` others besides `current`
-/// and `target`.
-fn prune(root: &Root, current: &str, target: &str) {
-    let Ok(entries) = std::fs::read_dir(root.path(SNAPSHOTS)) else {
-        return;
-    };
-    let mut found: Vec<(String, i64)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == current || name == target {
-            continue;
-        }
-        if let Ok(meta) = std::fs::metadata(entry.path())
-            && meta.is_dir()
-        {
-            found.push((name, meta.mtime()));
-        }
-    }
-    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for (name, _) in found.iter().skip(KEEP.saturating_sub(1)) {
-        remove_dir_contents(root, &format!("{SNAPSHOTS}/{name}"));
-    }
+    let of_a = files(a);
+    !of_a.is_empty() && of_a == files(b)
 }
 
 fn enabled<R: Runner + 'static>(banip: &Banip<R>) -> bool {
@@ -193,33 +146,32 @@ fn enabled<R: Runner + 'static>(banip: &Banip<R>) -> bool {
     conf.text("banip", "global", "ban_enabled").as_deref() == Some("1") && conf.mode() != "ap"
 }
 
-/// `before(ver, from, back)`.
+/// `before(ver, from, back)`; `false` when the settings can't be kept,
+/// without which there is no way back.
 pub fn before<R: Runner + 'static>(
     banip: &Banip<R>,
     ver: &str,
     from: Option<&str>,
     back: bool,
 ) -> bool {
-    mkdir_mode(&banip.root, "/var/run/milkflint", 0o755);
+    banip.root.mkdir("/var/run/milkflint", 0o755);
     drop(
         banip
             .root
             .write_atomic(WAS, if enabled(banip) { b"1" } else { b"0" }, 0o644),
     );
-    drop(std::fs::remove_file(banip.root.path(UNCHANGED)));
+    banip.root.remove(UNCHANGED);
     let cur = from
-        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| milkflint_sys::pkgdb::apk_version(&banip.root, "banip"));
-    let Some(cur) = cur else {
+    let (Some(dir), Some(cur)) = (dir_for(cur.as_deref()), cur) else {
         return true;
     };
-    let Some(dir) = dir_for(Some(&cur)) else {
-        return true;
-    };
-    mkdir_mode(&banip.root, "/etc/milkflint", 0o755);
-    mkdir_mode(&banip.root, SNAPSHOTS, 0o755);
-    save_to(&banip.root, &dir, &[]);
+    banip.root.mkdir("/etc/milkflint", 0o755);
+    banip.root.mkdir(SNAPSHOTS, 0o755);
+    if !save_to(&banip.root, &dir, &[]) {
+        return false;
+    }
     if back {
         let inst_ver = banip
             .root
@@ -234,40 +186,34 @@ pub fn before<R: Runner + 'static>(
                 .write_atomic(UNCHANGED, if unchanged { b"1" } else { b"0" }, 0o644),
         );
     }
-    prune(&banip.root, &cur, ver);
+    for old in pkg_hook::outdated(&banip.root, SNAPSHOTS, &[&cur, ver]) {
+        remove_dir_contents(&banip.root, &format!("{SNAPSHOTS}/{old}"));
+    }
     true
 }
 
 fn restore<R: Runner + 'static>(banip: &Banip<R>, ver: &str, out: &mut Vec<String>) -> bool {
-    let Some(dir) = dir_for(Some(ver)) else {
+    let Some(dir) = dir_for(Some(ver)).filter(|d| banip.root.exists(d)) else {
         out.push(format!("no settings kept for banIP {ver}"));
         return false;
     };
-    if !std::fs::metadata(banip.root.path(&dir)).is_ok_and(|m| m.is_dir()) {
-        out.push(format!("no settings kept for banIP {ver}"));
-        return false;
+    let mut whole = true;
+    for name in banip.root.list(&dir) {
+        let to = if name == "config:banip" {
+            "/etc/config/banip".to_owned()
+        } else if let Some(rest) = name.strip_prefix("banip:")
+            && !name.contains(".milkflint-tmp")
+        {
+            format!("/etc/banip/{rest}")
+        } else {
+            continue;
+        };
+        whole &= copy_atomic(&banip.root, &format!("{dir}/{name}"), &to);
     }
-    if let Ok(entries) = std::fs::read_dir(banip.root.path(&dir)) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".milkflint-tmp") {
-                continue;
-            }
-            if name == "config:banip" {
-                let _ = copy_atomic(&banip.root, &format!("{dir}/{name}"), "/etc/config/banip");
-            } else if let Some(rest) = name.strip_prefix("banip:")
-                && !rest.is_empty()
-                && !rest.contains('/')
-            {
-                let _ = copy_atomic(
-                    &banip.root,
-                    &format!("{dir}/{name}"),
-                    &format!("/etc/banip/{rest}"),
-                );
-            }
-        }
+    if !whole {
+        out.push(NOT_WRITTEN.to_owned());
     }
-    true
+    whole
 }
 
 async fn restore_keeping<R: Runner + 'static>(
@@ -290,23 +236,31 @@ async fn restore_keeping<R: Runner + 'static>(
     if !restore(banip, ver, out) {
         return false;
     }
+    let back = Conf::load(&banip.root, &["banip"]);
     let mut batch = Batch::new();
     for (opt, val) in kept {
+        let present = back
+            .pkg("banip")
+            .and_then(|p| p.get("global", opt))
+            .is_some();
         match val {
             None => {
-                let _: &mut Batch = batch.delete("banip", "global", Some(opt));
+                let _: &mut Batch = batch.delete("banip", "global", Some(opt), present);
             }
             Some(UciValue::Single(s)) => {
                 let _: &mut Batch = batch.set("banip", "global", opt, &s);
             }
             Some(UciValue::List(items)) => {
-                let _: &mut Batch = batch.set_list_as_ucode("banip", "global", opt, &items, false);
+                let _: &mut Batch =
+                    batch.set_list_as_ucode("banip", "global", opt, &items, present);
             }
         }
     }
-    let _: &mut Batch = batch.commit("banip");
-    drop(batch.apply(&*banip.runner).await);
-    true
+    let saved = banip.saved(&batch).await;
+    if !saved {
+        out.push(NOT_WRITTEN.to_owned());
+    }
+    saved
 }
 
 /// Whether banIP has a run under way (`banIP.lock` directory + live `banIP.pid`).
@@ -316,9 +270,7 @@ pub fn busy(root: &Root) -> bool {
     }
     let pid_text = root.read(PIDFILE).ok().flatten().unwrap_or_default();
     let pid = uc::trim(&pid_text);
-    !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && root.exists(format!("/proc/{pid}"))
+    names::digits(pid) && root.exists(format!("/proc/{pid}"))
 }
 
 async fn run_ended(root: &Root, max_ticks: u32, poll: Duration) -> bool {
@@ -331,35 +283,9 @@ async fn run_ended(root: &Root, max_ticks: u32, poll: Duration) -> bool {
     !busy(root)
 }
 
-async fn is_running(bus: &Bus) -> bool {
-    let Ok(r) = bus
-        .call_with_timeout::<_, Value>(
-            "service",
-            "list",
-            &json!({ "name": "banip" }),
-            Duration::from_secs(5),
-        )
-        .await
-    else {
-        return false;
-    };
-    r.get("banip")
-        .and_then(|b| b.get("instances"))
-        .and_then(Value::as_object)
-        .is_some_and(|inst| {
-            inst.values()
-                .any(|i| i.get("running").and_then(Value::as_bool) == Some(true))
-        })
-}
-
 /// `after(ver, from, back, rollback)`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit hook inputs and test timing"
-)]
 pub async fn after<R: Runner + 'static>(
     banip: &Banip<R>,
-    bus: &Bus,
     timing: Timing,
     ver: &str,
     from: Option<&str>,
@@ -407,17 +333,21 @@ pub async fn after<R: Runner + 'static>(
         }
         let conf = Conf::load(&banip.root, &["banip"]);
         banip.drop_allowlist_backup(&conf);
-        let _ = banip
+        if !banip
             .succeeds(
                 Cmd::new(INIT)
                     .arg("restart")
                     .timeout(Duration::from_secs(60)),
             )
-            .await;
+            .await
+        {
+            out.push("banIP restart failed".to_owned());
+            return false;
+        }
         tokio::time::sleep(timing.settle).await;
-        let _ = run_ended(&banip.root, timing.wait, timing.poll).await;
-        if !is_running(bus).await {
-            out.push("banIP isn't running after its restart".to_owned());
+        // In banIP 2, the loader exits and a log monitor can run on its own.
+        if !run_ended(&banip.root, timing.wait, timing.poll).await || !banip.table_loaded().await {
+            out.push("banIP did not finish loading firewall rules after its restart".to_owned());
             return false;
         }
     } else if !enabled(banip) {
@@ -429,45 +359,42 @@ pub async fn after<R: Runner + 'static>(
         super::sync::sync_service(banip, false).await;
     }
     if !rollback && dir_for(Some(ver)).is_some() {
-        mkdir_mode(&banip.root, "/etc/milkflint", 0o755);
-        save_to(&banip.root, INSTALLED, &[("version", format!("{ver}\n"))]);
+        banip.root.mkdir("/etc/milkflint", 0o755);
+        let version = [("version", format!("{ver}\n"))];
+        let _: bool = save_to(&banip.root, INSTALLED, &version);
     }
     true
 }
 
-fn parse_bool(s: &str) -> bool {
-    matches!(s, "true" | "1")
-}
-
 /// Runs one hook function (`before`, `settings_ok`, or `after`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit hook inputs and test timing"
-)]
 pub async fn dispatch<R: Runner + 'static>(
     banip: &Banip<R>,
-    bus: Option<&Bus>,
     timing: Timing,
-    func: &str,
-    ver: &str,
-    from: Option<&str>,
-    back: bool,
-    rollback: bool,
+    asked: &Asked,
     out: &mut impl Write,
 ) -> u8 {
+    let (ver, from) = (asked.ver.as_str(), asked.from.as_deref());
     let mut lines = Vec::new();
-    let ok = match func {
-        "before" => before(banip, ver, from, back),
+    let ok = match asked.func.as_str() {
+        "before" => {
+            let kept = before(banip, ver, from, asked.back);
+            if !kept {
+                lines.push("banIP's settings could not be kept".to_owned());
+            }
+            kept
+        }
         "settings_ok" => true,
         "after" => {
-            if let Some(b) = bus {
-                after(banip, b, timing, ver, from, back, rollback, &mut lines).await
-            } else {
-                let b = Bus::start(Vec::new());
-                let res = after(banip, &b, timing, ver, from, back, rollback, &mut lines).await;
-                b.stop();
-                res
-            }
+            after(
+                banip,
+                timing,
+                ver,
+                from,
+                asked.back,
+                asked.rollback,
+                &mut lines,
+            )
+            .await
         }
         _ => return 2,
     };
@@ -477,39 +404,12 @@ pub async fn dispatch<R: Runner + 'static>(
     u8::from(!ok)
 }
 
-/// CLI entry point for `/usr/libexec/milkflint/pkg-update.d/banip`.
-///
-/// Usage: `banip <before|settings_ok|after> <ver> [from] [back] [rollback]`
+/// `/usr/libexec/milkflint/pkg-update.d/banip` (its arguments: [`Asked`]).
 pub fn main(args: &[OsString], out: &mut impl Write) -> u8 {
-    let arg = |i: usize| {
-        args.get(i)
-            .map_or_else(String::new, |a| a.to_string_lossy().into_owned())
-    };
-    let (func, ver, from_s, back_s, roll_s) = (arg(0), arg(1), arg(2), arg(3), arg(4));
-    if func.is_empty() || ver.is_empty() {
-        return 2;
-    }
-    let from = (!from_s.is_empty() && from_s != "-").then_some(from_s.as_str());
-    let back = parse_bool(&back_s);
-    let rollback = parse_bool(&roll_s);
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let banip = Banip::new(Root::system(), SystemRunner, Arc::new(SystemClock));
-    rt.block_on(dispatch(
-        &banip,
-        None,
-        Timing::default(),
-        &func,
-        &ver,
-        from,
-        back,
-        rollback,
-        out,
-    ))
+    Asked::new(args).map_or(2, |asked| {
+        let banip = Banip::new(Host::system());
+        block_on(dispatch(&banip, Timing::default(), &asked, out)).unwrap_or(1)
+    })
 }
 
 #[cfg(test)]
@@ -522,13 +422,9 @@ pub fn main(args: &[OsString], out: &mut impl Write) -> u8 {
     reason = "tests"
 )]
 mod tests {
-    use milkflint_sys::{FakeClock, FakeRunner, Output};
-    use milkflint_ubus::testing::FakeUbusd;
-    use milkflint_ubus::{ArgType, HandlerError, Object, Policy};
-
-    const SERVICE_LIST: &Policy = &[("name", ArgType::String)];
-
     use super::*;
+    use crate::tests::Doing;
+    use milkflint_sys::{FakeClock, FakeRunner, Output};
 
     fn fast() -> Timing {
         Timing {
@@ -545,19 +441,8 @@ mod tests {
         std::fs::create_dir_all(root.path("/etc/config")).unwrap();
         std::fs::create_dir_all(root.path("/etc/banip")).unwrap();
         std::fs::create_dir_all(root.path("/var/run/milkflint")).unwrap();
-        let banip = Banip::new(root, runner, Arc::new(FakeClock::new(1000)));
+        let banip = Banip::new(Host::new(root, runner, FakeClock::new(1000)));
         (dir, banip)
-    }
-
-    #[test]
-    fn dir_for_rejects_paths() {
-        assert_eq!(
-            dir_for(Some("1.9.1-r1000")),
-            Some(format!("{SNAPSHOTS}/1.9.1-r1000"))
-        );
-        for bad in [None, Some(""), Some("../evil"), Some("a/b"), Some("x\0y")] {
-            assert_eq!(dir_for(bad), None, "{bad:?}");
-        }
     }
 
     #[test]
@@ -603,9 +488,6 @@ mod tests {
 
     #[tokio::test]
     async fn after_stops_what_apk_started_on_an_access_point() {
-        let fake = FakeUbusd::start().unwrap();
-        let client = Bus::start_at(fake.path(), Vec::new());
-        client.connected(Duration::from_secs(5)).await.unwrap();
         // banIP on, the router an access point: its start at boot off, but
         // apk's post-install `/etc/init.d/banip start` left it running
         let (_d, banip) = setup(
@@ -629,7 +511,6 @@ mod tests {
         assert!(
             after(
                 &banip,
-                &client,
                 fast(),
                 "0.1-r1008",
                 Some("0.1-r1007"),
@@ -666,7 +547,6 @@ mod tests {
         assert!(
             after(
                 &off,
-                &client,
                 fast(),
                 "0.1-r1008",
                 Some("0.1-r1007"),
@@ -682,23 +562,18 @@ mod tests {
                 .any(|c| c.ends_with(" stop") || c.ends_with(" restart")),
             "{ran:?}"
         );
-        client.stop();
     }
 
     #[tokio::test]
-    async fn after_restarts_and_checks_procd_running() {
-        let fake = FakeUbusd::start().unwrap();
-        let svc = Object::new("service").method("list", SERVICE_LIST, |_c, _a: Value| async {
-            Ok::<_, HandlerError>(json!({
-                "banip": { "instances": { "instance1": { "running": true } } }
-            }))
-        });
-        let server = Bus::start_at(fake.path(), vec![svc]);
-        server.connected(Duration::from_secs(5)).await.unwrap();
-        let client = Bus::start_at(fake.path(), Vec::new());
-        client.connected(Duration::from_secs(5)).await.unwrap();
-
-        let (_d, banip) = setup(FakeRunner::new().answer(INIT, Output::ok("")));
+    async fn after_restarts_and_checks_the_firewall() {
+        let (_d, banip) = setup(
+            FakeRunner::new()
+                .answer(&format!("{INIT} restart"), Output::ok(""))
+                .answer(
+                    "/usr/sbin/nft -t list chain inet banIP _reject",
+                    Output::ok(""),
+                ),
+        );
         std::fs::write(
             banip.root.path("/etc/config/banip"),
             "config banip 'global'\n\toption ban_enabled '1'\n",
@@ -728,7 +603,6 @@ mod tests {
         assert!(
             after(
                 &banip,
-                &client,
                 fast(),
                 "0.1-r1008",
                 Some("0.1-r1007"),
@@ -753,35 +627,273 @@ mod tests {
                 .as_deref(),
             Some("0.1-r1008\n")
         );
+    }
 
-        // When procd says not running, after() fails.
-        server.stop();
-        let stopped_svc =
-            Object::new("service").method("list", SERVICE_LIST, |_c, _a: Value| async {
-                Ok::<_, HandlerError>(json!({ "banip": { "instances": {} } }))
-            });
-        let fake2 = FakeUbusd::start().unwrap();
-        let server2 = Bus::start_at(fake2.path(), vec![stopped_svc]);
-        server2.connected(Duration::from_secs(5)).await.unwrap();
-        let client2 = Bus::start_at(fake2.path(), Vec::new());
-        client2.connected(Duration::from_secs(5)).await.unwrap();
-        out.clear();
-        assert!(
-            !after(
-                &banip,
-                &client2,
-                fast(),
-                "0.1-r1009",
-                Some("0.1-r1008"),
-                false,
-                false,
-                &mut out
-            )
-            .await
+    #[tokio::test]
+    async fn after_rejects_a_failed_restart_or_missing_rules() {
+        for (runner, reason) in [
+            (
+                FakeRunner::new().answer("/usr/sbin/nft", Output::ok("")),
+                "restart failed",
+            ),
+            (
+                FakeRunner::new().answer(INIT, Output::ok("")),
+                "firewall rules",
+            ),
+        ] {
+            let (_d, banip) = setup(runner);
+            std::fs::write(banip.root.path(WAS), "1").unwrap();
+            let mut out = Vec::new();
+            assert!(!after(&banip, fast(), "2.0.1-r1002", None, false, false, &mut out).await);
+            assert!(out.iter().any(|line| line.contains(reason)), "{out:?}");
+            assert!(!banip.root.exists(INSTALLED));
+        }
+    }
+
+    fn put<R>(banip: &Banip<R>, path: &str, text: &str) {
+        let at = banip.root.path(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+
+    /// One call as the updater makes it: whether it was fine, and what it said.
+    async fn asked<R: Runner + 'static>(banip: &Banip<R>, line: &str) -> (u8, String) {
+        let args: Vec<OsString> = line.split(' ').map(OsString::from).collect();
+        let mut out = Vec::new();
+        let code = dispatch(banip, fast(), &Asked::new(&args).unwrap(), &mut out).await;
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    const CONFIG: &str = "/etc/config/banip";
+
+    fn marked(on: u8, marker: &str) -> String {
+        format!(
+            "config banip 'global'\n\toption ban_enabled '{on}'\n\toption ban_marker '{marker}'\n"
+        )
+    }
+
+    /// A full flash: without its settings kept there's no way back, so the
+    /// update isn't made.
+    #[tokio::test]
+    async fn settings_that_cannot_be_kept_stop_the_update() {
+        let (_d, banip) = setup(FakeRunner::new());
+        put(&banip, CONFIG, &marked(0, "new"));
+        // a file where their folder should be made
+        put(&banip, &format!("{SNAPSHOTS}/1.0.new"), "");
+        put(
+            &banip,
+            &format!("{SNAPSHOTS}/1.0/config:banip"),
+            &marked(0, "old"),
         );
-        assert!(out.iter().any(|l| l.contains("isn't running")));
-        client.stop();
-        client2.stop();
-        server2.stop();
+        let (code, said) = asked(&banip, "before 1.1 1.0 false false").await;
+        assert_eq!(
+            (code, said.as_str()),
+            (1, "banIP's settings could not be kept\n")
+        );
+        let (code, _) = asked(&banip, "after 1.0 1.0 false true").await;
+        assert_eq!(code, 0);
+        assert_eq!(banip.root.read_or_empty(CONFIG), marked(0, "new"));
+    }
+
+    /// The old version is back, but its settings aren't: said.
+    #[tokio::test]
+    async fn settings_that_cannot_be_put_back_are_said_to_stay() {
+        for path in [CONFIG, "/etc/banip/banip.feeds"] {
+            let (_d, banip) = setup(FakeRunner::new());
+            put(&banip, CONFIG, &marked(0, "old"));
+            put(&banip, "/etc/banip/banip.feeds", "{}");
+            let (code, _) = asked(&banip, "before 1.1 1.0 false false").await;
+            assert_eq!(code, 0);
+            crate::tests::full_flash(&banip.root, path);
+            let (code, said) = asked(&banip, "after 1.0 1.1 false true").await;
+            assert_eq!(
+                (code, said.as_str()),
+                (0, "banIP's settings could not all be written\n"),
+                "{path}"
+            );
+        }
+    }
+
+    fn seen(banip: &Banip<FakeRunner>) -> Vec<String> {
+        banip.runner.seen().iter().map(Cmd::display).collect()
+    }
+
+    /// Back to the version before: its settings only while nothing has been
+    /// changed since, and banIP on or off, and the open ports, as they are now.
+    #[tokio::test]
+    async fn an_older_version_gets_its_settings_back_unless_changed_since() {
+        let ports = "\tlist ban_allowflag 'tcp'\n\tlist ban_allowflag '22'\n";
+        let router = |runner: FakeRunner| {
+            let (dir, banip) = setup(runner);
+            put(&banip, CONFIG, &marked(1, "one"));
+            put(&banip, "/etc/banip/banip.feeds", "{ \"one\": 1 }");
+            put(&banip, "/etc/banip/notes.txt", "x");
+            (dir, banip)
+        };
+        for changed in [false, true] {
+            let saves = FakeRunner::new().answer("/sbin/uci batch", Output::ok(""));
+            let (_d, banip) = router(saves);
+            assert_eq!(asked(&banip, "before 2.0 1.0").await, (0, String::new()));
+            // 2.0 is on, and has its own settings
+            put(&banip, WAS, "0");
+            put(&banip, CONFIG, &(marked(0, "two") + ports));
+            put(&banip, "/etc/banip/banip.feeds", "{ \"two\": 2 }");
+            assert_eq!(asked(&banip, "after 2.0 1.0").await, (0, String::new()));
+            if changed {
+                put(&banip, "/etc/banip/banip.feeds", "{ \"mine\": 3 }");
+            }
+            assert_eq!(
+                asked(&banip, "before 1.0 2.0 true").await,
+                (0, String::new())
+            );
+            let (code, said) = asked(&banip, "after 1.0 2.0 true").await;
+            assert_eq!(code, 0);
+            let feeds = banip.root.read_or_empty("/etc/banip/banip.feeds");
+            if changed {
+                assert_eq!(
+                    said,
+                    "banIP's settings kept as they are (changed since 2.0 was installed, or not known)\n"
+                );
+                assert_eq!(feeds, "{ \"mine\": 3 }");
+                assert!(!seen(&banip).contains(&"/sbin/uci batch".to_owned()));
+                continue;
+            }
+            assert_eq!(
+                said,
+                "banIP 1.0's own settings back, unchanged since 2.0 was installed\n"
+            );
+            assert_eq!(feeds, "{ \"one\": 1 }");
+            assert_eq!(banip.root.read_or_empty(CONFIG), marked(1, "one"));
+            let batches: String = banip.runner.seen().iter().map(Cmd::stdin_text).collect();
+            assert_eq!(
+                batches,
+                "set banip.global.ban_enabled='0'\n\
+                 set banip.global.ban_allowflag='tcp'\n\
+                 add_list banip.global.ban_allowflag='22'\ncommit banip\n"
+            );
+        }
+        // one more settings file than it was installed with counts as changed
+        let (_d, banip) = router(FakeRunner::new());
+        put(&banip, WAS, "0");
+        let _ = asked(&banip, "after 2.0 1.0").await;
+        put(&banip, "/etc/banip/banip.hook.json", "{}");
+        let _ = asked(&banip, "before 1.0 2.0 true").await;
+        assert_eq!(banip.root.read_or_empty(UNCHANGED), "0");
+    }
+
+    /// Going back, the ports are as they are now: none said while the kept
+    /// settings have none either, and those of now instead of the kept ones.
+    #[tokio::test]
+    async fn the_ports_of_now_go_with_the_settings_put_back() {
+        let ports = |all: &[&str]| {
+            let lines = all.iter().map(|p| format!("\tlist ban_allowflag '{p}'\n"));
+            lines.collect::<Vec<_>>().concat()
+        };
+        for (kept, now) in [
+            (&[][..], &[][..]),
+            (&["22"], &[]),
+            (&["22"], &["80"]),
+            (&["tcp", "22"], &["80"]),
+            (&[], &["tcp", "80"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = Root::at(dir.path());
+            let programs = Doing::new(FakeRunner::new()).saving(&root);
+            let banip = Banip::new(Host::new(root, programs, FakeClock::new(1000)));
+            put(&banip, CONFIG, &(marked(0, "one") + &ports(kept)));
+            assert_eq!(asked(&banip, "before 1.0 1.0").await.0, 0);
+            put(&banip, CONFIG, &(marked(0, "two") + &ports(now)));
+            let back = asked(&banip, "after 1.0 1.0 false true").await;
+            assert_eq!(back, (0, String::new()), "{kept:?} {now:?}");
+            let conf = Conf::load(&banip.root, &["banip"]);
+            assert_eq!(conf.list("banip", "global", "ban_allowflag"), now);
+            let marker = conf.text("banip", "global", "ban_marker");
+            assert_eq!(marker.as_deref(), Some("one"));
+        }
+    }
+
+    /// The same version put on again after a failure: its settings from just
+    /// before, without the ports it opened since not being saved unnoticed.
+    #[tokio::test]
+    async fn a_rollback_that_cannot_save_everything_says_so() {
+        let (_d, banip) = setup(FakeRunner::new());
+        put(&banip, CONFIG, &marked(0, "one"));
+        assert_eq!(asked(&banip, "before 1.0 1.0").await.0, 0);
+        assert_eq!(
+            asked(&banip, "after 1.0 1.0 false true").await,
+            (0, "banIP's settings could not all be written\n".to_owned())
+        );
+        assert!(!banip.root.exists(INSTALLED), "a rollback installs nothing");
+        // versions nothing was kept for
+        for ver in ["3.0", "a/b"] {
+            assert_eq!(
+                asked(&banip, &format!("after {ver} 1.0 false true")).await,
+                (0, format!("no settings kept for banIP {ver}\n"))
+            );
+        }
+        assert_eq!(asked(&banip, "settings_ok 1.0").await, (0, String::new()));
+        assert_eq!(asked(&banip, "other 1.0").await, (2, String::new()));
+    }
+
+    /// What was kept of the versions before goes, but for the newest; a
+    /// file that's no setting isn't put back.
+    #[tokio::test]
+    async fn older_versions_settings_make_room() {
+        let (_d, banip) = setup(FakeRunner::new());
+        put(&banip, CONFIG, &marked(0, "now"));
+        for (n, old) in ["0.7", "0.8", "0.9"].into_iter().enumerate() {
+            put(
+                &banip,
+                &format!("{SNAPSHOTS}/{old}/config:banip"),
+                &marked(0, old),
+            );
+            put(&banip, &format!("{SNAPSHOTS}/{old}/version"), old);
+            let age = Duration::from_secs(1000 - n as u64);
+            let dir = std::fs::File::open(banip.root.path(format!("{SNAPSHOTS}/{old}"))).unwrap();
+            dir.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        assert_eq!(asked(&banip, "before 1.1 1.0").await.0, 0);
+        assert_eq!(banip.root.list(SNAPSHOTS), ["0.9", "1.0"]);
+        assert_eq!(
+            asked(&banip, "after 0.9 1.0 false true").await,
+            (0, String::new())
+        );
+        assert_eq!(banip.root.read_or_empty(CONFIG), marked(0, "0.9"));
+        assert_eq!(banip.root.list("/etc/banip"), Vec::<String>::new());
+    }
+
+    /// Nothing known of the version that's on: nothing to keep.
+    #[tokio::test]
+    async fn an_update_from_nowhere() {
+        let (_d, banip) = setup(FakeRunner::new());
+        for from in ["-", "../x"] {
+            assert_eq!(asked(&banip, &format!("before 1.0 {from}")).await.0, 0);
+            assert!(!banip.root.exists(SNAPSHOTS));
+        }
+    }
+
+    /// apk's own start of banIP that doesn't end is said, and waited for only
+    /// so long.
+    #[tokio::test]
+    async fn a_run_that_does_not_end() {
+        let (_d, banip) =
+            setup(FakeRunner::new().answer(&format!("{INIT} restart"), Output::ok("")));
+        put(&banip, WAS, "1");
+        put(&banip, "/var/run/banIP/banIP.lock/x", "");
+        assert!(!busy(&banip.root), "a lock without a run");
+        for not_running in ["", "x", "999"] {
+            put(&banip, PIDFILE, not_running);
+            assert!(!busy(&banip.root), "{not_running}");
+        }
+        put(&banip, PIDFILE, "41\n");
+        put(&banip, "/proc/41/comm", "sh");
+        let (code, said) = asked(&banip, "after 2.0 1.0").await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            said,
+            "banIP's own start was still running after 2 s\n\
+             banIP did not finish loading firewall rules after its restart\n"
+        );
     }
 }

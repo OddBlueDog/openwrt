@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
 use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
 
-use milkflint_sys::{FakeRunner, Lines, RawLines};
+use milkflint_sys::{FakeClock, FakeRunner, Lines, RawLines, Root};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::tailscale::local::testing::FakeTailscaled;
+use crate::tests::{Answers, ran};
+use milkflint_ubus::testing::Served;
 
 const ON: &str = "config tailscale 'tailscale'\n\toption enabled '1'\n\toption share '1'\n\tlist share_net 'lan'\n";
 const LINK: &str = "https://login.tailscale.com/a/0123";
@@ -56,20 +61,22 @@ fn router(milkflint: &str) -> (tempfile::TempDir, Root) {
     (dir, root)
 }
 
+/// The page's calls on `root`.
+fn on<R: Runner>(root: Root, runner: R) -> Env<R> {
+    Env::new(Host::new(root, runner, FakeClock::new(0)))
+}
+
 /// An `Env` that doesn't wait long for anything.
 fn quick<R: Runner>(root: Root, runner: R) -> Env<R> {
-    let mut env = Env::new(root, runner);
+    let mut env = on(root, runner);
     env.pace = Pace {
         start: Duration::from_millis(50),
         link: Duration::from_secs(2),
+        replaced: Duration::from_millis(300),
         key: Duration::from_secs(2),
         step: Duration::from_millis(5),
     };
     env
-}
-
-fn ran(r: &FakeRunner) -> Vec<String> {
-    r.seen().iter().map(Cmd::display).collect()
 }
 
 fn running() -> String {
@@ -94,7 +101,7 @@ async fn turned_off_nothing_is_asked() {
     let (_dir, root) = router("config tailscale 'tailscale'\n\toption enabled '0'\n");
     let fake = FakeTailscaled::listen(&root);
     fake.answer("status", &running());
-    let s = Env::new(root, FakeRunner::new()).status().await;
+    let s = on(root, FakeRunner::new()).status().await;
     assert_eq!((s.installed, s.state), (true, State::Off));
     assert_eq!(s.me, None);
     assert!(fake.asked.lock().unwrap().is_empty());
@@ -103,7 +110,7 @@ async fn turned_off_nothing_is_asked() {
 #[tokio::test]
 async fn set_up_by_hand_before_the_page_was() {
     let (_dir, root) = router("config mode 'mode'\n");
-    let env = Env::new(root.clone(), FakeRunner::new());
+    let env = on(root.clone(), FakeRunner::new());
     assert!(!env.status().await.by_hand, "it isn't running");
     FakeTailscaled::listen(&root).answer("status", &running());
     let s = env.status().await;
@@ -114,14 +121,14 @@ async fn set_up_by_hand_before_the_page_was() {
 async fn not_in_the_firmware() {
     let (_dir, root) = router(ON);
     std::fs::remove_file(root.path(TAILSCALE)).unwrap();
-    let s = Env::new(root, FakeRunner::new()).status().await;
+    let s = on(root, FakeRunner::new()).status().await;
     assert_eq!((s.installed, s.state), (false, State::Off));
 }
 
 #[tokio::test]
 async fn starting_until_it_answers_then_where_it_stands() {
     let (_dir, root) = router(ON);
-    let env = Env::new(root.clone(), FakeRunner::new());
+    let env = on(root.clone(), FakeRunner::new());
     assert_eq!(env.status().await.state, State::Starting);
 
     FakeTailscaled::listen(&root).answer("status", &running());
@@ -139,7 +146,7 @@ async fn starting_until_it_answers_then_where_it_stands() {
 async fn whether_the_settings_are_in_place() {
     let (_dir, root) = router(ON);
     FakeTailscaled::listen(&root).answer("status", &running());
-    let env = Env::new(root.clone(), FakeRunner::new());
+    let env = on(root.clone(), FakeRunner::new());
     let told = |flags: Vec<String>, error: Option<&str>| {
         let v = serde_json::to_value(Told {
             id: "nSELF".into(),
@@ -152,8 +159,9 @@ async fn whether_the_settings_are_in_place() {
     let applied = env.status().await.applied.unwrap();
     assert_eq!((applied.ok, applied.error), (true, None));
 
-    told(vec!["--ssh=true".into()], None);
-    assert!(!env.status().await.applied.unwrap().ok, "saved since");
+    told(vec!["--ssh=true".into()], Some("old settings refused"));
+    let applied = env.status().await.applied.unwrap();
+    assert_eq!((applied.ok, applied.error), (false, None), "saved since");
 
     told(env.settings().flags(), Some("no node found"));
     let applied = env.status().await.applied.unwrap();
@@ -168,8 +176,9 @@ async fn an_exit_node_counts_as_gone_only_once_tailscale_was_told_of_it() {
     let (_dir, root) = router(&format!(
         "{ON}\toption use_exit '1'\n\toption exit_node '100.64.0.9'\n"
     ));
-    FakeTailscaled::listen(&root).answer("status", &running());
-    let env = Env::new(root.clone(), FakeRunner::new());
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &running());
+    let env = on(root.clone(), FakeRunner::new());
     assert_eq!(env.status().await.exit_node, None, "chosen a moment ago");
     let told = Told {
         id: "nSELF".into(),
@@ -183,6 +192,13 @@ async fn an_exit_node_counts_as_gone_only_once_tailscale_was_told_of_it() {
         (node.address.as_deref(), node.gone),
         (Some("100.64.0.9"), true)
     );
+    fake.answer("status", &running().replace("nSELF", "new-router-id"));
+    let status = env.status().await;
+    assert!(!status.applied.unwrap().ok);
+    assert_eq!(
+        status.exit_node, None,
+        "the keeper hasn't visited this tailnet"
+    );
 }
 
 // ---- signing in ------------------------------------------------------------
@@ -192,7 +208,7 @@ async fn an_exit_node_counts_as_gone_only_once_tailscale_was_told_of_it() {
 async fn the_status_says_a_link_is_waiting_but_not_which() {
     let (_dir, root) = router(ON);
     let fake = FakeTailscaled::listen(&root);
-    let env = Env::new(root, FakeRunner::new());
+    let env = on(root, FakeRunner::new());
     for (url, given) in [(LINK, Some(LINK)), ("", None)] {
         fake.answer("status", &needs_login(url, false));
         let s = env.status().await;
@@ -280,9 +296,41 @@ async fn a_new_key_while_connected_changes_nothing_else() {
     assert_eq!(reply, LoginReply::open(Some(LINK.into())));
     assert_eq!(ran(&env.runner), Vec::<String>::new());
 
-    fake.answer("status", &running());
     env.pace.link = Duration::from_millis(20);
+    fake.answer("status", &running());
     assert_eq!(env.login(renew()).await.error, Some("timeout"));
+}
+
+/// tailscaled gives the link nobody has opened yet again, unless it's days old.
+#[tokio::test]
+async fn a_second_renewal_gives_the_link_that_is_good_now() {
+    const NEXT: &str = "https://login.tailscale.com/a/4567";
+    let (_dir, root) = router(ON);
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("login-interactive", "");
+    let status =
+        |url: &str| running().replace("\"AuthURL\":\"\"", &format!("\"AuthURL\":\"{url}\""));
+    // still waiting for someone; too old, so replaced; and used meanwhile,
+    // with the next one a while after
+    for (then, given) in [
+        (vec![], LINK),
+        (vec![(50, NEXT)], NEXT),
+        (vec![(50, ""), (500, NEXT)], NEXT),
+    ] {
+        fake.answer("status", &status(LINK));
+        let env = quick(root.clone(), FakeRunner::new());
+        let args = LoginArgs {
+            auth_key: None,
+            renew: Some(true),
+        };
+        let (reply, ()) = tokio::join!(env.login(args), async {
+            for (ms, url) in then {
+                sleep(Duration::from_millis(ms)).await;
+                fake.answer("status", &status(url));
+            }
+        });
+        assert_eq!(reply, LoginReply::open(Some(given.into())));
+    }
 }
 
 #[tokio::test]
@@ -297,7 +345,7 @@ async fn every_setting_goes_along_and_an_expired_key_is_replaced() {
         (false, Some(true), true),
     ] {
         fake.answer("status", &needs_login("", have_key));
-        let env = Env::new(
+        let env = on(
             root.clone(),
             FakeRunner::new().answer(TAILSCALE, Output::ok("")),
         );
@@ -321,7 +369,7 @@ async fn every_setting_goes_along_and_an_expired_key_is_replaced() {
 async fn a_key_goes_to_stdin_and_nowhere_else() {
     let (_dir, root) = router(ON);
     FakeTailscaled::listen(&root).answer("status", &needs_login("", false));
-    let env = Env::new(
+    let env = on(
         root,
         FakeRunner::new().answer(
             TAILSCALE,
@@ -349,7 +397,7 @@ async fn a_key_goes_to_stdin_and_nowhere_else() {
 async fn a_key_of_nothing_but_spaces_is_none() {
     let (_dir, root) = router(ON);
     FakeTailscaled::listen(&root).answer("status", &needs_login("", false));
-    let env = Env::new(root, FakeRunner::new().answer(TAILSCALE, Output::ok("")));
+    let env = on(root, FakeRunner::new().answer(TAILSCALE, Output::ok("")));
     let args = LoginArgs {
         auth_key: Some(SecretString::new(" \n".into())),
         renew: None,
@@ -363,6 +411,12 @@ async fn out_of_time_but_only_waiting_for_someone() {
     let late = "timeout waiting for Tailscale service to enter a Running state";
     let (_dir, root) = router(ON);
     let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &needs_login(LINK, false));
+    let env = on(
+        root.clone(),
+        FakeRunner::new().answer(TAILSCALE, Output::failed(1, late)),
+    );
+    assert_eq!(env.login(LoginArgs::default()).await.error, Some("timeout"));
     let state = |s: &str| json!({ "BackendState": s, "HaveNodeKey": true }).to_string();
     for (stands, reply) in [
         (state("NeedsMachineAuth"), LoginReply::open(None)),
@@ -374,7 +428,7 @@ async fn out_of_time_but_only_waiting_for_someone() {
         (state("Starting"), LoginReply::failed("timeout", None)),
     ] {
         fake.answer("status", &stands);
-        let env = Env::new(
+        let env = on(
             root.clone(),
             FakeRunner::new().answer(TAILSCALE, Output::failed(1, late)),
         );
@@ -394,7 +448,7 @@ async fn a_tailnet_without_ssh_is_joined_all_the_same() {
     let runner = FakeRunner::new()
         .answer(TAILSCALE, Output::failed(1, no))
         .answer(TAILSCALE, Output::ok(""));
-    let env = Env::new(root, runner);
+    let env = on(root, runner);
     assert!(env.login(LoginArgs::default()).await.ok);
     let ran = ran(&env.runner);
     assert_eq!(ran.len(), 2);
@@ -405,7 +459,7 @@ async fn a_tailnet_without_ssh_is_joined_all_the_same() {
 async fn a_control_server_that_cant_be_used_isnt_swapped_for_tailscales() {
     let (_dir, root) = router(&format!("{ON}\toption login_server 'hs.example.com'\n"));
     FakeTailscaled::listen(&root).answer("status", &needs_login("", false));
-    let env = Env::new(root, FakeRunner::new());
+    let env = on(root, FakeRunner::new());
     assert_eq!(env.login(LoginArgs::default()).await.error, Some("server"));
     assert_eq!(ran(&env.runner), Vec::<String>::new());
 }
@@ -419,6 +473,36 @@ fn a_complaint_never_repeats_the_key() {
         "invalid key: \u{2026} not valid"
     );
     assert_eq!(complaint(&Output::failed(1, ""), None), "it gave no reason");
+}
+
+#[tokio::test]
+async fn a_sign_in_tried_again_gives_the_link_nobody_opened() {
+    #[derive(Debug)]
+    struct HangingRunner;
+    impl Runner for HangingRunner {
+        async fn run(&self, _cmd: Cmd) -> io::Result<Output> {
+            sleep(Duration::from_secs(5)).await;
+            Ok(Output::failed(1, "timeout"))
+        }
+        fn start(&self, _cmd: Cmd) -> io::Result<()> {
+            Ok(())
+        }
+        fn lines(&self, _cmd: Cmd) -> io::Result<Lines> {
+            Err(io::Error::other("unused"))
+        }
+        fn raw_lines(&self, _cmd: Cmd) -> io::Result<RawLines> {
+            Err(io::Error::other("unused"))
+        }
+    }
+    let (_dir, root) = router(ON);
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &needs_login(LINK, false));
+    let mut hanging = on(root, HangingRunner);
+    hanging.pace.step = Duration::from_millis(5);
+    hanging.pace.replaced = Duration::from_millis(25);
+    hanging.pace.link = Duration::from_millis(300);
+    let reply = hanging.login(LoginArgs::default()).await;
+    assert_eq!(reply, LoginReply::open(Some(LINK.into())));
 }
 
 /// A Go program's crash as it was seen on a router, under a limit it can't
@@ -448,7 +532,7 @@ fn a_crash_is_called_one_and_says_what_of() {
 #[tokio::test]
 async fn signing_in_that_doesnt_work_says_why() {
     let (_dir, root) = router("config tailscale 'tailscale'\n");
-    let env = Env::new(root, FakeRunner::new());
+    let env = on(root, FakeRunner::new());
     assert_eq!(env.login(LoginArgs::default()).await.error, Some("off"));
 
     let refused = finished(Some(&Output::failed(1, "no\n")), None);
@@ -482,7 +566,7 @@ async fn tailscaled_that_never_answers() {
 #[tokio::test]
 async fn signing_out() {
     let (_dir, root) = router(ON);
-    let env = Env::new(
+    let env = on(
         root,
         FakeRunner::new().answer("/usr/sbin/tailscale logout", Output::ok("")),
     );
@@ -502,55 +586,125 @@ fn sets(r: &FakeRunner) -> Vec<String> {
     ran(r).iter().filter_map(set).collect()
 }
 
+/// `tailscale set` in a tailnet, as tailscaled 1.106 takes and refuses it:
+/// all of a call's flags or none, checked with the settings it already has.
+/// `--exit-node-allow-lan-access` needs no exit node there; only `tailscale
+/// up` wants one with it.
+#[derive(Debug, Default)]
+struct Tailnet {
+    has_exit: bool,
+    has_ssh: bool,
+    prefs: std::sync::Mutex<BTreeMap<String, String>>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Tailnet {
+    fn has(&self, flag: &str, value: &str) -> bool {
+        self.prefs
+            .lock()
+            .unwrap()
+            .get(flag)
+            .is_some_and(|v| v == value)
+    }
+
+    fn run(&self, cmd: &Cmd) -> Output {
+        let line = cmd.display();
+        let flags = line.strip_prefix("/usr/sbin/tailscale set ").unwrap();
+        self.calls.lock().unwrap().push(flags.to_owned());
+        let mut new = self.prefs.lock().unwrap().clone();
+        for f in flags.split(' ') {
+            let (flag, value) = f.split_once('=').unwrap();
+            if flag == "--exit-node" && value.parse::<IpAddr>().is_ok() && !self.has_exit {
+                return Output::failed(1, format!("no node found in netmap with IP {value}"));
+            }
+            drop(new.insert(flag.to_owned(), value.to_owned()));
+        }
+        let is = |flag: &str, value: &str| new.get(flag).is_some_and(|v| v == value);
+        let mut errors = Vec::new();
+        if is("--ssh", "true") && !self.has_ssh {
+            errors.push(NO_SSH);
+        }
+        if is("--advertise-exit-node", "true") && !is("--exit-node", "") {
+            errors.push("Cannot advertise an exit node and use an exit node at the same time.");
+        }
+        if errors.is_empty() {
+            *self.prefs.lock().unwrap() = new;
+            return Output::ok("");
+        }
+        Output::failed(1, errors.join("\n"))
+    }
+}
+
+const NO_SSH: &str = "Unable to enable local Tailscale SSH server; not enabled on Tailnet.";
+
 #[tokio::test]
 async fn what_the_tailnet_doesnt_have_holds_back_nothing_else() {
     let (_dir, root) = router(&format!(
-        "{ON}\toption use_exit '1'\n\toption exit_node '100.64.0.9'\n\toption ssh '1'\n"
+        "{ON}\toption hostname 'attic'\n\toption use_exit '1'\n\toption exit_node '100.64.0.9'\n\toption ssh '1'\n"
     ));
-    let gone = || Output::failed(1, "no node found in netmap with IP 100.64.0.9\n");
-    let no_ssh = || Output::failed(1, "SSH server; not enabled on Tailnet.");
-    let ok = || Output::ok("");
-    for (answers, said) in [
-        (vec![ok()], None),
-        (
-            vec![gone(), ok(), gone(), ok()],
-            Some("no node found in netmap with IP 100.64.0.9"),
-        ),
-        (
-            vec![no_ssh(), ok(), ok(), no_ssh()],
-            Some("SSH server; not enabled on Tailnet."),
-        ),
-        (
-            vec![gone(), ok(), gone(), no_ssh()],
-            Some("no node found in netmap with IP 100.64.0.9; SSH server; not enabled on Tailnet."),
-        ),
-        // all's well by the time they're told one by one
-        (vec![gone(), ok(), ok(), ok()], None),
+    let gone = "no node found in netmap with IP 100.64.0.9";
+    let both = format!("{NO_SSH}; {gone}");
+    for (has_exit, has_ssh, said) in [
+        (true, true, None),
+        (false, true, Some(gone)),
+        (true, false, Some(NO_SSH)),
+        (false, false, Some(both.as_str())),
     ] {
-        let calls = answers.len();
-        let runner = answers
-            .into_iter()
-            .fold(FakeRunner::new(), |r, a| r.answer(TAILSCALE, a));
-        let env = Env::new(root.clone(), runner);
-        assert_eq!(env.tell(&env.settings()).await.as_deref(), said);
-        let sets = sets(&env.runner);
-        assert_eq!(sets.len(), calls);
-        if let [all, rest, node, ssh] = sets.as_slice() {
-            assert!(all.contains("--exit-node=100.64.0.9") && all.contains("--ssh=true"));
-            assert!(rest.contains("--advertise-routes=192.168.1.0/24"));
-            assert!(!rest.contains("--exit-node=") && !rest.contains("--ssh="));
-            assert_eq!(
-                (node.as_str(), ssh.as_str()),
-                ("--exit-node=100.64.0.9", "--ssh=true")
-            );
+        // SSH is on already when signing in turned it on, or the tailnet's
+        // policy had it then
+        for ssh_before in ["false", "true"] {
+            let what = format!("exit {has_exit}, SSH {has_ssh}, before {ssh_before}");
+            let before = [("--ssh", ssh_before), ("--exit-node", "100.64.0.7")];
+            let now = Arc::new(Tailnet {
+                has_exit,
+                has_ssh,
+                prefs: std::sync::Mutex::new(
+                    before.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+                ),
+                ..Tailnet::default()
+            });
+            let tailscale = Arc::clone(&now);
+            let runner = Answers::new(move |cmd| Some(tailscale.run(cmd)));
+            let env = on(root.clone(), runner);
+            assert_eq!(env.tell(&env.settings()).await.as_deref(), said, "{what}");
+            assert!(now.has("--hostname", "attic"), "{what}");
+            assert!(now.has("--advertise-routes", "192.168.1.0/24"), "{what}");
+            // the home network's own way is kept with any exit node, and
+            // the old one stays while the new one can't be had
+            assert!(now.has("--exit-node-allow-lan-access", "true"), "{what}");
+            let node = if has_exit { "100.64.0.9" } else { "100.64.0.7" };
+            assert!(now.has("--exit-node", node), "{what}");
+            assert_eq!(now.has("--ssh", "true"), has_ssh, "{what}");
+            let calls = now.calls.lock().unwrap().len();
+            assert_eq!(calls, if said.is_none() { 1 } else { 4 }, "{what}");
         }
     }
 }
 
 #[tokio::test]
+async fn all_is_well_by_the_time_they_are_told_one_by_one() {
+    let (_dir, root) = router(&format!(
+        "{ON}\toption use_exit '1'\n\toption exit_node '100.64.0.9'\n\toption ssh '1'\n"
+    ));
+    let runner = FakeRunner::new()
+        .answer(TAILSCALE, Output::failed(1, "starting"))
+        .answer(TAILSCALE, Output::ok(""))
+        .answer(TAILSCALE, Output::ok(""))
+        .answer(TAILSCALE, Output::ok(""));
+    let env = on(root, runner);
+    assert_eq!(env.tell(&env.settings()).await, None);
+    let sets = sets(&env.runner);
+    assert_eq!(sets.len(), 4);
+    assert!(sets[0].contains("--exit-node=100.64.0.9") && sets[0].contains("--ssh=true"));
+    assert_eq!(sets[1], "--ssh=true");
+    assert!(!sets[2].contains("--exit-node=") && !sets[2].contains("--ssh="));
+    assert_eq!(sets[3], "--exit-node=100.64.0.9");
+}
+
+#[tokio::test]
 async fn a_refusal_with_nothing_to_tell_apart() {
     let (_dir, root) = router(ON);
-    let env = Env::new(
+    let env = on(
         root,
         FakeRunner::new().answer(TAILSCALE, Output::failed(1, "no")),
     );
@@ -612,7 +766,7 @@ async fn a_check_with_its_relays_named() {
             Output::ok(report.to_string()),
         )
         .answer(TAILSCALE, Output::ok("not json"));
-    let env = Env::new(root, runner);
+    let env = on(root, runner);
     let c = env.check().await;
     assert!(c.ok && c.udp);
     assert_eq!(c.relays[0].name, "London");
@@ -624,29 +778,85 @@ async fn a_check_with_its_relays_named() {
 #[tokio::test]
 async fn the_pages_object() {
     let (_dir, root) = router(ON);
-    FakeTailscaled::listen(&root).answer("status", &running());
-    let ubusd = milkflint_ubus::testing::FakeUbusd::start().unwrap();
-    let wait = Duration::from_secs(5);
-    let server = milkflint_ubus::Bus::start_at(
-        ubusd.path(),
-        crate::tailscale::objects_with(Env::new(root, FakeRunner::new())),
-    );
-    server.connected(wait).await.unwrap();
-    let page = milkflint_ubus::Bus::start_at(ubusd.path(), Vec::new());
-    page.connected(wait).await.unwrap();
-    let call = |method: &'static str, args: Value| {
-        let page = page.clone();
-        async move {
-            page.call::<_, Value>("milkflint.tailscale", method, &args)
-                .await
-        }
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &running());
+    let runner = FakeRunner::new()
+        .answer("/usr/sbin/tailscale up", Output::ok(""))
+        .answer("/usr/sbin/tailscale logout", Output::ok(""));
+    let objects = crate::tailscale::objects_with(on(root.clone(), runner));
+    let served = Served::new(objects).await.unwrap();
+    let call = async |method, args| {
+        served
+            .call("milkflint.tailscale", method, args)
+            .await
+            .unwrap()
     };
-    let s = call("status", json!({})).await.unwrap();
+    let s = call("status", json!({})).await;
     assert_eq!(s["state"], "running");
     assert_eq!(s["me"]["addresses"], json!(["100.64.0.1"]));
     assert_eq!(s["peers"][0]["via"], Value::Null);
-    let e = call("exit_nodes", json!({})).await.unwrap();
-    assert_eq!(e, json!({ "nodes": [] }));
-    let p = call("ping", json!({ "address": "nas" })).await.unwrap();
+    assert_eq!(call("exit_nodes", json!({})).await, json!({ "nodes": [] }));
+    let p = call("ping", json!({ "address": "nas" })).await;
     assert_eq!(p["error"], "address");
+    assert_eq!(call("login", json!({ "auth_key": "k" })).await["ok"], true);
+    assert_eq!(call("logout", json!({})).await["ok"], true);
+    assert_eq!(call("check", json!({})).await["ok"], false);
+    // the link waits for whoever may open it, while Tailscale is on
+    fake.answer("status", &needs_login(LINK, false));
+    assert_eq!(call("link", json!({})).await["auth_url"], LINK);
+    std::fs::write(root.path("/etc/config/milkflint"), "config mode 'mode'\n").unwrap();
+    assert_eq!(call("link", json!({})).await["auth_url"], Value::Null);
+}
+
+#[tokio::test]
+async fn signing_out_says_what_went_wrong() {
+    let (_dir, root) = router(ON);
+    let runner = FakeRunner::new()
+        .answer(TAILSCALE, Output::ok(""))
+        .answer(TAILSCALE, Output::failed(1, "not signed in\n"));
+    let env = on(root, runner);
+    let reply = |ok, detail: Option<&str>| LogoutReply {
+        ok,
+        detail: detail.map(str::to_owned),
+    };
+    assert_eq!(env.logout().await, reply(true, None));
+    assert_eq!(env.logout().await, reply(false, Some("not signed in")));
+    assert_eq!(env.logout().await, reply(false, None), "it couldn't run");
+}
+
+#[tokio::test]
+async fn a_ping_that_is_lost() {
+    let (_dir, root) = router(ON);
+    let env = quick(root.clone(), FakeRunner::new());
+    let to = PingArgs {
+        address: Some("100.64.0.2".to_owned()),
+    };
+    assert_eq!(env.ping(&to).await.error, Some("not_running"));
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &running());
+    let relayed = json!({ "LatencySeconds": 0.03, "DERPRegionCode": "lhr" }).to_string();
+    // the first is lost, the third as well: what the second said is known
+    fake.answer_each("ping", &["lost", &relayed, "lost"]);
+    let reply = env.ping(&to).await;
+    assert_eq!((reply.ok, reply.via), (true, Some(Via::Relay)));
+    assert_eq!(fake.asked.lock().unwrap().len(), 4);
+    fake.answer("ping", "lost");
+    assert_eq!(env.ping(&to).await.error, Some("no_answer"));
+}
+
+#[tokio::test]
+async fn a_new_key_when_tailscaled_has_gone() {
+    let (_dir, root) = router(ON);
+    let fake = FakeTailscaled::listen(&root);
+    fake.answer("status", &running());
+    let env = quick(root, FakeRunner::new());
+    let renew = LoginArgs {
+        auth_key: None,
+        renew: Some(true),
+    };
+    // it refuses the new sign-in
+    assert_eq!(env.login(renew).await.error, Some("not_running"));
+    // and gone when a sign-in that took too long is looked at
+    fake.answer("status", "gone");
+    assert_eq!(env.late(None).await.error, Some("not_running"));
 }

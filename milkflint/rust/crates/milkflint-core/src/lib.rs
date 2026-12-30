@@ -28,3 +28,22 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 use proptest as _;
 #[cfg(test)]
 use tempfile as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_outlives_a_panic_under_it() {
+        let m = Mutex::new(1);
+        let died = std::thread::scope(|s| {
+            let held = s.spawn(|| {
+                let _held = lock(&m);
+                std::panic::resume_unwind(Box::new(()));
+            });
+            held.join().is_err()
+        });
+        assert!(died && m.is_poisoned());
+        assert_eq!(*lock(&m), 1);
+    }
+}

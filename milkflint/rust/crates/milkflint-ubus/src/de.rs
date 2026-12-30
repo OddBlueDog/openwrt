@@ -4,10 +4,12 @@
 //! Integers of every width (`INT8` to `INT64`) read into any integer type
 //! that holds the value, so a field is the same whether the caller's JSON
 //! number was small (`INT32`) or not (`INT64`): rpcd's ucode bridge refused
-//! the wider one for an argument declared as a 32-bit number. `INT8` is
-//! also blobmsg's boolean. Strings stop at their first NUL, as C reads them;
-//! bytes that aren't UTF-8 read with U+FFFD in their place. Nesting deeper
-//! than [`MAX_NESTING`] is refused, so no payload can run the stack out.
+//! the wider one for an argument declared as a 32-bit number. blobmsg keeps
+//! no sign: an unsigned field takes the bits as they are, except those of an
+//! `INT32` below 0, as a caller's -1 is one. `INT8` is also blobmsg's
+//! boolean. Strings stop at their first NUL, as C reads them; bytes that
+//! aren't UTF-8 read with U+FFFD in their place. Nesting deeper than
+//! [`MAX_NESTING`] is refused, so no payload can run the stack out.
 
 use std::borrow::Cow;
 
@@ -220,6 +222,22 @@ impl<'de> ValueDeserializer<'de> {
         }
     }
 
+    /// The value for a type without a sign. `None` for one below 0: a
+    /// small number of a JSON or ucode caller is an `INT32`, and has one.
+    fn unsigned(&self) -> Option<u64> {
+        let data = self.attr.data;
+        match self.attr.ty {
+            msg_type::INT8 => data
+                .first_chunk::<1>()
+                .map(|b| u64::from(u8::from_be_bytes(*b))),
+            msg_type::INT16 => data
+                .first_chunk::<2>()
+                .map(|b| u64::from(u16::from_be_bytes(*b))),
+            msg_type::INT64 => data.first_chunk::<8>().map(|b| u64::from_be_bytes(*b)),
+            _ => self.int().and_then(|n| u64::try_from(n).ok()),
+        }
+    }
+
     const fn check_len(&self) -> Result<(), Error> {
         let want = match self.attr.ty {
             msg_type::INT8 => 1,
@@ -318,19 +336,23 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.deserialize_i64(visitor)
+        self.deserialize_u64(visitor)
     }
 
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.deserialize_i64(visitor)
+        self.deserialize_u64(visitor)
     }
 
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.deserialize_i64(visitor)
+        self.deserialize_u64(visitor)
     }
 
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.deserialize_i64(visitor)
+        self.check_len()?;
+        match self.unsigned() {
+            Some(n) => visitor.visit_u64(n),
+            None => self.deserialize_i64(visitor),
+        }
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {

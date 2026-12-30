@@ -13,8 +13,9 @@
 
 use std::io::Write;
 
+use milkflint_core::names;
 use milkflint_sys::Root;
-use milkflint_sys::uci::{Package, Uci, UciValue};
+use milkflint_sys::uci::{self, Package, UciValue};
 use milkflint_sys::vpn::Configs;
 
 use super::model::{self, VPN_PORT};
@@ -63,7 +64,7 @@ fn plain(s: &str) -> Option<String> {
         && host
             .bytes()
             .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let port_ok = port.is_none_or(names::digits);
     if !host_ok || !port_ok {
         return None;
     }
@@ -174,14 +175,15 @@ pub fn args(cfg: &Configs, dnsproxy: Option<&Package>) -> Option<Vec<String>> {
 
 /// The tool: the arguments one a line on `out`, nothing when none.
 pub fn main(out: &mut impl Write) -> u8 {
-    let root = Root::system();
-    let cfg = Configs::load(&root);
-    let dp = Uci::new(root).load("dnsproxy").ok().flatten();
-    if let Some(a) = args(&cfg, dp.as_ref()) {
-        out.write_all(format!("{}\n", a.join("\n")).as_bytes())
-            .unwrap_or(());
-    }
+    tool(&Root::system(), out);
     0
+}
+
+fn tool(root: &Root, out: &mut impl Write) {
+    let dnsproxy = uci::load(root, "dnsproxy");
+    if let Some(a) = args(&Configs::load(root), dnsproxy.as_ref()) {
+        drop(writeln!(out, "{}", a.join("\n")));
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +197,34 @@ pub fn main(out: &mut impl Write) -> u8 {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_prints_an_argument_a_line_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let mut out = Vec::new();
+        tool(&root, &mut out);
+        assert_eq!(out, b"", "no VPN");
+        root.mkdir_all("/etc/config");
+        for (name, text) in [
+            ("network", NET),
+            ("firewall", FW),
+            (
+                "milkflint",
+                "config dns 'dns'\n\toption mode 'static'\n\tlist managed '9.9.9.9'\n",
+            ),
+        ] {
+            let path = format!("/etc/config/{name}");
+            root.write_atomic(path, text.as_bytes(), 0o644).unwrap();
+        }
+        tool(&root, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("--listen\n127.0.0.1\n--port\n5454\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n--upstream\n9.9.9.9:53\n"), "{text}");
+    }
 
     fn pkg(name: &str, text: &str) -> Package {
         Package::parse(name, text).unwrap()
@@ -315,5 +345,26 @@ mod tests {
         c.milkflint = Some(pkg("milkflint", &mf_on));
         assert_eq!(model::served(&c), None);
         assert_eq!(args(&c, None), None);
+    }
+
+    /// No server on the DNS page answers through a VPN: no dnsproxy for it.
+    #[test]
+    fn pages_without_a_server() {
+        let page = |text: &str| pkg("milkflint", &format!("config dns 'dns'\n{text}"));
+        let encrypted = page("\toption mode 'encrypted'\n");
+        let static_ = page("\toption mode 'static'\n\tlist managed 'dns.example'\n");
+        let proxy = |servers: &str| {
+            let text = format!(
+                "config dnsproxy 'global'\n\toption enabled '1'\n\toption upstream_mode 'parallel'\n\
+                 config dnsproxy 'servers'\n{servers}"
+            );
+            pkg("dnsproxy", &text)
+        };
+        assert_eq!(upstreams(Some(&encrypted), Some(&proxy("")), None), None);
+        assert_eq!(upstreams(Some(&static_), None, None), None);
+        let one = proxy("\tlist upstream 'tls://9.9.9.9'\n");
+        let u = upstreams(Some(&encrypted), Some(&one), None).unwrap();
+        assert_eq!(u.upstream, ["tls://9.9.9.9"]);
+        assert_eq!(u.mode.as_deref(), Some("parallel"));
     }
 }

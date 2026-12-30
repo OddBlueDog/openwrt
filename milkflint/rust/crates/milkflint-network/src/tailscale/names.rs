@@ -124,6 +124,17 @@ mod tests {
     }
 
     #[test]
+    fn answers_that_are_let_through_already_are_not_listed_twice() {
+        let options = "\tlist rebind_domain '/tail1.ts.net/'\n";
+        let script = script(options, Some("tail1.ts.net")).unwrap();
+        assert!(
+            script.contains("server='/tail1.ts.net/100.100.100.100'"),
+            "{script}"
+        );
+        assert!(!script.contains("rebind_domain"), "{script}");
+    }
+
+    #[test]
     fn another_tailnets_ending_takes_the_olds_place() {
         let s = script(IN_PLACE, Some("tail9.ts.net")).unwrap();
         assert!(!s.contains("tail1234") && s.contains("/tail9.ts.net/100.100.100.100"));

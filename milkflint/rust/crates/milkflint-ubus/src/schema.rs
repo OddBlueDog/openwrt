@@ -27,10 +27,10 @@ mod enabled {
     use std::collections::BTreeSet;
     use std::fmt;
 
-    use schemars::Schema;
     use schemars::generate::{Contract, SchemaSettings};
+    use schemars::{Schema, json_schema};
     use serde::Serialize;
-    use serde_json::{Map, Value, json};
+    use serde_json::Value;
 
     use crate::object::Object;
     use crate::policy::ArgType;
@@ -63,28 +63,18 @@ mod enabled {
     /// Schema metadata captured for one [`crate::object::Method`].
     #[derive(Clone, Copy)]
     pub(crate) struct MethodSchema {
-        pub(crate) args_kind: ShapeKind,
-        pub(crate) args_schema: fn() -> Schema,
-        pub(crate) reply_kind: ShapeKind,
-        pub(crate) reply_schema: fn() -> Schema,
-    }
-
-    impl fmt::Debug for MethodSchema {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MethodSchema")
-                .field("args_kind", &self.args_kind)
-                .field("reply_kind", &self.reply_kind)
-                .finish_non_exhaustive()
-        }
+        args_kind: ShapeKind,
+        args_schema: fn() -> Schema,
+        reply_kind: ShapeKind,
+        reply_schema: fn() -> Schema,
     }
 
     fn unit_table_schema() -> Schema {
-        Schema::try_from(json!({
+        json_schema!({
             "type": "object",
             "properties": {},
             "additionalProperties": false
-        }))
-        .unwrap_or_else(|_| Schema::from(true))
+        })
     }
 
     fn generate_args_schema<T: schemars::JsonSchema + 'static>() -> Schema {
@@ -120,6 +110,14 @@ mod enabled {
                 reply_kind: ShapeKind::of::<R>(),
                 reply_schema: generate_reply_schema::<R>,
             }
+        }
+
+        fn args(&self) -> Value {
+            (self.args_schema)().to_value()
+        }
+
+        fn reply(&self) -> Value {
+            (self.reply_schema)().to_value()
         }
     }
 
@@ -187,26 +185,20 @@ mod enabled {
             let methods = self
                 .methods
                 .iter()
-                .map(|m| {
-                    let args =
-                        serde_json::to_value((m.schema.args_schema)()).unwrap_or(Value::Bool(true));
-                    let reply = serde_json::to_value((m.schema.reply_schema)())
-                        .unwrap_or(Value::Bool(true));
-                    MethodManifest {
-                        name: m.name.to_string(),
-                        policy: m
-                            .policy
-                            .iter()
-                            .map(|(name, ty)| PolicyEntry {
-                                name,
-                                ty: ty.as_str(),
-                            })
-                            .collect(),
-                        args_typed: m.schema.args_kind.is_typed(),
-                        reply_typed: m.schema.reply_kind.is_typed(),
-                        args,
-                        reply,
-                    }
+                .map(|m| MethodManifest {
+                    name: m.name.to_string(),
+                    policy: m
+                        .policy
+                        .iter()
+                        .map(|(name, ty)| PolicyEntry {
+                            name,
+                            ty: ty.as_str(),
+                        })
+                        .collect(),
+                    args_typed: m.schema.args_kind.is_typed(),
+                    reply_typed: m.schema.reply_kind.is_typed(),
+                    args: m.schema.args(),
+                    reply: m.schema.reply(),
                 })
                 .collect();
             ObjectManifest {
@@ -235,183 +227,44 @@ mod enabled {
         }
     }
 
-    fn resolve_ref<'a>(root: &'a Map<String, Value>, value: &'a Value) -> Option<&'a Value> {
-        let mut current = value;
-        let mut seen = BTreeSet::new();
-        for _ in 0..16 {
-            let Some(ref_str) = current
-                .as_object()
-                .and_then(|o| o.get("$ref"))
-                .and_then(Value::as_str)
-            else {
-                return Some(current);
-            };
-            if !seen.insert(ref_str) {
-                return None;
-            }
-            let name = ref_str.strip_prefix("#/$defs/")?;
-            current = root.get("$defs")?.as_object()?.get(name)?;
+    /// What a schema's `$ref` leads to.
+    fn resolve<'a>(root: &'a Value, mut schema: &'a Value) -> Option<&'a Value> {
+        while let Some(to) = schema.get("$ref").and_then(Value::as_str) {
+            schema = root.get("$defs")?.get(to.strip_prefix("#/$defs/")?)?;
         }
-        None
+        Some(schema)
     }
 
-    fn is_null_schema(root: &Map<String, Value>, value: &Value) -> bool {
-        let Some(resolved) = resolve_ref(root, value) else {
-            return false;
-        };
-        resolved
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            == Some("null")
-    }
-
-    fn schema_has_constraints(obj: &Map<String, Value>) -> bool {
-        obj.contains_key("type")
-            || obj.contains_key("enum")
-            || obj.contains_key("const")
-            || obj.contains_key("anyOf")
-            || obj.contains_key("oneOf")
-            || obj.contains_key("allOf")
-    }
-
-    fn json_types_for_schema(
-        root: &Map<String, Value>,
-        value: &Value,
-        depth: u8,
-    ) -> Option<Vec<&'static str>> {
-        if depth > 12 {
-            return None;
-        }
-        let resolved = resolve_ref(root, value)?;
-        if resolved == &Value::Bool(true) {
-            return None;
-        }
-        if resolved == &Value::Bool(false) {
-            return Some(Vec::new());
-        }
-        let obj = resolved.as_object()?;
-        if !schema_has_constraints(obj) {
-            return None;
-        }
-
-        let mut types = Vec::new();
-        if let Some(ty) = obj.get("type") {
-            match ty {
-                Value::String(s) => {
-                    if let Some(mapped) = map_json_type(s)
-                        && mapped != "null"
-                    {
-                        types.push(mapped);
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        if let Some(s) = item.as_str()
-                            && let Some(mapped) = map_json_type(s)
-                            && mapped != "null"
-                            && !types.contains(&mapped)
-                        {
-                            types.push(mapped);
-                        }
-                    }
-                }
-                _ => {}
+    /// The JSON types a schema takes besides `null`; `None` when it doesn't
+    /// say (a `Value`).
+    fn json_types<'a>(root: &'a Value, schema: &'a Value) -> Option<BTreeSet<&'a str>> {
+        let schema = resolve(root, schema)?;
+        let mut types = BTreeSet::new();
+        if let Some(variants) = ["anyOf", "oneOf"].iter().find_map(|key| schema.get(key)) {
+            for variant in variants.as_array()? {
+                types.extend(json_types(root, variant)?);
+            }
+        } else {
+            match schema.get("type")? {
+                Value::Array(many) => types.extend(many.iter().filter_map(Value::as_str)),
+                one => types.extend(one.as_str()),
             }
         }
-
-        if let Some(const_val) = obj.get("const")
-            && let Some(mapped) = map_value_type(const_val)
-            && !types.contains(&mapped)
-        {
-            types.push(mapped);
-        }
-
-        if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
-            for item in enum_vals {
-                if let Some(mapped) = map_value_type(item)
-                    && !types.contains(&mapped)
-                {
-                    types.push(mapped);
-                }
-            }
-        }
-
-        for key in ["anyOf", "oneOf"] {
-            if let Some(variants) = obj.get(key).and_then(Value::as_array) {
-                for variant in variants {
-                    if is_null_schema(root, variant) {
-                        continue;
-                    }
-                    let sub = json_types_for_schema(root, variant, depth.saturating_add(1))?;
-                    for mapped in sub {
-                        if !types.contains(&mapped) {
-                            types.push(mapped);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(variants) = obj.get("allOf").and_then(Value::as_array) {
-            for variant in variants {
-                if let Some(sub) = json_types_for_schema(root, variant, depth.saturating_add(1)) {
-                    for mapped in sub {
-                        if !types.contains(&mapped) {
-                            types.push(mapped);
-                        }
-                    }
-                }
-            }
-        }
-
+        let _ = types.remove("null");
         Some(types)
     }
 
-    fn map_json_type(s: &str) -> Option<&'static str> {
-        match s {
-            "string" => Some("string"),
-            "boolean" => Some("boolean"),
-            "integer" => Some("integer"),
-            "number" => Some("number"),
-            "array" => Some("array"),
-            "object" => Some("object"),
-            "null" => Some("null"),
-            _ => None,
-        }
-    }
-
-    fn map_value_type(v: &Value) -> Option<&'static str> {
-        match v {
-            Value::Null => None,
-            Value::Bool(_) => Some("boolean"),
-            Value::Number(n) => {
-                if n.is_i64() || n.is_u64() {
-                    Some("integer")
-                } else {
-                    Some("number")
-                }
-            }
-            Value::String(_) => Some("string"),
-            Value::Array(_) => Some("array"),
-            Value::Object(_) => Some("object"),
-        }
-    }
-
-    fn arg_type_compatible(arg_ty: ArgType, json_types: &[&'static str]) -> bool {
-        if arg_ty == ArgType::Any {
-            return true;
-        }
-        !json_types.is_empty()
-            && json_types.iter().all(|jt| match arg_ty {
-                ArgType::Any => true,
-                ArgType::String => *jt == "string",
-                ArgType::Bool => *jt == "boolean",
-                ArgType::Int16 | ArgType::Int32 | ArgType::Int64 => *jt == "integer",
-                ArgType::Double => *jt == "number" || *jt == "integer",
-                ArgType::Array => *jt == "array",
-                ArgType::Table => *jt == "object",
-            })
+    fn compatible(policy: ArgType, types: &BTreeSet<&str>) -> bool {
+        let takes: &[&str] = match policy {
+            ArgType::Any => return true,
+            ArgType::String => &["string"],
+            ArgType::Bool => &["boolean"],
+            ArgType::Int16 | ArgType::Int32 | ArgType::Int64 => &["integer"],
+            ArgType::Double => &["number", "integer"],
+            ArgType::Array => &["array"],
+            ArgType::Table => &["object"],
+        };
+        !types.is_empty() && types.iter().all(|ty| takes.contains(ty))
     }
 
     /// Checks every method of `obj` to verify its ubus [`crate::Policy`]
@@ -444,59 +297,38 @@ mod enabled {
                 continue;
             }
 
-            let schema_val =
-                serde_json::to_value((method.schema.args_schema)()).unwrap_or(Value::Bool(true));
-            let Some(root) = schema_val.as_object() else {
-                continue;
-            };
-            let Some(resolved_obj) = resolve_ref(root, &schema_val).and_then(Value::as_object)
-            else {
-                push(
-                    &mut mismatches,
-                    "args schema does not resolve to an object".to_owned(),
-                );
-                continue;
-            };
-
-            let props = resolved_obj.get("properties").and_then(Value::as_object);
-            let allows_extra = props.is_none()
-                && resolved_obj.get("additionalProperties") != Some(&Value::Bool(false));
-
-            if let Some(props) = props {
-                for (prop_name, prop_schema) in props {
-                    let Some((_, policy_ty)) =
-                        method.policy.iter().find(|(name, _)| *name == prop_name)
-                    else {
-                        push(
-                            &mut mismatches,
-                            format!("args struct has field `{prop_name}` missing from ubus Policy"),
-                        );
-                        continue;
-                    };
-
-                    if let Some(json_types) = json_types_for_schema(root, prop_schema, 0)
-                        && !arg_type_compatible(*policy_ty, &json_types)
-                    {
-                        push(
-                            &mut mismatches,
-                            format!(
-                                "field `{prop_name}` has Policy `{}` incompatible with JSON Schema types {:?}",
-                                policy_ty.as_str(),
-                                json_types
-                            ),
-                        );
-                    }
-                }
-            }
-
-            for (policy_name, _) in method.policy {
-                let in_props = props.is_some_and(|p| p.contains_key(*policy_name));
-                if !in_props && !allows_extra {
+            let root = method.schema.args();
+            let args = resolve(&root, &root).unwrap_or(&root);
+            let props = args.get("properties").and_then(Value::as_object);
+            for (prop_name, prop_schema) in props.into_iter().flatten() {
+                let policy = method.policy.iter().find(|(name, _)| *name == prop_name);
+                let Some((_, policy_ty)) = policy else {
+                    push(
+                        &mut mismatches,
+                        format!("args struct has field `{prop_name}` missing from ubus Policy"),
+                    );
+                    continue;
+                };
+                if let Some(types) = json_types(&root, prop_schema)
+                    && !compatible(*policy_ty, &types)
+                {
+                    let ty = policy_ty.as_str();
                     push(
                         &mut mismatches,
                         format!(
-                            "ubus Policy declares `{policy_name}` which is absent from args struct"
+                            "field `{prop_name}` has Policy `{ty}` incompatible with JSON Schema types {types:?}"
                         ),
+                    );
+                }
+            }
+
+            // a map takes any name
+            let any_name = props.is_none() && args.get("additionalProperties").is_some();
+            for (name, _) in method.policy {
+                if !any_name && props.is_none_or(|p| !p.contains_key(*name)) {
+                    push(
+                        &mut mismatches,
+                        format!("ubus Policy declares `{name}` which is absent from args struct"),
                     );
                 }
             }
@@ -551,12 +383,25 @@ mod tests {
         optional_field: Option<u32>,
     }
 
-    #[allow(clippy::unused_async)]
-    async fn dummy(_: Call, _: GoodArgs) -> Result<ReplyWithOptions, HandlerError> {
-        Ok(ReplyWithOptions {
-            required_nullable: None,
-            optional_field: None,
+    /// An object whose `op` takes `A` and has this policy.
+    fn taking<A>(policy: &'static Policy) -> Object
+    where
+        A: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
+    {
+        Object::new("test").method("op", policy, |_, _: A| {
+            std::future::ready(Ok::<ReplyWithOptions, _>(ReplyWithOptions {
+                required_nullable: None,
+                optional_field: None,
+            }))
         })
+    }
+
+    fn mismatches<A>(policy: &'static Policy) -> Vec<String>
+    where
+        A: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
+    {
+        let found = check_policy_consistency(&taking::<A>(policy));
+        found.iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -570,7 +415,7 @@ mod tests {
             ("meta", ArgType::Table),
         ];
 
-        let obj = Object::new("test.contract").method("op", GOOD_POLICY, dummy);
+        let obj = taking::<GoodArgs>(GOOD_POLICY);
         let manifest = obj.manifest("test");
         let m = manifest.methods.first().unwrap();
 
@@ -588,8 +433,8 @@ mod tests {
     }
 
     #[test]
-    fn policy_consistency_catches_all_mismatch_kinds() {
-        const GOOD_POLICY: &Policy = &[
+    fn a_policy_that_differs_from_the_arguments_is_found() {
+        const GOOD: &Policy = &[
             ("since", ArgType::Int32),
             ("name", ArgType::String),
             ("flag", ArgType::Bool),
@@ -597,54 +442,91 @@ mod tests {
             ("items", ArgType::Array),
             ("meta", ArgType::Table),
         ];
-        const MISSING_POLICY: &Policy = &[("since", ArgType::Int32)];
-        const EXTRA_POLICY: &Policy = &[
-            ("since", ArgType::Int32),
-            ("name", ArgType::String),
+        const SHORT: &Policy = &[
+            ("since", ArgType::String),
             ("flag", ArgType::Bool),
-            ("payload", ArgType::Table),
+            ("payload", ArgType::Any),
             ("items", ArgType::Array),
             ("meta", ArgType::Table),
             ("ghost", ArgType::String),
         ];
-        const WRONG_TYPE: &Policy = &[
-            ("since", ArgType::String),
-            ("name", ArgType::String),
-            ("flag", ArgType::Bool),
-            ("payload", ArgType::Table),
-            ("items", ArgType::Array),
-            ("meta", ArgType::Table),
+        assert_eq!(mismatches::<GoodArgs>(GOOD), Vec::<String>::new());
+        assert_eq!(
+            mismatches::<GoodArgs>(SHORT),
+            [
+                "test.op: field `since` has Policy `string` incompatible with JSON Schema types {\"integer\"}",
+                "test.op: args struct has field `name` missing from ubus Policy",
+                "test.op: ubus Policy declares `ghost` which is absent from args struct",
+            ]
+        );
+    }
+
+    /// The shapes schemars writes: a `$ref`, a type or a list of them,
+    /// `anyOf` and `oneOf`.
+    #[test]
+    fn a_fields_type_is_found_however_the_schema_says_it() {
+        #[derive(Debug, Deserialize, schemars::JsonSchema)]
+        #[allow(clippy::doc_markdown)]
+        enum Mode {
+            /// Each with a text of its own: a `oneOf`.
+            Fast,
+            /// Another.
+            Slow,
+        }
+        #[derive(Debug, Deserialize, schemars::JsonSchema)]
+        #[serde(untagged)]
+        enum Either {
+            Number(f64),
+            Text(String),
+        }
+        #[derive(Debug, Deserialize, schemars::JsonSchema)]
+        struct Shapes {
+            mode: Option<Mode>,
+            real: Option<f64>,
+            either: Either,
+        }
+        const GOOD: &Policy = &[
+            ("mode", ArgType::String),
+            ("real", ArgType::Double),
+            ("either", ArgType::Any),
         ];
-        const UNIT_BAD: &Policy = &[("x", ArgType::String)];
+        const BAD: &Policy = &[
+            ("mode", ArgType::Int32),
+            ("real", ArgType::Bool),
+            ("either", ArgType::Double),
+        ];
+        assert_eq!(mismatches::<Shapes>(GOOD), Vec::<String>::new());
+        let found = mismatches::<Shapes>(BAD);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[2].ends_with(r#"{"number", "string"}"#), "{found:?}");
+    }
 
-        let good = Object::new("test.good").method("op", GOOD_POLICY, dummy);
-        assert_eq!(check_policy_consistency(&good), Vec::new());
+    #[test]
+    fn arguments_without_fields_of_their_own() {
+        const ONE: &Policy = &[("x", ArgType::String)];
+        type Map = std::collections::BTreeMap<String, String>;
+        assert_eq!(mismatches::<()>(NO_ARGS), Vec::<String>::new());
+        assert_eq!(mismatches::<()>(ONE).len(), 1);
+        assert_eq!(mismatches::<Value>(ONE), Vec::<String>::new());
+        assert_eq!(mismatches::<Map>(ONE), Vec::<String>::new());
+    }
 
-        let missing = Object::new("test.missing").method("op", MISSING_POLICY, dummy);
-        assert_ne!(check_policy_consistency(&missing), Vec::new());
-
-        let extra = Object::new("test.extra").method("op", EXTRA_POLICY, dummy);
-        assert!(
-            check_policy_consistency(&extra)
-                .iter()
-                .any(|m| m.detail.contains("ghost"))
-        );
-
-        let wrong = Object::new("test.wrong").method("op", WRONG_TYPE, dummy);
-        assert!(
-            check_policy_consistency(&wrong)
-                .iter()
-                .any(|m| m.detail.contains("since"))
-        );
-
-        let unit = Object::new("test.unit").method("noop", UNIT_BAD, |_: Call, (): ()| async {
-            Ok::<_, HandlerError>(())
+    #[test]
+    fn a_manifest_has_its_objects_in_order() {
+        let nothing = |_: Call, (): ()| std::future::ready(Ok::<_, HandlerError>(()));
+        let objects = ["b", "a"].map(|name| {
+            Object::new(name)
+                .method("op", NO_ARGS, nothing)
+                .manifest("feature")
         });
-        assert_eq!(check_policy_consistency(&unit).len(), 1);
-
-        let untyped = Object::new("test.raw").method("raw", NO_ARGS, |_: Call, _: Value| async {
-            Ok::<_, HandlerError>(json!({}))
-        });
-        assert_eq!(check_policy_consistency(&untyped), Vec::new());
+        let manifest = serde_json::to_value(Manifest::from_objects(objects.into())).unwrap();
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["objects"][0]["object"], "a");
+        assert_eq!(manifest["objects"][1]["object"], "b");
+        let empty = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        let method = &manifest["objects"][0]["methods"][0];
+        assert_eq!(method["args"], empty);
+        assert_eq!(method["reply"], empty);
+        assert_eq!(method["args_typed"], true);
     }
 }

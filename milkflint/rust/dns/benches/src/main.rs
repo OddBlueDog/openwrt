@@ -26,7 +26,9 @@ use std::process::ExitCode;
 
 use mfdns_build::{Builder, Dialect, Limits, ListSpec, Role, TopLevel};
 use mfdns_index::{Domain, Exact, Index, MAX_DOMAIN, SipKey};
-use mfdns_policy::{Action, BlockedWith, Filtering, Mode, Policy, Settings, Switch};
+use mfdns_policy::{
+    Action, Apps, BlockedWith, Filtering, Mode, Policy, Profile, Profiles, Settings, Switch,
+};
 use mfdns_rules::{Item, Scope, parse_line};
 use mfdns_stats::{Keep, Levels, Lookup, Outcome, Stats};
 use mfdns_sys::clock::Clock;
@@ -278,7 +280,7 @@ fn time_decisions(
     let deciding = best(clock, parsed.len(), || {
         answered = 0;
         for query in &parsed {
-            let decision = black_box(policy.decide(black_box(query)));
+            let decision = black_box(policy.decide(black_box(query), &Profile::EVERYONE));
             answered =
                 answered.saturating_add(usize::from(matches!(decision.action, Action::Answer(_))));
         }
@@ -296,7 +298,7 @@ fn time_decisions(
             let Ok(query) = Query::parse(black_box(packet)) else {
                 continue;
             };
-            if let Action::Answer(reply) = policy.decide(&query).action {
+            if let Action::Answer(reply) = policy.decide(&query, &Profile::EVERYONE).action {
                 let mut buffer = [0_u8; REPLY_MAX];
                 let wrote = black_box(reply.write(&query.asked(), &mut buffer)).is_ok();
                 written = written.saturating_add(usize::from(wrote));
@@ -340,6 +342,7 @@ fn time_stats(clock: &Clock) -> u128 {
                 outcome: Outcome::Blocked,
                 lists: 1 | (1 << 63),
                 took: Duration::ZERO,
+                profile: 0,
             });
         }
         let _ = black_box(&stats);
@@ -424,6 +427,8 @@ fn run(paths: &[String], out: &mut dyn Write) -> Result<(), String> {
         settings,
         own: Exact::EMPTY,
         index: Some(index),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let (deciding, whole, whole_note) = time_decisions(&clock, &policy, &asked);
     line("decide (the mix of both)", deciding, "")?;

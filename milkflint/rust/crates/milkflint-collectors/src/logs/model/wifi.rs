@@ -718,9 +718,57 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_doesnt_get_its_packets() {
+        let d = |txp: i64, retries: i64, failed: i64| Delta {
+            txp,
+            retries,
+            failed,
+            rxp: 1,
+            secs: 10.0,
+            ..Delta::default()
+        };
+        let s = station(0, 0);
+        let why = |d: Delta| trouble_of(Some(&d), &s);
+        assert_eq!(why(d(10, 0, 5)).as_deref(), Some("5 failed"));
+        assert_eq!(
+            why(d(10, 10, 4)).as_deref(),
+            Some("more retries than packets")
+        );
+        assert_eq!(why(d(10, 9, 4)), None);
+        assert_eq!(trouble_of(None, &s), None);
+        // 5% or more of them failed: a warning
+        let level = |d: Delta| station_text("x", &s, Some(&d), &Extra::default()).0;
+        assert_eq!(level(d(100, 0, 5)), "warn");
+        assert_eq!(level(d(101, 0, 5)), "info");
+    }
+
+    #[test]
+    fn a_device_that_did_next_to_nothing() {
+        let d = Delta {
+            rxp: 1,
+            secs: 10.0,
+            air: Some((400, 400)),
+            asleep_ms: Some(0),
+            dozes: Some(0),
+            ..Delta::default()
+        };
+        let text = station_text("x", &station(0, 0), Some(&d), &Extra::default()).1;
+        assert!(text.ends_with("6/195 Mbit/s"), "{text}");
+        let slept = Delta {
+            asleep_ms: Some(20_000),
+            dozes: Some(2),
+            ..d
+        };
+        let text = station_text("x", &station(0, 0), Some(&slept), &Extra::default()).1;
+        assert!(text.ends_with(", asleep 100% (2 dozes)"), "{text}");
+    }
+
+    #[test]
     fn driver_and_mac80211_files() {
         assert_eq!(queued(b"target 20000us interval 100000us ecn yes\nQ depth: VO: 0 us VI: 5 us BE: 1200 us BK: 1 us\nQ limit[low/high]: VO: 1/2\n"), Some(1206));
         assert_eq!(queued(b"nothing"), None);
+        // only the times count
+        assert_eq!(queued(b"Q depth: VO: 7 VI: 5 us"), Some(5));
         assert_eq!(
             phy_queued(b"AC     AQL pending\nVO     0 us\ntotal  1200 us\n"),
             Some(1200)
@@ -783,6 +831,14 @@ mod tests {
             )
         );
         assert_eq!(mu_text(Some(&a), Some(&a)), None);
+        // beamforming alone; a counter ucode couldn't hold counts as still
+        let c = mu_counters(b"tx_pkt_ebf_cnt: 9\ndl_he_2mu_cnt: 99999999999999999999\n").unwrap();
+        assert_eq!(
+            mu_text(Some(&a), Some(&c)).as_deref(),
+            Some(
+                "DL OFDMA 0 PPDUs, DL MU-MIMO 0, UL OFDMA 0 (triggered), UL MU-MIMO 0; beamformed 9 PPDUs, 0 feedback reports"
+            )
+        );
         assert_eq!(mu_counters(b"Settings for x:"), None);
     }
 

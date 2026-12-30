@@ -26,15 +26,15 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::ops::Deref;
 use std::time::Duration;
 
 use milkflint_core::fs::FileLock;
-use milkflint_core::ucjson;
+use milkflint_core::uc;
 use milkflint_sys::netlink::{self, AF_INET, AF_INET6, Neighbor};
 use milkflint_sys::nl80211::{self, Nl80211};
 use milkflint_sys::tz::Tz;
-use milkflint_sys::uci::Uci;
-use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
+use milkflint_sys::{Cmd, Host, Root, Runner, block_on, kept};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -53,7 +53,6 @@ const RUN: &str = "/var/run/milkflint";
 /// The lock (the ucode recorder's fs lock, so the two never wrote at once).
 const LOCK: &str = "/var/run/milkflint/seen.flock";
 const NLBW: &str = "/usr/sbin/nlbw";
-const LOGGER: &str = "/usr/bin/logger";
 /// Tries for the lock, 50 ms apart: 5 s, so a stuck holder can't stall
 /// procd's hotplug queue for long.
 const LOCK_TRIES: u32 = 100;
@@ -80,9 +79,8 @@ pub struct Env {
 }
 
 impl Env {
-    /// This process's.
-    pub fn from_process() -> Self {
-        let var = |k: &str| std::env::var(k).ok();
+    /// What `var` gives for each name.
+    pub fn of(var: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             file: var("SEEN_FILE"),
             leases: var("SEEN_LEASES"),
@@ -101,8 +99,11 @@ impl Env {
     }
 }
 
-/// The kernel's tables (netlink on the router, made up in tests).
+/// The kernel's tables and netifd's (netlink and ubus on the router, made
+/// up in tests).
 pub trait Kernel: Send + Sync + std::fmt::Debug {
+    /// A connection to ubus, for `network.interface dump`.
+    fn bus(&self) -> Bus;
     /// The neighbour table.
     ///
     /// # Errors
@@ -120,6 +121,10 @@ pub trait Kernel: Send + Sync + std::fmt::Debug {
 pub struct SystemKernel;
 
 impl Kernel for SystemKernel {
+    fn bus(&self) -> Bus {
+        Bus::start(Vec::new())
+    }
+
     /// IPv4's, then IPv6's, each in the kernel's order (as rtnl lists
     /// them).
     fn neighbours(&self) -> io::Result<Vec<Neighbor>> {
@@ -141,18 +146,14 @@ impl Kernel for SystemKernel {
 
 /// The recorder with what it reads from.
 #[derive(Debug)]
-pub struct Recorder<'a, R, C, K> {
-    /// Files.
-    pub root: &'a Root,
-    /// nlbw and logger.
-    pub runner: &'a R,
-    /// The system's clock.
-    pub clock: &'a C,
+pub struct Recorder<'a, R, K> {
+    /// Files, nlbw, the system log and the time.
+    pub host: Host<R>,
     /// Neighbours and stations.
     pub kernel: &'a K,
-    /// For `network.interface dump`: connected when first needed (most
-    /// events need no ubus), `None` in it when ubusd didn't answer.
-    pub bus: &'a OnceCell<Option<Bus>>,
+    /// The kernel's connection to ubus: made when first needed (most
+    /// events need none), `None` in it when ubusd didn't answer.
+    pub bus: OnceCell<Option<Bus>>,
     /// The environment's settings.
     pub env: &'a Env,
 }
@@ -160,7 +161,8 @@ pub struct Recorder<'a, R, C, K> {
 /// Where the record is: on the router's storage while the Logs page keeps
 /// it after a restart (`milkflint.logs.persist_seen`), else in RAM.
 pub fn file_for(root: &Root) -> &'static str {
-    if kept::chosen_since(root, "persist_seen") {
+    // (settings that can't be read: the record stays where it is)
+    if kept::chosen_since(root, "persist_seen", || root.exists(FILE)) {
         FILE
     } else {
         FILE_RAM
@@ -175,12 +177,20 @@ pub fn read_record(root: &Root) -> Option<Value> {
     root.read_json(want).or_else(|| root.read_json(other))
 }
 
-impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
+impl<R, K> Deref for Recorder<'_, R, K> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.host
+    }
+}
+
+impl<R: Runner, K: Kernel> Recorder<'_, R, K> {
     fn file(&self) -> &str {
         self.env
             .file
             .as_deref()
-            .unwrap_or_else(|| file_for(self.root))
+            .unwrap_or_else(|| file_for(&self.root))
     }
 
     /// The record moved to where it's kept now, if the switch changed:
@@ -190,7 +200,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
         if self.env.file.is_some() {
             return;
         }
-        let want = file_for(self.root);
+        let want = file_for(&self.root);
         let other = if want == FILE { FILE_RAM } else { FILE };
         if !self.root.exists(other) {
             return;
@@ -205,11 +215,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
             Some(mine) => model::merge(mine, &theirs),
             None => theirs,
         };
-        if let Some(dir) = std::path::Path::new(want).parent() {
-            drop(std::fs::create_dir_all(self.root.path(dir)));
-        }
-        let text = ucjson::to_string(&merged);
-        if self.root.write_atomic(want, text.as_bytes(), 0o644).is_ok() {
+        if self.root.write_json(want, &merged, 0o644).is_ok() {
             drop(std::fs::remove_file(self.root.path(other)));
         }
     }
@@ -220,9 +226,8 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
 
     /// Says what went wrong in the system log, as the ucode recorder did.
     async fn complain(&self, what: &str, detail: &str) {
-        let cmd =
-            Cmd::new(LOGGER).args(["-t", "milkflint-devices-seen", &format!("{what}: {detail}")]);
-        drop(self.runner.run(cmd).await);
+        self.log("milkflint-devices-seen", &format!("{what}: {detail}"))
+            .await;
     }
 
     /// The local zone: `TZ`, else OpenWrt's `/etc/TZ`, else UTC.
@@ -240,42 +245,41 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
 
     /// The devices of the inside networks.
     async fn inside_devices(&self) -> Vec<String> {
-        let firewall = Uci::new(self.root.clone()).load("firewall").ok().flatten();
+        let firewall = self.uci("firewall");
         let nets = milkflint_sys::zones::inside_networks(firewall.as_ref());
         let bus = self
             .bus
             .get_or_init(async || {
-                let bus = Bus::start(Vec::new());
-                if bus.connected(Duration::from_secs(1)).await.is_ok() {
-                    Some(bus)
-                } else {
-                    bus.stop();
-                    None
-                }
+                let bus = self.kernel.bus();
+                let connected = bus.connected(Duration::from_secs(1)).await;
+                connected.is_ok().then_some(bus)
             })
             .await;
-        let dump = match bus {
-            Some(bus) => bus
-                .call_with_timeout::<_, Value>(
-                    "network.interface",
-                    "dump",
-                    &json!({}),
-                    Duration::from_secs(5),
-                )
-                .await
-                .unwrap_or(Value::Null),
-            None => Value::Null,
+        let Some(bus) = bus else {
+            return Vec::new();
         };
+        let limit = Duration::from_secs(5);
+        let dump: Value = bus
+            .call_with_timeout("network.interface", "dump", &json!({}), limit)
+            .await
+            .unwrap_or(Value::Null);
         model::inside_devices(&dump, &nets)
     }
 
     /// The kernel's neighbours on the inside networks: `(mac, states)`,
     /// the states of a MAC's entries OR-ed, in the order they came.
-    async fn inside_neighbours(&self) -> io::Result<Vec<(String, u16)>> {
+    async fn inside_neighbours(&self) -> Vec<(String, u16)> {
         let inside = self.inside_devices().await;
-        let names = netlink::ifnames(self.root);
+        let names = netlink::ifnames(&self.root);
         let mut out: Vec<(String, u16)> = Vec::new();
-        for n in self.kernel.neighbours()? {
+        let table = match self.kernel.neighbours() {
+            Ok(table) => table,
+            Err(e) => {
+                self.complain("neighbours not read", &e.to_string()).await;
+                return out;
+            }
+        };
+        for n in table {
             let (Some(mac), Some(dev)) = (
                 n.lladdr_text().as_deref().and_then(model::clean),
                 names.get(&n.ifindex),
@@ -290,18 +294,12 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
                 None => out.push((mac, n.state)),
             }
         }
-        Ok(out)
+        out
     }
 
     /// Whether an event's MAC is on an inside network now (any state).
     async fn inside_now(&self, mac: &str) -> bool {
-        match self.inside_neighbours().await {
-            Ok(n) => n.iter().any(|(m, _)| m == mac),
-            Err(e) => {
-                self.complain("neighbours not read", &e.to_string()).await;
-                false
-            }
-        }
+        self.inside_neighbours().await.iter().any(|(m, _)| m == mac)
     }
 
     /// The devices here now.
@@ -321,19 +319,16 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
                     }
                 }
                 Err(e) => {
-                    self.complain("Wi-Fi stations not read", &e.to_string())
-                        .await;
+                    let why = e.to_string();
+                    self.complain("Wi-Fi stations not read", &why).await;
                 }
             }
         }
         if self.env.uses("rtnl") {
-            match self.inside_neighbours().await {
-                Ok(n) => {
-                    for (m, _) in n.into_iter().filter(|(_, s)| s & PRESENT_STATES != 0) {
-                        model::add(&mut out, m);
-                    }
+            for (m, state) in self.inside_neighbours().await {
+                if state & PRESENT_STATES != 0 {
+                    model::add(&mut out, m);
                 }
-                Err(e) => self.complain("neighbours not read", &e.to_string()).await,
             }
         }
         out
@@ -343,14 +338,12 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
     async fn counted(&self) -> Result<Vec<String>, Throw> {
         let program = self.env.nlbw.as_deref().unwrap_or(NLBW);
         let cmd = Cmd::new(program).args(["-c", "json", "-g", "mac"]);
-        self.runner
-            .run(cmd)
-            .await
-            .map_or_else(|_| Ok(Vec::new()), |out| model::counted(&out.stdout_text()))
+        let out = self.host.run(cmd).await;
+        out.map_or_else(|| Ok(Vec::new()), |o| model::counted(&o.stdout_text()))
     }
 
     async fn lock(&self) -> Option<FileLock> {
-        drop(std::fs::create_dir_all(self.root.path(RUN)));
+        self.root.mkdir_all(RUN);
         let path = self.root.path(LOCK);
         for _ in 0..LOCK_TRIES {
             match FileLock::try_acquire(&path) {
@@ -365,12 +358,12 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
 
     /// One run: its exit status.
     pub async fn run(&self, action: Option<&str>, mac: Option<&str>, source: Option<&str>) -> u8 {
-        let wall = i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX);
+        let wall = self.now();
         let now = self
             .env
             .now
             .as_deref()
-            .and_then(crate::ucode::int_of_text)
+            .and_then(uc::int_text)
             .unwrap_or(wall);
         if now < CLOCK_FLOOR {
             return 0;
@@ -407,8 +400,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
         // a new record starts with who is known to exist
         if self.read().is_none() {
             if self.env.uses("dhcp") {
-                let dhcp = Uci::new(self.root.clone()).load("dhcp").ok().flatten();
-                for m in model::reserved(dhcp.as_ref()) {
+                for m in model::reserved(self.uci("dhcp").as_ref()) {
                     model::add(&mut here, m);
                 }
             }
@@ -453,11 +445,7 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
         }
         changed |= model::update(&mut st, &here, c)?;
         if changed {
-            if let Some(dir) = std::path::Path::new(file).parent() {
-                drop(std::fs::create_dir_all(self.root.path(dir)));
-            }
-            let text = ucjson::to_string(&st);
-            drop(self.root.write_atomic(file, text.as_bytes(), 0o644));
+            drop(self.root.write_json(file, &st, 0o644));
         }
         if sweep {
             drop(std::fs::write(self.root.path(stamp_path), now.to_string()));
@@ -468,40 +456,16 @@ impl<R: Runner, C: Clock, K: Kernel> Recorder<'_, R, C, K> {
 
 /// `devices-seen <action> <mac> [source]` on the router.
 pub fn main(args: &[OsString]) -> u8 {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
     let arg = |i: usize| args.get(i).map(|a| a.to_string_lossy().into_owned());
     let (action, mac, source) = (arg(0), arg(1), arg(2));
-    runtime.block_on(async move {
-        let env = Env::from_process();
-        let root = Root::system();
-        let bus = OnceCell::new();
-        let recorder = Recorder {
-            root: &root,
-            runner: &milkflint_sys::SystemRunner,
-            clock: &milkflint_sys::SystemClock,
-            kernel: &SystemKernel,
-            bus: &bus,
-            env: &env,
-        };
-        let code = recorder
-            .run(action.as_deref(), mac.as_deref(), source.as_deref())
-            .await;
-        if let Some(Some(b)) = bus.get() {
-            b.stop();
-        }
-        code
-    })
-}
-
-/// The lock's file under `root`.
-#[cfg(test)]
-fn lock_path(root: &Root) -> std::path::PathBuf {
-    root.path(LOCK)
+    let env = Env::of(|name| std::env::var(name).ok());
+    let recorder = Recorder {
+        host: Host::system(),
+        kernel: &SystemKernel,
+        bus: OnceCell::new(),
+        env: &env,
+    };
+    block_on(recorder.run(action.as_deref(), mac.as_deref(), source.as_deref())).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -525,13 +489,27 @@ mod tests {
     struct FakeKernel {
         neigh: Vec<Neighbor>,
         stations: Vec<String>,
+        /// Neither can be read.
+        refuses: bool,
+        /// Without one, nobody answers.
+        bus: Option<Bus>,
     }
 
     impl Kernel for FakeKernel {
+        fn bus(&self) -> Bus {
+            let none = || Bus::start_at("/none", Vec::new());
+            self.bus.clone().unwrap_or_else(none)
+        }
         fn neighbours(&self) -> io::Result<Vec<Neighbor>> {
+            if self.refuses {
+                return Err(io::Error::other("no netlink"));
+            }
             Ok(self.neigh.clone())
         }
         fn stations(&self) -> io::Result<Vec<String>> {
+            if self.refuses {
+                return Err(io::Error::other("no nl80211"));
+            }
             Ok(self.stations.clone())
         }
     }
@@ -575,8 +553,17 @@ mod tests {
         }
     }
 
-    async fn run(f: &Fixture, k: &FakeKernel, bus: Option<&Bus>, now: i64, args: &[&str]) -> u8 {
-        let bus = OnceCell::new_with(Some(bus.cloned()));
+    fn write(root: &Root, path: &str, text: &str) {
+        std::fs::create_dir_all(root.path(path).parent().unwrap()).unwrap();
+        std::fs::write(root.path(path), text).unwrap();
+    }
+
+    async fn run(f: &Fixture, k: &FakeKernel, now: i64, args: &[&str]) -> u8 {
+        run_said(f, k, now, args).await.0
+    }
+
+    /// [`run`], and what it wrote to the system log.
+    async fn run_said(f: &Fixture, k: &FakeKernel, now: i64, args: &[&str]) -> (u8, Vec<String>) {
         let env = Env {
             now: Some(now.to_string()),
             ..f.env.clone()
@@ -587,20 +574,25 @@ mod tests {
                 Output::ok(r#"{"columns":["mac"],"data":[["02:dd:00:00:00:21"]]}"#),
             )
             .answer("/usr/bin/logger", Output::ok(""));
-        Recorder {
-            root: &f.root,
-            runner: &runner,
-            clock: &FakeClock::new(u64::try_from(now).unwrap()),
+        let recorder = Recorder {
+            host: Host::new(
+                f.root.clone(),
+                runner.clone(),
+                FakeClock::new(u64::try_from(now).unwrap()),
+            ),
             kernel: k,
-            bus: &bus,
+            bus: OnceCell::new(),
             env: &env,
-        }
-        .run(
-            args.first().copied(),
-            args.get(1).copied(),
-            args.get(2).copied(),
-        )
-        .await
+        };
+        let arg = |i: usize| args.get(i).copied();
+        let code = recorder.run(arg(0), arg(1), arg(2)).await;
+        let seen = runner.seen();
+        let logged = seen.iter().filter_map(|c| {
+            let line = c.display();
+            line.strip_prefix("/usr/bin/logger -t milkflint-devices-seen ")
+                .map(str::to_owned)
+        });
+        (code, logged.collect())
     }
 
     fn entry(f: &Fixture, mac: &str) -> Option<Value> {
@@ -610,11 +602,11 @@ mod tests {
             .cloned()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn records_first_and_last_days() {
         let f = fixture();
         let k = FakeKernel::default();
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
         assert_eq!(entry(&f, A), Some(json!([NOW, NOW])));
         // seeded from nlbwmon, then the event's device
         assert_eq!(
@@ -624,12 +616,12 @@ mod tests {
             )
         );
         let before = f.root.path(FILE).metadata().unwrap().modified().unwrap();
-        assert_eq!(run(&f, &k, None, NOW + 60, &["update", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW + 60, &["update", A]).await, 0);
         assert_eq!(
             f.root.path(FILE).metadata().unwrap().modified().unwrap(),
             before
         );
-        assert_eq!(run(&f, &k, None, NOW + 86_400, &["update", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW + 86_400, &["update", A]).await, 0);
         assert_eq!(entry(&f, A), Some(json!([NOW, NOW + 86_400])));
         // multicast, zero and malformed MACs aren't devices
         for m in [
@@ -637,12 +629,12 @@ mod tests {
             "00:00:00:00:00:00",
             "zz:aa:00:00:00:09",
         ] {
-            assert_eq!(run(&f, &k, None, NOW, &["add", m]).await, 0);
+            assert_eq!(run(&f, &k, NOW, &["add", m]).await, 0);
             assert_eq!(entry(&f, m), None);
         }
         // an unset clock records nothing
         std::fs::remove_file(f.root.path(FILE)).unwrap();
-        assert_eq!(run(&f, &k, None, 1_767_225_599, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, 1_767_225_599, &["add", A]).await, 0);
         assert!(f.root.read(FILE).unwrap().is_none());
     }
 
@@ -677,79 +669,61 @@ mod tests {
                 n(5, 0x02, "02:ff:00:00:00:01"),
                 n(3, 0x02, "02:ff:00:00:00:02"),
                 n(5, 0x04, "02:ff:00:00:00:11"),
+                // one with two addresses, one of them answering
+                n(5, 0x04, "02:ff:00:00:00:21"),
+                n(5, 0x02, "02:ff:00:00:00:21"),
+                // no address yet, and a device that has gone
+                n(5, 0x01, "x"),
+                n(7, 0x02, "02:ff:00:00:00:31"),
             ],
             stations: vec!["02:ee:00:00:00:07".into()],
+            refuses: false,
+            bus: Some(bus),
         };
         let env = Env {
             only: Some("rtnl,nl80211".into()),
             ..Env::default()
         };
         let f = Fixture { env, ..f };
-        assert_eq!(run(&f, &k, Some(&bus), NOW, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
         assert_eq!(entry(&f, "02:ff:00:00:00:01"), Some(json!([NOW, NOW])));
         assert_eq!(entry(&f, "02:ff:00:00:00:02"), None);
+        assert_eq!(entry(&f, "02:ff:00:00:00:21"), Some(json!([NOW, NOW])));
+        assert_eq!(entry(&f, "02:ff:00:00:00:31"), None);
         // stale: not present by itself
         assert_eq!(entry(&f, "02:ff:00:00:00:11"), None);
         assert_eq!(entry(&f, "02:ee:00:00:00:07"), Some(json!([NOW, NOW])));
         // a neighbour event: only for a MAC inside
         assert_eq!(
-            run(
-                &f,
-                &k,
-                Some(&bus),
-                NOW,
-                &["add", "02:ff:00:00:00:02", "neigh"]
-            )
-            .await,
+            run(&f, &k, NOW, &["add", "02:ff:00:00:00:02", "neigh"]).await,
             0
         );
         assert_eq!(entry(&f, "02:ff:00:00:00:02"), None);
         assert_eq!(
-            run(
-                &f,
-                &k,
-                Some(&bus),
-                NOW,
-                &["add", "02:ff:00:00:00:11", "neigh"]
-            )
-            .await,
+            run(&f, &k, NOW, &["add", "02:ff:00:00:00:11", "neigh"]).await,
             0
         );
         assert_eq!(entry(&f, "02:ff:00:00:00:11"), Some(json!([NOW, NOW])));
         assert_eq!(
-            run(
-                &f,
-                &k,
-                Some(&bus),
-                NOW,
-                &["add", "02:ff:00:00:00:13", "neigh"]
-            )
-            .await,
+            run(&f, &k, NOW, &["add", "02:ff:00:00:00:13", "neigh"]).await,
             0
         );
         assert_eq!(entry(&f, "02:ff:00:00:00:13"), None);
         // a DHCP event is taken as it comes
         assert_eq!(
-            run(
-                &f,
-                &k,
-                Some(&bus),
-                NOW,
-                &["add", "02:ff:00:00:00:14", "dhcp"]
-            )
-            .await,
+            run(&f, &k, NOW, &["add", "02:ff:00:00:00:14", "dhcp"]).await,
             0
         );
         assert_eq!(entry(&f, "02:ff:00:00:00:14"), Some(json!([NOW, NOW])));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_record_it_cant_read_is_kept() {
         let f = fixture();
         std::fs::create_dir_all(f.root.path("/etc/milkflint")).unwrap();
         std::fs::write(f.root.path(FILE), "not json {").unwrap();
         let k = FakeKernel::default();
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
         assert_eq!(
             f.root.read(format!("{FILE}.bad")).unwrap().as_deref(),
             Some("not json {")
@@ -761,26 +735,24 @@ mod tests {
             format!("{{\"since\":{NOW},\"devices\":{{\"{A}\":\"x\"}}}}"),
         )
         .unwrap();
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 254);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 254);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn in_ram_unless_kept_and_moved_by_the_switch() {
         let f = fixture();
         let k = FakeKernel::default();
-        let switch = |on: bool| {
-            std::fs::write(
-                f.root.path("/etc/config/milkflint"),
-                format!(
-                    "config logs 'logs'\n\toption persist_seen '{}'\n",
-                    u8::from(on)
-                ),
-            )
-            .unwrap();
+        let switch_to = |f: &Fixture, on: bool| {
+            let text = format!(
+                "config logs 'logs'\n\toption persist_seen '{}'\n",
+                u8::from(on)
+            );
+            write(&f.root, "/etc/config/milkflint", &text);
         };
+        let switch = |on: bool| switch_to(&f, on);
         // as a router comes: in RAM only
         switch(false);
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
         assert!(f.root.read(FILE_RAM).unwrap().unwrap().contains(A));
         assert!(!f.root.exists(FILE));
         // kept: the next run moves it to the storage, merged with an older record left there
@@ -798,7 +770,7 @@ mod tests {
         .unwrap();
         switch(true);
         assert_eq!(read_record(&f.root).unwrap()["since"], json!(NOW - 1000));
-        assert_eq!(run(&f, &k, None, NOW + 86_400, &["update", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW + 86_400, &["update", A]).await, 0);
         assert!(!f.root.exists(FILE_RAM));
         assert_eq!(entry(&f, A), Some(json!([NOW, NOW + 86_400])));
         assert_eq!(entry(&f, b), Some(json!([NOW - 1000, NOW - 900])));
@@ -807,21 +779,160 @@ mod tests {
         // off again: read from the storage until a run moves it to RAM
         switch(false);
         assert!(read_record(&f.root).unwrap()["devices"].get(A).is_some());
-        assert_eq!(run(&f, &k, None, NOW + 86_400, &["update", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW + 86_400, &["update", A]).await, 0);
         assert!(!f.root.exists(FILE));
         assert!(f.root.read(FILE_RAM).unwrap().unwrap().contains(b));
+        // a file a test names itself: the record isn't touched
+        let env = Env {
+            file: Some("/tmp/other.json".into()),
+            ..f.env.clone()
+        };
+        let f = Fixture { env, ..f };
+        switch_to(&f, true);
+        assert_eq!(run(&f, &k, NOW + 86_400, &["update", A]).await, 0);
+        assert!(f.root.exists("/tmp/other.json"));
+        assert!(!f.root.exists(FILE) && f.root.exists(FILE_RAM));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn settings_that_cant_be_read_leave_it_where_it_is() {
+        let k = FakeKernel::default();
+        for (on, here, there) in [("1", FILE, FILE_RAM), ("0", FILE_RAM, FILE)] {
+            let f = fixture();
+            let text = format!("config logs 'logs'\n\toption persist_seen '{on}'\n");
+            write(&f.root, "/etc/config/milkflint", &text);
+            assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
+            // a quote left open while editing it by hand
+            write(&f.root, "/etc/config/milkflint", &(text + "config 'open\n"));
+            assert_eq!(run(&f, &k, NOW + 86_400, &["update", A]).await, 0);
+            assert!(f.root.exists(here) && !f.root.exists(there), "{on}");
+            let seen = &read_record(&f.root).unwrap()["devices"][A];
+            assert_eq!(*seen, json!([NOW, NOW + 86_400]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn waits_for_the_lock_then_gives_up() {
         let f = fixture();
         std::fs::create_dir_all(f.root.path(RUN)).unwrap();
-        let held = FileLock::acquire(&lock_path(&f.root)).unwrap();
+        let held = FileLock::acquire(&f.root.path(LOCK)).unwrap();
         let k = FakeKernel::default();
-        let t0 = std::time::Instant::now();
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 1);
-        assert!(t0.elapsed() >= Duration::from_secs(4));
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 1);
+        assert!(t0.elapsed() >= Duration::from_secs(5));
+        // a record to move waits for the lock as well, and stays
+        write(&f.root, FILE_RAM, r#"{ "since": 5, "devices": { } }"#);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 1);
+        assert!(f.root.exists(FILE_RAM) && !f.root.exists(FILE));
         drop(held);
-        assert_eq!(run(&f, &k, None, NOW, &["add", A]).await, 0);
+        assert_eq!(run(&f, &k, NOW, &["add", A]).await, 0);
+        assert!(!f.root.exists(FILE_RAM));
+        assert_eq!(entry(&f, A), Some(json!([NOW, NOW])));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_lock_file_no_record() {
+        let f = fixture();
+        // (the folder's place taken by a file)
+        write(&f.root, RUN, "");
+        assert_eq!(run(&f, &FakeKernel::default(), NOW, &["add", A]).await, 1);
+        assert!(!f.root.exists(FILE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_cant_be_read_isnt_moved() {
+        let f = fixture();
+        write(&f.root, FILE_RAM, "not json {");
+        assert_eq!(run(&f, &FakeKernel::default(), NOW, &["add", A]).await, 0);
+        assert_eq!(
+            f.root.read(FILE_RAM).unwrap().as_deref(),
+            Some("not json {")
+        );
+        assert_eq!(entry(&f, A), Some(json!([NOW, NOW])));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_record_starts_with_who_is_known() {
+        let f = fixture();
+        write(
+            &f.root,
+            "/tmp/dhcp.leases",
+            &format!(
+                "{} 02:11:00:00:00:01 192.168.1.5 * *\n{} 02:11:00:00:00:02 192.168.1.6 * *\n",
+                NOW + 60,
+                NOW - 60
+            ),
+        );
+        write(
+            &f.root,
+            "/etc/config/dhcp",
+            "config host\n\toption name 'nas'\n\tlist mac '02:11:00:00:00:03'\n",
+        );
+        assert_eq!(run(&f, &FakeKernel::default(), NOW, &[]).await, 0);
+        let record = read_record(&f.root).unwrap();
+        let who: Vec<&String> = record["devices"].as_object().unwrap().keys().collect();
+        // the lease that hasn't run out, the reservation, nlbwmon's
+        assert_eq!(
+            who,
+            [
+                "02:11:00:00:00:01",
+                "02:11:00:00:00:03",
+                "02:dd:00:00:00:21"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tables_that_cant_be_read_are_said() {
+        let f = fixture();
+        let k = FakeKernel {
+            refuses: true,
+            ..FakeKernel::default()
+        };
+        let (code, said) = run_said(&f, &k, NOW, &["add", A]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            said,
+            [
+                "Wi-Fi stations not read: no nl80211",
+                "neighbours not read: no netlink"
+            ]
+        );
+        assert_eq!(entry(&f, A), Some(json!([NOW, NOW])));
+        // a neighbour's event isn't taken without the table
+        let b = "02:bb:00:00:00:02";
+        let (code, said) = run_said(&f, &k, NOW, &["add", b, "neigh"]).await;
+        assert_eq!((code, said.len()), (0, 3), "{said:?}");
+        assert_eq!(entry(&f, b), None);
+    }
+
+    #[test]
+    fn what_tests_may_set() {
+        let env = Env::of(|k| Some(k.to_ascii_lowercase()));
+        assert_eq!(env.file.as_deref(), Some("seen_file"));
+        assert_eq!(env.leases.as_deref(), Some("seen_leases"));
+        assert_eq!(env.stamp.as_deref(), Some("seen_stamp"));
+        assert_eq!(env.now.as_deref(), Some("seen_now"));
+        assert_eq!(env.nlbw.as_deref(), Some("seen_nlbw"));
+        assert_eq!(env.tz.as_deref(), Some("tz"));
+        assert!(env.uses("seen_only") && !env.uses("leases"));
+        // set to nothing is not set
+        assert!(Env::of(|_| Some(String::new())).uses("leases"));
+    }
+
+    /// The container's own kernel: no Wi-Fi in it, and no neighbours but
+    /// what its network has.
+    #[test]
+    fn the_kernels_tables() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        assert_eq!(SystemKernel.stations().unwrap(), Vec::<String>::new());
+        let names = netlink::ifnames(&Root::system());
+        for n in SystemKernel.neighbours().unwrap() {
+            assert!(names.contains_key(&n.ifindex), "{n:?}");
+        }
+        // an event before the clock is set, or for no device: nothing to do
+        assert_eq!(main(&["add".into(), "x".into()]), 0);
     }
 }

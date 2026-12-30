@@ -24,6 +24,11 @@
 //!    table goes; AdGuard Home's monitor told (SIGHUP); the tunnel's
 //!    devices' connections cut as ruled, and one line logged.
 //!
+//! A tunnel that stays down is helped back where WireGuard and OpenVPN
+//! can't do it themselves (`recover`): a server whose name has a new
+//! address, an OpenVPN that thinks it's still connected, or one waiting
+//! minutes between its tries.
+//!
 //! While down it keeps the table in step with the inside interfaces and the
 //! kill switch, and loads it again when it's gone. It fails closed: at start
 //! it resumes down when the state file says down or the table is there (a
@@ -45,25 +50,31 @@
 //! ```
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::time::Duration;
 
 use milkflint_core::{inet, ucjson};
-use milkflint_sys::vpn;
+use milkflint_sys::uci::{self, Package};
+use milkflint_sys::vpn::{self, CONFIGS};
 use milkflint_sys::{Cmd, Runner, udp};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
+use tokio::net::UdpSocket;
+use zeroize::Zeroizing;
 
 use super::dns::Configs;
 use super::model::{
     self, DNS_CHECK, IFACE, INTERVAL, Kind, LEGACY_DOWN_TABLE, LEGACY_STATE_FILE, PROBE_TIMEOUT,
     Plan, Sample, Side, State, TableAction, Tunnel, loose_true,
 };
-use super::service::{self, Env, INIT, RUN_DIR, WG};
+use super::service::{self, AWG, Env, INIT, RUN_DIR, WG};
 
-/// The configs whose change makes it read them again.
-const CONFIGS: [&str; 5] = ["network", "firewall", "milkflint", "dhcp", "openvpn"];
+mod recover;
+
+use recover::Helped;
+
 /// milkflint-vpn's reload, at most.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -85,75 +96,54 @@ pub trait Prober: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TunnelProbe;
 
-/// `server`'s DNS port, when it's an address of the family its text
-/// chooses (a colon: IPv6).
-fn dns_addr(server: &str) -> Option<SocketAddr> {
-    match inet::pton(server)? {
-        inet::Ip::V6(b) if server.contains(':') => Some(SocketAddr::from((b, 53))),
-        inet::Ip::V4(b) if !server.contains(':') => Some(SocketAddr::from((b, 53))),
-        inet::Ip::V4(_) | inet::Ip::V6(_) => None,
-    }
+/// `server`'s port `port`, when it's an address.
+fn address(server: &str, port: u16) -> Option<SocketAddr> {
+    Some(match inet::pton(server)? {
+        inet::Ip::V4(b) => SocketAddr::from((b, port)),
+        inet::Ip::V6(b) => SocketAddr::from((b, port)),
+    })
 }
 
-/// Waits up to [`PROBE_TIMEOUT`] for the reply to query `id`.
-async fn await_reply(sock: &tokio::net::UdpSocket, id: u16) -> bool {
-    let start = tokio::time::Instant::now();
-    let end = start
-        .checked_add(Duration::from_secs(PROBE_TIMEOUT))
-        .unwrap_or(start);
-    let mut buf = vec![0_u8; 1500];
-    loop {
-        let left = end.saturating_duration_since(tokio::time::Instant::now());
-        if left.as_millis() == 0 {
-            return false;
-        }
-        match tokio::time::timeout(left, sock.recv(&mut buf)).await {
-            Ok(Ok(n)) => {
-                if model::probe_reply(buf.get(..n).unwrap_or_default(), id) {
-                    return true;
-                }
+/// Whether `to` answers a DNS `query`, sent from `sock`, within `wait`.
+pub(super) async fn asks(
+    sock: io::Result<UdpSocket>,
+    to: SocketAddr,
+    query: &[u8],
+    wait: Duration,
+) -> bool {
+    let reply = async {
+        let sock = sock?;
+        let _ = sock.send_to(query, to).await?;
+        let mut buf = vec![0_u8; 1500];
+        loop {
+            let n = sock.recv(&mut buf).await?;
+            if model::probe_reply(buf.get(..n).unwrap_or_default(), query) {
+                return Ok::<_, io::Error>(());
             }
-            Ok(Err(_)) | Err(_) => return false,
         }
-    }
+    };
+    matches!(tokio::time::timeout(wait, reply).await, Ok(Ok(())))
 }
 
 impl Prober for TunnelProbe {
     async fn probe(&self, tun: &Tunnel, server: &str, id: u16) -> bool {
-        let Some(to) = dns_addr(server) else {
+        let Some(to) = address(server, 53) else {
             return false;
         };
-        let Ok(std_sock) = udp::marked(&to, tun.mark(), &tun.name) else {
-            return false;
-        };
-        let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) else {
-            return false;
-        };
-        if sock.send_to(&model::probe_query(id), to).await.is_err() {
-            return false;
-        }
-        await_reply(&sock, id).await
+        let sock = udp::marked(&to, tun.mark(), &tun.name).and_then(UdpSocket::from_std);
+        asks(sock, to, &model::probe_query(id), PROBE_TIMEOUT).await
     }
 }
 
 /// A query to `server` port `port` with no mark and no device, as the
 /// ui-test checks the probe's packet against a resolver.
 pub async fn plain_probe(server: &str, port: u16, id: u16) -> bool {
-    let Some(ip) = inet::pton(server) else {
+    let Some(to) = address(server, port) else {
         return false;
-    };
-    let to = match ip {
-        inet::Ip::V4(b) => SocketAddr::from((b, port)),
-        inet::Ip::V6(b) => SocketAddr::from((b, port)),
     };
     let bind = if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else {
-        return false;
-    };
-    if sock.send_to(&model::probe_query(id), to).await.is_err() {
-        return false;
-    }
-    await_reply(&sock, id).await
+    let sock = UdpSocket::bind(bind).await;
+    asks(sock, to, &model::probe_query(id), PROBE_TIMEOUT).await
 }
 
 /// The watcher: what it knows between its checks.
@@ -168,19 +158,41 @@ pub struct Watcher<R: Runner, P: Prober> {
     dns_ok: Option<bool>,
     hist: Vec<Sample>,
     nprobe: u64,
-    dns_due: i64,
+    /// When a working tunnel's DNS was last asked; none: due.
+    dns_asked: Option<i64>,
     next_id: u16,
     // the config, read again when a file in /etc/config changes
-    conf_key: Option<String>,
+    files: Files,
     cfg: Configs,
     ks: bool,
     servers: Option<Vec<String>>,
-    // the kill switch at the last check, and the down table it loaded
-    last_ks: bool,
+    // what the last check left, and the down table it loaded
+    last: Last,
     table_text: Option<String>,
     owed: Owed,
     // wg_out's: the single tunnel's table or state file is still there
     legacy: bool,
+    // while down: when it was last helped back, and how often
+    helped: Helped,
+}
+
+/// The config's files, as last read.
+#[derive(Debug, Default)]
+struct Files {
+    /// What tells that one has changed.
+    key: Option<String>,
+    /// One can't be read, or couldn't until now.
+    unreadable: bool,
+}
+
+/// What the last check found, for the next one.
+#[derive(Debug, Clone, Copy, Default)]
+struct Last {
+    /// The kill switch.
+    ks: bool,
+    /// Without it, the tunnel wasn't connected: what its devices began since
+    /// goes out beside it.
+    beside: bool,
 }
 
 /// A reload of milkflint-vpn still owed (the last one failed or timed
@@ -190,6 +202,13 @@ struct Owed {
     reload: bool,
     load_failing: bool,
     reload_failing: bool,
+}
+
+/// Whether it's `wait` seconds or more since `at`. A clock set back since
+/// then can't tell, and nothing waits for it to catch up.
+const fn passed(at: i64, wait: i64, now: i64) -> bool {
+    let since = now.saturating_sub(at);
+    since < 0 || since >= wait
 }
 
 /// `clock(true)[1] & 0xffff`: a probe id to start from.
@@ -211,22 +230,18 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
             dns_ok: None,
             hist: Vec::new(),
             nprobe: 0,
-            dns_due: 0,
+            dns_asked: None,
             next_id,
-            conf_key: None,
+            files: Files::default(),
             cfg: Configs::default(),
             ks: false,
             servers: None,
-            last_ks: false,
+            last: Last::default(),
             table_text: None,
             owed: Owed::default(),
             legacy: false,
+            helped: Helped::default(),
         }
-    }
-
-    /// The tunnel it watches.
-    pub const fn tunnel(&self) -> &Tunnel {
-        &self.tun
     }
 
     /// Its state now.
@@ -256,11 +271,42 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
                 |m| format!("{}:{}:{} ", m.ino(), m.mtime(), m.size()),
             ));
         }
-        if self.conf_key.as_deref() == Some(key.as_str()) {
+        if self.files.key.as_deref() == Some(key.as_str()) && !self.files.unreadable {
             return;
         }
-        self.conf_key = Some(key);
-        self.cfg = self.env.configs();
+        let mut unreadable = uci::unreadable(&self.env.root, &CONFIGS).is_some();
+        self.files.unreadable |= unreadable;
+        let mut read = self.env.configs();
+        // one being written, or with a mistake in it, doesn't say that the
+        // tunnel or its kill switch is off: what they last said stands
+        let lost = |was: &Option<Package>, now: &Option<Package>| was.is_some() && now.is_none();
+        if lost(&self.cfg.network, &read.network) || lost(&self.cfg.firewall, &read.firewall) {
+            return;
+        }
+        // nor that the tunnel's DNS servers, the sites that go direct or an
+        // OpenVPN instance have gone. A file that isn't there does.
+        for (config, was, now) in [
+            ("milkflint", &self.cfg.milkflint, &mut read.milkflint),
+            ("dhcp", &self.cfg.dhcp, &mut read.dhcp),
+            ("openvpn", &self.cfg.openvpn, &mut read.openvpn),
+        ] {
+            let there = || self.env.root.exists(format!("/etc/config/{config}"));
+            if now.is_none() && there() {
+                now.clone_from(was);
+                (unreadable, self.files.unreadable) = (true, true);
+                // these are read only for a tunnel `openvpn` has
+                if config == "openvpn" {
+                    read.runtime.clone_from(&self.cfg.runtime);
+                }
+            }
+        }
+        // mended: the service, which left everything as it was, reads them
+        // again too (by hand, nothing else tells it)
+        if !unreadable && std::mem::take(&mut self.files.unreadable) {
+            self.owed.reload = true;
+        }
+        self.files.key = Some(key);
+        self.cfg = read;
         if let Some(t) = self.cfg.tunnel(&self.tun.name) {
             self.tun = t;
         }
@@ -268,7 +314,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         let servers = self.cfg.vpn_dns_servers(&self.tun);
         if servers != self.servers {
             self.dns_ok = None;
-            self.dns_due = 0;
+            self.dns_asked = None;
         }
         self.servers = servers;
     }
@@ -276,9 +322,13 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
     async fn wg_dump(&self) -> String {
         self.env
             .output(
-                Cmd::new(WG)
-                    .args(["show", &self.tun.name, "dump"])
-                    .keep_on_drop(),
+                Cmd::new(if self.cfg.amneziawg(&self.tun.name) {
+                    AWG
+                } else {
+                    WG
+                })
+                .args(["show", &self.tun.name, "dump"])
+                .keep_on_drop(),
             )
             .await
     }
@@ -313,7 +363,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
     async fn sample_now(&self, iface_up: bool, now: i64) -> Sample {
         match self.tun.kind {
             Kind::WireGuard => {
-                let dump = self.wg_dump().await;
+                let dump = Zeroizing::new(self.wg_dump().await);
                 model::sample(&self.tun.name, Some(&dump), iface_up, now)
             }
             Kind::OpenVpn => model::sample_dev(self.dev_counters(), iface_up, now),
@@ -335,10 +385,10 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
     fn save(&self) {
         let text = model::state_text(&self.st, self.dns_ok);
         let file = self.tun.state_file();
-        if self.env.read(&file).as_deref() == Some(text.as_str()) {
+        if self.env.root.read_lossy(&file).as_deref() == Some(text.as_str()) {
             return;
         }
-        self.env.mkdir(RUN_DIR, 0o755);
+        self.env.root.mkdir(RUN_DIR, 0o755);
         drop(self.env.root.write_atomic(&file, text.as_bytes(), 0o644));
     }
 
@@ -356,7 +406,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         let table = self.tun.down_table();
         let out = self.env.install_table(&file, text).await;
         if let Some(o) = &out {
-            service::pass_output(o, true, !self.owed.load_failing);
+            service::pass_output(o, !self.owed.load_failing);
         }
         if out.is_some_and(|o| o.success()) {
             self.table_text = Some(text.to_owned());
@@ -387,7 +437,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         // subsequent down transition must replace it from scratch.
         self.table_text = if self
             .env
-            .ok(Env::<R>::nft(["destroy", "table", "inet", &table]))
+            .succeeds(Env::<R>::nft(["destroy", "table", "inet", &table]))
             .await
         {
             None
@@ -408,7 +458,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         }
         if !self
             .env
-            .ok(Env::<R>::nft([
+            .succeeds(Env::<R>::nft([
                 "destroy",
                 "table",
                 "inet",
@@ -432,7 +482,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
             .keep_on_drop();
         let out = self.env.run(cmd).await;
         if let Some(o) = &out {
-            service::pass_output(o, true, true);
+            service::pass_output(o, true);
         }
         self.owed.reload = !out.is_some_and(|o| o.success());
         if self.owed.reload && !self.owed.reload_failing {
@@ -458,10 +508,10 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
     /// that died: down, failing closed. `wg_out`'s also from the single
     /// tunnel's, from before there were several.
     pub async fn resume(&mut self, now: i64) {
-        let own_state = self.env.read(&self.tun.state_file());
+        let own_state = self.env.root.read_lossy(self.tun.state_file());
         let (old_state, old_table) = if self.tun.name == IFACE {
             (
-                self.env.read(LEGACY_STATE_FILE),
+                self.env.root.read_lossy(LEGACY_STATE_FILE),
                 table_loaded(&self.env, LEGACY_DOWN_TABLE).await,
             )
         } else {
@@ -474,7 +524,7 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
             .unwrap_or(Value::Null);
         let own_table = self.table_there().await;
         let has_table = own_table || old_table;
-        self.last_ks = self.ks;
+        self.last.ks = self.ks;
         if let Some((st, dns_ok)) = model::resumed(&saved, has_table, now) {
             self.st = st;
             if dns_ok.is_some() {
@@ -487,9 +537,9 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
                 } else {
                     LEGACY_DOWN_TABLE.to_owned()
                 };
-                self.last_ks = self
+                self.last.ks = self
                     .env
-                    .ok(Env::<R>::nft(["list", "chain", "inet", &table, "dstnat"]))
+                    .succeeds(Env::<R>::nft(["list", "chain", "inet", &table, "dstnat"]))
                     .await;
                 // rebuilt at the first check
                 self.table_text = Some(String::new());
@@ -521,14 +571,15 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         let suspect = model::judge(&mut self.hist, now);
         let counted = suspect.is_some() || !self.st.up;
         let (mut replied, mut answered, mut server) = (None, false, None);
-        if counted || (self.servers.is_some() && now >= self.dns_due) {
+        let dns_due = self.dns_asked.is_none_or(|at| passed(at, DNS_CHECK, now));
+        if counted || (self.servers.is_some() && dns_due) {
             let s = model::probe_server(self.servers.as_deref(), self.nprobe);
             self.nprobe = self.nprobe.wrapping_add(1);
             let (r, a) = self.probe_window(&s, &cur).await;
             answered = a;
             if self.servers.is_some() {
                 replied = Some(r);
-                self.dns_due = now.saturating_add(DNS_CHECK);
+                self.dns_asked = Some(now);
             }
             server = Some(s);
         }
@@ -548,18 +599,29 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
             replied,
             answered || (suspect.is_none() && self.st.up),
         );
-        let a = model::plan(
+        let mut a = model::plan(
             Side {
                 up: was.up,
-                ks: self.last_ks,
+                ks: self.last.ks,
             },
             Side {
                 up: self.st.up,
                 ks: self.ks,
             },
         );
-        self.last_ks = self.ks;
+        self.last.ks = self.ks;
+        if !up {
+            self.last.beside = !self.ks;
+        } else if self.st.up {
+            // also when it connected before it was said to be down
+            a.cut |= std::mem::take(&mut self.last.beside);
+        }
         self.act(a, &was, was_dns, server.as_deref(), now).await;
+        if self.st.up {
+            self.helped = Helped::default();
+        } else if !answered && self.st.oks == 0 {
+            self.help_back(now).await;
+        }
     }
 
     /// What a check's plan does, in order, and its log lines.
@@ -601,9 +663,10 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
             self.reload().await;
         }
         // back up: the table goes only now, with the forwarder back in its
-        // normal mode behind its own redirect
+        // normal mode behind its own redirect; without the kill switch (a
+        // cut) at once, as until then its devices go out beside the tunnel
         if self.st.up && (a.table == Some(TableAction::Delete) || self.table_text.is_some()) {
-            if self.owed.reload {
+            if self.owed.reload && !a.cut {
                 self.table_text = Some(String::new());
             } else {
                 self.delete_table().await;
@@ -664,6 +727,10 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
                     "the kill switch was turned {state} while the VPN tunnel {name} is down: {how}{cuts}"
                 ))
                 .await;
+        } else if a.cut {
+            self.env
+                .log(&format!("the VPN tunnel {name} is connected{cuts}"))
+                .await;
         }
     }
 
@@ -697,46 +764,37 @@ impl<R: Runner, P: Prober> Watcher<R, P> {
         }
     }
 
-    /// Reads the configs, resumes, and checks until `stop`.
-    pub async fn run(mut self, stop: impl Future<Output = ()>) {
-        let work = async {
-            self.refresh();
-            let now = self.env.now();
-            self.resume(now).await;
-            self.forever().await;
-        };
-        tokio::select! {
-            () = work => {}
-            () = stop => {}
-        }
+    /// Reads the configs, resumes, and checks for ever.
+    async fn run(mut self) {
+        self.refresh();
+        let now = self.env.now();
+        self.resume(now).await;
+        self.forever().await;
     }
 }
 
 /// Whether table `inet <name>` is loaded.
 async fn table_loaded<R: Runner>(env: &Env<R>, name: &str) -> bool {
-    env.ok(Env::<R>::nft(["-t", "list", "table", "inet", name]))
+    env.succeeds(Env::<R>::nft(["-t", "list", "table", "inet", name]))
         .await
 }
 
-/// The daemon on the router, for tunnel `name`, until `stop`. A name its
-/// configs don't have (yet) is waited for, quietly.
+/// The daemon on the router, for tunnel `name`, until `stop`.
 pub async fn run(bus: &Bus, name: &str, stop: impl Future<Output = ()>) {
-    let env = Env::system();
-    let work = async {
-        let tun = loop {
-            if let Some(t) = env.configs().tunnel(name) {
-                break t;
-            }
-            tokio::time::sleep(Duration::from_secs(INTERVAL.unsigned_abs())).await;
-        };
-        Watcher::new(env.clone(), bus.clone(), TunnelProbe, tun)
-            .run(std::future::pending())
-            .await;
+    let work = watch(Env::system(), bus, TunnelProbe, name);
+    tokio::select! { () = work => {} () = stop => {} }
+}
+
+/// Watches tunnel `name`, for ever. A name its configs don't have (yet) is
+/// waited for, quietly.
+async fn watch<R: Runner, P: Prober>(env: Env<R>, bus: &Bus, prober: P, name: &str) {
+    let tun = loop {
+        if let Some(t) = env.configs().tunnel(name) {
+            break t;
+        }
+        tokio::time::sleep(Duration::from_secs(INTERVAL.unsigned_abs())).await;
     };
-    tokio::select! {
-        () = work => {}
-        () = stop => {}
-    }
+    Watcher::new(env, bus.clone(), prober, tun).run().await;
 }
 
 /// `vpn-watch probe [tunnel] [server]`: one probe through `tun` now.
@@ -804,7 +862,7 @@ pub async fn tidy<R: Runner>(env: &Env<R>, all: bool) -> Tidied {
         );
         if stale
             && env
-                .ok(Env::<R>::nft(["delete", "table", "inet", name]))
+                .succeeds(Env::<R>::nft(["delete", "table", "inet", name]))
                 .await
         {
             done.tables.push(name.to_owned());
@@ -842,7 +900,7 @@ pub async fn tidy<R: Runner>(env: &Env<R>, all: bool) -> Tidied {
     for table in vpn::no_ipv6_tables(&listed6) {
         if !kept.contains(&table)
             && env
-                .ok(Cmd::new(IP).args(vpn::no_ipv6_route("del", table)))
+                .succeeds(Cmd::new(IP).args(vpn::no_ipv6_route("del", table)))
                 .await
         {
             done.routes.push(table);

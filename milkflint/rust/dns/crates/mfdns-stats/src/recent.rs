@@ -31,6 +31,8 @@ pub struct Row<'a> {
     pub lists: u64,
     /// How long the answer took.
     pub took: Duration,
+    /// Whom it was decided for.
+    pub profile: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +45,14 @@ struct Kept {
     outcome: Outcome,
     name_at: u32,
     name_len: u8,
+    profile: u32,
+}
+
+/// The bytes of the ring a name of `len` octets takes. An empty one (a
+/// lookup of the root) takes one too: two rows never start at the same
+/// place, and the oldest row is always the first one in the way.
+fn room(len: usize) -> usize {
+    len.max(1)
 }
 
 /// The last [`RECENT`] lookups, or fewer where their names are long.
@@ -70,9 +80,7 @@ impl Recent {
 
     /// Drops the oldest row.
     fn forget_oldest(&mut self) {
-        if let Some(row) = self.rows.get_mut(self.oldest) {
-            *row = None;
-        }
+        let _: Option<Kept> = self.rows.get_mut(self.oldest).and_then(Option::take);
         self.oldest = self.oldest.saturating_add(1) % RECENT;
         self.len = self.len.saturating_sub(1);
     }
@@ -84,12 +92,12 @@ impl Recent {
             .get(..usize::from(u8::MAX))
             .unwrap_or(lookup.name);
         // names are kept whole: one that would run off the end starts over
-        let start = if self.free.saturating_add(name.len()) > NAME_BYTES {
+        let start = if self.free.saturating_add(room(name.len())) > NAME_BYTES {
             0
         } else {
             self.free
         };
-        let end = start.saturating_add(name.len());
+        let end = start.saturating_add(room(name.len()));
         if self.len == RECENT {
             self.forget_oldest();
         }
@@ -110,14 +118,14 @@ impl Recent {
         // the oldest rows' names are the ones in the way
         while let Some(Some(oldest)) = self.rows.get(self.oldest).filter(|_| self.len > 0) {
             let held = usize::try_from(oldest.name_at).unwrap_or(usize::MAX);
-            let held_end = held.saturating_add(usize::from(oldest.name_len));
+            let held_end = held.saturating_add(room(usize::from(oldest.name_len)));
             if held < end && start < held_end {
                 self.forget_oldest();
             } else {
                 break;
             }
         }
-        if let Some(to) = self.names.get_mut(start..end) {
+        if let Some(to) = self.names.get_mut(start..start.saturating_add(name.len())) {
             to.copy_from_slice(name);
         }
         self.free = end;
@@ -127,6 +135,7 @@ impl Recent {
                 at_secs: u32::try_from(lookup.at.as_secs()).unwrap_or(u32::MAX),
                 took_micros: u32::try_from(lookup.took.as_micros()).unwrap_or(u32::MAX),
                 lists: lookup.lists,
+                profile: lookup.profile,
                 device: lookup.device,
                 kind: lookup.kind,
                 outcome: lookup.outcome,
@@ -155,6 +164,7 @@ impl Recent {
                 kind: kept.kind,
                 outcome: kept.outcome,
                 lists: kept.lists,
+                profile: kept.profile,
                 took: Duration::from_micros(u64::from(kept.took_micros)),
             })
         })
@@ -186,11 +196,60 @@ mod tests {
     use super::*;
 
     /// A name of `len` octets (at least the digits of `n`) that says
-    /// which lookup it was.
+    /// which lookup it was, or none, as the root has.
     fn name_of(n: u64, len: usize) -> String {
+        if len == 0 {
+            return String::new();
+        }
         let digits = format!("{n}");
         let pad = len.saturating_sub(digits.len());
         format!("{digits}{}", "a".repeat(pad))
+    }
+
+    /// Records lookup `n`, of a name of `len` octets.
+    fn record(recent: &mut Recent, n: u64, len: usize) {
+        recent.record(&Lookup {
+            at: Duration::from_secs(n),
+            device: [0; 16],
+            name: name_of(n, len).as_bytes(),
+            kind: 1,
+            outcome: Outcome::Forwarded,
+            lists: 0,
+            profile: 0,
+            took: Duration::ZERO,
+        });
+    }
+
+    /// A lookup of the root has no name. Its row is in the way like any
+    /// other once the ring comes round to it, and so are those behind it.
+    #[test]
+    fn a_row_with_no_name_does_not_shield_the_rows_behind_it() {
+        let mut recent = Recent::new();
+        // the first pass: the root first, then names that fill the ring
+        record(&mut recent, 0, 0);
+        let mut n = 1_u64;
+        while recent.free.saturating_add(200) <= NAME_BYTES {
+            record(&mut recent, n, 200);
+            n = n.saturating_add(1);
+        }
+        // the second pass starts over the root's row and the one behind
+        record(&mut recent, n, 200);
+        let kept: Vec<u64> = recent.iter().map(|row| row.at.as_secs()).collect();
+        assert_eq!(kept, (2..=n).collect::<Vec<_>>());
+        for row in recent.iter() {
+            assert_eq!(row.name, name_of(row.at.as_secs(), 200).as_bytes());
+        }
+    }
+
+    /// Lookups of the root do not push out the ones next to them.
+    #[test]
+    fn rows_with_no_name_are_kept_like_any_other() {
+        let mut recent = Recent::new();
+        for (n, len) in (0_u64..).zip([0, 0, 9, 0, 0, 12]) {
+            record(&mut recent, n, len);
+        }
+        let lens: Vec<usize> = recent.iter().map(|row| row.name.len()).collect();
+        assert_eq!(lens, [0, 0, 9, 0, 0, 12]);
     }
 
     proptest! {
@@ -198,20 +257,14 @@ mod tests {
         /// none is written over while its row is still there.
         #[test]
         fn every_row_kept_has_its_own_name(
-            lens in proptest::collection::vec(1_usize..=253, 1..6000),
+            lens in proptest::collection::vec(
+                prop_oneof![1 => Just(0_usize), 8 => 1_usize..=253],
+                1..6000,
+            ),
         ) {
             let mut recent = Recent::new();
             for (n, len) in (0_u64..).zip(&lens) {
-                let name = name_of(n, *len);
-                recent.record(&Lookup {
-                    at: Duration::from_secs(n),
-                    device: [0; 16],
-                    name: name.as_bytes(),
-                    kind: 1,
-                    outcome: Outcome::Forwarded,
-                    lists: 0,
-                    took: Duration::ZERO,
-                });
+                record(&mut recent, n, *len);
             }
             let mut rows = 0_usize;
             for row in recent.iter() {

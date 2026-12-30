@@ -3,9 +3,10 @@
 
 use std::ffi::OsString;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 
-use milkflint_sys::{Root, SystemClock};
+use milkflint_sys::Host;
 use milkflint_ubus::Bus;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
@@ -19,7 +20,7 @@ type Daemon = fn(&str, &[OsString]) -> u8;
 pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
     ("sensor-history", |name, _| {
         block_on_bus(name, |bus| async move {
-            milkflint_collectors::sensors::run(&Root::system(), &SystemClock, &bus).await;
+            milkflint_collectors::sensors::run(&bus).await;
             0
         })
     }),
@@ -96,10 +97,34 @@ pub(crate) const DAEMONS: &[(&str, Daemon)] = &[
             0
         })
     }),
+    // discovery between subnets, `run <pair>...` (`plan` is a tool: see
+    // main.rs)
+    ("mdns-reflector", |name, args| {
+        let args = args.to_vec();
+        block_on_until(name, |stop| async move {
+            milkflint_network::mdns::run(&args, stop).await
+        })
+    }),
+    // a UPS on the USB port, with its own ubus object (`present` is a tool:
+    // see main.rs)
+    ("ups-monitor", |name, _| {
+        block_on_until(name, |stop| async move {
+            milkflint_system::ups::run(stop).await;
+            0
+        })
+    }),
+    // Smart Queue's speed following a varying line, with its own ubus object
+    // (`wanted` is a tool: see main.rs)
+    ("autorate", |name, _| {
+        block_on_until(name, |stop| async move {
+            milkflint_network::autorate::run(stop).await;
+            0
+        })
+    }),
     // exits when logread stops (logd restarted): procd starts it again
     ("radar-log", |name, _| {
-        block_on_bus(name, |bus| async move {
-            milkflint_wireless::wifi::radar_log(&bus).await
+        block_on(name, || {
+            milkflint_wireless::wifi::radar_log::run(Host::system())
         })
     }),
     // `name=value` settings from its init script; exits 1 when logread
@@ -129,43 +154,18 @@ pub(crate) fn run(name: &str, args: &[OsString]) -> Option<u8> {
 }
 
 /// SIGTERM or SIGINT, for a daemon that tidies up before it stops.
-type Stop = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(crate) type Stop = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Shared single-thread runtime and SIGTERM/SIGINT wiring for every daemon.
-fn run_runtime<F, Fut>(name: &str, work: F) -> u8
-where
-    F: FnOnce(Stop) -> Fut,
-    Fut: Future<Output = u8>,
-{
-    crate::log::init(name);
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            error!("no runtime: {e}");
-            return 1;
+/// Takes the two signals from here on; what it gives ends at the first.
+pub(crate) fn stop() -> io::Result<Stop> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(Box::pin(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
         }
-    };
-    runtime.block_on(async move {
-        let (Ok(mut term), Ok(mut int)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) else {
-            error!("no signal handlers");
-            return 1;
-        };
-        let stop: Stop = Box::pin(async move {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
-        });
-        let code = work(stop).await;
-        info!("stopped");
-        code
-    })
+    }))
 }
 
 /// Daemon without ubus that handles its own graceful `stop` signal.
@@ -174,7 +174,16 @@ where
     F: FnOnce(Stop) -> Fut,
     Fut: Future<Output = u8>,
 {
-    run_runtime(name, daemon)
+    crate::log::init(name);
+    let ended = milkflint_sys::block_on(async {
+        let code = daemon(stop()?).await;
+        info!("stopped");
+        io::Result::Ok(code)
+    });
+    ended.and_then(Result::ok).unwrap_or_else(|| {
+        error!("no runtime or signal handlers");
+        1
+    })
 }
 
 /// Daemon without ubus cancelled immediately on SIGTERM/SIGINT.
@@ -183,7 +192,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = u8>,
 {
-    run_runtime(name, |stop| async move {
+    block_on_until(name, |stop| async move {
         tokio::select! {
             code = daemon() => code,
             () = stop => 0,
@@ -197,7 +206,7 @@ where
     F: FnOnce(Bus, Stop) -> Fut,
     Fut: Future<Output = u8>,
 {
-    run_runtime(name, |stop| async move {
+    block_on_until(name, |stop| async move {
         let bus = Bus::start(Vec::new());
         let code = daemon(bus.clone(), stop).await;
         bus.stop();
@@ -211,7 +220,7 @@ where
     F: FnOnce(Bus) -> Fut,
     Fut: Future<Output = u8>,
 {
-    run_runtime(name, |stop| async move {
+    block_on_until(name, |stop| async move {
         let bus = Bus::start(Vec::new());
         let code = tokio::select! {
             code = daemon(bus.clone()) => code,

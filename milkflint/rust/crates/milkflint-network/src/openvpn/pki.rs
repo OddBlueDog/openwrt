@@ -187,8 +187,13 @@ async fn secret_output<R: Runner>(env: &Env<R>, cmd: Cmd) -> Option<Zeroizing<St
     ok.then_some(text)
 }
 
-/// Runs `cmd`, takes the PEM block `kind` from its output and writes it
-/// to `path` with `mode`.
+/// Runs `cmd` and takes the PEM block `kind` from its output.
+async fn made<R: Runner>(env: &Env<R>, cmd: Cmd, kind: &str) -> Result<Zeroizing<String>, Failed> {
+    let out = secret_output(env, cmd).await.ok_or(Failed::Program)?;
+    pem_block(&out, kind).ok_or(Failed::Program)
+}
+
+/// The PEM block `kind` that `cmd` makes, written to `path` with `mode`.
 async fn make<R: Runner>(
     env: &Env<R>,
     cmd: Cmd,
@@ -196,10 +201,23 @@ async fn make<R: Runner>(
     path: &str,
     mode: u32,
 ) -> Result<(), Failed> {
-    let out = secret_output(env, cmd).await.ok_or(Failed::Program)?;
-    let block = pem_block(&out, kind).ok_or(Failed::Program)?;
+    let block = made(env, cmd, kind).await?;
     env.root
         .write_atomic(path, block.as_bytes(), mode)
+        .map_err(|_| Failed::Write)
+}
+
+/// A new private key at `path`. The certificates made with the one before
+/// (`of_old`) go just before it's written: wherever this ends, a power cut
+/// included, the next run makes them again and doesn't take them for the new
+/// key's.
+async fn new_key<R: Runner>(env: &Env<R>, path: &str, of_old: &[&str]) -> Result<(), Failed> {
+    let key = made(env, genkey(), "PRIVATE KEY").await?;
+    for cert in of_old {
+        env.root.remove(cert);
+    }
+    env.root
+        .write_atomic(path, key.as_bytes(), 0o600)
         .map_err(|_| Failed::Write)
 }
 
@@ -224,20 +242,20 @@ pub async fn server_setup<R: Runner>(env: &Env<R>, server: &str) -> Result<bool,
     let dir = names::server_dir(server);
     prepare(env, &dir)?;
     let has = |f: &str| env.root.exists(format!("{dir}/{f}"));
+    let crt = format!("{dir}/server.crt");
     let new_ca = !(has("ca.key") && has("ca.crt"));
     if new_ca {
-        let key = format!("{dir}/ca.key");
-        make(env, genkey(), "PRIVATE KEY", &key, 0o600).await?;
-        let crt = format!("{dir}/ca.crt");
-        make(env, ca_cert(&dir, server), "CERTIFICATE", &crt, 0o644).await?;
+        let ca = format!("{dir}/ca.crt");
+        new_key(env, &format!("{dir}/ca.key"), &[&ca, &crt]).await?;
+        make(env, ca_cert(&dir, server), "CERTIFICATE", &ca, 0o644).await?;
     }
     let new_cert = new_ca || !(has("server.key") && has("server.crt"));
     if new_cert {
         let key = format!("{dir}/server.key");
-        make(env, genkey(), "PRIVATE KEY", &key, 0o600).await?;
+        new_key(env, &key, &[&crt]).await?;
         let cn = names::server_cn(server);
         let cmd = signed_cert(&dir, &key, &cn, "server");
-        make(env, cmd, "CERTIFICATE", &format!("{dir}/server.crt"), 0o644).await?;
+        make(env, cmd, "CERTIFICATE", &crt, 0o644).await?;
     }
     let new_tc2 = !has("tc2-server.key");
     if new_tc2 {
@@ -280,7 +298,7 @@ pub async fn device_new<R: Runner>(env: &Env<R>, server: &str, device: &str) -> 
         return Ok(());
     }
     prepare(env, &dir)?;
-    make(env, genkey(), "PRIVATE KEY", &key, 0o600).await?;
+    new_key(env, &key, &[&crt]).await?;
     make(
         env,
         signed_cert(&dir, &key, device, "client"),
@@ -304,7 +322,103 @@ pub async fn device_new<R: Runner>(env: &Env<R>, server: &str, device: &str) -> 
     reason = "tests"
 )]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use milkflint_sys::{FakeClock, Host, Output};
+
     use super::*;
+    use crate::tests::Answers;
+
+    fn pem(kind: &str, text: &str) -> String {
+        format!("-----BEGIN {kind}-----\n{text}\n-----END {kind}-----\n")
+    }
+
+    /// The router's openssl and openvpn: a key is a number of its own, and a
+    /// certificate says whose it is and who signed it. As the real one, it
+    /// signs with a CA only when that is its key. The `broken`-th program
+    /// run fails.
+    fn programs(root: &Root, broken: &Arc<AtomicU32>) -> Answers {
+        let (root, broken, made) = (root.clone(), Arc::clone(broken), AtomicU32::new(0));
+        let inside = move |path: &str| {
+            let text = root.read_or_empty(path);
+            text.lines().nth(1).unwrap_or_default().to_owned()
+        };
+        Answers::new(move |cmd| {
+            if broken.fetch_sub(1, Ordering::Relaxed) == 1 {
+                return Some(Output::failed(1, ""));
+            }
+            let line = cmd.display();
+            let after = |option: &str| {
+                let mut words = line.split(' ').skip_while(|w| *w != option);
+                words.nth(1).map(&inside)
+            };
+            Some(if line.contains("genpkey") {
+                let n = made.fetch_add(1, Ordering::Relaxed);
+                Output::ok(pem("PRIVATE KEY", &format!("key{n}")))
+            } else if let (Some(ca), Some(ca_key)) = (after("-CA"), after("-CAkey")) {
+                if ca != format!("{ca_key} by {ca_key}") {
+                    return Some(Output::failed(
+                        1,
+                        "Issuer CA certificate and key do not match",
+                    ));
+                }
+                let key = after("-key").unwrap();
+                Output::ok(pem("CERTIFICATE", &format!("{key} by {ca_key}")))
+            } else if let Some(key) = after("-key") {
+                Output::ok(pem("CERTIFICATE", &format!("{key} by {key}")))
+            } else if line.ends_with("server") {
+                Output::ok(pem("OpenVPN tls-crypt-v2 server key", "t"))
+            } else {
+                Output::ok(pem("OpenVPN tls-crypt-v2 client key", "t"))
+            })
+        })
+    }
+
+    /// Whichever file was lost, and wherever the run that makes it again
+    /// stops, the next one leaves certificates that belong together.
+    #[tokio::test]
+    async fn a_run_cut_short_is_finished_by_the_next() {
+        const SERVER: &str = "/etc/openvpn/ovpn_in";
+        for lost in ["ca.key", "ca.crt", "server.key", "devices/phone.key"] {
+            for step in 1..=4 {
+                let dir = tempfile::tempdir().unwrap();
+                let root = Root::at(dir.path());
+                root.mkdir_all("/etc");
+                root.mkdir_all("/var/run");
+                let broken = Arc::new(AtomicU32::new(0));
+                let runner = programs(&root, &broken);
+                let env = Env(Host::new(root.clone(), runner, FakeClock::new(0)));
+                let make_all = async || {
+                    let _made = server_setup(&env, "ovpn_in").await?;
+                    device_new(&env, "ovpn_in", "phone").await
+                };
+                make_all().await.unwrap();
+                root.remove(format!("{SERVER}/{lost}"));
+                broken.store(step, Ordering::Relaxed);
+                let _cut_short = make_all().await;
+                broken.store(0, Ordering::Relaxed);
+                assert_eq!(make_all().await, Ok(()), "{lost}, step {step}");
+                let of = |file: &str| {
+                    let text = root.read_or_empty(format!("{SERVER}/{file}"));
+                    text.lines().nth(1).unwrap().to_owned()
+                };
+                for (cert, key, ca) in [
+                    ("ca.crt", "ca.key", of("ca.key")),
+                    ("server.crt", "server.key", of("ca.key")),
+                    // a device that has its files keeps them
+                    ("devices/phone.crt", "devices/phone.key", String::new()),
+                ] {
+                    let wanted = format!("{} by {ca}", of(key));
+                    let made = of(cert);
+                    assert!(
+                        made.starts_with(&wanted),
+                        "{lost}, step {step}: {cert} is {made}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn command_lines() {

@@ -29,6 +29,7 @@ schemars = { workspace = true, optional = true }
 schema = ["dep:schemars", "milkflint-core/schema", "milkflint-ubus/schema", "milkflint-sys/schema"]
 
 [dev-dependencies]
+milkflint-sys = { workspace = true, features = ["testing"] }
 milkflint-ubus = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 tempfile.workspace = true

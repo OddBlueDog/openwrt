@@ -7,14 +7,12 @@
 //! or in a file.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_core::SecretString;
-use milkflint_sys::uci::{Package, Uci};
-use milkflint_sys::{Cmd, Output, Root, Runner, SystemRunner};
+use milkflint_sys::{Cmd, Host, Output, Runner, SystemRunner};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 
 use super::local::Local;
 use super::report::{Raw, RawCheck, RawPing, RawRelays};
@@ -42,6 +40,8 @@ pub struct Pace {
     pub start: Duration,
     /// Signing in with a link: for the link.
     pub link: Duration,
+    /// For a link that was there already to be replaced.
+    pub replaced: Duration,
     /// Signing in with a key: for the tailnet.
     pub key: Duration,
     /// Between looks at the status, and between pings.
@@ -53,6 +53,7 @@ impl Default for Pace {
         Self {
             start: Duration::from_secs(15),
             link: Duration::from_secs(25),
+            replaced: Duration::from_secs(3),
             key: Duration::from_secs(35),
             step: Duration::from_millis(500),
         }
@@ -61,21 +62,27 @@ impl Default for Pace {
 
 /// Files, programs and tailscaled: the router's, or a test's.
 #[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    /// Files.
-    pub root: Root,
-    /// Programs.
-    pub runner: Arc<R>,
+pub struct Env<R = SystemRunner> {
+    /// Files and programs.
+    pub host: Host<R>,
     /// tailscaled.
     pub local: Local,
     /// Its patience.
     pub pace: Pace,
 }
 
+impl<R> std::ops::Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
+}
+
 impl Env<SystemRunner> {
     /// The router's.
     pub fn system() -> Self {
-        Self::new(Root::system(), SystemRunner)
+        Self::new(Host::system())
     }
 }
 
@@ -142,27 +149,18 @@ impl LoginReply {
 }
 
 impl<R: Runner> Env<R> {
-    /// On `root`, with `runner`.
-    pub fn new(root: Root, runner: R) -> Self {
+    /// On `host`.
+    pub fn new(host: Host<R>) -> Self {
         Self {
-            local: Local::new(&root),
-            root,
-            runner: Arc::new(runner),
+            local: Local::new(&host.root),
+            host,
             pace: Pace::default(),
         }
     }
 
-    /// `/etc/config/<name>`.
-    pub fn config(&self, name: &str) -> Option<Package> {
-        Uci::new(self.root.clone()).load(name).ok().flatten()
-    }
-
     /// The page's settings.
     pub fn settings(&self) -> Settings {
-        Settings::read(
-            self.config("milkflint").as_ref(),
-            self.config("network").as_ref(),
-        )
+        Settings::read(self.uci("milkflint").as_ref(), self.uci("network").as_ref())
     }
 
     /// Tailscale is in this firmware.
@@ -173,7 +171,7 @@ impl<R: Runner> Env<R> {
     /// `tailscale <args>`.
     pub async fn tailscale(&self, args: &[String], wait: Duration) -> Option<Output> {
         let cmd = Cmd::new(TAILSCALE).args(args).timeout(wait);
-        self.runner.run(cmd).await.ok()
+        self.run(cmd).await
     }
 
     /// Its status, with the other devices or without.
@@ -216,7 +214,9 @@ impl<R: Runner> Env<R> {
         let (peers, peers_total) = raw.peers();
         let told = self.told();
         // these settings, that is: a new choice isn't in use yet
-        let current = told.as_ref().is_some_and(|t| t.flags == settings.flags());
+        let current = told
+            .as_ref()
+            .is_some_and(|t| raw.id().as_ref() == Some(&t.id) && t.flags == settings.flags());
         let chosen = if current {
             &settings.exit_node
         } else {
@@ -236,7 +236,7 @@ impl<R: Runner> Env<R> {
             problems: raw.problems(),
             applied: told.map(|t| Applied {
                 ok: current && t.error.is_none(),
-                error: t.error,
+                error: if current { t.error } else { None },
             }),
         }
     }
@@ -267,34 +267,47 @@ impl<R: Runner> Env<R> {
     /// The status once tailscaled answers: a page that turns Tailscale on
     /// asks to sign in straight after.
     async fn answering(&self) -> Option<Raw> {
-        let until = Instant::now().checked_add(self.pace.start)?;
-        loop {
-            if let Some(raw) = self.raw(false).await {
-                return Some(raw);
+        let look = async {
+            loop {
+                if let Some(raw) = self.raw(false).await {
+                    return raw;
+                }
+                sleep(self.pace.step).await;
             }
-            if Instant::now() >= until {
-                return None;
-            }
-            sleep(self.pace.step).await;
-        }
+        };
+        timeout(self.pace.start, look).await.ok()
     }
 
-    /// The link of the sign-in under way, looked for until `until`.
+    /// The link of the sign-in under way, looked for at most this long.
     ///
     /// `old` is the one there was before, no good any more. A new sign-in
     /// first clears it, so whatever comes after that is the new one (some
     /// control servers give the same address each time).
-    async fn link(&self, mut old: Option<String>, until: Instant) -> Option<String> {
-        while Instant::now() < until {
-            let url = self.raw(false).await.and_then(|r| r.auth_url());
-            if url.is_none() {
-                old = None;
-            } else if url != old {
-                return url;
+    async fn link(&self, mut old: Option<String>, wait: Duration) -> Option<String> {
+        let look = async {
+            loop {
+                // A missed read isn't evidence that tailscaled cleared the old link.
+                match self.raw(false).await.map(|raw| raw.auth_url()) {
+                    Some(Some(url)) if old.as_ref() != Some(&url) => return url,
+                    Some(None) => old = None,
+                    _ => {}
+                }
+                sleep(self.pace.step).await;
             }
-            sleep(self.pace.step).await;
+        };
+        timeout(wait, look).await.ok()
+    }
+
+    /// The link that takes the place of `old`; `old` if none does.
+    ///
+    /// tailscaled asks for no new link while nobody has opened the last one,
+    /// unless that is days old: one that stays is still good.
+    async fn next_link(&self, old: Option<String>) -> Option<String> {
+        let Pace { link, replaced, .. } = self.pace;
+        match self.link(old, replaced).await {
+            Some(url) => Some(url),
+            None => self.link(None, link.saturating_sub(replaced)).await,
         }
-        None
     }
 
     /// `login`: with a link to open, or an auth key.
@@ -315,7 +328,7 @@ impl<R: Runner> Env<R> {
             .filter(|k| !k.is_empty());
         let renew = args.renew == Some(true);
         if renew && key.is_none() && raw.state() == State::Running {
-            return self.renew().await;
+            return self.renew(raw.auth_url()).await;
         }
 
         // a key that has expired is still a key: only this has it replaced
@@ -340,16 +353,15 @@ impl<R: Runner> Env<R> {
     /// Nothing else changes, so Tailscale isn't told the settings again:
     /// `up` checks them all, and would refuse a new key because the exit
     /// node has gone.
-    async fn renew(&self) -> LoginReply {
+    async fn renew(&self, old: Option<String>) -> LoginReply {
         let asked = self
             .local
             .ask("login-interactive", Duration::from_secs(10))
             .await;
-        let until = Instant::now().checked_add(self.pace.link);
-        let (true, Some(until)) = (asked, until) else {
+        if !asked {
             return LoginReply::failed("not_running", None);
-        };
-        self.link(None, until).await.map_or_else(
+        }
+        self.next_link(old).await.map_or_else(
             || LoginReply::failed("timeout", None),
             |url| LoginReply::open(Some(url)),
         )
@@ -373,9 +385,6 @@ impl<R: Runner> Env<R> {
         } else {
             self.pace.link
         };
-        let Some(until) = Instant::now().checked_add(wait) else {
-            return LoginReply::failed("timeout", None);
-        };
         let mut flags = vec!["up".to_owned(), "--reset".to_owned()];
         flags.extend(settings.flags());
         if let ControlServer::Own(address) = &settings.login_server {
@@ -391,33 +400,39 @@ impl<R: Runner> Env<R> {
             flags.push(KEY_FLAG.to_owned());
             cmd = cmd.stdin(k.expose());
         }
-        let up = self.runner.run(cmd.args(flags));
+        let up = self.run(cmd.args(flags));
+        // a key needs no link
+        let old = before.auth_url().filter(|_| key.is_none());
         let link = async {
-            if key.is_some() {
-                return None;
+            if force {
+                self.link(old.clone(), wait).await
+            } else {
+                // the link nobody has opened yet stays, on a second try
+                self.next_link(old.clone()).await
             }
-            self.link(before.auth_url(), until).await
         };
         let reply = tokio::select! {
             biased;
-            Some(url) = link => LoginReply::open(Some(url)),
-            out = up => finished(out.ok().as_ref(), key),
+            Some(url) = link, if key.is_none() => LoginReply::open(Some(url)),
+            out = up => finished(out.as_ref(), key),
         };
         if reply.error == Some("timeout") {
-            return self.late().await;
+            return self.late(old).await;
         }
         reply
     }
 
     /// Where a sign-in stands that didn't end in time: it may only be
     /// waiting for someone, and the page says for whom.
-    async fn late(&self) -> LoginReply {
+    async fn late(&self, old: Option<String>) -> LoginReply {
         let Some(raw) = self.raw(false).await else {
             return LoginReply::failed("not_running", None);
         };
         match (raw.state(), raw.auth_url()) {
             (State::NeedsApproval | State::Running, _) => LoginReply::open(None),
-            (State::NeedsLogin, Some(url)) => LoginReply::open(Some(url)),
+            (State::NeedsLogin, Some(url)) if old.as_ref() != Some(&url) => {
+                LoginReply::open(Some(url))
+            }
             _ => LoginReply::failed("timeout", None),
         }
     }
@@ -427,19 +442,9 @@ impl<R: Runner> Env<R> {
         let out = self
             .tailscale(&["logout".to_owned()], Duration::from_secs(20))
             .await;
-        match out {
-            Some(o) if o.success() => LogoutReply {
-                ok: true,
-                detail: None,
-            },
-            Some(o) => LogoutReply {
-                ok: false,
-                detail: Some(complaint(&o, None)),
-            },
-            None => LogoutReply {
-                ok: false,
-                detail: None,
-            },
+        LogoutReply {
+            ok: out.as_ref().is_some_and(Output::success),
+            detail: out.filter(|o| !o.success()).map(|o| complaint(&o, None)),
         }
     }
 
@@ -456,14 +461,12 @@ impl<R: Runner> Env<R> {
         let mut last = PingReply::failed("no_answer", None);
         for _ in 0..PINGS {
             let raw: Option<RawPing> = self.local.post(&path, Duration::from_secs(4)).await;
-            let Some(raw) = raw else {
+            match raw.map(|r| r.reply()) {
+                Some(reply) => last = reply,
                 // it answered before: what's known beats what isn't
-                if last.ok {
-                    break;
-                }
-                continue;
-            };
-            last = raw.reply();
+                None if last.ok => break,
+                None => continue,
+            }
             if !last.ok || last.via == Some(Via::Direct) {
                 break;
             }
@@ -497,13 +500,27 @@ impl<R: Runner> Env<R> {
     pub async fn tell(&self, settings: &Settings) -> Option<String> {
         let all = settings.flags();
         let error = self.set(&all).await?;
-        let (apart, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| up_to_the_tailnet(f));
+        let (apart, mut rest): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|f| up_to_the_tailnet(f));
         if apart.is_empty() {
             return Some(error);
         }
         let mut errors: Vec<String> = Vec::new();
-        for flags in std::iter::once(rest).chain(apart.into_iter().map(|f| vec![f])) {
-            if let Some(e) = self.set(&flags).await
+        // SSH first: Tailscale looks at the settings it has along with the
+        // new ones. With SSH on from before (signing in takes it without
+        // knowing the tailnet) it would refuse each of the others too.
+        let (ssh, node): (Vec<_>, Vec<_>) = apart.into_iter().partition(|f| f == SSH_ON);
+        if !ssh.is_empty()
+            && let Some(e) = self.set(&ssh).await
+        {
+            if e.contains("SSH") {
+                rest.push("--ssh=false".to_owned());
+            }
+            errors.push(e);
+        }
+        for flags in [rest, node] {
+            if !flags.is_empty()
+                && let Some(e) = self.set(&flags).await
                 && !errors.contains(&e)
             {
                 errors.push(e);
@@ -525,10 +542,12 @@ impl<R: Runner> Env<R> {
     }
 }
 
+const SSH_ON: &str = "--ssh=true";
+
 /// A setting that's right as it is and still may be refused: an exit node
 /// the tailnet no longer has, SSH where its policy doesn't have it.
 fn up_to_the_tailnet(flag: &str) -> bool {
-    flag == "--ssh=true"
+    flag == SSH_ON
         || flag
             .strip_prefix("--exit-node=")
             .is_some_and(|node| !node.is_empty())

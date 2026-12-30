@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use milkflint_core::lock;
-use milkflint_sys::{Cmd, FakeRunner, Lines, Output, RawLines, Root, Runner};
+use milkflint_sys::{Cmd, FakeRunner, Host, Lines, Output, RawLines, Root, Runner, SystemClock};
 
 use super::added::fixtures::put;
 use super::image::{MOUNT, SCRATCH};
@@ -25,6 +25,9 @@ struct Listed {
     /// The service it has.
     service: Option<&'static str>,
 }
+
+/// Something that happens to the router.
+pub(super) type Happening = fn(&Root);
 
 #[derive(Debug, Default)]
 struct World {
@@ -51,8 +54,14 @@ struct World {
     clash: Option<[&'static str; 2]>,
     /// A package whose file is gone once it has been downloaded.
     vanishes: Option<&'static str>,
+    /// A package pinned at a version that isn't its newest.
+    pinned: Option<&'static str>,
     /// The files the settings' archive takes.
     kept: String,
+    /// What commands with this text in them end with instead.
+    refused: Vec<(&'static str, Result<Output, io::ErrorKind>)>,
+    /// What happens to the router while commands with this text in them run.
+    meanwhile: Vec<(&'static str, Happening)>,
     seen: Vec<String>,
 }
 
@@ -153,6 +162,10 @@ impl Pretend {
         &self.root
     }
 
+    pub(super) fn host(&self) -> Host<Self> {
+        Host::new(self.root.clone(), self.clone(), SystemClock)
+    }
+
     /// An uploaded image: a sysupgrade tar with a squashfs's first bytes.
     pub(super) fn upload(&self) {
         self.upload_file(&image());
@@ -200,6 +213,10 @@ impl Pretend {
         lock(&self.world).vanishes = Some(name);
     }
 
+    pub(super) fn pin(&self, name: &'static str) {
+        lock(&self.world).pinned = Some(name);
+    }
+
     pub(super) fn keeps(&self, files: &str) {
         files.clone_into(&mut lock(&self.world).kept);
     }
@@ -232,6 +249,16 @@ impl Pretend {
 
     pub(super) fn validation(&self, text: &str) {
         text.clone_into(&mut lock(&self.world).validation);
+    }
+
+    /// Commands with `text` in them end like this from now on.
+    pub(super) fn refuse(&self, text: &'static str, end: Result<Output, io::ErrorKind>) {
+        lock(&self.world).refused.push((text, end));
+    }
+
+    /// `what` happens to the router while a command with `text` in it runs.
+    pub(super) fn meanwhile(&self, text: &'static str, what: Happening) {
+        lock(&self.world).meanwhile.push((text, what));
     }
 
     pub(super) fn upgrade_ends(&self, output: Output) {
@@ -388,6 +415,9 @@ impl Pretend {
                 let listed = world.feed.get(name).unwrap();
                 if world.broken.contains(name) {
                     said = format!("ERROR: {name}-{}: network error\n", listed.version);
+                } else if world.pinned == Some(name) {
+                    let newest = format!("{CACHE}/{name}-99.0a1b2c3d.apk");
+                    put(&self.root, &newest, "the newest").unwrap();
                 } else {
                     let to = self.root.path(CACHE).join(Self::cached(name, listed));
                     fs::write(to, Self::body(name, listed)).unwrap();
@@ -401,6 +431,13 @@ impl Pretend {
                     ..Output::failed(1, "")
                 }
             };
+        }
+        if line.contains(" cache download --add-dependencies ") {
+            let name = words.last().unwrap();
+            let listed = world.feed.get(name).unwrap();
+            let to = self.root.path(CACHE).join(Self::cached(name, listed));
+            fs::write(to, Self::body(name, listed)).unwrap();
+            return Output::ok("OK\n");
         }
         if verb("del").is_some() {
             let name = words.last().unwrap();
@@ -547,11 +584,11 @@ impl Pretend {
             "/sbin/sysupgrade" if line.ends_with(" -l") => Output::ok(world.kept.clone()),
             "/sbin/sysupgrade" if line.contains("--test") => Output::ok("Image OK\n"),
             "/sbin/sysupgrade" => {
+                if let Some(output) = &world.upgrade {
+                    return output.clone();
+                }
                 put(&self.root, super::ARCHIVE, "the settings").unwrap();
-                world
-                    .upgrade
-                    .clone()
-                    .unwrap_or_else(|| Output::ok("Commencing upgrade\n"))
+                Output::ok("Commencing upgrade\n")
             }
             "/etc/init.d/milkflint-upgrade" => {
                 put(&self.root, "/etc/rc.d/S99milkflint-upgrade", "").unwrap();
@@ -614,7 +651,20 @@ impl Runner for Pretend {
             }
             std::future::pending::<()>().await;
         }
-        Ok(self.answer(&line))
+        let (refused, happens) = {
+            let world = lock(&self.world);
+            let refused = world.refused.iter().find(|(text, _)| line.contains(text));
+            let happens = world.meanwhile.iter().find(|(text, _)| line.contains(text));
+            (refused.cloned(), happens.copied())
+        };
+        let end = refused.map_or_else(
+            || Ok(self.answer(&line)),
+            |(_, end)| end.map_err(io::Error::from),
+        );
+        if let Some((_, what)) = happens {
+            what(&self.root);
+        }
+        end
     }
 
     fn lines(&self, cmd: Cmd) -> io::Result<Lines> {
@@ -631,7 +681,7 @@ impl Runner for Pretend {
 }
 
 /// A tar member's header and its content, filled up to whole sectors.
-pub(super) fn member(name: &str, content: &[u8]) -> Vec<u8> {
+pub(in crate::upgrade) fn member(name: &str, content: &[u8]) -> Vec<u8> {
     let mut header = vec![0_u8; 512];
     let mut field = |at: usize, text: &str| {
         header
@@ -648,7 +698,7 @@ pub(super) fn member(name: &str, content: &[u8]) -> Vec<u8> {
 }
 
 /// The Flint 2's image, with no more of a squashfs than its first bytes.
-pub(super) fn image() -> Vec<u8> {
+pub(in crate::upgrade) fn image() -> Vec<u8> {
     [
         member("sysupgrade-glinet_gl-mt6000/", b""),
         member("sysupgrade-glinet_gl-mt6000/CONTROL", b"BOARD=x\n"),

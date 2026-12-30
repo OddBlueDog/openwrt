@@ -14,8 +14,7 @@
 //!   dnsmasq then rewrites the lease file and runs its script's `del`
 //!   (hotplug's dhcp `remove`).
 //!
-//! A device answering now (a neighbour entry `REACHABLE`, `DELAY` or
-//! `PROBE`) is left alone: its MAC comes back in `online`. A device's name
+//! A device confirmed recently by ARP or the bridge is left alone: its MAC comes back in `online`. A device's name
 //! and reserved address (`/etc/config/dhcp`) are the page's to delete, a
 //! UCI change like any other.
 
@@ -25,10 +24,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use milkflint_core::names::{format_mac, parse_mac};
-use milkflint_sys::Root;
 use milkflint_sys::netlink::{self, AF_INET, Address, NUD_NOARP, NUD_PERMANENT, Neighbor};
+use milkflint_sys::{Root, bridge};
 
-use super::model::PRESENT_STATES;
 use super::wire::Forgot;
 
 /// dnsmasq's lease file (OpenWrt's default; the recorder reads it too).
@@ -152,6 +150,10 @@ pub trait Kernel: Send + Sync + 'static {
     /// # Errors
     /// The kernel's.
     fn neighbors(&self) -> io::Result<Vec<Neighbor>>;
+    /// The bridge can still hear clients that have stopped talking to the router.
+    fn heard(&self) -> bridge::Learned {
+        bridge::Learned::default()
+    }
     /// Deletes one neighbour entry.
     ///
     /// # Errors
@@ -184,6 +186,10 @@ pub struct System {
 impl Kernel for System {
     fn neighbors(&self) -> io::Result<Vec<Neighbor>> {
         netlink::neighbors(AF_INET)
+    }
+
+    fn heard(&self) -> bridge::Learned {
+        bridge::heard(&self.root)
     }
 
     fn delete_neighbor(&self, ifindex: i32, dst: IpAddr) -> io::Result<()> {
@@ -239,13 +245,24 @@ fn mac_of(n: &Neighbor) -> Option<[u8; 6]> {
 
 /// Forgets the devices `macs`: deletes their neighbour entries, releases
 /// their leases and waits (up to 2 s) for dnsmasq to write the file out.
-pub async fn forget<K: Kernel>(k: &K, macs: &BTreeSet<[u8; 6]>) -> Forgot {
-    let neighbors = k.neighbors().unwrap_or_default();
+///
+/// # Errors
+/// A failed neighbour read must never be mistaken for an empty table.
+pub async fn forget<K: Kernel>(k: &K, macs: &BTreeSet<[u8; 6]>) -> io::Result<Forgot> {
+    let neighbors = k.neighbors()?;
+    let heard = k.heard();
     // a device answering now isn't one that left
     let online: BTreeSet<[u8; 6]> = neighbors
         .iter()
-        .filter(|n| n.state & PRESENT_STATES != 0)
+        // If ARP is still checking an old address, err on the side of
+        // preserving a lease until that check has finished.
+        .filter(|n| n.state & super::model::PRESENT_STATES != 0 || bridge::online(n, &heard))
         .filter_map(mac_of)
+        .chain(
+            macs.iter()
+                .filter(|m| heard.get(m).is_some_and(bridge::Heard::recent))
+                .copied(),
+        )
         .filter(|m| macs.contains(m))
         .collect();
     let gone: BTreeSet<[u8; 6]> = macs.difference(&online).copied().collect();
@@ -282,7 +299,10 @@ pub async fn forget<K: Kernel>(k: &K, macs: &BTreeSet<[u8; 6]>) -> Forgot {
         let packet = release_packet(l, server, k.xid());
         match k.send_release(&device, server, &packet) {
             Ok(()) => sent = true,
-            Err(e) => tracing::warn!("forget: DHCPRELEASE for {} on {device}: {e}", l.ip),
+            Err(e) => {
+                let ip = l.ip;
+                tracing::warn!("forget: DHCPRELEASE for {ip} on {device}: {e}");
+            }
         }
     }
 
@@ -302,12 +322,12 @@ pub async fn forget<K: Kernel>(k: &K, macs: &BTreeSet<[u8; 6]>) -> Forgot {
     }
     let kept: BTreeSet<String> = left.iter().map(|l| format_mac(&l.mac)).collect();
     let released = held.len().saturating_sub(left.len());
-    Forgot {
+    Ok(Forgot {
         neighbors: deleted,
         released: u32::try_from(released).unwrap_or(u32::MAX),
         online: online.iter().map(|m| format_mac(m)).collect(),
         kept: kept.into_iter().collect(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -355,6 +375,9 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         neighbors: Vec<Neighbor>,
+        heard: bridge::Learned,
+        failed: bool,
+        no_socket: bool,
         addresses: Vec<Address>,
         file: Mutex<String>,
         /// what dnsmasq does with a release: drop the lease from the file
@@ -365,7 +388,13 @@ mod tests {
 
     impl Kernel for Fake {
         fn neighbors(&self) -> io::Result<Vec<Neighbor>> {
+            if self.failed {
+                return Err(io::Error::other("neighbour table unavailable"));
+            }
             Ok(self.neighbors.clone())
+        }
+        fn heard(&self) -> bridge::Learned {
+            self.heard.clone()
         }
         fn delete_neighbor(&self, ifindex: i32, dst: IpAddr) -> io::Result<()> {
             self.deleted.lock().unwrap().push((ifindex, dst));
@@ -382,6 +411,9 @@ mod tests {
             }
         }
         fn send_release(&self, device: &str, server: Ipv4Addr, packet: &[u8]) -> io::Result<()> {
+            if self.no_socket {
+                return Err(io::Error::other("no such device"));
+            }
             self.sent
                 .lock()
                 .unwrap()
@@ -508,7 +540,7 @@ mod tests {
     async fn forgets_gone_devices_and_leaves_one_answering() {
         let k = fake(true);
         let macs: BTreeSet<_> = [GONE, HERE, SUBNET].into();
-        let got = forget(&k, &macs).await;
+        let got = forget(&k, &macs).await.unwrap();
         assert_eq!(got.neighbors, 3);
         assert_eq!(got.released, 2);
         assert_eq!(got.online, vec!["02:00:00:00:00:48".to_owned()]);
@@ -538,18 +570,100 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_recent_source_frame_alone_protects_a_lease_and_saved_settings() {
+        let mut k = fake(true);
+        k.neighbors.clear();
+        k.heard.insert(
+            GONE,
+            bridge::Heard {
+                port: "lan2".into(),
+                wireless: false,
+                relayed: false,
+                bridge: 5,
+                age: 20,
+            },
+        );
+        let got = forget(&k, &[GONE].into()).await.unwrap();
+        assert_eq!(got.online, vec![format_mac(&GONE)]);
+        assert!(k.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_cannot_authorise_removal() {
+        let mut k = fake(true);
+        k.failed = true;
+        assert!(forget(&k, &[GONE].into()).await.is_err());
+        assert!(k.deleted.lock().unwrap().is_empty());
+        assert!(k.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_lease_dnsmasq_keeps_is_said() {
         let k = fake(false);
-        let got = forget(&k, &[GONE].into()).await;
+        let got = forget(&k, &[GONE].into()).await.unwrap();
         assert_eq!(got.released, 0);
         assert_eq!(got.kept, vec!["02:00:00:00:0a:bc".to_owned()]);
         assert_eq!(k.sent.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_lease_nobody_can_be_told_about_is_said() {
+        // no address of the router's on its network, a device without a
+        // name, a socket that can't be had: kept, and nothing waited for
+        let mut elsewhere = fake(true);
+        elsewhere.addresses = vec![addr(9, [192, 168, 99, 1], 24)];
+        let mut unnamed = fake(true);
+        unnamed.addresses = vec![addr(3, [192, 168, 1, 1], 24)];
+        let mut closed = fake(true);
+        closed.no_socket = true;
+        let t0 = tokio::time::Instant::now();
+        for k in [elsewhere, unnamed, closed] {
+            let got = forget(&k, &[GONE].into()).await.unwrap();
+            assert_eq!((got.released, got.kept.len()), (0, 1));
+            assert!(k.sent.lock().unwrap().is_empty());
+        }
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+    }
+
+    /// The container's own kernel, over its loopback.
+    #[test]
+    fn the_kernels_part() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        let k = System {
+            root: Root::system(),
+        };
+        let lo = Ipv4Addr::LOCALHOST;
+        let addrs = k.addresses().unwrap();
+        let own = addrs
+            .iter()
+            .find(|a| a.local.as_deref() == Some(&lo.octets()))
+            .unwrap();
+        assert_eq!(k.ifname(own.ifindex).as_deref(), Some("lo"));
+        assert_eq!(k.ifname(u32::MAX), None);
+        assert!(k.neighbors().is_ok());
+        assert!(k.heard().get(&GONE).is_none());
+        let index = i32::try_from(own.ifindex).unwrap();
+        assert!(k.delete_neighbor(index, IpAddr::V4(lo)).is_err());
+        assert_eq!(k.lease_file(), "");
+        assert_ne!((k.xid(), k.xid()), (0, 0));
+        // what dnsmasq would get
+        let server = std::net::UdpSocket::bind((lo, 67)).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        k.send_release("lo", lo, b"release").unwrap();
+        let mut buf = [0; 16];
+        let n = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"release");
+        assert!(k.send_release("none0", lo, b"release").is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_device_with_nothing_left_is_fine() {
         let k = Fake::default();
-        let got = forget(&k, &[GONE].into()).await;
+        let got = forget(&k, &[GONE].into()).await.unwrap();
         assert_eq!(
             (
                 got.neighbors,

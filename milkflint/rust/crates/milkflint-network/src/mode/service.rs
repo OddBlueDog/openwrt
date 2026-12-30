@@ -1,16 +1,18 @@
 //! `milkflint.mode`: the mode and the switch, as `features/mode/rpcd.uc`
 //! answered.
 
-use std::sync::Arc;
+use std::ops::Deref;
 
 use super::switch::lan_pools;
-use milkflint_core::ucjson;
+use milkflint_core::fs::FileLock;
 use milkflint_sys::uci::{Cursor, Section, UciValue};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
+use milkflint_sys::{Cmd, Host, Runner, SystemRunner};
 use milkflint_ubus::{ArgType, Bus, Call, HandlerError, NO_ARGS, Object, Policy};
 use serde_json::{Map, Value, json};
 
-use super::model::{self, DIR, REQUEST, SAVED, STATE, SWITCHER, first, loosely_true, value_of};
+use super::model::{
+    self, DIR, LOCK, REQUEST, SAVED, STATE, SWITCHER, first, loosely_true, value_of,
+};
 
 fn serving(pool: &Section) -> bool {
     !matches!(pool.get_str("ignore"), Some("1" | "true" | "on" | "yes"))
@@ -27,47 +29,34 @@ const SWITCH_POLICY: &Policy = &[
     ("bridge_offload", ArgType::Bool),
 ];
 
-/// What the handlers work on (a test's root, runner and clock).
+/// What the handlers work on: the router, or a test's.
 #[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    pub root: Root,
-    pub runner: Arc<R>,
-    pub clock: Arc<dyn Clock>,
-}
-
-impl<R: Runner> Clone for Env<R> {
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            runner: Arc::clone(&self.runner),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
+pub struct Env<R = SystemRunner>(pub Host<R>);
 
 impl Env<SystemRunner> {
     pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemClock),
-        }
+        Self(Host::system())
+    }
+}
+
+impl<R> Clone for Env<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<R> Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.0
     }
 }
 
 impl<R: Runner> Env<R> {
-    pub fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
-    }
-
-    /// A JSON file, `None` where there's none or it doesn't read.
-    pub fn read_json(&self, path: &str) -> Option<Value> {
-        self.root.read_json(path)
-    }
-
     /// The switch's progress (`null` when there's none).
     pub fn state(&self) -> Value {
-        self.read_json(STATE).unwrap_or(Value::Null)
+        self.root.read_json(STATE).unwrap_or(Value::Null)
     }
 
     /// `alive(pid)`: a whole-number pid whose command line has mode-switch.
@@ -83,6 +72,12 @@ impl<R: Runner> Env<R> {
     }
 
     pub fn switching(&self, s: &Value) -> bool {
+        // The worker records the outcome before removing its backup.
+        // The watchdog can still be restoring it after the worker dies.
+        // Neither interval is safe for a new request, whatever STATE says.
+        if FileLock::held(&self.root.path(format!("{}/.complete", model::COPY))) {
+            return true;
+        }
         if s.get("state").and_then(Value::as_str) != Some("switching") {
             return false;
         }
@@ -129,7 +124,7 @@ impl<R: Runner> Env<R> {
     }
 
     pub fn wan_port(&self, c: &mut Cursor) -> Option<String> {
-        let board = self.read_json("/etc/board.json");
+        let board = self.root.read_json("/etc/board.json");
         // a board.json that doesn't read is `{}`: the config's device then
         let empty = Value::Object(Map::new());
         let dev = c.get("network", "wan", "device");
@@ -209,6 +204,17 @@ impl<R: Runner> Env<R> {
         let Some(target) = target.filter(|t| matches!(*t, "ap" | "router")) else {
             return error("invalid mode");
         };
+        // Read the current mode and validate the settings only after
+        // excluding another launch and any recovery still in progress.
+        self.root.mkdir_all(DIR);
+        let _lock = match FileLock::try_acquire(&self.root.path(LOCK)) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return error("busy"),
+            Err(_) => return error("start"),
+        };
+        if self.switching(&self.state()) {
+            return error("busy");
+        }
         let current = self.mode(&mut c);
         if editing && current != "ap" {
             return error("not in access point mode");
@@ -244,7 +250,9 @@ impl<R: Runner> Env<R> {
                         "This access point has multiple LAN addresses. Edit them in LuCI to preserve them.",
                     );
                 }
-                if pools.iter().any(serving) || c.section_type("dhcp", "mf_lan_relay").is_some() {
+                // without dnsmasq the default pool hands out nothing
+                let server = self.enabled("dnsmasq") && pools.iter().any(serving);
+                if server || c.section_type("dhcp", "mf_lan_relay").is_some() {
                     return error(
                         "Turn off the LAN DHCP server or relay before changing the access point address.",
                     );
@@ -277,23 +285,16 @@ impl<R: Runner> Env<R> {
                 }
             }
         }
-        if self.switching(&self.state()) {
-            return error("busy");
-        }
-        drop(std::fs::create_dir_all(self.root.path(DIR)));
-        drop(self.root.write_atomic(
-            REQUEST,
-            ucjson::to_string(&Value::Object(request)).as_bytes(),
-            0o644,
-        ));
         let at = self.now();
         let st = json!({ "state": "switching", "target": target, "started": at });
-        drop(
-            self.root
-                .write_atomic(STATE, ucjson::to_string(&st).as_bytes(), 0o644),
-        );
         // its own process, which outlives this call (and this process)
-        if self.runner.start(Cmd::new(SWITCHER)).is_err() {
+        let started = self
+            .root
+            .write_json(REQUEST, &Value::Object(request), 0o644)
+            .and_then(|()| self.root.write_json(STATE, &st, 0o644))
+            .and_then(|()| self.runner.start(Cmd::new(SWITCHER)));
+        if started.is_err() {
+            self.root.remove(STATE);
             return error("start");
         }
         json!({ "started": true, "at": at, "seconds": model::wait_s(target) })
@@ -362,3 +363,12 @@ pub fn objects_with<R: Runner + 'static>(env: Env<R>) -> Vec<Object> {
 pub fn objects() -> Vec<Object> {
     objects_with(Env::system())
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod tests;

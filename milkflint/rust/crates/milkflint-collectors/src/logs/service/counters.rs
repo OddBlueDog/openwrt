@@ -3,16 +3,17 @@
 
 use std::collections::HashMap;
 
-use milkflint_sys::{Clock, Cmd, Output, Runner};
+use milkflint_sys::{Cmd, Output, Root, Runner, uci::Uci};
 use serde_json::{Value, json};
 
+use super::super::model::cake::{Cake, cake_now, cake_text, qdiscs, tc_line};
 use super::super::model::debug::{
-    Bql, Wan, aql_parts, bql_text, busiest, cake_now, cake_text, cpu_text, cpu_times,
-    ethtool_nonzero, gateway_text, if_counts, if_text, irq_counts, irq_text, is_net_thread,
-    link_speed, proc_time, qdiscs, resources, service_label, softirq_text, softirqs, softnet,
-    softnet_text, tc_line, wan_of, wan_text, xmit_queues,
+    Bql, Wan, aql_parts, bql_text, busiest, cpu_text, cpu_times, ethtool_nonzero, gateway_text,
+    if_counts, if_text, irq_counts, irq_text, is_net_thread, link_speed, proc_time, resources,
+    service_label, softirq_text, softirqs, softnet, softnet_now, softnet_text, wan_of, wan_text,
+    xmit_queues,
 };
-use super::super::model::fmt::{dbl, int, int_of, lines_of, num, number, span, trim};
+use super::super::model::fmt::{int, int_of, lines_of, number, span, trim};
 use super::super::model::read;
 use super::DMESG;
 use super::keeper::{DEBUGFS, Keeper, Slow, Tick};
@@ -28,7 +29,7 @@ fn nan_text(n: Option<i64>) -> String {
     n.map_or_else(|| "NaN".to_owned(), |v| v.to_string())
 }
 
-impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
+impl<R: Runner + 'static> Keeper<R> {
     pub(crate) fn bytes_of(&self, path: &str) -> Vec<u8> {
         self.env
             .root
@@ -148,15 +149,12 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             .try_fold(0_i64, |n, v| v.map(|v| n.saturating_add(v)))
     }
 
-    /// wan and wan6: up, and for how long; what `before` said when netifd
+    /// `wan`, `wan6`, plus any enabled Multi-WAN (`mwan3`) or `mfwan_lan*`
+    /// interfaces: up, and for how long; what `before` said when netifd
     /// doesn't answer.
-    async fn wan_status(
-        &self,
-        conn: bool,
-        before: Option<&[(&'static str, Wan)]>,
-    ) -> Vec<(&'static str, Wan)> {
+    async fn wan_status(&self, conn: bool, before: Option<&[(String, Wan)]>) -> Vec<(String, Wan)> {
         let mut out = Vec::new();
-        for w in ["wan", "wan6"] {
+        for w in tracked_wan_interfaces(&self.env.root) {
             let s: Option<Value> = if conn {
                 self.env
                     .bus
@@ -174,8 +172,8 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             match s {
                 Some(s) => out.push((w, wan_of(&s))),
                 None => {
-                    if let Some(was) = before.and_then(|b| b.iter().find(|(k, _)| *k == w)) {
-                        out.push(*was);
+                    if let Some((_, was)) = before.and_then(|b| b.iter().find(|(k, _)| *k == w)) {
+                        out.push((w, *was));
                     }
                 }
             }
@@ -223,11 +221,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                     } else {
                         0
                     };
-                    let key = format!("{name}/{inst}");
-                    match out.iter_mut().find(|(k, _)| *k == key) {
-                        Some(slot) => slot.1 = pid,
-                        None => out.push((key, pid)),
-                    }
+                    out.push((format!("{name}/{inst}"), pid));
                 }
             }
         }
@@ -277,12 +271,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     }
 
     /// The load, CAKE and the packets since the last tick.
-    fn tick_lines(
-        &mut self,
-        before: &Tick,
-        now: &Tick,
-        cake: Option<&super::super::model::debug::Cake>,
-    ) {
+    fn tick_lines(&mut self, before: &Tick, now: &Tick, cake: Option<&Cake>) {
         let window = (now.t - before.t).max(1e-6);
         let mut text = format!("cpu: {}", cpu_text(&before.cpu, &now.cpu));
         let irq = irq_text(&before.irq, &now.irq, window);
@@ -306,16 +295,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         self.debug_line(level, "counters", &text);
         if let Some(c) = cake {
             let bql = self.bql_text();
-            let since = now.t
-                - self
-                    .cake_prev
-                    .as_ref()
-                    .map_or(now.t, super::super::model::debug::Cake::t);
-            let since = if since == 0.0 || since.is_nan() {
-                window
-            } else {
-                since
-            };
+            let since = self.cake_prev.as_ref().map_or(window, |p| now.t - p.t());
             let mut line = format!("cake: {}", cake_text(self.cake_prev.as_ref(), c, since));
             if !bql.is_empty() {
                 line.push_str("; bql ");
@@ -330,7 +310,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     }
 
     /// A change of root qdisc can also mean the user switched SQM off.
-    fn qdisc_lines(&mut self, c: &super::super::model::debug::Cake) {
+    fn qdisc_lines(&mut self, c: &Cake) {
         for dev in [self.wan.clone(), self.ifb.clone()] {
             if let Some(prev) = self.cake_prev.as_ref()
                 && prev.root(&dev) != c.root(&dev)
@@ -422,12 +402,7 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
     /// The WAN port's link and transmit queues.
     fn link_changes(&mut self, was: &Slow, cur: &Slow) {
         let dev = self.wan.clone();
-        // NaN (an unreadable count) is never equal, as in ucode
-        let changed = match (was.carrier, cur.carrier) {
-            (Some(a), Some(b)) => a != b,
-            _ => true,
-        };
-        if changed {
+        if was.carrier != cur.carrier {
             let line = format!(
                 "LINK {dev} carrier changes {} -> {} (the WAN cable's link went down and up)",
                 nan_text(was.carrier),
@@ -553,25 +528,8 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
                 }
             ),
         ));
-        let sn: Vec<String> =
-            b.sn.iter()
-                .map(|cpu| {
-                    // ucode's a.sn[s.cpu]: the CPU's number as the list's place
-                    let was = usize::try_from(cpu.cpu)
-                        .ok()
-                        .and_then(|i| a.sn.get(i))
-                        .map_or(cpu.done, |p| p.done);
-                    format!(
-                        "cpu{} {}/s, dropped {}, squeezed {}, backlog {}",
-                        cpu.cpu,
-                        num(dbl(cpu.done.saturating_sub(was)) / window),
-                        cpu.dropped,
-                        cpu.squeezed,
-                        cpu.backlog
-                    )
-                })
-                .collect();
-        out.push(("info", format!("softnet (since boot): {}", sn.join(", "))));
+        let sn = softnet_now(&a.sn, &b.sn, window);
+        out.push(("info", format!("softnet (since boot): {sn}")));
         out.push((
             "info",
             format!(
@@ -688,10 +646,9 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
         out.push(("info", format!("wan: {}; {gw}", wan_text(&wan))));
         let dmesg = self
             .env
-            .runner
             .run(Cmd::new(DMESG).max_stdout(64 << 20))
             .await
-            .map_or_else(|_| Vec::new(), |o| o.stdout);
+            .map_or_else(Vec::new, |o| o.stdout);
         for l in lines_of(read::tail(&dmesg, 20)).filter(|l| !l.is_empty()) {
             out.push(("info", format!("dmesg: {}", String::from_utf8_lossy(l))));
         }
@@ -710,5 +667,85 @@ impl<C: Clock, R: Runner + Clone + 'static> Keeper<C, R> {
             }
         }
         out.clear();
+    }
+}
+
+/// Logical WAN interface names polled for debug-log status and transitions.
+/// Always begins with `wan` and `wan6` (matching single-WAN output), followed
+/// by any enabled `mwan3` interfaces and `mfwan_lan*` interfaces.
+fn tracked_wan_interfaces(root: &Root) -> Vec<String> {
+    let mut out = vec!["wan".to_owned(), "wan6".to_owned()];
+    let mut push = |name: &str| {
+        if !name.is_empty() && !out.iter().any(|existing| existing == name) {
+            out.push(name.to_owned());
+        }
+    };
+    let uci = Uci::new(root.clone());
+    if let Ok(Some(mwan3)) = uci.load("mwan3")
+        && mwan3.get_str("globals", "enabled") != Some("0")
+    {
+        for (_, sec) in mwan3.of_type("interface") {
+            if sec.get_str("enabled") == Some("1") {
+                push(&sec.name);
+            }
+        }
+    }
+    if let Ok(Some(network)) = uci.load("network") {
+        for (_, sec) in network.of_type("interface") {
+            if sec.name.starts_with("mfwan_lan") && sec.get_str("disabled") != Some("1") {
+                push(&sec.name);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_wan_interfaces_includes_mwan3_and_mfwan_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
+
+        // Single-WAN default (no mwan3)
+        assert_eq!(tracked_wan_interfaces(&root), vec!["wan", "wan6"]);
+
+        // Dual-WAN with mwan3 enabled and mfwan_lan1 / mfwan_lan3
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config globals 'globals'\n\toption enabled '1'\n\
+             config interface 'mfwan_lan1'\n\toption enabled '1'\n\
+             config interface 'wan'\n\toption enabled '1'\n\
+             config interface 'wan2'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path("/etc/config/network"),
+            "config interface 'wan'\n\toption device 'eth1'\n\
+             config interface 'mfwan_lan1'\n\toption device 'lan1.35'\n\
+             config interface 'mfwan_lan3'\n\toption device 'lan3.35'\n\
+             config interface 'mfwan_lan4'\n\toption device 'lan4'\n\toption disabled '1'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tracked_wan_interfaces(&root),
+            vec!["wan", "wan6", "mfwan_lan1", "wan2", "mfwan_lan3"]
+        );
+
+        // mwan3 disabled still tracks enabled mfwan_lan* interfaces, omits mwan3-only wan2
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config globals 'globals'\n\toption enabled '0'\n\
+             config interface 'wan2'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tracked_wan_interfaces(&root),
+            vec!["wan", "wan6", "mfwan_lan1", "mfwan_lan3"]
+        );
     }
 }

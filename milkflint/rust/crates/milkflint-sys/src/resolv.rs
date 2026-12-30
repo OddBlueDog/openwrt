@@ -105,60 +105,77 @@ fn be16(p: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
 }
 
-/// Where the wire name at `at` ends (skipping labels or a 2-byte pointer);
-/// `None` if malformed, truncated, or exceeding 128 labels.
-pub fn skip_name(p: &[u8], mut pos: usize) -> Option<usize> {
-    for _ in 0..128 {
+// The 255 octets of a DNS name include the final zero. Count label
+// lengths as well as their data, including any suffix reached by pointer.
+const LABEL_BYTES: usize = 254;
+
+fn scan_name(
+    p: &[u8],
+    mut pos: usize,
+    expand: bool,
+    mut label: impl FnMut(&[u8]),
+) -> Option<usize> {
+    let mut left = LABEL_BYTES;
+    let mut jumps = 64_u8;
+    let mut end = None;
+    loop {
         let len = *p.get(pos)?;
-        if len == 0 {
-            return pos.checked_add(1);
+        match len {
+            0 => return Some(end.unwrap_or(pos.checked_add(1)?)),
+            1..=63 => {
+                let from = pos.checked_add(1)?;
+                pos = from.checked_add(usize::from(len))?;
+                left = left.checked_sub(1)?.checked_sub(usize::from(len))?;
+                label(p.get(from..pos)?);
+            }
+            0xc0..=0xff => {
+                let target = usize::from(be16(p, pos)? & 0x3fff);
+                if !expand {
+                    return pos.checked_add(2);
+                }
+                if end.is_none() {
+                    end = Some(pos.checked_add(2)?);
+                }
+                // A cycle can consist entirely of pointers.
+                jumps = jumps.checked_sub(1)?;
+                pos = target;
+            }
+            _ => return None,
         }
-        if len & 0xc0 == 0xc0 {
-            let after = pos.checked_add(2)?;
-            return (after <= p.len()).then_some(after);
-        }
-        if len > 63 {
-            return None;
-        }
-        pos = pos.checked_add(1)?.checked_add(usize::from(len))?;
     }
-    None
+}
+
+/// Where the wire name ends, skipping a complete pointer without following it.
+pub fn skip_name(p: &[u8], pos: usize) -> Option<usize> {
+    scan_name(p, pos, false, |_| {})
+}
+
+/// Visit a name's labels, expanding pointers. Return the position after the
+/// original name or pointer, or None for an invalid or overlong name.
+pub fn walk_name(p: &[u8], pos: usize, label: impl FnMut(&[u8])) -> Option<usize> {
+    scan_name(p, pos, true, label)
 }
 
 /// A (maybe compressed) name at `at`: its text and where the record goes on.
 pub fn read_name(p: &[u8], at: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut total_len = 0_usize;
-    let mut pos = at;
-    let mut end = None;
-    // pointers can't go on for ever
-    for _ in 0..128 {
-        let len = *p.get(pos)?;
-        if len == 0 {
-            let after = end.unwrap_or(pos.checked_add(1)?);
-            return Some((labels.join("."), after));
+    let mut text = String::new();
+    let end = walk_name(p, at, |bytes| {
+        if !text.is_empty() {
+            text.push('.');
         }
-        if len & 0xc0 == 0xc0 {
-            let target = usize::from(be16(p, pos)? & 0x3fff);
-            if end.is_none() {
-                end = Some(pos.checked_add(2)?);
-            }
-            pos = target;
-            continue;
-        }
-        if len > 63 {
-            return None;
-        }
-        let from = pos.checked_add(1)?;
-        let to = from.checked_add(usize::from(len))?;
-        total_len = total_len.saturating_add(usize::from(len)).saturating_add(1);
-        if total_len > 1024 {
-            return None;
-        }
-        labels.push(String::from_utf8_lossy(p.get(from..to)?).into_owned());
-        pos = to;
+        text.push_str(&String::from_utf8_lossy(bytes));
+    })?;
+    Some((text, end))
+}
+
+/// Offset of the answers after a whole DNS header and all questions,
+/// including the last question's type and class.
+pub fn answer_offset(p: &[u8]) -> Option<usize> {
+    let mut at = 12;
+    for _ in 0..be16(p, 4)? {
+        at = walk_name(p, at, |_| {})?.checked_add(4)?;
     }
-    None
+    (at <= p.len()).then_some(at)
 }
 
 /// A reply's records, when it answers question `id` for `wire_name`/`qtype`.
@@ -255,13 +272,9 @@ async fn recv(sock: Option<&UdpSocket>) -> Option<(Vec<u8>, SocketAddr)> {
         return std::future::pending().await;
     };
     let mut buf = vec![0_u8; 4096];
-    match s.recv_from(&mut buf).await {
-        Ok((n, from)) => {
-            buf.truncate(n);
-            Some((buf, from))
-        }
-        Err(_) => None,
-    }
+    let (n, from) = s.recv_from(&mut buf).await.ok()?;
+    buf.truncate(n);
+    Some((buf, from))
 }
 
 fn from_expected_server(servers: &[SocketAddr], from: SocketAddr) -> bool {
@@ -296,14 +309,8 @@ pub async fn query(servers: &[SocketAddr], names: &[String], timeout: Duration) 
     }
     let v4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok();
     let v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok();
-    let has_usable = servers.iter().any(|s| {
-        if s.is_ipv4() {
-            v4.is_some()
-        } else {
-            v6.is_some()
-        }
-    });
-    if !has_usable {
+    let socket = |s: &SocketAddr| if s.is_ipv4() { &v4 } else { &v6 }.as_ref();
+    if servers.iter().all(|s| socket(s).is_none()) {
         return answers;
     }
     let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
@@ -311,12 +318,7 @@ pub async fn query(servers: &[SocketAddr], names: &[String], timeout: Duration) 
     };
     while !pending.is_empty() && tokio::time::Instant::now() < deadline {
         for s in servers {
-            let sock = if s.is_ipv4() {
-                v4.as_ref()
-            } else {
-                v6.as_ref()
-            };
-            if let Some(sock) = sock {
+            if let Some(sock) = socket(s) {
                 for (_, _, _, q) in &pending {
                     drop(sock.send_to(q, s).await);
                 }
@@ -371,6 +373,213 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn servers_as_resolv_takes_them() {
+        let at = |t: &str| parse_server(t).map(|a| a.to_string());
+        assert_eq!(at("1.1.1.1").as_deref(), Some("1.1.1.1:53"));
+        assert_eq!(at("1.1.1.1#5353").as_deref(), Some("1.1.1.1:5353"));
+        assert_eq!(at("1.1.1.1#65535").as_deref(), Some("1.1.1.1:65535"));
+        assert_eq!(at("[2001:db8::1]#54").as_deref(), Some("[2001:db8::1]:54"));
+        assert_eq!(at("2001:db8::1").as_deref(), Some("[2001:db8::1]:53"));
+        for bad in [
+            "",
+            "one.example",
+            "1.1.1.1#",
+            "1.1.1.1#65536",
+            "1.1.1.1#000053",
+            "1.1.1.1#+53",
+            "[1.1.1.1",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_name_ends_where_it_says() {
+        assert_eq!(skip_name(b"\x03www\0rest", 0), Some(5));
+        assert_eq!(skip_name(b"xx\x01a\xc0\x0crest", 2), Some(6));
+        // the longest label, and one past it (neither a label nor a pointer)
+        let label = |len: u8| {
+            let mut p = vec![len];
+            p.resize(usize::from(len) + 1, b'a');
+            p.push(0);
+            p
+        };
+        assert_eq!(skip_name(&label(63), 0), Some(65));
+        assert_eq!(skip_name(&label(64), 0), None);
+        // a pointer's second byte must be there
+        assert_eq!(skip_name(b"\x01a\xc0", 0), None);
+        assert_eq!(skip_name(b"\x01a", 0), None);
+        assert_eq!(skip_name(b"", 0), None);
+    }
+
+    #[test]
+    fn the_longest_name() {
+        let name = |len: usize| "a.".repeat(len / 2) + if len % 2 == 1 { "a" } else { "" };
+        assert_eq!(name(253).len(), 253);
+        assert!(encode_name(&name(253)).is_some());
+        assert_eq!(encode_name(&format!("{}bb", name(252))), None);
+    }
+
+    #[test]
+    fn only_the_servers_asked_may_answer() {
+        let at = |t: &str| t.parse::<SocketAddr>().unwrap();
+        let v4 = [at("192.0.2.1:53")];
+        assert!(from_expected_server(&v4, at("192.0.2.1:53")));
+        assert!(!from_expected_server(&v4, at("192.0.2.2:53")));
+        assert!(!from_expected_server(&v4, at("192.0.2.1:54")));
+        // the same server through an IPv6 socket
+        assert!(from_expected_server(&v4, at("[::ffff:192.0.2.1]:53")));
+        assert!(!from_expected_server(&v4, at("[::ffff:192.0.2.1]:54")));
+        assert!(!from_expected_server(&v4, at("[::ffff:192.0.2.2]:53")));
+        assert!(!from_expected_server(&v4, at("[2001:db8::1]:53")));
+        let v6 = [at("[2001:db8::1]:53"), at("[::ffff:192.0.2.1]:53")];
+        assert!(from_expected_server(&v6, at("[2001:db8::1]:53")));
+        assert!(!from_expected_server(&v6, at("[2001:db8::1]:54")));
+        assert!(from_expected_server(&v6, at("192.0.2.1:53")));
+        assert!(!from_expected_server(&v6, at("192.0.2.1:54")));
+        assert!(!from_expected_server(&v6, at("192.0.2.2:53")));
+        assert!(!from_expected_server(&[], at("192.0.2.1:53")));
+    }
+
+    #[test]
+    fn only_an_answer_to_the_question_counts() {
+        let www = encode_name("www.example.com").unwrap();
+        let q = question(0x1234, &www, TYPE_A);
+        let good = answer(&q);
+        let read = |p: &[u8]| parse_reply(p, 0x1234, &www, TYPE_A).map(|r| r.len());
+        assert_eq!(read(&good), Some(2));
+        let qend = 12 + www.len();
+        // each of these alone makes it someone else's answer, or none
+        for (what, byte, value) in [
+            ("its id", 1, 0x35),
+            ("a question, not an answer", 2, 0x01),
+            ("no question in it", 5, 0),
+            ("two questions in it", 5, 2),
+            ("the server failed", 3, 0x82),
+            ("the server refused", 3, 0x85),
+            ("another name", 13, b'x'),
+            ("another type", qend + 1, 28),
+            ("another class", qend + 3, 3),
+        ] {
+            let mut p = good.clone();
+            assert_ne!(p[byte], value, "{what}");
+            p[byte] = value;
+            assert_eq!(read(&p), None, "{what}");
+        }
+        // no such name is an answer; so is the name in capitals
+        let mut p = good.clone();
+        p[3] = 0x83;
+        assert_eq!(read(&p), Some(2));
+        let mut p = good;
+        p[13] = b'W';
+        assert_eq!(read(&p), Some(2));
+    }
+
+    #[test]
+    fn wire_limit_is_on_the_expanded_name_including_the_root() {
+        let mut wire = [1, b'a'].repeat(126);
+        wire.push(0);
+        let at = wire.len();
+        wire.extend_from_slice(b"\x01b\xc0\x00");
+        let (name, end) = read_name(&wire, at).unwrap();
+        assert_eq!(name.len(), 253);
+        assert_eq!(end, at + 4);
+        assert_eq!(skip_name(&wire, at), Some(end));
+        let longer = wire.len();
+        wire.extend_from_slice(b"\x02bc\xc0\x00");
+        assert_eq!(read_name(&wire, longer), None);
+        let mut plain = [1, b'a'].repeat(127);
+        plain.push(0);
+        assert_eq!(skip_name(&plain, 0), Some(255));
+        drop(plain.splice(0..2, [2, b'x', b'y']));
+        assert_eq!(skip_name(&plain, 0), None);
+        assert_eq!(read_name(&plain, 0), None);
+    }
+
+    #[test]
+    fn names_that_never_end_or_run_on() {
+        assert_eq!(read_name(b"\xc0\x00", 0), None);
+        let label = |len: u8| {
+            let mut p = vec![len];
+            p.resize(usize::from(len) + 1, b'a');
+            p.push(0);
+            p
+        };
+        assert_eq!(read_name(&label(63), 0), Some(("a".repeat(63), 65)));
+        assert_eq!(read_name(&label(64), 0), None);
+        // Even with only a handful of labels, each length octet counts.
+        let long = |n: usize| {
+            let mut p = Vec::new();
+            for _ in 0..n {
+                p.push(63);
+                p.extend_from_slice(&[b'a'; 63]);
+            }
+            p.push(0);
+            p
+        };
+        assert_eq!(read_name(&long(3), 0).map(|(_, end)| end), Some(193));
+        assert_eq!(read_name(&long(4), 0), None);
+        assert_eq!(read_name(&long(16), 0), None);
+        assert_eq!(read_name(&long(17), 0), None);
+    }
+
+    #[test]
+    fn a_questions_id_cant_be_guessed() {
+        let ids: std::collections::BTreeSet<u16> = (0..64).map(|_| random_id()).collect();
+        assert!(ids.len() > 32, "{ids:?}");
+    }
+
+    #[test]
+    fn records_that_say_nothing() {
+        let a = encode_name("a.b").unwrap();
+        let mut reply = answer(&question(7, &a, TYPE_A));
+        let mut elsewhere = rr(true, &[], TYPE_A, &[192, 0, 2, 9]);
+        elsewhere[5] = 3; // another class
+        let records = [
+            elsewhere,
+            rr(true, &[], TYPE_A, &[192, 0, 2]),
+            rr(true, &[], TYPE_AAAA, &[192, 0, 2, 1]),
+            rr(true, &[], TYPE_CNAME, &[0xc0]),
+            rr(true, &[], 16, b"\x01x"),
+            rr(true, &[], TYPE_CNAME, &a),
+            rr(true, &[], TYPE_CNAME, &a),
+        ];
+        reply[7] = u8::try_from(records.len()).unwrap();
+        reply.extend(records.concat());
+        let read = parse_reply(&reply, 7, &a, TYPE_A).unwrap();
+        assert_eq!(read.len(), 6);
+        let mut answers = Answers::new();
+        add_records(&mut answers, &reply, read);
+        let only = Record {
+            cname: vec!["a.b".to_owned()],
+            ..Record::default()
+        };
+        assert_eq!(answers, [("a.b".to_owned(), only)]);
+        assert_eq!(skip_name(&[1, b'a'].repeat(200), 0), None);
+    }
+
+    #[tokio::test]
+    async fn a_server_on_ipv6_and_a_wait_without_end() {
+        let sock = UdpSocket::bind("[::1]:0").await.unwrap();
+        let at = [sock.local_addr().unwrap()];
+        let names = ["www.example.com".to_owned()];
+        let answers = async {
+            let mut buf = [0_u8; 512];
+            for _ in 0..2 {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let _ = sock.send_to(&answer(&buf[..n]), from).await;
+            }
+        };
+        let (got, ()) = tokio::join!(query(&at, &names, Duration::from_secs(5)), answers);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(query(&at, &names, Duration::MAX).await, Answers::new());
+        assert_eq!(
+            query(&at, &[], Duration::from_secs(5)).await,
+            Answers::new()
+        );
+    }
+
     fn rr(name_ptr: bool, owner: &[u8], rtype: u16, data: &[u8]) -> Vec<u8> {
         let mut r = Vec::new();
         if name_ptr {
@@ -419,6 +628,26 @@ mod tests {
             r.extend_from_slice(&x);
         }
         r
+    }
+
+    /// A right answer, sent from somewhere other than the server asked.
+    #[tokio::test]
+    async fn an_answer_from_elsewhere_is_not_taken() {
+        let asked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = asked.local_addr().unwrap();
+        let (sent, mut was_sent) = tokio::sync::mpsc::unbounded_channel();
+        drop(tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while let Ok((n, from)) = asked.recv_from(&mut buf).await {
+                let _ = elsewhere.send_to(&answer(&buf[..n]), from).await;
+                let _ = sent.send(());
+            }
+        }));
+        let names = ["www.example.com".to_owned()];
+        let got = query(&[at], &names, Duration::from_millis(400)).await;
+        assert!(was_sent.try_recv().is_ok(), "nothing was answered");
+        assert_eq!(got, Answers::new());
     }
 
     async fn server(drop_first: bool) -> SocketAddr {

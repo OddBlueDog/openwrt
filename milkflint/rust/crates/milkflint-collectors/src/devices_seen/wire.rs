@@ -60,4 +60,7 @@ pub struct Link {
     /// Other devices are on the port too (a switch, an access point): the
     /// speed is of the link to that, not of this device's own.
     pub shared: bool,
+    /// The bridge recently saw a frame from this MAC. Absent on older firmware.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recent: bool,
 }

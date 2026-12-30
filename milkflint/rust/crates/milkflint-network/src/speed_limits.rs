@@ -48,7 +48,9 @@ pub mod service;
 use std::ffi::OsString;
 use std::io::Write;
 
-use service::{Env, Outcome};
+use milkflint_sys::{Host, Runner, block_on};
+
+use service::Outcome;
 
 const USAGE: &str = "usage: speed-limits [apply] | clear | plan\n";
 
@@ -76,8 +78,17 @@ pub fn plan_text(o: &Outcome) -> String {
 }
 
 /// The tool: exit 0 when it went in, 1 when a batch failed (the log says
-/// why), 2 for a wrong argument.
+/// why) or the settings can't be read, 2 for a wrong argument.
 pub fn main(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
+    tool(&Host::system(), args, out, err)
+}
+
+fn tool<R: Runner>(
+    host: &Host<R>,
+    args: &[OsString],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     let cmd = args.first().map(|a| a.to_string_lossy().into_owned());
     let (clear, dry) = match cmd.as_deref() {
         None | Some("apply") => (false, false),
@@ -88,18 +99,12 @@ pub fn main(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8
             return 2;
         }
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let env = Env::system();
-    let o = rt.block_on(service::locked_run(&env, clear, dry));
-    if dry {
-        say(out, &plan_text(&o));
-    }
-    u8::from(!o.errors.is_empty())
+    block_on(service::locked_run(host, clear, dry)).map_or(1, |o| {
+        if dry {
+            say(out, &plan_text(&o));
+        }
+        u8::from(!o.errors.is_empty())
+    })
 }
 
 #[cfg(test)]

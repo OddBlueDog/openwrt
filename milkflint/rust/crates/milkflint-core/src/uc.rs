@@ -421,6 +421,78 @@ mod tests {
     }
 
     #[test]
+    fn numbers_as_json_and_back() {
+        use serde_json::json;
+        let of = |t: &str| to_number(t);
+        assert_eq!(of("7").to_json(), Some(json!(7)));
+        assert_eq!(of("18446744073709551615").to_json(), Some(json!(u64::MAX)));
+        assert_eq!(of("2.5").to_json(), Some(json!(2.5)));
+        assert_eq!(of("x").to_json(), None);
+        assert_eq!(of("18446744073709551615").as_i64(), Some(i64::MAX));
+        assert_eq!(of("-2.9").as_i64(), Some(-2));
+        assert_eq!(Num::Double(f64::NAN).as_i64(), None);
+        assert_eq!(of("x").as_i64(), None);
+        assert!((of("3").as_f64() - 3.0).abs() < 1e-9 && of("x").as_f64().is_nan());
+        assert!(
+            (of("18446744073709551615").as_f64() / 1.844_674_407_370_955_2e19 - 1.0).abs() < 1e-9
+        );
+        assert!((of("2.5").as_f64() - 2.5).abs() < 1e-9);
+        // below i64 a number stops at its end
+        assert_eq!(of("-9223372036854775809"), Num::Int(i64::MIN));
+        assert_eq!((of("+5"), of("-")), (Num::Int(5), Num::NaN));
+        assert_eq!(num(Some(" 12\n")), Some(json!(12)));
+        assert_eq!((num(None), num(Some("x"))), (Some(json!(0)), None));
+        assert_eq!((whole(&json!(5)), whole(&json!(-5))), (Some(5), Some(-5)));
+        assert_eq!(whole(&json!(u64::MAX)), Some(i128::from(u64::MAX)));
+        assert_eq!((whole(&json!(2.0)), whole(&json!("5"))), (None, None));
+        assert_eq!((trunc(-2.9), trunc(f64::NAN)), (Some(-2), None));
+        assert_eq!(trunc(1e300), Some(i64::MAX));
+        assert_eq!(
+            (double(f64_of(3)), double(f64::NAN)),
+            (json!(3.0), json!(null))
+        );
+    }
+
+    #[test]
+    fn what_equals_false() {
+        use serde_json::json;
+        for v in [
+            json!(false),
+            json!(0),
+            json!(0.0),
+            json!(""),
+            json!("0"),
+            json!(" "),
+        ] {
+            assert!(loose_false(Some(&v)), "{v}");
+        }
+        for v in [
+            json!(true),
+            json!(1),
+            json!(u64::MAX),
+            json!("x"),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(!loose_false(Some(&v)), "{v}");
+        }
+        assert!(!loose_false(None));
+        assert!(num_truthy(Num::UInt(1)) && num_truthy(Num::Double(1e-310)));
+        assert!(!num_truthy(Num::NaN) && !num_truthy(Num::Double(f64::NAN)));
+    }
+
+    #[test]
+    fn words_and_firsts() {
+        assert_eq!(split_blank("a \t b  c"), ["a", "b", "c"]);
+        assert_eq!(split_blank(" a "), ["", "a", ""]);
+        assert_eq!(split_blank("a\0 b"), ["a"]);
+        assert_eq!(split_blank(""), [""]);
+        let list = ["b", "a", "b"].map(str::to_owned);
+        assert_eq!(uniq(list), ["b", "a"]);
+    }
+
+    #[test]
     fn templates_as_ucode() {
         use serde_json::json;
         let t = |v: Value| template(Some(&v));

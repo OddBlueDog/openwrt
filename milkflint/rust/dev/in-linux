@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Cargo's runner for tests built for the router's target: runs one in the
+# Linux container rust/coverage started ($MILKFLINT_LINUX is its
+# name), at the same path and with cargo's and nextest's variables.
+set -euo pipefail
+vars=()
+while IFS= read -r name; do vars+=(-e "$name"); done < <(compgen -e | grep -E '^(CARGO|NEXTEST|LLVM|RUST|PROPTEST|MILKFLINT)')
+exec docker exec -w "$PWD" "${vars[@]}" "$MILKFLINT_LINUX" "$@"

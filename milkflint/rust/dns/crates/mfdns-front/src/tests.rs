@@ -11,6 +11,7 @@
     reason = "the tests add up times and counts they made up themselves"
 )]
 
+mod profiles;
 mod support;
 
 use core::net::{Ipv4Addr, Ipv6Addr};
@@ -668,6 +669,7 @@ fn ask_from_the_router(sim: &mut Sim) {
         Input::TcpOpened {
             connection: 1,
             device: six.device,
+            interface: 0,
         },
     );
     assert_eq!(
@@ -834,6 +836,7 @@ fn observing_notes_what_would_be_blocked_and_blocks_nothing() {
         Input::TcpOpened {
             connection: 0,
             device,
+            interface: 0,
         },
     );
     let asked = framed(&query(3, "x.tracker.net", A));
@@ -874,6 +877,7 @@ fn observing_notes_what_would_be_blocked_and_blocks_nothing() {
     let request = ctl::Request::Explain {
         name: b"ads.example.com".to_vec(),
         kind: A,
+        whom: ctl::Whom::Everyone,
     };
     let Some(ctl::Response::Explained(explained)) = sim.control(secs(4), &request) else {
         panic!("a name is explained");
@@ -913,6 +917,7 @@ fn what_the_user_allows_is_passed_on_unchecked() {
         Input::TcpOpened {
             connection: 0,
             device: peer(10).device,
+            interface: 0,
         },
     );
     let back = framed(&answer(2, "ok.tracker.net", A, &["x.tracker.net"]));
@@ -935,6 +940,7 @@ fn what_the_user_allows_is_passed_on_unchecked() {
     let request = ctl::Request::Explain {
         name: b"ok.tracker.net".to_vec(),
         kind: A,
+        whom: ctl::Whom::Everyone,
     };
     let Some(ctl::Response::Explained(explained)) = sim.control(secs(3), &request) else {
         panic!("a name is explained");
@@ -986,6 +992,7 @@ fn the_next_deadline_is_the_first_of_any_kind() {
         Input::TcpOpened {
             connection: 0,
             device: peer(10).device,
+            interface: 0,
         },
     );
     assert_eq!(sim.front.next_deadline(), Some(secs(11) + TCP_FIRST_QUERY));
@@ -1106,7 +1113,8 @@ fn tcp_is_a_relay_with_the_filter_in_the_middle() {
             secs(1),
             Input::TcpOpened {
                 connection: 3,
-                device
+                device,
+                interface: 0,
             }
         ),
         []
@@ -1210,6 +1218,7 @@ fn tcp_connections_that_break_a_rule_are_cut() {
             Input::TcpOpened {
                 connection: 0,
                 device,
+                interface: 0,
             },
         );
         let input = if from_resolver {
@@ -1277,13 +1286,24 @@ fn tcp_connections_that_break_a_rule_are_cut() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one connection's life after another, each step with its effects"
+)]
 fn tcp_connections_are_capped_and_timed() {
     let mut sim = Sim::new();
     let device = peer(10).device;
     // four for one device, and no fifth
     for connection in 0..u8::try_from(TCP_PER_DEVICE).unwrap() {
         assert_eq!(
-            sim.handle(secs(1), Input::TcpOpened { connection, device }),
+            sim.handle(
+                secs(1),
+                Input::TcpOpened {
+                    connection,
+                    device,
+                    interface: 0
+                }
+            ),
             []
         );
     }
@@ -1292,7 +1312,8 @@ fn tcp_connections_are_capped_and_timed() {
             secs(1),
             Input::TcpOpened {
                 connection: 4,
-                device
+                device,
+                interface: 0,
             }
         ),
         [Sent::TcpClose(4)]
@@ -1303,7 +1324,8 @@ fn tcp_connections_are_capped_and_timed() {
             secs(1),
             Input::TcpOpened {
                 connection: 0,
-                device: peer(11).device
+                device: peer(11).device,
+                interface: 0,
             }
         ),
         [Sent::TcpClose(0)]
@@ -1314,7 +1336,8 @@ fn tcp_connections_are_capped_and_timed() {
             secs(1),
             Input::TcpOpened {
                 connection: past,
-                device: peer(11).device
+                device: peer(11).device,
+                interface: 0,
             }
         ),
         [Sent::TcpClose(past)]
@@ -1325,7 +1348,8 @@ fn tcp_connections_are_capped_and_timed() {
             secs(1),
             Input::TcpOpened {
                 connection: 0,
-                device
+                device,
+                interface: 0,
             }
         ),
         []
@@ -1337,7 +1361,8 @@ fn tcp_connections_are_capped_and_timed() {
             secs(1),
             Input::TcpOpened {
                 connection: 2,
-                device
+                device,
+                interface: 0,
             }
         ),
         []
@@ -1425,6 +1450,7 @@ fn what_the_system_will_not_send_is_counted_and_a_tcp_side_not_taking_is_cut() {
             Input::TcpOpened {
                 connection: 3,
                 device,
+                interface: 0,
             },
         );
         sim.net.refusing = true;
@@ -1446,6 +1472,7 @@ fn what_the_system_will_not_send_is_counted_and_a_tcp_side_not_taking_is_cut() {
         Input::TcpOpened {
             connection: 4,
             device,
+            interface: 0,
         },
     );
     sim.net.refusing = true;
@@ -1463,6 +1490,7 @@ fn what_the_system_will_not_send_is_counted_and_a_tcp_side_not_taking_is_cut() {
         Input::TcpOpened {
             connection: 5,
             device,
+            interface: 0,
         },
     );
     let mut refused = query(6, "example.org", A);
@@ -1652,6 +1680,7 @@ fn check_a_name() {
         let request = ctl::Request::Explain {
             name: name.as_bytes().to_vec(),
             kind,
+            whom: ctl::Whom::Everyone,
         };
         match sim.control(secs(5), &request) {
             Some(ctl::Response::Explained(explained)) => {
@@ -1848,7 +1877,7 @@ proptest! {
     ) {
         let mut sim = Sim::new();
         let at_start = sim.front.heap_bytes();
-        let _: Vec<Sent> = sim.handle(secs(1), Input::TcpOpened { connection: 0, device: peer(9).device });
+        let _: Vec<Sent> = sim.handle(secs(1), Input::TcpOpened { connection: 0, device: peer(9).device, interface: 0 });
         for (how, mut bytes) in packets {
             let len = bytes.len();
             let sent = match how {

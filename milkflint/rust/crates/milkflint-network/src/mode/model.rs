@@ -3,6 +3,7 @@
 //! reading a config's values, and the WAN port.
 
 use milkflint_core::inet::{self, Ip};
+use milkflint_core::names::digits;
 use milkflint_core::ucjson;
 use milkflint_sys::uci::UciValue;
 use serde_json::{Map, Value};
@@ -11,6 +12,8 @@ use serde_json::{Map, Value};
 pub const DIR: &str = "/tmp/milkflint";
 pub const STATE: &str = "/tmp/milkflint/mode.json";
 pub const REQUEST: &str = "/tmp/milkflint/mode-request.json";
+/// Held while a switch is started.
+pub const LOCK: &str = "/tmp/milkflint/mode.lock";
 /// The configs a switch copies first (and puts back if it fails).
 pub const COPY: &str = "/tmp/milkflint/mode-before";
 /// Where router mode's settings are kept in access point mode.
@@ -176,8 +179,8 @@ pub fn wan_port(board: Option<&Value>, config_device: Option<&UciValue>) -> Opti
 pub fn vlan_device(dev: &str) -> Option<(&str, &str)> {
     let (bridge, vid) = dev.rsplit_once('.')?;
     let ok = !bridge.is_empty()
-        && (1..=4).contains(&vid.len())
-        && vid.bytes().all(|b| b.is_ascii_digit())
+        && vid.len() <= 4
+        && digits(vid)
         && vid.parse::<u16>().is_ok_and(|n| (1..=4094).contains(&n));
     ok.then_some((bridge, vid))
 }
@@ -185,10 +188,7 @@ pub fn vlan_device(dev: &str) -> Option<(&str, &str)> {
 /// `^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`.
 pub fn dotted_quad(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() == 4 && parts.iter().all(|p| digits(p))
 }
 
 /// The state file's text marked failed halfway (`mode-switch stopped-halfway`).
@@ -233,6 +233,38 @@ mod tests {
         assert_eq!(split_ws(""), [""]);
         assert_eq!(split_ws("a  b"), ["a", "b"]);
         assert_eq!(split_ws(" a\t"), ["", "a", ""]);
+    }
+
+    #[test]
+    fn values_as_ucode_has_them() {
+        let one = UciValue::Single("a".to_owned());
+        let list = UciValue::List(vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(value_of(None), Value::Null);
+        assert_eq!(value_of(Some(&one)), json!("a"));
+        assert_eq!(value_of(Some(&list)), json!(["a", "b"]));
+        assert_eq!(first(None), Value::Null);
+        assert_eq!(
+            (first(Some(&one)), first(Some(&list))),
+            (json!("a"), json!("a"))
+        );
+        assert_eq!(first(Some(&UciValue::List(Vec::new()))), Value::Null);
+        for v in [json!(true), json!(1), json!(1.0), json!("1"), json!("0x1")] {
+            assert!(loosely_true(&v), "{v}");
+        }
+        for v in [
+            json!(false),
+            json!(2),
+            json!("true"),
+            json!(null),
+            json!([1]),
+            json!({}),
+        ] {
+            assert!(!loosely_true(&v), "{v}");
+        }
+        assert_eq!(ip4(&json!("1.2.3.4")), Some(0x0102_0304));
+        for v in [json!("::1"), json!("x"), json!(5)] {
+            assert_eq!(ip4(&v), None, "{v}");
+        }
     }
 
     #[test]

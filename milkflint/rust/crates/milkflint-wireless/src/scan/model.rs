@@ -471,6 +471,8 @@ pub fn network(bss: &Bss, phy: &str) -> Option<Value> {
     reason = "tests"
 )]
 mod tests {
+    use std::slice;
+
     use super::*;
     use milkflint_core::{b64, ucjson};
     use milkflint_sys::nl80211::parse_mac;
@@ -528,9 +530,202 @@ mod tests {
         }
     }
 
+    fn ie(kind: u8, data: &[u8]) -> Ie {
+        Ie {
+            kind,
+            data: data.to_vec(),
+        }
+    }
+
+    /// An RSN element with these pairwise ciphers, AKMs and capabilities.
+    fn rsn(ciphers: &[u8], akms: &[u8], caps: u16) -> Ie {
+        let suites = |types: &[u8]| {
+            let mut out = u16::try_from(types.len()).unwrap().to_le_bytes().to_vec();
+            for t in types {
+                out.extend_from_slice(&OUI_IEEE);
+                out.push(*t);
+            }
+            out
+        };
+        let mut data = vec![1, 0, 0, 0x0f, 0xac, 4];
+        data.extend(suites(ciphers));
+        data.extend(suites(akms));
+        data.extend(caps.to_le_bytes());
+        ie(48, &data)
+    }
+
+    #[test]
+    fn security_by_name() {
+        let every: Vec<u8> = (0..30).collect();
+        let suites = parse_ies(&[rsn(&every, &every, 0x80)]).rsn.unwrap();
+        assert_eq!(
+            suites,
+            json!({
+                "ciphers": ["wep40", "tkip", "ccmp", "wep104", "gcmp", "gcmp256", "ccmp256"],
+                "akm": ["eap", "psk", "ft-eap", "ft-psk", "eap-sha256", "psk-sha256", "sae", "ft-sae", "eap-suite-b",
+                        "eap-suite-b-192", "owe", "sae-ext", "ft-sae-ext"],
+                "mfp": "capable",
+            })
+        );
+        let mfp = |caps| parse_ies(&[rsn(&[4], &[2, 2], caps)]).rsn.unwrap();
+        assert_eq!(mfp(0xc0)["mfp"], "required");
+        assert_eq!(
+            mfp(0),
+            json!({ "ciphers": ["ccmp"], "akm": ["psk"], "mfp": null })
+        );
+        // the first WPA: Microsoft's numbers
+        let mut wpa = vec![0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2];
+        for list in [[2_u8, 4], [1, 2]] {
+            wpa.extend([2, 0]);
+            for t in list {
+                wpa.extend([0, 0x50, 0xf2, t]);
+            }
+        }
+        assert_eq!(
+            parse_ies(&[ie(221, &wpa)]).wpa,
+            Some(json!({ "ciphers": ["tkip", "ccmp"], "akm": ["eap", "psk"] }))
+        );
+        // a type nobody knows, and the element cut short after it
+        let odd = [
+            0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50, 0xf2, 9, 1, 0, 0, 0x50, 0xf2,
+            9,
+        ];
+        assert_eq!(
+            parse_ies(&[ie(221, &odd)]).wpa,
+            Some(json!({ "ciphers": [], "akm": [] }))
+        );
+        // its other elements say nothing here
+        assert_eq!(
+            parse_ies(&[ie(221, &[0, 0x50, 0xf2, 2])]),
+            Elements::default()
+        );
+    }
+
+    #[test]
+    fn what_a_device_says_it_is() {
+        let mut wps = vec![0, 0x50, 0xf2, 4];
+        for (attr, value) in [
+            (4113_u16, "Box"),
+            (4129, "Acme"),
+            (4131, "Router"),
+            (4132, " "),
+            (4166, "not shown"),
+        ] {
+            wps.extend(attr.to_be_bytes());
+            wps.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+            wps.extend(value.as_bytes());
+        }
+        let said = parse_ies(&[ie(221, &wps)]).wps.map(Value::Object);
+        assert_eq!(
+            said,
+            Some(json!({ "name": "Box", "manufacturer": "Acme", "model": "Router" }))
+        );
+    }
+
+    #[test]
+    fn channels_and_bands() {
+        for (mhz, band, channel) in [
+            (2412, "2g", 1),
+            (2484, "2g", 14),
+            (5180, "5g", 36),
+            (5935, "6g", 2),
+            (5955, "6g", 1),
+        ] {
+            assert_eq!(band_of(mhz), Some(band));
+            assert_eq!(channel_of(i64::from(mhz)), channel);
+            assert_eq!(mhz_of(band, channel), i64::from(mhz));
+        }
+        assert_eq!(band_of(60_480), None);
+        let widths = [0, 1, 2, 3, 4, 5, 13, 6].map(|w| chan_width(Some(w)));
+        let mhz = [20, 20, 40, 80, 160, 160, 320].map(Some);
+        assert_eq!(widths, [mhz.as_slice(), &[None]].concat().as_slice());
+        assert_eq!(chan_width(None), None);
+    }
+
+    #[test]
+    fn the_whole_channel() {
+        let ht = |above: bool| ie(61, &[36, if above { 5 } else { 7 }]);
+        let vht = |w: u8, seg0: u8, seg1: u8| ie(192, &[w, seg0, seg1]);
+        let he = |params: [u8; 3], rest: &[u8]| {
+            let mut d = vec![36, params[0], params[1], params[2], 0, 0, 0];
+            d.extend_from_slice(rest);
+            ie(255, &d)
+        };
+        let eht = |w: u8, seg0: u8, seg1: u8| ie(255, &[106, 1, 0, 0, 0, 0, w, seg0, seg1]);
+        for (what, mhz, elements, want) in [
+            ("nothing said", 5180, vec![], (20, 5180)),
+            ("40 MHz up", 5180, vec![ht(true)], (40, 5190)),
+            ("40 MHz down", 5200, vec![ht(false)], (40, 5190)),
+            ("80", 5180, vec![ht(true), vht(1, 42, 0)], (80, 5210)),
+            ("160", 5180, vec![vht(1, 42, 50)], (160, 5250)),
+            ("160, the old way", 5180, vec![vht(2, 50, 0)], (160, 5250)),
+            ("80+80", 5180, vec![vht(1, 42, 155)], (80, 5210)),
+            (
+                "a centre too far away",
+                5180,
+                vec![vht(1, 155, 0)],
+                (20, 5180),
+            ),
+            // Wi-Fi 6 may carry the VHT part
+            (
+                "VHT in HE",
+                5180,
+                vec![he([0, 0x40, 0], &[1, 42, 0])],
+                (80, 5210),
+            ),
+            (
+                "6 GHz, 80",
+                5955,
+                vec![he([0, 0, 2], &[1, 2, 7, 0])],
+                (80, 5985),
+            ),
+            (
+                "6 GHz, 160 after a co-hosted BSS",
+                5955,
+                vec![he([0, 0x80, 2], &[9, 1, 3, 7, 15])],
+                (160, 6025),
+            ),
+            ("Wi-Fi 7, 320", 5955, vec![eht(4, 15, 31)], (320, 6105)),
+            (
+                "Wi-Fi 7, no wider",
+                5180,
+                vec![vht(1, 42, 50), eht(2, 42, 0)],
+                (160, 5250),
+            ),
+        ] {
+            let band = band_of(u32::try_from(mhz).unwrap()).unwrap();
+            assert_eq!(span(mhz, band, &parse_ies(&elements)), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_element_cut_short_says_nothing() {
+        for short in [ie(11, &[1, 0]), ie(61, &[36]), ie(192, &[1, 42])] {
+            assert_eq!(parse_ies(slice::from_ref(&short)), Elements::default());
+        }
+    }
+
+    #[test]
+    fn the_newest_standard() {
+        let (n, ac) = (ie(45, &[]), ie(191, &[]));
+        let (ax, be) = (ie(255, &[35]), ie(255, &[108]));
+        let of = |band: &str, list: &[&Ie]| {
+            let list: Vec<Ie> = list.iter().map(|e| (*e).clone()).collect();
+            standard(band, &parse_ies(&list))
+        };
+        assert_eq!(of("5g", &[]), "legacy");
+        assert_eq!(of("5g", &[&n]), "n");
+        assert_eq!(of("5g", &[&n, &ac]), "ac");
+        // on 2.4 GHz that's a vendor's extension
+        assert_eq!(of("2g", &[&n, &ac]), "n");
+        assert_eq!(of("5g", &[&n, &ac, &ax]), "ax");
+        assert_eq!(of("5g", &[&ax, &be]), "be");
+    }
+
     #[test]
     fn utf8_mended() {
         assert_eq!(text(b"Caf\xc3\xa9 \xf0\x9f\x8d\xb5"), "Café 🍵");
+        assert_eq!(text("居間".as_bytes()), "居間");
         assert_eq!(text(b"x\x01\ny\x7f"), "xy");
         assert_eq!(
             text(b"a\xed\xa0\x80b"),

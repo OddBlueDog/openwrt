@@ -5,11 +5,15 @@ use milkflint_ubus::{ArgType, Policy};
 use serde::Deserialize;
 
 /// `enable`.
-pub const ON_POLICY: &Policy = &[("on", ArgType::Bool)];
+pub const ON_POLICY: &Policy = &[("on", ArgType::Bool), ("rules_only", ArgType::Bool)];
 /// `pause`.
 pub const PAUSE_POLICY: &Policy = &[("seconds", ArgType::Int32)];
 /// `check`.
-pub const CHECK_POLICY: &Policy = &[("name", ArgType::String), ("type", ArgType::String)];
+pub const CHECK_POLICY: &Policy = &[
+    ("name", ArgType::String),
+    ("type", ArgType::String),
+    ("who", ArgType::String),
+];
 /// `top`.
 pub const TOP_POLICY: &Policy = &[("list", ArgType::String)];
 /// `recent`.
@@ -38,6 +42,10 @@ pub struct OnArgs {
     /// On or off.
     #[serde(default)]
     pub on: Option<bool>,
+    /// On for the household's own rules and apps: the lists a first boot
+    /// turns on are turned off, if they are the only ones on.
+    #[serde(default)]
+    pub rules_only: Option<bool>,
 }
 
 /// How long to pass everything on, in seconds; 0 ends a pause.
@@ -48,7 +56,7 @@ pub struct PauseArgs {
     pub seconds: Option<i64>,
 }
 
-/// A name to check and its DNS record type (name or number).
+/// A name to check, its DNS record type (name or number), and for whom.
 #[derive(Debug, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckArgs {
@@ -56,6 +64,10 @@ pub struct CheckArgs {
     pub name: Option<String>,
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
+    /// Whom for: a Device control person's or a network's section, or a
+    /// device's MAC; everyone else when absent.
+    #[serde(default)]
+    pub who: Option<String>,
 }
 
 /// Which top list: `blocked`, `allowed` or `devices`.

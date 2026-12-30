@@ -8,8 +8,6 @@ pub const INTERVAL: u64 = 10;
 pub const WIFI_EVERY: u64 = 60;
 /// Samples kept: an hour.
 pub const KEEP: usize = 360;
-/// A quiet time further ahead than this is a clock that jumped back.
-const QUIET_MAX: i64 = 600;
 
 /// A temperature as the recorder keeps it: ucode's `int(c * 10 + 0.5) /
 /// 10.0` (`int()` cuts toward zero, so -4.56 °C is -4.5).
@@ -40,29 +38,6 @@ pub fn temperatures(stats: &Value) -> Map<String, Value> {
         drop(out.insert(name, json!(rounded(celsius))));
     }
     out
-}
-
-/// Whether the Wi-Fi firmware may be asked: not before the logs keeper's
-/// quiet time (`/tmp/milkflint/wifi-quiet`, epoch s) has passed, unless it
-/// is absurdly far ahead.
-pub const fn calm(quiet_until: Option<i64>, now: i64) -> bool {
-    !matches!(quiet_until, Some(q) if q > now && q.saturating_sub(now) <= QUIET_MAX)
-}
-
-/// ucode's `int(text)` for the quiet file: its leading integer, `None`
-/// for none (NaN).
-pub fn leading_int(text: &str) -> Option<i64> {
-    let t = text.trim();
-    let digits_from = usize::from(t.starts_with(['-', '+']));
-    let end = t
-        .char_indices()
-        .skip(digits_from)
-        .find(|(_, c)| !c.is_ascii_digit())
-        .map_or(t.len(), |(i, _)| i);
-    if end <= digits_from {
-        return None;
-    }
-    t.get(..end)?.parse().ok()
 }
 
 /// The samples carried over from the last run (`samples` if it's a list).
@@ -132,26 +107,15 @@ mod tests {
     fn temperatures_by_name() {
         let stats = json!({"temperatures": [
             {"name": "cpu", "celsius": 51.27},
-            {"name": "phy0", "celsius": 44}
+            {"name": "phy0", "celsius": 44},
+            {"celsius": 40},
+            {"name": 7}
         ]});
         assert_eq!(
             Value::Object(temperatures(&stats)),
-            json!({"cpu": 51.3, "phy0": 44.0})
+            json!({"cpu": 51.3, "phy0": 44.0, "null": 40.0, "7": 0.0})
         );
         assert_eq!(temperatures(&json!({})).len(), 0);
-    }
-
-    #[test]
-    fn quiet_time() {
-        assert!(calm(None, 1000));
-        assert!(!calm(Some(1100), 1000));
-        assert!(calm(Some(1000), 1000));
-        // a clock that jumped back: ignored
-        assert!(calm(Some(1700), 1000));
-        assert_eq!(leading_int(" 1234\n"), Some(1234));
-        assert_eq!(leading_int("12ab"), Some(12));
-        assert_eq!(leading_int("abc"), None);
-        assert_eq!(leading_int(""), None);
     }
 
     #[test]

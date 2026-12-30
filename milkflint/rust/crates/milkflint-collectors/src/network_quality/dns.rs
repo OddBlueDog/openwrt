@@ -18,8 +18,6 @@ const EDNS_SIZE: u16 = 4096;
 const TYPE_A: u16 = 1;
 const TYPE_OPT: u16 = 41;
 const CLASS_IN: u16 = 1;
-/// The most compression pointers a name may follow.
-const MAX_JUMPS: usize = 64;
 
 /// An `A` question for `name`; `None` for a name DNS can't carry (an empty
 /// label, one over 63 bytes, a name over 253).
@@ -89,95 +87,28 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*two.first()?, *two.get(1)?]))
 }
 
-/// A name at `at`: its text (labels joined by dots, `.` and `\` in a label
-/// escaped, other unprintable bytes as `\DDD`, as `dn_expand` writes them)
-/// and where the record goes on.
-fn name_at(b: &[u8], mut at: usize) -> Option<(String, usize)> {
+/// The text of the name at `at`: labels joined by dots, `.` and `\` in a
+/// label escaped, other unprintable bytes as `\DDD`, as `dn_expand` writes
+/// them.
+fn name_at(b: &[u8], at: usize) -> Option<String> {
     let mut out = String::new();
-    let mut next = None;
-    let mut jumps = 0_usize;
-    loop {
-        let len = *b.get(at)?;
-        match len & 0xc0 {
-            0xc0 => {
-                let ptr = usize::from(u16_at(b, at)? & 0x3fff);
-                if next.is_none() {
-                    next = Some(at.checked_add(2)?);
-                }
-                jumps = jumps.checked_add(1)?;
-                if jumps > MAX_JUMPS {
-                    return None;
-                }
-                at = ptr;
-            }
-            0 if len == 0 => {
-                return Some((out, next.unwrap_or(at.checked_add(1)?)));
-            }
-            0 => {
-                let start = at.checked_add(1)?;
-                let label = b.get(start..start.checked_add(usize::from(len))?)?;
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                for &c in label {
-                    match c {
-                        b'.' | b'\\' => {
-                            out.push('\\');
-                            out.push(char::from(c));
-                        }
-                        0x21..=0x7e => out.push(char::from(c)),
-                        // writing to a String can't fail
-                        _ => write!(out, "\\{c:03}").unwrap_or(()),
-                    }
-                }
-                if out.len() > 1024 {
-                    return None;
-                }
-                at = start.checked_add(usize::from(len))?;
-            }
-            _ => return None,
+    let _ = resolv::walk_name(b, at, |label| {
+        if !out.is_empty() {
+            out.push('.');
         }
-    }
-}
-
-/// Skips a DNS wire name at `at` without allocating, returning where the
-/// following fields begin while validating bounds and compression jumps.
-fn skip_name(b: &[u8], mut at: usize) -> Option<usize> {
-    let mut next = None;
-    let mut jumps = 0_usize;
-    let mut len_seen = 0_usize;
-    loop {
-        let len = *b.get(at)?;
-        match len & 0xc0 {
-            0xc0 => {
-                let ptr = usize::from(u16_at(b, at)? & 0x3fff);
-                if next.is_none() {
-                    next = Some(at.checked_add(2)?);
+        for &c in label {
+            match c {
+                b'.' | b'\\' => {
+                    out.push('\\');
+                    out.push(char::from(c));
                 }
-                jumps = jumps.checked_add(1)?;
-                if jumps > MAX_JUMPS {
-                    return None;
-                }
-                at = ptr;
+                0x21..=0x7e => out.push(char::from(c)),
+                // writing to a String can't fail
+                _ => write!(out, "\\{c:03}").unwrap_or(()),
             }
-            0 if len == 0 => {
-                return Some(next.unwrap_or(at.checked_add(1)?));
-            }
-            0 => {
-                let start = at.checked_add(1)?;
-                let end = start.checked_add(usize::from(len))?;
-                if end > b.len() {
-                    return None;
-                }
-                len_seen = len_seen.saturating_add(usize::from(len)).saturating_add(1);
-                if len_seen > 1025 {
-                    return None;
-                }
-                at = end;
-            }
-            _ => return None,
         }
-    }
+    })?;
+    Some(out)
 }
 
 /// Reads an answer; `None` for bytes that aren't one.
@@ -188,24 +119,18 @@ pub fn parse(b: &[u8]) -> Option<Reply> {
     if flags & 0x8000 == 0 {
         return None;
     }
-    let questions = u16_at(b, 4)?;
     let answers = u16_at(b, 6)?;
-    let mut at = 12_usize;
-    for _ in 0..questions {
-        let after = skip_name(b, at)?;
-        at = after.checked_add(4)?;
-    }
+    let mut at = resolv::answer_offset(b)?;
     let mut a = Vec::with_capacity(usize::from(answers).min(8));
     for _ in 0..answers {
-        let after = skip_name(b, at)?;
+        let after = resolv::walk_name(b, at, |_| {})?;
         let rtype = u16_at(b, after)?;
         let class = u16_at(b, after.checked_add(2)?)?;
         let len = usize::from(u16_at(b, after.checked_add(8)?)?);
         let data_at = after.checked_add(10)?;
         let data = b.get(data_at..data_at.checked_add(len)?)?;
         if let ([w, x, y, z], TYPE_A, CLASS_IN) = (data, rtype, class) {
-            let (name, _) = name_at(b, at)?;
-            a.push((name, Ipv4Addr::new(*w, *x, *y, *z)));
+            a.push((name_at(b, at)?, Ipv4Addr::new(*w, *x, *y, *z)));
         }
         at = data_at.checked_add(len)?;
     }
@@ -279,6 +204,27 @@ mod tests {
     }
 
     #[test]
+    fn reply_questions_must_fit_the_dns_wire_limit_and_be_whole() {
+        let mut reply = query(7, &"a.".repeat(127)).unwrap();
+        reply[2] |= 0x80;
+        // No OPT record. End at the question's class.
+        reply[11] = 0;
+        reply.truncate(12 + 255 + 4);
+        assert!(parse(&reply).is_some());
+        for missing in 1..=4 {
+            assert!(parse(&reply[..reply.len() - missing]).is_none());
+        }
+        // A 128th one-byte label no longer fits.
+        drop(reply.splice(12..12, [1, b'b']));
+        assert!(parse(&reply).is_none());
+        let empty = [0, 7, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(parse(&empty).is_some());
+        for cut in 8..12 {
+            assert!(parse(&empty[..cut]).is_none());
+        }
+    }
+
+    #[test]
     fn reads_answers_by_their_names() {
         let r = parse(&answer(7, 0)).unwrap();
         assert_eq!(r.id, 7);
@@ -305,6 +251,47 @@ mod tests {
         l[5] = 1;
         l.extend_from_slice(&[0xc0, 12]);
         assert!(parse(&l).is_none());
+    }
+
+    /// An answer of one record, whose name is these bytes.
+    fn named(name: &[u8], rtype: u8) -> Option<Reply> {
+        let mut b = vec![0, 7, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0];
+        b.extend_from_slice(name);
+        b.extend_from_slice(&[0, rtype, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        parse(&b)
+    }
+
+    #[test]
+    fn names_as_dn_expand_writes_them() {
+        let name = |bytes: &[u8]| named(bytes, 1).unwrap().a.remove(0).0;
+        assert_eq!(name(b"\x03a.b\x02c\\\x00"), "a\\.b.c\\\\");
+        assert_eq!(name(b"\x03 \xff\x00\x00"), "\\032\\255\\000");
+        assert_eq!(name(b"\x00"), "");
+    }
+
+    #[test]
+    fn names_that_arent_names() {
+        for rtype in [1, 5] {
+            // one that goes on where it starts, for ever
+            assert_eq!(named(b"\xc0\x0c", rtype).map(|r| r.a), None);
+            // an unknown kind of label
+            assert_eq!(named(b"\x40a\x00", rtype).map(|r| r.a), None);
+            // one that runs past the end
+            assert_eq!(named(b"\x3fa\x00", rtype).map(|r| r.a), None);
+            // longer than any name
+            let long = [b"\x3f".as_slice(), &[b'a'; 63]].concat().repeat(20);
+            let long = [long.as_slice(), b"\x00"].concat();
+            assert_eq!(named(&long, rtype).map(|r| r.a), None);
+        }
+        // An overlong name is invalid even when its text isn't needed.
+        let long = [b"\x3f".as_slice(), &[0xff; 63]].concat().repeat(6);
+        let long = [long.as_slice(), b"\x00"].concat();
+        assert_eq!(named(&long, 1).map(|r| r.a), None);
+        assert!(named(&long, 5).is_none());
+        // Escaping expands the text, but only the wire length counts.
+        let escaped = [b"\x3f".as_slice(), &[0xff; 63]].concat().repeat(3);
+        let escaped = [escaped.as_slice(), b"\x3d", &[0xff; 61], b"\x00"].concat();
+        assert_eq!(named(&escaped, 1).unwrap().a.remove(0).0.len(), 1003);
     }
 
     #[test]
@@ -335,7 +322,7 @@ mod tests {
         fn names_round_trip(labels in prop::collection::vec("[a-z0-9-]{1,20}", 1..5)) {
             let name = labels.join(".");
             let q = query(9, &name).unwrap();
-            let (got, _) = name_at(&q, 12).unwrap();
+            let got = name_at(&q, 12).unwrap();
             prop_assert_eq!(got, name);
         }
 

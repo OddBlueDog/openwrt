@@ -7,6 +7,7 @@
 )]
 use super::*;
 use detect::{Flow, Hit, Sample};
+use milkflint_sys::Root;
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 
@@ -16,7 +17,7 @@ fn policy(rules: &str) -> Policy {
 }
 
 fn layout() -> Layout {
-    let fw = Package::parse("firewall", "config zone\n option name lan\n list network lan\nconfig zone\n option name guest\n list network guest\nconfig rule 'wg_out_mark_lan'\n option target MARK\n option src lan\n list src_mac 02:00:00:00:00:88\n").unwrap();
+    let fw = Package::parse("firewall", "config zone\n option name lan\n list network lan\nconfig zone\n option name guest\n list network guest\nconfig rule 'wg_out_mark_lan'\n option target MARK\n option src lan\n option dest *\n list src_mac 02:00:00:00:00:88\n").unwrap();
     let net = Package::parse("network", "").unwrap();
     let dump = json!({"interface":[{"interface":"lan","up":true,"proto":"static","l3_device":"br-lan.21"},{"interface":"guest","up":true,"proto":"static","l3_device":"br-guest"}]});
     let ips = json!([{"ifname":"br-lan.21","addr_info":[{"local":"192.168.1.1","prefixlen":24},{"local":"2001:db8:1::1","prefixlen":64}]},{"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]},{"ifname":"wan","addr_info":[{"local":"10.64.1.2","prefixlen":24}]}]);
@@ -244,6 +245,11 @@ fn invalid_sources_and_unrestricted_promotions_are_rejected() {
         ("any", "50-40", ""),
         ("any", "80; return", ""),
         ("any", "80-90-100", ""),
+        ("any", "+80", ""),
+        // nearly a MAC address
+        ("02:00", "80", ""),
+        ("0g:00:00:00:00:01", "80", ""),
+        ("020000:00:00:00:1", "80", ""),
     ] {
         let rules = json!([{"enabled":true,"device":device,"protocol":"udp","sourcePorts":sport,
             "ports":"","subnet":subnet,"priority":"gaming"}]);
@@ -276,6 +282,15 @@ fn render_order_scoped_to_routed_lans_and_preserving_ecn_and_marks() {
     ];
     let positions = order.map(|s| batch.find(s).unwrap());
     assert!(positions.is_sorted());
+    // any protocol, not only the two with ports
+    assert!(batch.contains("\nip saddr 192.168.1.50 counter name rule_0 ip dscp set 0 return\n"));
+    let sets = batch.lines().filter(|l| l.contains("flags interval;"));
+    for (set, name) in sets.zip(["teams4", "zoom4", "local4", "teams6", "zoom6", "local6"]) {
+        assert!(set.starts_with(&format!("set {name} ")), "{set}");
+        let (_, addresses) = set.split_once("elements = ").unwrap();
+        let v6 = name.ends_with('6');
+        assert!(addresses.split(',').all(|a| a.contains(':') == v6), "{set}");
+    }
     for phrase in [
         "hook ingress device \"br-lan.21\" priority -10",
         "ip6 daddr @local6 return",
@@ -316,6 +331,35 @@ fn render_order_scoped_to_routed_lans_and_preserving_ecn_and_marks() {
             && !guest.contains("name transfers")
     );
     assert!(layout.lans["br-lan.21"].skipped(Some("02:00:00:00:00:88")));
+}
+
+#[test]
+fn what_is_held_at_background_has_a_rule_when_either_kind_is() {
+    let mut p = policy("[]");
+    let mut held = |p2p, downloads| {
+        (p.p2p, p.downloads) = (p2p, downloads);
+        nft::render(&layout(), &p).contains("@bulk4 counter name transfers")
+    };
+    assert!(held(Mode::Background, Mode::Off) && held(Mode::Observe, Mode::Background));
+    assert!(!held(Mode::Observe, Mode::Off));
+}
+
+#[test]
+fn a_connections_key_is_as_the_kernel_has_it() {
+    // each field from a four-byte boundary, the ports the network's way round
+    let key = nft::flow_key_v4(
+        [192, 168, 1, 50].into(),
+        [198, 51, 100, 7].into(),
+        true,
+        59652,
+        443,
+    );
+    let ports = [0xe9, 4, 0, 0, 1, 0xbb, 0, 0];
+    let ends = [192, 168, 1, 50, 198, 51, 100, 7];
+    assert_eq!(key[..], [&ends[..], &[17, 0, 0, 0], &ports].concat());
+    let (src, dst) = ([0x20; 16], [0xfd; 16]);
+    let key = nft::flow_key_v6(src.into(), dst.into(), false, 59652, 443);
+    assert_eq!(key[..], [&src[..], &dst, &[6, 0, 0, 0], &ports].concat());
 }
 
 #[test]
@@ -679,8 +723,8 @@ fn labelled_negatives_and_v6_parallel_download() {
     assert!(batch.bytes.windows(key.len()).any(|w| w == key));
 }
 
-const SQM: &str = "config queue 'eth1'\n option interface pppoe-wan\n option enabled 1\n option script layer_cake.qos\n option qdisc cake\n option download 20000\n option squash_ingress 0\n option iqdisc_opts 'nat diffserv4 wash'\n option eqdisc_opts 'dual-srchost diffserv4'\n";
-const MILK: &str = "config priorities 'priorities'\n option queue eth1\n option interface eth1\nconfig cake 'cake'\n option dscp_restore 1\n";
+pub(crate) const SQM: &str = "config queue 'eth1'\n option interface pppoe-wan\n option enabled 1\n option script layer_cake.qos\n option qdisc cake\n option download 20000\n option squash_ingress 0\n option iqdisc_opts 'nat diffserv4 wash'\n option eqdisc_opts 'dual-srchost diffserv4'\n";
+pub(crate) const MILK: &str = "config priorities 'priorities'\n option queue eth1\n option interface eth1\nconfig cake 'cake'\n option dscp_restore 1\n";
 
 fn queue(sqm: &str, milk: &str) -> Queue {
     let wans = BTreeSet::from(["pppoe-wan"]);
@@ -689,7 +733,45 @@ fn queue(sqm: &str, milk: &str) -> Queue {
         Some(&sqm),
         &Package::parse("milkflint", milk).unwrap(),
         &wans,
+        false,
     )
+}
+
+#[test]
+fn only_a_queue_on_the_remaining_wan_can_restore_marks_after_failover() {
+    let milk = Package::parse("milkflint", MILK).unwrap();
+    let read = |sqm: &str, devices: &[&str]| {
+        let sqm = Package::parse("sqm", sqm).unwrap();
+        Queue::read(Some(&sqm), &milk, &devices.iter().copied().collect(), true)
+    };
+    assert_eq!(read(SQM, &["wwan0"]), Queue::Off);
+    let backup = SQM
+        .replace("eth1", "mobile")
+        .replace("pppoe-wan", "wwan0")
+        .replace("20000", "5000");
+    let both = format!("{SQM}{backup}");
+    assert_eq!(read(&both, &["wwan0"]), Queue::Sorted(5_000));
+    assert_eq!(read(&both, &["pppoe-wan"]), Queue::Sorted(20_000));
+    assert_eq!(read(&both, &["pppoe-wan", "wwan0"]).ways(), Ways::Queue);
+    // with both up neither is the one that's left: the saved queue it is
+    let mobile_first = ["a-mobile", "pppoe-wan"];
+    let both_up = both.replace("wwan0", "a-mobile");
+    assert_eq!(read(&both_up, &mobile_first), Queue::Sorted(20_000));
+    assert_eq!(read(&both, &[]), Queue::Sorted(20_000));
+
+    // A queue on the port has its VLANs' packets too, but not in a form it
+    // can sort those of a PPPoE session on it.
+    let port = SQM.replace("pppoe-wan", "eth1");
+    assert_eq!(read(&port, &["eth1.35"]), Queue::Sorted(20_000));
+    for other in ["pppoe-wan", "eth10", "eth10.35", "eth2.35"] {
+        assert_eq!(read(&port, &[other]), Queue::Off, "{other}");
+    }
+    let vlan = backup.replace("wwan0", "eth1.35");
+    assert_eq!(
+        read(&format!("{port}{vlan}"), &["eth1.35"]),
+        Queue::Sorted(5_000),
+        "the VLAN's own comes first"
+    );
 }
 
 #[test]
@@ -782,6 +864,11 @@ fn a_queue_is_found_by_name_then_device_then_the_internet_connection() {
         queue(&elsewhere.replace("queue 'eth1'", "queue 'lte'"), &saved),
         Queue::Sorted(20_000)
     );
+    // One that's saved doesn't stand for any other.
+    assert_eq!(
+        queue(&format!("{other}{renamed}"), MILK),
+        Queue::Sorted(20_000)
+    );
     // A named queue that's off doesn't hide the one that's on.
     let both = format!(
         "{}{}",
@@ -791,7 +878,7 @@ fn a_queue_is_found_by_name_then_device_then_the_internet_connection() {
     assert_eq!(queue(&both, MILK), Queue::Sorted(20_000));
     let milk = Package::parse("milkflint", MILK).unwrap();
     assert_eq!(
-        Queue::read(None, &milk, &BTreeSet::from(["eth1"])),
+        Queue::read(None, &milk, &BTreeSet::from(["eth1"]), false),
         Queue::Off
     );
 }
@@ -902,6 +989,77 @@ fn protected_cloud_stream_leaves_other_services_eligible() {
 }
 
 #[test]
+fn only_active_mark_rules_on_an_active_zone_exclude_devices_from_the_queue() {
+    let fw = Package::parse(
+        "firewall",
+        "config zone\n option name old\n option enabled off\n list network lan\n\
+         config zone\n option name lan\n list network lan\n\
+         config rule\n option src old\n option dest *\n option target MARK\n list src_mac 02:00:00:00:00:11\n\
+         config rule\n option src lan\n option dest *\n option target mark\n list src_mac 02:00:00:00:00:22\n\
+         config rule\n option src lan\n option dest *\n option target MARK\n option enabled false\n list src_mac 02:00:00:00:00:33\n",
+    ).unwrap();
+    let dump =
+        json!({"interface":[{"interface":"lan","up":true,"proto":"static","l3_device":"br-lan"}]});
+    let addresses =
+        json!([{"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]}]);
+    let net = Package::parse("network", "").unwrap();
+    let layout = Layout::read(&fw, &net, &dump, &addresses, Ways::Queue).unwrap();
+    let lan = &layout.lans["br-lan"];
+    assert!(!lan.skipped(Some("02:00:00:00:00:11")));
+    assert!(lan.skipped(Some("02:00:00:00:00:22")));
+    assert!(!lan.skipped(Some("02:00:00:00:00:33")));
+}
+
+/// Where fw4 puts a MARK rule, from `fw4 print`: only in `mangle_prerouting`
+/// does it come before the route is chosen.
+#[test]
+fn only_a_mark_from_a_networks_zone_to_anywhere_can_change_its_route() {
+    let dump =
+        json!({"interface":[{"interface":"lan","up":true,"proto":"static","l3_device":"br-lan"}]});
+    let addresses =
+        json!([{"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]}]);
+    let net = Package::parse("network", "").unwrap();
+    for (from_to, chain, steers) in [
+        ("option src lan\n option dest *", "mangle_prerouting", true),
+        ("option src lan", "mangle_input", false),
+        ("option src lan\n option dest wan", "mangle_forward", false),
+        ("option src *\n option dest *", "mangle_forward", false),
+        ("option src *", "mangle_input", false),
+        (
+            "option src *\n option dest wan",
+            "mangle_postrouting",
+            false,
+        ),
+        ("", "mangle_output", false),
+        ("option dest *", "mangle_output", false),
+        ("option dest wan", "mangle_output", false),
+        ("option src ''\n option dest *", "mangle_output", false),
+        // another zone's
+        ("option src wan\n option dest *", "mangle_prerouting", false),
+        // fw4 leaves these out, and says so
+        ("list src lan\n option dest *", "none", false),
+        ("option src lan\n list dest *", "none", false),
+        ("option src !lan\n option dest *", "none", false),
+    ] {
+        let fw = Package::parse(
+            "firewall",
+            &format!(
+                "config zone\n option name lan\n list network lan\n\
+                 config zone\n option name wan\n option masq 1\n list network wan\n\
+                 config rule\n option target MARK\n option set_mark 1\n option dscp EF\n {from_to}\n"
+            ),
+        )
+        .unwrap();
+        let read = |ways| Layout::read(&fw, &net, &dump, &addresses, ways);
+        let what = format!("{from_to:?} is in {chain}");
+        let queue = read(Ways::Queue).unwrap();
+        assert_eq!(queue.lans["br-lan"].skipped(None), steers, "{what}");
+        assert_eq!(queue.warning.is_some(), steers, "{what}");
+        assert_eq!(read(Ways::Any).is_err(), steers, "{what}");
+    }
+}
+
+#[test]
 fn skip_ambiguous_vpn_clients_and_reject_custom_routes_and_multiple_wans() {
     let fw = Package::parse(
         "firewall",
@@ -912,6 +1070,7 @@ fn skip_ambiguous_vpn_clients_and_reject_custom_routes_and_multiple_wans() {
         config rule 'vpn'
             option target MARK
             option src lan
+            option dest *
             list src_mac '!02:00:00:00:00:44'
     ",
     )
@@ -941,21 +1100,48 @@ fn skip_ambiguous_vpn_clients_and_reject_custom_routes_and_multiple_wans() {
 
 /// Two default routes, a VPN's rules and an exit node: `(firewall, network, dump, addresses)`.
 fn many_ways() -> (Package, Package, Value, Value) {
-    let fw = Package::parse("firewall", "config zone\n option name lan\n list network lan\nconfig zone\n option name guest\n list network guest\nconfig rule 'wg_out_mark_lan'\n option target MARK\n option src lan\n list src_mac 02:00:00:00:00:88\n").unwrap();
+    let fw = Package::parse("firewall", "config zone\n option name lan\n list network lan\nconfig zone\n option name guest\n list network guest\nconfig rule 'wg_out_mark_lan'\n option target MARK\n option src lan\n option dest *\n list src_mac 02:00:00:00:00:88\n").unwrap();
     let net = Package::parse("network", "config rule 'wg_out_via'\n option mark 0x10000000/0xf0000000\n option lookup 2100\nconfig rule 'office'\n option src 192.168.1.9\n option lookup 44\n").unwrap();
     let dump = json!({"interface":[
         {"interface":"lan","up":true,"proto":"static","l3_device":"br-lan"},
         {"interface":"guest","up":true,"proto":"static","l3_device":"br-guest"},
-        {"interface":"wan","up":true,"l3_device":"eth1","route":[{"mask":0}]},
+        {"interface":"wan","up":true,"proto":"static","l3_device":"eth1","route":[{"mask":0}]},
         {"interface":"wwan","up":true,"l3_device":"wwan0","route":[{"mask":0}]},
         {"interface":"down","up":false,"l3_device":"eth2","route":[{"mask":0}]},
         {"interface":"wg_out","up":true,"l3_device":"wg_out","route":[{"mask":0,"table":2100}]}
     ]});
     let addresses = json!([
         {"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]},
-        {"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]}
+        {"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]},
+        {"ifname":"eth1","addr_info":[{"local":"198.51.100.2","prefixlen":24}]}
     ]);
     (fw, net, dump, addresses)
+}
+
+#[test]
+fn a_home_with_no_vpn_has_no_device_left_out() {
+    let zone = "config zone\n option name lan\n list network lan\n";
+    let fw = Package::parse("firewall", zone).unwrap();
+    let net = Package::parse("network", "").unwrap();
+    let dump =
+        json!({"interface":[{"interface":"lan","up":true,"proto":"static","l3_device":"br-lan"}]});
+    let ips = json!([{"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]}]);
+    let layout = Layout::read(&fw, &net, &dump, &ips, Ways::Queue).unwrap();
+    assert_eq!(layout.warning, None);
+}
+
+#[test]
+fn a_way_out_has_a_devices_name() {
+    let way = |dev: &str| {
+        let wan = json!({"interface":"wan","up":true,"l3_device":dev,"route":[{"mask":0}]});
+        lan::wans(&json!({"interface":[wan]})).len()
+    };
+    for dev in ["eth1", "pppoe-wan_4.301"] {
+        assert_eq!(way(dev), 1, "{dev}");
+    }
+    for dev in ["", "sixteen-letters1", "eth 1", "eth1\"", "größe"] {
+        assert_eq!(way(dev), 0, "{dev}");
+    }
 }
 
 #[test]
@@ -982,10 +1168,16 @@ fn without_a_queue_every_way_out_is_covered() {
         let net = format!("config rule6 'calls'\n option tos 184\n option lookup 44\n{off}");
         assert_eq!(by_mark("", &net), refused);
     }
-    for (off, refused) in [("", true), (" option enabled 0\n", false)] {
-        let fw =
-            format!("config rule\n option target MARK\n option dscp EF\n option set_mark 1\n{off}");
+    for (off, refused) in [
+        ("", true),
+        (" option enabled 0\n", false),
+        (" option enabled off\n", false),
+    ] {
+        let fw = format!(
+            "config rule\n option src lan\n option dest *\n option target MARK\n option dscp EF\n option set_mark 1\n{off}"
+        );
         assert_eq!(by_mark(&fw, ""), refused);
+        assert_eq!(by_mark(&fw.replace("MARK", "mark"), ""), refused);
     }
 }
 
@@ -1013,6 +1205,10 @@ fn tailscale_leaves_the_queue_alone_except_for_an_exit_nodes_networks() {
     assert!(guest.contains(whole));
     let home = batch.split("device \"br-lan\"").nth(1).unwrap();
     assert!(!home.contains(whole));
+    // The VPN page's are for the devices left out already.
+    let vpn = "config rule 'wg_out_via'\n option mark 0x10000000/0xf0000000\n option lookup 2100\n";
+    assert!(read(vpn).is_ok());
+    assert!(read(&vpn.replace("_via", "_mine")).is_err());
     // A rule of someone's own is still refused.
     assert!(read(&format!("{exit}config rule 'mine'\n option in lan\n")).is_err());
 }
@@ -1229,6 +1425,12 @@ fn individual_trust_is_main_lan_only_and_after_explicit_rules() {
             }
         }
     }
+    // only a MAC address: nothing to say of the others
+    let mac = r#" option trust_devices '1'
+        option trust_exceptions '["02:00:00:00:00:50"]'"#;
+    let batch = nft::render(&layout(), &marked_policy("46", mac).unwrap());
+    assert!(batch.contains("ether saddr { 02:00:00:00:00:50 } counter name ignored_client"));
+    assert!(!batch.contains("saddr {  }"), "{batch}");
     for bad in [
         " option trust_devices 'yes'",
         " option watch_priority '2'",
@@ -1269,9 +1471,12 @@ fn a_swarms_size_and_pace_come_from_the_settings() {
         " option p2p_min_kbit '1000001'\n",
         " option p2p_min_kbit '2e3'\n",
         " option p2p_min_kbit '20000000000000000000000'\n",
+        " option p2p_min_kbit '00000400'\n",
     ] {
         assert!(read(bad).is_err(), "{bad}");
     }
+    let most = read(" option p2p_min_kbit '1000000'\n").unwrap();
+    assert_eq!(most.swarm_kbit, 1_000_000);
     let peers = |n: u16| -> Vec<Flow> {
         (1..=n)
             .map(|i| Flow {
@@ -1332,6 +1537,9 @@ fn fast_download_uses_both_elapsed_intervals_and_respects_modes() {
     assert!(trace(&p, tcp, &times)[1].is_empty());
     times[1] = (2200, 12_000_000, 82_500_000);
     assert!(trace(&p, tcp, &times)[1].is_empty());
+    // at the same pace, but a look that came late
+    times[1] = (4000, 100_000, 150_000_000);
+    assert!(trace(&p, tcp, &times)[1].is_empty());
 }
 
 #[test]
@@ -1349,6 +1557,10 @@ fn bursts_and_old_totals_cannot_supply_missing_evidence() {
     let hits = trace(&p, flow(1), &[steady, trickle, steady, steady, steady]);
     assert!(hits[..4].iter().all(Vec::is_empty));
     assert!(hits[4][0].background);
+    // One look at traffic both ways decides nothing.
+    let both = (2000, 10_000_000, 17_000_000);
+    let hits = trace(&p, flow(1), &[steady, steady, steady, steady, both]);
+    assert!(hits.iter().all(Vec::is_empty));
     // A single missed scan cannot stand in for two observations.
     let gap = (4600, 100_000, 100_000_000);
     let hits = trace(&p, flow(1), &[burst, gap, burst, burst]);
@@ -1371,6 +1583,10 @@ fn slow_line_needs_continuous_pressure_and_fresh_bytes() {
     let hits = trace(&p, flow(1), &[(2000, 10_000, 524_288); 64]);
     assert!(hits[..63].iter().all(Vec::is_empty));
     assert!(hits[63][0].background);
+    // All of a very slow line is no large file for a while.
+    p.kbit = 1000;
+    let hits = trace(&p, flow(1), &[(2000, 5000, 250_000); 20]);
+    assert!(hits.iter().all(Vec::is_empty));
 }
 
 #[test]
@@ -1425,6 +1641,19 @@ fn duplex_transition_clears_download_evidence_before_reentry() {
     assert!(hits[1][0].background && hits[2][0].background);
     assert!(hits[3].is_empty() && hits[4].is_empty());
     assert!(hits[5][0].background);
+    // A pause with next to nothing either way is no change of use.
+    let pause = (2000, 10_000, 10_000);
+    let hits = trace(&p, flow(1), &[file, file, pause, pause]);
+    assert!(hits[1..].iter().all(|v| v.len() == 1));
+    // What went both ways before a file started doesn't unmark it.
+    let sync = (2000, 60_000_000, 60_000_000);
+    let hits = trace(
+        &p,
+        flow(1),
+        &[sync, sync, sync, sync, sync, file, file, file],
+    );
+    assert!(hits[..6].iter().all(Vec::is_empty));
+    assert!(hits[6..].iter().all(|v| v.len() == 1));
 }
 
 fn peer_trace(p: &Policy, ticks: u64, traffic: impl Fn(u64, u16) -> (u64, u64)) -> Vec<Vec<Hit>> {
@@ -1508,6 +1737,9 @@ fn swarm_rejects_one_way_noise_sequential_bursts_and_stale_peers() {
             .iter()
             .all(Vec::is_empty)
     );
+    // Nor is what nobody answers.
+    let unanswered = peer_trace(&p, 8, |_, _| (200_000, 0));
+    assert!(unanswered.iter().all(Vec::is_empty));
     let bursts = peer_trace(&p, 8, |t, _| {
         if t % 2 == 0 {
             (500, 200_000)
@@ -1553,6 +1785,16 @@ fn parallel_ports_on_one_remote_cannot_carry_a_lobby() {
         }
         assert!(d.update(&p, samples).is_empty());
     }
+    // Four addresses with four sockets each, that answer every other time.
+    let mut four = Detector::default();
+    for t in 0..=10 {
+        let sockets = (1..=4).flat_map(|i| (0..4).map(move |n| (i, 40000 + n)));
+        let samples = sockets.map(|(i, dport)| {
+            let f = Flow { dport, ..flow(i) };
+            (f, point(t, 75_000 * t, 10_000 * t.div_ceil(2)))
+        });
+        assert!(four.update(&p, samples.collect()).is_empty());
+    }
 }
 
 #[test]
@@ -1570,6 +1812,28 @@ fn a_dissolved_swarm_cannot_renew_its_mark_with_keepalives() {
         assert!(tick.iter().all(|h| h.remaining_ms == (7 - t as u64) * 2000));
     }
     assert!(hits[7..].iter().all(Vec::is_empty));
+    // One of them is a large file as well, which holds no swarm's mark.
+    let hits = peer_trace(&p, 14, |t, i| match (t, i) {
+        (_, 1) => (500, 3_000_000),
+        (..=8, _) => (500, 120_000),
+        _ => (50, 50),
+    });
+    let file = |t: usize| {
+        hits[t].iter().find(|h| {
+            h.flow
+                == Flow {
+                    udp: true,
+                    dport: 40000,
+                    ..flow(1)
+                }
+        })
+    };
+    for t in 8..=12 {
+        let hit = file(t).unwrap();
+        assert!(hit.download && hit.background);
+        assert_eq!(hit.remaining_ms, (13 - t as u64) * 2000);
+    }
+    assert!(!file(13).unwrap().background);
 }
 
 // The kernel's counters for one download, zeroed half way through every
@@ -1608,6 +1872,17 @@ fn an_accounting_drain_keeps_a_download_and_what_it_has_shown() {
     let first = found.iter().position(|&f| f).unwrap();
     assert!((56..=62).contains(&first), "found at {first}");
     assert!(found[first..].iter().all(|&f| f));
+    // One way shows more than before the drain, the other less.
+    let mut d = Detector::default();
+    let found = (0..=8).position(|t| {
+        let s = if t < 4 {
+            point(t, 10 * t, 500_000_000 + 1_000_000 * t)
+        } else {
+            point(t, 20_000 * (t - 3), 1_000_000 * (t - 3))
+        };
+        !d.update(&p, HashMap::from([(flow(1), s)])).is_empty()
+    });
+    assert_eq!(found, Some(8));
 }
 
 #[test]
@@ -1684,11 +1959,28 @@ fn a_held_swarm_takes_new_peers_and_needs_half_of_them() {
         let hits = peer_trace(&p, 40, |t, i| match (t, i) {
             (..=8, _) => (500, 60_000),
             (_, i) if i <= left => (500, 32_000),
-            _ => (0, 0),
+            // all but quiet
+            _ => (100, 800),
         });
         assert_eq!(hits[8].len(), 10);
         assert_eq!(hits[40].len(), if held { 5 } else { 0 }, "{left} peers");
     }
+    // Nor does one that moves it all for the others.
+    let one = peer_trace(&p, 40, |t, i| match (t, i) {
+        (..=8, _) => (500, 60_000),
+        (_, 1) => (500, 200_000),
+        _ => (100, 1500),
+    });
+    assert_eq!((one[8].len(), one[40].len()), (10, 0));
+    // One that pauses for a moment stays.
+    let pause = peer_trace(&p, 12, |t, i| {
+        if (t, i) == (10, 3) {
+            (0, 0)
+        } else {
+            (500, 60_000)
+        }
+    });
+    assert!(pause[5..].iter().all(|v| v.len() == 10));
 }
 
 #[test]
@@ -1720,14 +2012,70 @@ fn one_missed_sample_is_not_a_close() {
     let mut d = Detector::default();
     let lone = |d: &mut Detector, t: u64| {
         let samples = HashMap::from([(flow(1), point(t, 100_000 * t, 45_000_000 * t))]);
-        d.sample(&p, t * 2000, samples).len()
+        d.sample(&p, t * 2000, samples, HashMap::new).len()
     };
     assert_eq!([0, 1, 2, 3].map(|t| lone(&mut d, t)), [0, 0, 1, 1]);
-    assert_eq!(d.sample(&p, 8000, HashMap::new()).len(), 1);
+    assert_eq!(d.sample(&p, 8000, HashMap::new(), HashMap::new).len(), 1);
     assert_eq!(lone(&mut d, 5), 1);
-    assert_eq!(d.sample(&p, 12_000, HashMap::new()).len(), 1);
-    assert_eq!(d.sample(&p, 14_000, HashMap::new()).len(), 0);
+    assert_eq!(d.sample(&p, 12_000, HashMap::new(), HashMap::new).len(), 1);
+    assert_eq!(d.sample(&p, 14_000, HashMap::new(), HashMap::new).len(), 0);
     assert_eq!(lone(&mut d, 8), 0);
+}
+
+#[test]
+fn confirm_a_second_miss_once_before_forgetting_active_downloads() {
+    let p = policy("[]");
+    let mut d = Detector::default();
+    // As in the latency VM, three 2 Mbit/s streams together meet the
+    // threshold on a 20 Mbit/s line. None would qualify on its own.
+    let sockets = [53104, 53112, 53120].map(|sport| Flow { sport, ..flow(1) });
+    let counters = |t| point(t, t * 10_000, t * 500_000);
+    let all = |t| HashMap::from(sockets.map(|f| (f, counters(t))));
+    let mut retries = 0;
+    let mut no_retry = || {
+        retries += 1;
+        HashMap::new()
+    };
+    for t in 0..=6 {
+        let _hits = d.sample(&p, t * 2000, all(t), &mut no_retry);
+    }
+    // The paged kernel listing misses the same two active sockets twice.
+    let short = |t| HashMap::from([(sockets[0], counters(t))]);
+    assert_eq!(d.sample(&p, 14_000, short(7), &mut no_retry).len(), 3);
+    assert_eq!(retries, 0);
+    let hits = d.sample(&p, 16_000, short(8), || {
+        retries += 1;
+        // The first flow is already in this poll. Its later reading
+        // must not replace the first reading or count a drain twice.
+        let mut again = all(8);
+        let _old = again.insert(sockets[0], point(8, 0, 0));
+        again
+    });
+    assert_eq!(hits.len(), 3);
+    assert_eq!(retries, 1);
+    for hit in hits {
+        assert!(hit.download && hit.background);
+        assert_eq!(
+            hit.bytes,
+            if hit.flow == sockets[0] {
+                510_000
+            } else {
+                1_020_000
+            }
+        );
+    }
+    // Two genuine closes still leave the set on schedule.
+    assert_eq!(d.sample(&p, 18_000, short(9), HashMap::new).len(), 3);
+    assert_eq!(d.sample(&p, 20_000, short(10), HashMap::new).len(), 1);
+    // Too late to bridge a sample. Do not spend a second scan on it.
+    assert!(
+        d.sample(&p, 26_000, HashMap::new(), || {
+            retries += 1;
+            all(13)
+        })
+        .is_empty()
+    );
+    assert_eq!(retries, 1);
 }
 
 #[test]
@@ -1740,7 +2088,12 @@ fn reject_partial_or_ambiguous_named_counters() {
         "table inet mf_priorities { counter rule_1 { packets -1 bytes 0 } }",
         "table inet mf_priorities { counter rule_1 { packets 18446744073709551616 bytes 0 } }",
         &format!("table inet mf_priorities {{ {valid} {valid} }}"),
+        &format!("table inet mf_priorities {{ {valid} }} table"),
         &format!("table inet mf_priorities {{ {valid} counter bad {{ packets 1 }} }}"),
+        "table inet mf_priorities { chain lan { } }",
+        "table inet mf_priorities { counter rule-1 { packets 1 bytes 0 } }",
+        "table inet mf_priorities { counter rule_1 { packets 1 quota 0 } }",
+        "table inet fw4 { }",
     ] {
         assert!(counters(invalid).is_none(), "{invalid}");
     }
@@ -1900,6 +2253,13 @@ fn diagnostic_failure_logs_include_operation_timing_status_and_counts() {
             .starts_with("op=refresh elapsed_ms=12 v4=7 v6=3 batch_bytes=812 errno=2 error="),
         "{refresh_line}"
     );
+    let odd = format_refresh_failure(0, 0, 0, 0, &std::io::Error::other("odd"));
+    assert!(odd.ends_with(" errno=none error=odd"), "{odd}");
+    let bare = format_refresh_failure(0, 0, 0, 0, &std::io::Error::other(""));
+    assert!(bare.ends_with(" batch_bytes=0 errno=none"), "{bare}");
+    let long = collapse_stderr(&"no such file ".repeat(100));
+    assert_eq!(long.len(), MAX_LOG_STDERR + 3);
+    assert!(long.ends_with("..."));
     // Error logs must never leak client addresses from the batch.
     assert!(!refresh_line.contains("192.168."));
     assert!(!refresh_line.contains("2001:db8:"));
@@ -1948,4 +2308,316 @@ fn bulk_max_refresh_batch_fits_netlink_limits_for_both_families() {
     assert_eq!((batch.v4, batch.v6), (BULK_MAX / 2, BULK_MAX / 2));
     // Must stay well under the default 212 KiB socket wmem even at BULK_MAX.
     assert!(batch.bytes.len() < 128 * 1024, "len={}", batch.bytes.len());
+    // One with no time left would never expire, and none crosses families.
+    let mut none = vec![(flow(1), 0), (flow(1), 10_000)];
+    none[1].0.src = "2001:db8:1::50".parse().unwrap();
+    let batch = nft::refresh_batch(&none).unwrap();
+    assert_eq!((batch.v4, batch.v6), (0, 0));
+}
+
+#[test]
+fn tagged_pppoe_and_usb_failover_ignore_tunnel_and_vlan_queues() {
+    let milk = Package::parse("milkflint", MILK).unwrap();
+    let primary = "pppoe-mf_lan4";
+    for usb in ["usb0", "wwan0"] {
+        let queues = format!(
+            "config queue 'work'\n option interface br-net3\n option enabled 1\nconfig queue 'vpn'\n option interface wg_out\n option enabled 1\n{}{}",
+            SQM.replace("pppoe-wan", primary),
+            SQM.replace("eth1", "backup")
+                .replace("pppoe-wan", usb)
+                .replace("20000", "6000")
+        );
+        let sqm = Package::parse("sqm", &queues).unwrap();
+        for (wired, expected_dev, rate) in [
+            (true, primary, 20_000),
+            (false, usb, 6_000),
+            (true, primary, 20_000),
+        ] {
+            let dump = json!({"interface":[
+                {"interface":"mfwan_lan4","device":"lan4.40","l3_device":primary,"up":wired,"route":[{"mask":0}]},
+                {"interface":"wan6","l3_device":primary,"up":wired,"route":[{"target":"::","mask":0}]},
+                {"interface":"wan_usb","l3_device":usb,"up":!wired,"route":[{"mask":0}]},
+                {"interface":"wg_out","l3_device":"wg_out","up":true,"route":[{"mask":0,"table":2100}]},
+                {"interface":"net3","l3_device":"br-net3","up":true,"route":[{"mask":24}]}
+            ]});
+            let wans = lan::wans(&dump);
+            assert_eq!(wans, BTreeSet::from([expected_dev]));
+            assert_eq!(
+                Queue::read(Some(&sqm), &milk, &wans, true),
+                Queue::Sorted(rate)
+            );
+        }
+    }
+}
+
+#[test]
+fn unnamed_queue_on_parent_port_matches_vlan_wan() {
+    let milk = Package::parse(
+        "milkflint",
+        "config cake 'cake'\n\toption dscp_restore '1'\nconfig priorities 'priorities'\n\toption enabled '1'\n",
+    )
+    .unwrap();
+    let sqm = Package::parse("sqm", &SQM.replace("pppoe-wan", "eth1")).unwrap();
+    let wans = BTreeSet::from(["eth1.35"]);
+    assert_eq!(
+        Queue::read(Some(&sqm), &milk, &wans, false),
+        Queue::Sorted(20_000)
+    );
+}
+
+#[test]
+fn ports_are_written_as_they_came() {
+    use super::policy::Ports;
+    for text in ["", "443", "30000-30010"] {
+        assert_eq!(Ports::try_from(text.to_owned()).unwrap().to_string(), text);
+    }
+    assert_eq!(
+        Ports::try_from("80-80".to_owned()).unwrap().to_string(),
+        "80"
+    );
+}
+
+#[test]
+fn settings_out_of_bounds_are_refused_with_why() {
+    let read = |options: &str| {
+        let text = format!("config priorities 'priorities'\n{options}");
+        Policy::read(&Package::parse("milkflint", &text).unwrap(), 20_000).map(drop)
+    };
+    let rule = |more: &str| {
+        format!(
+            " option rules '[{{\"enabled\":true,\"device\":\"192.168.1.4\",\"protocol\":\"any\",\"ports\":\"\",\"priority\":\"background\",{more}}}]'\n"
+        )
+    };
+    let invalid = "Invalid priority rules";
+    let check = "Check the devices, services and port ranges in priority rules";
+    for (options, why) in [
+        (" option p2p 'on'\n".to_owned(), "Unknown detector setting"),
+        (
+            " option automatic 0\n option custom 0\n".to_owned(),
+            "Both priority switches are off",
+        ),
+        (
+            format!(" option rules '{}'\n", " ".repeat(16_385)),
+            "Priority rules too long",
+        ),
+        (
+            format!(" option trust_exceptions '{}'\n", " ".repeat(4097)),
+            "Device trust list too long",
+        ),
+        (rule("\"subnet\":\"198.18.0.0/+4\""), invalid),
+        (
+            rule(&format!("\"subnet\":\"\",\"name\":\"{}\"", "n".repeat(65))),
+            check,
+        ),
+    ] {
+        assert_eq!(read(&options), Err(why), "{options}");
+    }
+    assert_eq!(read(&rule("\"subnet\":\"\",\"name\":\"Printer\"")), Ok(()));
+    // as much as the page lets in
+    let named = format!("\"subnet\":\"\",\"name\":\"{}\"", "n".repeat(64));
+    assert_eq!(read(&rule(&named)), Ok(()));
+    let list = |of: &str, n: usize| format!("[{}]", vec![of; n].join(","));
+    let one = rule("\"subnet\":\"\"");
+    let one = one.split_once('[').unwrap().1.split_once(']').unwrap().0;
+    let rules = |n| read(&format!(" option rules '{}'\n", list(one, n)));
+    assert_eq!((rules(64), rules(65)), (Ok(()), Err(check)));
+    let devices = |n| {
+        read(&format!(
+            " option trust_exceptions '{}'\n",
+            list("\"192.168.1.4\"", n)
+        ))
+    };
+    assert_eq!(devices(64), Ok(()));
+    assert!(devices(65).unwrap_err().starts_with("Choose up to 64"));
+    let long = |key: &str, n: usize| format!(" option {key} '[{}]'\n", " ".repeat(n - 2));
+    assert_eq!(read(&long("rules", 16_384)), Ok(()));
+    assert_eq!(read(&long("trust_exceptions", 4096)), Ok(()));
+}
+
+#[test]
+fn a_network_without_its_address_is_waited_for() {
+    let (fw, _, dump, _) = many_ways();
+    let net = Package::parse("network", "").unwrap();
+    let read = |fw: &Package, addresses: Value, ways| {
+        Layout::read(fw, &net, &dump, &addresses, ways).map(|l| l.lans.len())
+    };
+    let guest = json!({"ifname":"br-guest","addr_info":[{"local":"192.168.2.1","prefixlen":24}]});
+    let lan = |address: Value| json!([guest, {"ifname":"br-lan","addr_info":[address]}]);
+    let waiting = Err("Waiting for the main LAN");
+    assert_eq!(read(&fw, json!([guest]), Ways::Any), waiting);
+    assert_eq!(read(&fw, lan(json!({"local":"soon"})), Ways::Any), waiting);
+    let bare = lan(json!({"local":"192.168.1.1"}));
+    assert_eq!(read(&fw, bare, Ways::Any), Err("Missing subnet mask"));
+    let odd = lan(json!({"local":"192.168.1.1","prefixlen":33}));
+    assert_eq!(read(&fw, odd, Ways::Any), Err("Invalid LAN prefix"));
+    let good = lan(json!({"local":"192.168.1.1","prefixlen":24}));
+    assert_eq!(read(&fw, good.clone(), Ways::Any), Ok(2));
+    // whose devices a rule marks for a VPN has to be known
+    let odd = Package::parse(
+        "firewall",
+        "config zone\n option name lan\n list network lan\nconfig rule\n option target MARK\n option src lan\n option dest *\n list src_mac phone\n",
+    )
+    .unwrap();
+    let mut one = dump.clone();
+    let _wwan = one["interface"].as_array_mut().unwrap().remove(3);
+    assert_eq!(
+        Layout::read(&odd, &net, &one, &good, Ways::Queue).map(drop),
+        Err("Invalid policy routing device")
+    );
+}
+
+#[test]
+fn a_devices_mac_is_known_from_the_neighbours() {
+    use milkflint_sys::netlink::Neighbor;
+    let seen = Neighbor {
+        family: 2,
+        ifindex: 7,
+        state: 2,
+        dst: Some("192.168.1.50".parse().unwrap()),
+        lladdr: Some(vec![2, 0, 0, 0, 0, 0x50]),
+        confirmed: None,
+    };
+    let unknown = Neighbor {
+        lladdr: None,
+        ..seen
+    };
+    assert_eq!(reader::ether(&unknown), None);
+    let (ip, mac) = reader::ether(&seen).unwrap();
+    assert_eq!(
+        (ip.to_string(), mac.as_str()),
+        ("192.168.1.50".to_owned(), "02:00:00:00:00:50")
+    );
+    // a rule for one device has the kernel asked for them
+    let device = policy(
+        "[{\"enabled\":true,\"device\":\"02:00:00:00:00:50\",\"protocol\":\"udp\",\"ports\":\"\",\"priority\":\"background\",\"subnet\":\"\"}]",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    crate::tests::write(&Root::at(dir.path()), "/proc/net/nf_conntrack", "");
+    let mut plain = layout();
+    for lan in plain.lans.values_mut() {
+        lan.skip.clear();
+    }
+    // or for one the VPN takes, by its address
+    for (layout, policy) in [(&layout(), &policy("[]")), (&plain, &device)] {
+        let read = reader::read(&Root::at(dir.path()), layout, policy, 0);
+        if cfg!(target_os = "linux") {
+            assert_eq!(read.unwrap().len(), 0);
+        } else {
+            assert_eq!(read.unwrap_err(), "Device addresses unavailable.");
+        }
+    }
+    let mut off = device;
+    off.rules[0].enabled = false;
+    for nobody in [&policy("[]"), &off] {
+        let read = reader::read(&Root::at(dir.path()), &plain, nobody, 0);
+        assert_eq!(read.unwrap().len(), 0, "nobody to ask about");
+    }
+}
+
+#[test]
+fn lines_of_the_table_that_are_no_download() {
+    let p = policy("[]");
+    let known = ["192.168.1.50", "192.168.9.50"]
+        .map(|ip| (ip.parse().unwrap(), "02:00:00:00:00:50".to_owned()))
+        .into();
+    let read = |text: &str| reader::parse(text.as_bytes(), &layout(), &p, &known, 0);
+    let line = "ipv4     2 tcp      6 431990 ESTABLISHED src=192.168.1.50 dst=198.51.100.7 sport=59652 dport=443 packets=2 bytes=100 src=198.51.100.7 dst=10.64.1.2 sport=443 dport=59652 packets=3 bytes=200 [ASSURED] mark=0 zone=0 use=2\n";
+    assert_eq!(read(line).unwrap().len(), 1);
+    for other in [
+        line.replace("ESTABLISHED", "TIME_WAIT"),
+        line.replace("tcp      6", "gre      47"),
+        // a device of the LAN's, and one in no network of the router's
+        line.replace("198.51.100.7", "192.168.1.60"),
+        line.replace("192.168.1.50", "192.168.9.50"),
+        // the guests' network, whose devices get none
+        line.replace("192.168.1.50", "192.168.2.50"),
+        line.replace("bytes=200", "bytes=0"),
+        // what comes in to a server at home
+        line.replace(
+            "src=192.168.1.50 dst=198.51.100.7",
+            "src=198.51.100.7 dst=10.64.1.2",
+        )
+        .replace(
+            "src=198.51.100.7 dst=10.64.1.2 sport=443",
+            "src=192.168.1.50 dst=198.51.100.7 sport=443",
+        ),
+        line.replace("198.51.100.7", "127.0.0.1"),
+        line.replace("198.51.100.7", "0.0.0.0"),
+    ] {
+        assert_eq!(read(&other).unwrap().len(), 0, "{other}");
+    }
+    for bad in [
+        line.replace("bytes=200", "bytes=-2"),
+        line.replace("[ASSURED]", "bytes=3"),
+        line.replace("dport=443", "dport=99999"),
+        line.trim_end().to_owned(),
+        format!("{}\n", "x".repeat(2100)),
+    ] {
+        assert!(read(&bad).is_err(), "{bad}");
+    }
+    // a rule of its own says what it is already
+    let ruled = policy(
+        r#"[{"enabled":true,"device":"any","protocol":"tcp","ports":"443","subnet":"","priority":"video"}]"#,
+    );
+    let own = reader::parse(line.as_bytes(), &layout(), &ruled, &known, 0);
+    assert_eq!(own.unwrap().len(), 0);
+    // a device the VPN takes: what's inside its tunnel can't be told
+    let taken = [(
+        "192.168.1.50".parse().unwrap(),
+        "02:00:00:00:00:88".to_owned(),
+    )]
+    .into();
+    let skipped = reader::parse(line.as_bytes(), &layout(), &p, &taken, 0);
+    assert_eq!(skipped.unwrap().len(), 0);
+    let torn = [line.as_bytes(), b"ipv4 \xff\n"].concat();
+    assert!(reader::parse(torn.as_slice(), &layout(), &p, &known, 0).is_err());
+    let many = line.repeat(crate::connections::model::MAX_LINES + 1);
+    assert_eq!(
+        read(&many).unwrap_err(),
+        "Connection table exceeds the scan limit."
+    );
+}
+
+#[test]
+fn a_rate_carried_by_what_went_up_earlier_is_no_steady_download() {
+    let mut p = policy("[]");
+    p.kbit = 200_000;
+    let mut times = [(2000, 100_000, 14_000_000); 5];
+    assert!(trace(&p, flow(1), &times)[4][0].background);
+    times[0].1 = 30_000_000;
+    assert!(trace(&p, flow(1), &times)[4].is_empty());
+}
+
+#[test]
+fn a_large_download_left_open_is_let_go() {
+    let p = policy("[]");
+    let mut d = Detector::default();
+    let at = |ms, up, down| HashMap::from([(flow(1), Sample { ms, up, down })]);
+    for t in 0..=5 {
+        drop(d.update(&p, at(2000 * t, 100_000 * t, 7_000_000 * t)));
+    }
+    // it stands still, and is missing from the sample ten seconds on
+    for t in 6..=9 {
+        assert_eq!(d.update(&p, at(2000 * t, 500_000, 35_000_000)).len(), 1);
+    }
+    assert!(
+        d.sample(&p, 20_000, HashMap::new(), HashMap::new)
+            .is_empty()
+    );
+
+    // or what's left of it goes both ways, too little to be a call
+    let mut d = Detector::default();
+    for t in 0..=5 {
+        drop(d.update(&p, at(2000 * t, 100_000 * t, 7_000_000 * t)));
+    }
+    let held: Vec<usize> = (1..=20)
+        .map(|t| {
+            d.update(
+                &p,
+                at(10_000 + 2000 * t, 500_000 + 2000 * t, 35_000_000 + 2000 * t),
+            )
+            .len()
+        })
+        .collect();
+    assert_eq!((held[0], held[19]), (1, 0), "{held:?}");
 }

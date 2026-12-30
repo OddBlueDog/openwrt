@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt as _;
 
 use milkflint_core::{cgi, uc};
-use milkflint_sys::Runner;
+use milkflint_sys::{Runner, block_on};
 use serde_json::{Value, json};
 
 use super::model::{self, OPEN_DIR, OPEN_TTL_S};
@@ -25,65 +25,27 @@ use super::service::Env;
 /// The most a request's body may be.
 const MAX_BODY: usize = 256;
 
-/// A request as uhttpd hands it over.
-#[derive(Debug, Default, Clone)]
-pub struct Request {
-    /// `REQUEST_METHOD`.
-    pub method: Option<String>,
-    /// `CONTENT_TYPE`.
-    pub content_type: Option<String>,
-    /// `CONTENT_LENGTH`.
-    pub content_length: Option<String>,
-    /// `HTTP_COOKIE`.
-    pub cookie: Option<String>,
+/// What refuses a request, or `ok`, and the cookie that comes with it.
+type Reply = (&'static str, Value, Option<String>);
+
+fn refused(status: &'static str, why: &str) -> Reply {
+    (status, json!({ "error": why }), None)
 }
 
-fn reply(out: &mut impl Write, status: &str, body: &Value, cookie: Option<&str>) {
-    cgi::write_reply(out, status, body, cookie);
-}
-
-/// Answers `req` (its body on `input`) on `out`.
-pub async fn handle<R: Runner>(
-    env: &Env<R>,
-    req: &Request,
-    input: &mut impl Read,
-    out: &mut impl Write,
-) {
-    if req.method.as_deref() != Some("POST") {
-        return reply(
-            out,
-            "405 Method Not Allowed",
-            &json!({ "error": "POST only" }),
-            None,
-        );
-    }
+/// The answer to `req`, its body on `input`.
+async fn answer<R: Runner>(env: &Env<R>, req: &cgi::Request, input: &mut impl Read) -> Reply {
     // another site's page can't send application/json here without a CORS
     // preflight, which this never answers
-    if !cgi::is_json_type(req.content_type.as_deref().unwrap_or_default()) {
-        return reply(
-            out,
-            "415 Unsupported Media Type",
-            &json!({ "error": "application/json only" }),
-            None,
-        );
+    if let Err((status, body)) =
+        cgi::check_post_json(req.method.as_deref(), req.content_type.as_deref())
+    {
+        return (status, body, None);
     }
     let Some(size) = cgi::body_size(req.content_length.as_deref(), MAX_BODY) else {
-        return reply(
-            out,
-            "413 Payload Too Large",
-            &json!({ "error": "invalid length" }),
-            None,
-        );
+        return refused("413 Payload Too Large", "invalid length");
     };
-    let raw = cgi::read_body(input, size);
-    let body: Option<Value> = serde_json::from_slice(&raw).ok();
-    let Some(Value::Object(body)) = body else {
-        return reply(
-            out,
-            "400 Bad Request",
-            &json!({ "error": "invalid body" }),
-            None,
-        );
+    let Ok(Value::Object(body)) = serde_json::from_slice(&cgi::read_body(input, size)) else {
+        return refused("400 Bad Request", "invalid body");
     };
     if body
         .get("logout")
@@ -92,103 +54,60 @@ pub async fn handle<R: Runner>(
         if let Some(c) = model::cookie_session(req.cookie.as_deref().unwrap_or_default()) {
             let _ = env.logout_session(&c, 2).await;
         }
-        return reply(
-            out,
-            "200 OK",
-            &json!({ "ok": true }),
-            Some("agh_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
-        );
+        let cleared = "agh_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax";
+        return ("200 OK", json!({ "ok": true }), Some(cleared.to_owned()));
     }
-    let Some(token) = body
+    let token = body
         .get("token")
         .and_then(Value::as_str)
-        .filter(|t| model::is_token(t))
-    else {
-        return reply(
-            out,
-            "403 Forbidden",
-            &json!({ "error": "invalid token" }),
-            None,
-        );
-    };
-    redeem_token(env, token, out);
+        .filter(|t| model::is_token(t));
+    match token.map_or(Err("invalid token"), |t| redeemed(env, t)) {
+        Ok(session) => (
+            "200 OK",
+            json!({ "ok": true }),
+            Some(format!("{session}; Path=/; HttpOnly; SameSite=Lax")),
+        ),
+        Err(why) => refused("403 Forbidden", why),
+    }
 }
 
-fn redeem_token<R: Runner>(env: &Env<R>, token: &str, out: &mut impl Write) {
-    let path = format!("{OPEN_DIR}/{token}");
+/// The session `token` stands for, once; or why there is none.
+fn redeemed<R: Runner>(env: &Env<R>, token: &str) -> Result<String, &'static str> {
+    let path = env.root.path(format!("{OPEN_DIR}/{token}"));
     // Atomically claim the one-time token before reading so concurrent POSTs
     // cannot redeem the same token twice.
     let claimed = format!("{OPEN_DIR}/.{token}.{}", std::process::id());
-    if std::fs::symlink_metadata(env.root.path(&path))
+    let mtime = std::fs::symlink_metadata(&path)
         .ok()
-        .is_none_or(|m| !m.is_file())
-        || std::fs::rename(env.root.path(&path), env.root.path(&claimed)).is_err()
-    {
-        return reply(
-            out,
-            "403 Forbidden",
-            &json!({ "error": "invalid token" }),
-            None,
-        );
-    }
-    let mtime = std::fs::metadata(env.root.path(&claimed))
-        .ok()
+        .filter(std::fs::Metadata::is_file)
         .map(|m| m.mtime());
-    let session = uc::trim(&env.read(&claimed).unwrap_or_default()).to_owned();
-    env.unlink(&claimed);
-    let Some(mtime) = mtime else {
-        return reply(
-            out,
-            "403 Forbidden",
-            &json!({ "error": "invalid token" }),
-            None,
-        );
+    let Some(mtime) = mtime.filter(|_| std::fs::rename(&path, env.root.path(&claimed)).is_ok())
+    else {
+        return Err("invalid token");
     };
+    let session = uc::trim(&env.root.read_lossy(&claimed).unwrap_or_default()).to_owned();
+    env.root.remove(&claimed);
     let now = env.now();
     if now.saturating_sub(mtime) > OPEN_TTL_S
         || mtime > now.saturating_add(60)
         || !env.uses_router_login()
     {
-        return reply(out, "403 Forbidden", &json!({ "error": "expired" }), None);
+        return Err("expired");
     }
     if !model::is_session(&session) {
-        return reply(
-            out,
-            "403 Forbidden",
-            &json!({ "error": "invalid session" }),
-            None,
-        );
+        return Err("invalid session");
     }
-    reply(
-        out,
-        "200 OK",
-        &json!({ "ok": true }),
-        Some(&format!("{session}; Path=/; HttpOnly; SameSite=Lax")),
-    );
-}
-
-fn var(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+    Ok(session)
 }
 
 /// The CGI as uhttpd runs it.
 pub fn main(out: &mut impl Write) -> u8 {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let req = Request {
-        method: var("REQUEST_METHOD"),
-        content_type: var("CONTENT_TYPE"),
-        content_length: var("CONTENT_LENGTH"),
-        cookie: var("HTTP_COOKIE"),
-    };
-    let env = Env::system();
+    let req = cgi::Request::from_env();
     let mut stdin = std::io::stdin().lock();
-    rt.block_on(handle(&env, &req, &mut stdin, out));
-    0
+    block_on(answer(&Env::system(), &req, &mut stdin)).map_or(1, |(status, body, cookie)| {
+        cgi::write_reply(out, status, &body, cookie.as_deref());
+        0
+    })
 }
 
 #[cfg(test)]
@@ -203,34 +122,32 @@ pub fn main(out: &mut impl Write) -> u8 {
 )]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::Arc;
 
-    use milkflint_sys::{FakeClock, FakeRunner, Root};
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Root};
 
     use super::*;
 
     fn env(dir: &std::path::Path, now: u64) -> Env<FakeRunner> {
         Env {
-            root: Root::at(dir),
-            runner: Arc::new(FakeRunner::new()),
-            clock: Arc::new(FakeClock::new(now)),
+            host: Host::new(Root::at(dir), FakeRunner::new(), FakeClock::new(now)),
             web: Some("127.0.0.1:1".to_owned()),
             dns: SocketAddr::from(([127, 0, 0, 1], 1)),
         }
     }
 
-    async fn run(env: &Env<FakeRunner>, req: &Request, body: &str) -> String {
+    async fn run(env: &Env<FakeRunner>, req: &cgi::Request, body: &str) -> String {
         let mut out = Vec::new();
-        handle(env, req, &mut body.as_bytes(), &mut out).await;
+        let (status, body, cookie) = answer(env, req, &mut body.as_bytes()).await;
+        cgi::write_reply(&mut out, status, &body, cookie.as_deref());
         String::from_utf8(out).unwrap()
     }
 
-    fn post(len: &str) -> Request {
-        Request {
+    fn post(len: &str) -> cgi::Request {
+        cgi::Request {
             method: Some("POST".into()),
             content_type: Some("application/json".into()),
             content_length: Some(len.into()),
-            cookie: None,
+            ..cgi::Request::default()
         }
     }
 
@@ -238,7 +155,7 @@ mod tests {
     async fn refusals() {
         let dir = tempfile::tempdir().unwrap();
         let e = env(dir.path(), 1_700_000_000);
-        let get = Request {
+        let get = cgi::Request {
             method: Some("GET".into()),
             ..post("2")
         };
@@ -247,7 +164,7 @@ mod tests {
                 .await
                 .starts_with("Status: 405 Method Not Allowed\r\n")
         );
-        let text = Request {
+        let text = cgi::Request {
             content_type: Some("text/plain".into()),
             ..post("2")
         };
@@ -294,5 +211,71 @@ mod tests {
         assert!(
             out.contains("Set-Cookie: agh_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n")
         );
+    }
+
+    /// A token's file, written now; `off` is how far the clock is from that.
+    async fn redeems(session: &str, off: i64) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "B".repeat(32);
+        let folder = dir.path().join("var/run/milkflint/agh-open");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(&token);
+        std::fs::write(&file, session).unwrap();
+        let written = std::fs::metadata(&file).unwrap().mtime();
+        let e = env(dir.path(), u64::try_from(written + off).unwrap());
+        let body = format!("{{\"token\":\"{token}\"}}");
+        let got = run(&e, &post(&body.len().to_string()), &body).await;
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
+        assert_eq!(left.len(), 0, "it is used up whatever came of it");
+        got
+    }
+
+    #[tokio::test]
+    async fn a_token_signs_in_for_half_a_minute_with_a_session_in_it() {
+        let session = format!("agh_session={}", "ab".repeat(16));
+        assert!(redeems(&session, 30).await.starts_with("Status: 200 OK"));
+        for (inside, off, why) in [
+            (session.as_str(), 31, "expired"),
+            // the clock was set back since
+            (&session, -61, "expired"),
+            ("agh_session=x; Domain=evil", 0, "invalid session"),
+            ("", 0, "invalid session"),
+        ] {
+            let got = redeems(inside, off).await;
+            assert!(got.starts_with("Status: 403 Forbidden\r\n"), "{got}");
+            assert!(
+                got.contains(&format!("{{ \"error\": \"{why}\" }}")),
+                "{got}"
+            );
+            assert!(!got.contains("Set-Cookie"), "{got}");
+        }
+    }
+
+    /// Signing out ends the session in AdGuard Home too.
+    #[tokio::test]
+    async fn a_sign_out_ends_the_session_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), 1_700_000_000);
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        e.web = Some(web.local_addr().unwrap().to_string());
+        let asked = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = web.accept().await.unwrap();
+            let mut request = vec![0; 1024];
+            let n = stream.read(&mut request).await.unwrap();
+            let answer = b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let session = format!("agh_session={}", "ab".repeat(16));
+        let req = cgi::Request {
+            cookie: Some(format!("a=b; {session}")),
+            ..post("15")
+        };
+        let out = run(&e, &req, "{\"logout\":true}").await;
+        assert!(out.contains("Set-Cookie: agh_session=; Path=/; Max-Age=0"));
+        let asked = asked.await.unwrap();
+        assert!(asked.starts_with("GET /control/logout "), "{asked}");
+        assert!(asked.contains(&session), "{asked}");
     }
 }

@@ -10,7 +10,10 @@ use std::vec::Vec;
 
 use mfdns_build::{Builder, Dialect, Limits, ListSpec, Role, TopLevel};
 use mfdns_index::{Domain, Exact, Index, Kind, ListSet, Record, Scope, SipKey};
-use mfdns_policy::{BlockedWith, Filtering, Mode, Policy, Settings, Switch};
+use mfdns_policy::{
+    AppDomain, Apps, BlockedWith, Client, Filtering, Mode, Policy, Profile, Profiles, Settings,
+    Subnet, Switch,
+};
 use mfdns_stats::{Keep, Levels};
 use mfdns_wire::Ttl;
 
@@ -38,6 +41,13 @@ pub(super) struct World {
     pub(super) index: Vec<u8>,
     pub(super) own: Vec<u8>,
     pub(super) mode: Mode,
+    /// How long an answer made here may be cached.
+    pub(super) ttl: Ttl,
+    /// The profiles and who is bound to each; none until a test adds some.
+    pub(super) profiles: Vec<Profile>,
+    pub(super) clients: Vec<Client>,
+    pub(super) subnets: Vec<Subnet>,
+    pub(super) apps: &'static [AppDomain<'static>],
 }
 
 impl World {
@@ -84,6 +94,11 @@ impl World {
             index: builder.finish().unwrap().file,
             own,
             mode: Mode::Block,
+            ttl: SETTINGS.ttl,
+            profiles: Vec::new(),
+            clients: Vec::new(),
+            subnets: Vec::new(),
+            apps: &[],
         }
     }
 
@@ -91,10 +106,17 @@ impl World {
         Policy {
             settings: Settings {
                 mode: self.mode,
+                ttl: self.ttl,
                 ..SETTINGS
             },
             own: Exact::validate(&self.own, 0).unwrap(),
             index: Some(Index::validate(&self.index).unwrap()),
+            profiles: Profiles {
+                list: &self.profiles,
+                clients: &self.clients,
+                subnets: &self.subnets,
+            },
+            apps: Apps(self.apps),
         }
     }
 }

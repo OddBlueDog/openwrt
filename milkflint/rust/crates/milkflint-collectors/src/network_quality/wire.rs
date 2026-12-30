@@ -65,17 +65,6 @@ impl Serialize for UcInt {
     }
 }
 
-#[cfg(feature = "schema")]
-impl schemars::JsonSchema for UcInt {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("UcInt")
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        <Option<i64> as schemars::JsonSchema>::json_schema(generator)
-    }
-}
-
 /// `history`'s reply.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -87,6 +76,7 @@ pub struct History {
     /// A bucket's seconds.
     pub step: i64,
     /// How many days the probe keeps (0: no history).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<i64>"))]
     pub days: UcInt,
     /// `{ i, internet, dns, gateway?, routes?, dns_servers? }`, oldest first.
     pub buckets: Vec<Value>,

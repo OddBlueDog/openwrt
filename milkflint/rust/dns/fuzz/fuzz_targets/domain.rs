@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use mfdns_front::Peer;
-use mfdns_policy::{Action, KEY_TEXT_MAX, Policy, Switch, Verdict, key_text};
+use mfdns_policy::{Action, KEY_TEXT_MAX, Policy, Profile, Screen, Switch, Verdict, key_text};
 use mfdns_wire::{MAX_NAME, Name, Query, REPLY_MAX, Response};
 use support::{A, World, wire_name};
 
@@ -66,7 +66,7 @@ fn check_packet(packet: &[u8]) {
         && (ends_in(&[b"tracker", b"net"])
             || ends_in(&[b"ads", b"example", b"com"])
             || ends_in(&[b"mine", b"example"]));
-    let decision = POLICY.decide(&query);
+    let decision = POLICY.decide(&query, &Profile::EVERYONE);
     assert_eq!(matches!(decision.verdict, Verdict::Allowed(_)), allowed);
     assert_eq!(matches!(decision.verdict, Verdict::Blocked(_)), blocked);
     assert_eq!(
@@ -88,9 +88,13 @@ fn check_packet(packet: &[u8]) {
     answer.extend_from_slice(name.as_wire());
     let response = Response::parse(&answer).unwrap();
     assert_eq!(response.aliases().next().unwrap().as_wire(), name.as_wire());
-    assert_eq!(POLICY.screen(&response).is_some(), blocked);
+    let screened = POLICY.screen(&response, &Profile::EVERYONE, Screen::Aliases);
+    assert_eq!(screened.is_some(), blocked);
     assert_eq!(
-        matches!(POLICY.review(&response).verdict, Verdict::Blocked(_)),
+        matches!(
+            POLICY.review(&response, &Profile::EVERYONE).verdict,
+            Verdict::Blocked(_)
+        ),
         blocked
     );
 }

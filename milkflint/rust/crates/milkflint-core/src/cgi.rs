@@ -4,11 +4,12 @@
 //! Enforces `POST`, `Content-Type: application/json`, bounded bodies,
 //! `::ffff:` remote address normalization, and standard no-cache JSON replies.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 
 use serde_json::{Value, json};
 
-use crate::{uc, ucjson};
+use crate::ucjson;
 
 /// A CGI request as uhttpd hands it over in the environment.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,7 +31,12 @@ pub struct Request {
 impl Request {
     /// Reads CGI variables from the process environment.
     pub fn from_env() -> Self {
-        let var = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        Self::from_vars(|k| std::env::var_os(k))
+    }
+
+    /// Reads them by `var`.
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let var = |k: &str| var(k).map(|v| v.to_string_lossy().into_owned());
         Self {
             method: var("REQUEST_METHOD"),
             content_type: var("CONTENT_TYPE"),
@@ -63,15 +69,10 @@ pub fn client_ip(addr: &str) -> &str {
         .unwrap_or(addr)
 }
 
-/// Parses `CONTENT_LENGTH` as ucode's `+CONTENT_LENGTH` within `1..=max`.
+/// Parses `CONTENT_LENGTH`, a decimal number, within `1..=max`.
 pub fn body_size(length: Option<&str>, max: usize) -> Option<usize> {
-    let n = uc::to_number(length.unwrap_or_default());
-    let f = n.as_f64();
-    let max_f = uc::f64_of(i64::try_from(max).unwrap_or(i64::MAX));
-    if !(f > 0.0 && f <= max_f) {
-        return None;
-    }
-    n.as_i64().and_then(|i| usize::try_from(i).ok())
+    let size = length?.trim().parse().ok()?;
+    (1..=max).contains(&size).then_some(size)
 }
 
 /// Validates `POST` and `Content-Type: application/json`, returning the
@@ -160,6 +161,72 @@ mod tests {
         assert_eq!(body_size(Some("257"), 256), None);
         assert_eq!(body_size(Some("abc"), 256), None);
         assert_eq!(body_size(None, 256), None);
+        // a decimal number, as the web server reads it
+        assert_eq!(body_size(Some(" 010 "), 256), Some(10));
+        for not in [
+            "0.5",
+            "12.9",
+            "0x10",
+            "1e1",
+            "-1",
+            "",
+            "99999999999999999999",
+        ] {
+            assert_eq!(body_size(Some(not), 256), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_request_as_the_web_server_gives_it() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let req = Request::from_vars(|k| {
+            let v: &[u8] = match k {
+                "REQUEST_METHOD" => b"POST",
+                "CONTENT_TYPE" => b"application/json",
+                "CONTENT_LENGTH" => b"12",
+                "REMOTE_ADDR" => b"::ffff:192.168.1.5",
+                "HTTP_USER_AGENT" => b"x\xffy",
+                _ => return None,
+            };
+            Some(OsString::from_vec(v.to_vec()))
+        });
+        assert_eq!(
+            req,
+            Request {
+                method: Some("POST".into()),
+                content_type: Some("application/json".into()),
+                content_length: Some("12".into()),
+                remote_addr: Some("::ffff:192.168.1.5".into()),
+                user_agent: Some("x\u{fffd}y".into()),
+                cookie: None,
+            }
+        );
+        // the tests' own environment has none of them
+        assert_eq!(Request::from_env(), Request::default());
+    }
+
+    #[test]
+    fn only_json_that_was_posted() {
+        let status = |m, t| check_post_json(m, t).map_err(|(status, _)| status);
+        assert_eq!(status(Some("POST"), Some("application/json")), Ok(()));
+        for method in [None, Some("GET"), Some("post")] {
+            assert_eq!(
+                status(method, Some("application/json")),
+                Err("405 Method Not Allowed")
+            );
+        }
+        for kind in [None, Some("text/plain")] {
+            assert_eq!(
+                status(Some("POST"), kind),
+                Err("415 Unsupported Media Type")
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_is_read_to_its_size() {
+        assert_eq!(read_body(&mut &b"{\"a\":1}more"[..], 7), b"{\"a\":1}");
+        assert_eq!(read_body(&mut &b"cut"[..], 7), b"cut");
     }
 
     #[test]
@@ -169,5 +236,10 @@ mod tests {
         let text = String::from_utf8(out).unwrap_or_default();
         assert!(text.starts_with("Status: 200 OK\r\nContent-Type: application/json\r\n"));
         assert!(text.contains("Set-Cookie: a=b\r\n\r\n{ \"ok\": true }\n"));
+
+        let mut out = Vec::new();
+        write_reply(&mut out, "200 OK", &json!({}), None);
+        let text = String::from_utf8(out).unwrap_or_default();
+        assert!(!text.contains("Set-Cookie") && text.ends_with("nosniff\r\n\r\n{ }\n"));
     }
 }

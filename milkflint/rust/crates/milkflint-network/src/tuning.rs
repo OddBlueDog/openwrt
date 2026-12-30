@@ -12,22 +12,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use milkflint_core::names::digits;
 use milkflint_core::{uc, uc_sort};
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
+use milkflint_sys::{Cmd, Host, Runner, SystemRunner};
 use milkflint_ubus::{HandlerError, NO_ARGS, Object};
 use serde_json::{Map, Value, json};
 
 use crate::core_stats::model as core_model;
-
-/// CPU numbers from a kernel list (`1-3,5`).
-pub fn cpu_list(s: &str) -> Vec<u32> {
-    core_model::cpu_list(s)
-}
-
-/// CPU numbers from a hex mask (`e`, or `ff,00000000`).
-pub fn cpu_mask(s: &str) -> Vec<u32> {
-    core_model::cpu_mask(s)
-}
+use crate::core_stats::service::{Sys, ethernet_irq_cpus};
 
 fn add_all(set: &mut Vec<u32>, cpus: Vec<u32>) {
     for c in cpus {
@@ -40,9 +32,7 @@ fn add_all(set: &mut Vec<u32>, cpus: Vec<u32>) {
 /// `/^[0-9]+$/` read as a number; `None` otherwise.
 pub fn param_text(v: &str) -> Option<Value> {
     let v = uc::trim(v);
-    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| uc::to_number(v).to_json())
-        .flatten()
+    digits(v).then(|| uc::to_number(v).to_json()).flatten()
 }
 
 /// `Y`/`1` on, `N`/`0` off, anything else none.
@@ -54,11 +44,11 @@ pub fn flag_text(v: &str) -> Option<bool> {
     }
 }
 
-/// `key=value` words of a line (`/^([a-z]+)=(.*)$/`), the last of a key
+/// A text's `key=value` words (`/^([a-z]+)=(.*)$/`), the last of a key
 /// counting.
-fn words_kv(line: &str) -> Map<String, Value> {
+fn words_kv(text: &str) -> Map<String, Value> {
     let mut kv = Map::new();
-    for w in line.split(' ') {
+    for w in text.split_whitespace() {
         if let Some((k, v)) = w.split_once('=')
             && !k.is_empty()
             && k.bytes().all(|b| b.is_ascii_lowercase())
@@ -95,28 +85,14 @@ fn gro_max_size(link: &str) -> Option<Value> {
     })
 }
 
-/// `aql_txq_limit`'s best-effort line (`/\nBE[ \t]+([0-9]+)[ \t]+([0-9]+)/`).
+/// `aql_txq_limit`'s best-effort line: `BE`, its low and its high limit.
 pub fn aql_be(text: &str) -> Option<(Value, Value)> {
     text.split('\n').skip(1).find_map(|line| {
-        let rest = line.strip_prefix("BE")?;
-        let gap = rest
-            .bytes()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        let rest = rest.get(gap..).filter(|_| gap > 0)?;
-        let low = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let after = rest.get(low..)?;
-        let gap2 = after
-            .bytes()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        let high_text = after.get(gap2..).filter(|_| gap2 > 0)?;
-        let high = high_text.bytes().take_while(u8::is_ascii_digit).count();
-        if low == 0 || high == 0 {
+        let mut words = line.split_whitespace();
+        if words.next()? != "BE" {
             return None;
         }
-        let num = |d: &str| uc::to_number(d).to_json().unwrap_or(Value::Null);
-        Some((num(rest.get(..low)?), num(high_text.get(..high)?)))
+        Some((param_text(words.next()?)?, param_text(words.next()?)?))
     })
 }
 
@@ -152,43 +128,52 @@ pub fn tick_rate(timer_list: &str) -> Option<i64> {
 }
 
 #[derive(Debug)]
-struct Tuning<R> {
-    root: Root,
-    runner: R,
+struct Tuning<R = SystemRunner> {
+    sys: Sys<R>,
     /// The tick rate once known: it doesn't change.
     hz: Mutex<Option<i64>>,
 }
 
+impl<R> std::ops::Deref for Tuning<R> {
+    type Target = Sys<R>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sys
+    }
+}
+
 impl<R: Runner> Tuning<R> {
-    fn read(&self, path: impl AsRef<std::path::Path>) -> Option<String> {
-        self.root.read(path).ok().flatten()
+    const fn new(host: Host<R>) -> Self {
+        Self {
+            sys: Sys(host),
+            hz: Mutex::new(None),
+        }
     }
 
-    fn param(&self, path: &str) -> Option<Value> {
-        param_text(&self.read(path).unwrap_or_default())
-    }
-
-    fn flag(&self, path: &str) -> Option<bool> {
-        flag_text(&self.read(path).unwrap_or_default())
-    }
-
-    /// A program's output, errors left out (`popen(cmd + ' 2>/dev/null')`).
-    async fn run(&self, program: &str, args: &[&str]) -> String {
+    /// A tool's output, empty when it couldn't run. `gro` and `wed` run
+    /// programs of their own, so they get a little longer than most.
+    async fn text(&self, program: &str, args: &[&str]) -> String {
         let cmd = Cmd::new(program)
             .args(args)
             .timeout(Duration::from_secs(15));
-        self.runner
-            .run(cmd)
-            .await
-            .map_or_else(|_| String::new(), |o| o.stdout_text())
+        let out = self.run(cmd).await;
+        out.map_or_else(String::new, |o| o.stdout_text())
+    }
+
+    fn param(&self, path: &str) -> Option<Value> {
+        param_text(&self.read(path)?)
+    }
+
+    fn flag(&self, path: &str) -> Option<bool> {
+        flag_text(&self.read(path)?)
     }
 
     /// The internet port's GRO: what the settings resolve to, and what the
     /// port does now.
     async fn gro(&self) -> Vec<Value> {
-        let show = self.run("/usr/libexec/milkflint/gro", &["show"]).await;
+        let show = self.text("/usr/libexec/milkflint/gro", &["show"]).await;
         let mut out = Vec::new();
-        for line in uc::trim(&show).split('\n') {
+        for line in show.lines() {
             let kv = words_kv(line);
             let s = |k: &str| kv.get(k).and_then(Value::as_str);
             let Some(dev) = s("dev").filter(|d| {
@@ -199,9 +184,9 @@ impl<R: Runner> Tuning<R> {
             }) else {
                 continue;
             };
-            let features = self.run("/usr/sbin/ethtool", &["-k", dev]).await;
+            let features = self.text("/usr/sbin/ethtool", &["-k", dev]).await;
             let link = self
-                .run("/sbin/ip", &["-d", "link", "show", "dev", dev])
+                .text("/sbin/ip", &["-d", "link", "show", "dev", dev])
                 .await;
             out.push(json!({
                 "dev": dev,
@@ -226,10 +211,7 @@ impl<R: Runner> Tuning<R> {
             .root
             .list("/sys/kernel/debug/ieee80211")
             .into_iter()
-            .filter(|p| {
-                p.strip_prefix("phy")
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            })
+            .filter(|p| p.strip_prefix("phy").is_some_and(digits))
             .collect();
         let n = |p: &String| {
             uc::to_number(p.get(3..).unwrap_or_default())
@@ -238,7 +220,7 @@ impl<R: Runner> Tuning<R> {
         };
         uc_sort::sort_by(&mut phys, |a, b| n(a).cmp(&n(b)));
         let tokens = phys.iter().find_map(|phy| {
-            let text = self.read(format!("/sys/kernel/debug/ieee80211/{phy}/mt76/tx_tokens"))?;
+            let text = self.read(&format!("/sys/kernel/debug/ieee80211/{phy}/mt76/tx_tokens"))?;
             let field = |key: &str| {
                 text.lines()
                     .find_map(|line| line.strip_prefix(key))
@@ -255,9 +237,7 @@ impl<R: Runner> Tuning<R> {
             .into_iter()
             .filter_map(|phy| {
                 let (low, high) = aql_be(
-                    &self
-                        .read(format!("/sys/kernel/debug/ieee80211/{phy}/aql_txq_limit"))
-                        .unwrap_or_default(),
+                    &self.read(&format!("/sys/kernel/debug/ieee80211/{phy}/aql_txq_limit"))?,
                 )?;
                 let threshold =
                     self.param(&format!("/sys/kernel/debug/ieee80211/{phy}/aql_threshold"));
@@ -295,89 +275,40 @@ impl<R: Runner> Tuning<R> {
                 .is_some_and(|l| self.root.exists(format!("/sys/class/net/{l}/dsa")))
     }
 
-    /// A thread's scheduling policy: `/proc/<pid>/stat` field 41.
-    fn policy(&self, pid: &str) -> i64 {
-        let stat = self.read(format!("/proc/{pid}/stat")).unwrap_or_default();
-        core_model::proc_stat_after_comm(&stat)
-            .split(' ')
-            .nth(38)
-            .map_or(0, |f| uc::to_number(f).as_i64().unwrap_or(0))
-    }
-
-    /// Where the network work runs.
+    /// Where the network work runs. The Ethernet's is its NAPI threads'
+    /// CPUs, or with none its interrupts': `softirq` says which.
     fn steering(&self) -> Value {
         let (mut ethernet, mut wifi, mut rps) = (Vec::new(), Vec::new(), Vec::new());
-        let mut realtime = false;
-        for pid in self
-            .root
-            .list("/proc")
-            .into_iter()
-            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            let comm = self.read(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let mut threaded = false;
+        for pid in self.pids() {
+            let comm = self.read_or_empty(&format!("/proc/{pid}/comm"));
             let of_wifi = core_model::is_wifi_thread(&comm);
             if !of_wifi && !comm.starts_with("napi/mtk_eth-") {
                 continue;
             }
-            let status = self.read(format!("/proc/{pid}/status")).unwrap_or_default();
+            let status = self.read_or_empty(&format!("/proc/{pid}/status"));
             add_all(
                 if of_wifi { &mut wifi } else { &mut ethernet },
                 core_model::cpus_allowed(&status),
             );
-            if !of_wifi && self.policy(&pid) > 0 {
-                realtime = true;
-            }
+            threaded |= !of_wifi;
         }
         for dev in self.root.list("/sys/class/net") {
             if self.wired(&dev) || self.dsa_port(&dev) {
-                for q in self
-                    .root
-                    .list(format!("/sys/class/net/{dev}/queues"))
-                    .into_iter()
-                    .filter(|q| q.starts_with("rx-"))
-                {
-                    let mask = self
-                        .read(format!("/sys/class/net/{dev}/queues/{q}/rps_cpus"))
-                        .unwrap_or_default();
-                    add_all(&mut rps, cpu_mask(&mask));
+                for q in self.queues(&dev, "rx-") {
+                    add_all(&mut rps, self.queue_cpus(&dev, &q, "rps_cpus"));
                 }
             }
         }
-        let cpus = core_model::cpu_count(&self.read("/proc/stat").unwrap_or_default());
+        if !threaded {
+            ethernet = ethernet_irq_cpus(&self.root);
+        }
+        let softirq = !threaded && !ethernet.is_empty();
+        let cpus = core_model::cpu_count(&self.read_or_empty("/proc/stat"));
         for list in [&mut ethernet, &mut wifi, &mut rps] {
             list.sort_unstable();
         }
-        json!({ "cpus": cpus, "ethernet": ethernet, "wifi": wifi, "rps": rps, "realtime": realtime })
-    }
-
-    /// The CPUs the switch port's first receive queue hands its packets to;
-    /// `None` without such a port.
-    fn lan_rps(&self) -> Option<Vec<u32>> {
-        let devs = self.root.list("/sys/class/net");
-        let rx0 = |d: &str| {
-            cpu_mask(
-                &self
-                    .read(format!("/sys/class/net/{d}/queues/rx-0/rps_cpus"))
-                    .unwrap_or_default(),
-            )
-        };
-        let dev = devs.iter().find(|d| {
-            let p = format!("/sys/class/net/{d}");
-            self.root.exists(format!("{p}/dsa"))
-                && self
-                    .root
-                    .link_target(format!("{p}/device/driver"))
-                    .is_some()
-        })?;
-        if self.flag("/sys/module/mtk_eth/parameters/dsa_gro") == Some(true)
-            && let Some(port) = devs.iter().find(|port| {
-                self.root
-                    .exists(format!("/sys/class/net/{port}/lower_{dev}"))
-            })
-        {
-            return Some(rx0(port));
-        }
-        Some(rx0(dev))
+        json!({ "cpus": cpus, "ethernet": ethernet, "wifi": wifi, "rps": rps, "softirq": softirq })
     }
 
     /// The drivers' latency settings as they are now.
@@ -389,17 +320,13 @@ impl<R: Runner> Tuning<R> {
             "rx_delay": self.param(&eth("rx_dim_max_us")),
             "rx_dim_per_ring": self.flag(&eth("rx_dim_per_ring")),
             "qdma_tx_dim": self.flag(&eth("qdma_tx_dim")),
-            "lan_rps": self.lan_rps(),
             "pdma_stag": self.flag(&eth("pdma_stag")),
-            "dsa_gro": self.flag(&eth("dsa_gro")),
-            "cake_drop_one_segment": self.flag(&cake("drop_one_segment")),
             "cake_sparse_ahead": self.param(&cake("sparse_ahead_us")),
-            "cake_one_segment_drops": self.param(&cake("one_segment_drops")),
+            "cake_wake_slack": self.param(&cake("wake_slack_us")),
+            "ifb_direct": self.flag("/sys/module/ifb/parameters/direct_xmit"),
             "cake_ecn": self.param(&cake("ecn_fail_count")),
             "cake_l4s": self.param(&cake("l4s_ramp")),
             "cake_loaded": self.root.exists("/sys/module/sch_cake"),
-            "ifb_direct": self.flag("/sys/module/ifb/parameters/direct_xmit"),
-            "ifb_loaded": self.root.exists("/sys/module/ifb"),
             "wifi_retries": self.param(&mt76("data_tx_count")),
             "wifi_vo_aggr": self.flag(&mt76("vo_aggr")),
             // Keep the boot request separate. A fallback must not prompt a reboot.
@@ -414,16 +341,7 @@ impl<R: Runner> Tuning<R> {
 
     /// Hardware offloading with WED (`wed status`).
     async fn wed(&self) -> Value {
-        let status = self.run("/usr/libexec/milkflint/wed", &["status"]).await;
-        let mut kv = Map::new();
-        for line in uc::trim(&status).split('\n') {
-            if let Some((k, v)) = line.split_once('=')
-                && !k.is_empty()
-                && k.bytes().all(|b| b.is_ascii_lowercase())
-            {
-                let _: Option<Value> = kv.insert(k.to_owned(), json!(v));
-            }
-        }
+        let kv = words_kv(&self.text("/usr/libexec/milkflint/wed", &["status"]).await);
         let s = |k: &str| kv.get(k).and_then(Value::as_str);
         json!({
             "wanted": s("wanted") == Some("1"),
@@ -435,7 +353,7 @@ impl<R: Runner> Tuning<R> {
     fn kernel(&self) -> Value {
         let mut hz = milkflint_core::lock(&self.hz);
         if hz.is_none() {
-            *hz = tick_rate(&self.read("/proc/timer_list").unwrap_or_default());
+            *hz = tick_rate(&self.read_or_empty("/proc/timer_list"));
         }
         let known = *hz;
         drop(hz);
@@ -455,12 +373,8 @@ impl<R: Runner> Tuning<R> {
 }
 
 /// `milkflint.tuning`.
-pub fn objects_with<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
-    let tuning = Arc::new(Tuning {
-        root,
-        runner,
-        hz: Mutex::new(None),
-    });
+pub fn objects_with<R: Runner + 'static>(host: Host<R>) -> Vec<Object> {
+    let tuning = Arc::new(Tuning::new(host));
     vec![Object::new("milkflint.tuning").method_on(
         &tuning,
         "status",
@@ -471,7 +385,7 @@ pub fn objects_with<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner)
+    objects_with(Host::system())
 }
 
 #[cfg(test)]
@@ -484,16 +398,16 @@ pub fn objects() -> Vec<Object> {
 )]
 mod tests {
     use super::*;
+    use crate::tests::write;
+    use milkflint_sys::{FakeClock, FakeRunner, Output, Root};
+    use milkflint_ubus::testing::Served;
     use proptest::prelude::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn indexed_tokens_reports_the_loaded_request() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let tuning = Tuning {
-            root: Root::at(dir.path()),
-            runner: milkflint_sys::FakeRunner::default(),
-            hz: Mutex::new(None),
-        };
+        let tuning = tuning_at(&dir);
         let params = tuning.root.path("/sys/module/mt7915e/parameters");
         std::fs::create_dir_all(&params)?;
         let key = "wifi_indexed_tokens";
@@ -513,11 +427,7 @@ mod tests {
     #[test]
     fn token_mode_is_independent_of_the_boot_request_and_aql() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let tuning = Tuning {
-            root: Root::at(dir.path()),
-            runner: milkflint_sys::FakeRunner::default(),
-            hz: Mutex::new(None),
-        };
+        let tuning = tuning_at(&dir);
         let base = tuning.root.path("/sys/kernel/debug/ieee80211");
         let params = tuning.root.path("/sys/module/mt7915e/parameters");
         std::fs::create_dir_all(&params)?;
@@ -559,11 +469,7 @@ mod tests {
     #[test]
     fn forwarding_reports_each_module_parameter_independently() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let tuning = Tuning {
-            root: Root::at(dir.path()),
-            runner: milkflint_sys::FakeRunner::default(),
-            hz: Mutex::new(None),
-        };
+        let tuning = tuning_at(&dir);
         for (module, key) in [
             ("bridge", "defer_udp"),
             ("bridge", "wifi_fdb"),
@@ -586,13 +492,244 @@ mod tests {
         Ok(())
     }
 
+    /// The MT7986's interrupts (four rings, send-done, the Wi-Fi chip's),
+    /// each on the CPUs given for it.
+    fn interrupts(root: &Root, cpus: &[(i64, &str)]) -> std::io::Result<()> {
+        let mut text = String::from("           CPU0       CPU1       CPU2       CPU3\n");
+        for (n, (gic, list)) in cpus.iter().enumerate() {
+            let name = if *gic == 245 {
+                "mt7915e"
+            } else {
+                "15100000.ethernet"
+            };
+            let _: std::fmt::Result = writeln!(
+                text,
+                "{:>3}:  5  0  0  0  GICv3 {gic} Level     {name}",
+                n + 100
+            );
+            let dir = root.path(format!("/proc/irq/{}", n + 100));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("effective_affinity_list"), format!("{list}\n"))?;
+        }
+        std::fs::create_dir_all(root.path("/proc"))?;
+        std::fs::write(root.path("/proc/interrupts"), text)?;
+        std::fs::write(
+            root.path("/proc/stat"),
+            "cpu 1\ncpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\n",
+        )
+    }
+
+    fn a_thread(root: &Root, pid: u32, comm: &str, cpus: &str) -> std::io::Result<()> {
+        let dir = root.path(format!("/proc/{pid}"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("comm"), format!("{comm}\n"))?;
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tx\nCpus_allowed_list:\t{cpus}\n"),
+        )
+    }
+
+    fn tuning_at(dir: &tempfile::TempDir) -> Tuning<FakeRunner> {
+        let root = Root::at(dir.path());
+        Tuning::new(Host::new(root, FakeRunner::new(), FakeClock::new(0)))
+    }
+
+    const SPREAD: [(i64, &str); 6] = [
+        (221, "0"),
+        (222, "1"),
+        (223, "2"),
+        (224, "3"),
+        (229, "0"),
+        (245, "0"),
+    ];
+
     #[test]
-    fn cpus() {
-        assert_eq!(cpu_list("0-2,5\n"), [0, 1, 2, 5]);
-        assert_eq!(cpu_list("x,3-1,7"), [7]);
-        assert_eq!(cpu_mask("e\n"), [1, 2, 3]);
-        assert_eq!(cpu_mask("1,00000001"), [0, 32]);
-        assert_eq!(cpu_mask(""), Vec::<u32>::new());
+    fn steering_of_an_ethernet_in_softirq_is_its_interrupts() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = tuning_at(&dir);
+        interrupts(&tuning.root, &SPREAD)?;
+        a_thread(&tuning.root, 200, "napi/phy0-1", "2-3")?;
+        a_thread(&tuning.root, 201, "mt76-tx phy0", "2-3")?;
+        assert_eq!(
+            tuning.steering(),
+            json!({ "cpus": 4, "ethernet": [0, 1, 2, 3], "wifi": [2, 3], "rps": [], "softirq": true })
+        );
+        // the RPS layout: all of them on CPU 0; the Wi-Fi's interrupt isn't one
+        let on_one: Vec<(i64, &str)> = SPREAD
+            .iter()
+            .map(|(gic, _)| (*gic, if *gic == 245 { "3" } else { "0" }))
+            .collect();
+        interrupts(&tuning.root, &on_one)?;
+        assert_eq!(tuning.steering().get("ethernet"), Some(&json!([0])));
+        Ok(())
+    }
+
+    #[test]
+    fn steering_of_a_threaded_ethernet_is_its_threads() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = tuning_at(&dir);
+        interrupts(&tuning.root, &SPREAD)?;
+        a_thread(&tuning.root, 300, "napi/mtk_eth-6", "1")?;
+        a_thread(&tuning.root, 301, "napi/mtk_eth-7", "3")?;
+        a_thread(&tuning.root, 302, "dnsmasq", "2")?;
+        let v = tuning.steering();
+        assert_eq!(v.get("ethernet"), Some(&json!([1, 3])));
+        assert_eq!(v.get("softirq"), Some(&json!(false)));
+        Ok(())
+    }
+
+    #[test]
+    fn steering_without_a_frame_engine_isnt_softirq() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = tuning_at(&dir);
+        // a VM: no /proc/interrupts line of its, or no file at all
+        let empty = json!({ "cpus": 0, "ethernet": [], "wifi": [], "rps": [], "softirq": false });
+        assert_eq!(tuning.steering(), empty);
+        interrupts(&tuning.root, &[(245, "0")])?;
+        let v = tuning.steering();
+        assert_eq!(v.get("ethernet"), Some(&json!([])));
+        assert_eq!(v.get("softirq"), Some(&json!(false)));
+        Ok(())
+    }
+
+    /// The page's one call, on a router with `files` and these programs.
+    async fn status(files: &[(&str, &str)], runner: FakeRunner) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        for (path, text) in files {
+            write(&root, path, text);
+        }
+        std::fs::create_dir_all(root.path("/sys/class/net/lan1/lower_eth0")).unwrap();
+        std::os::unix::fs::symlink(
+            "mtk_soc_eth",
+            root.path("/sys/class/net/eth1/device/driver"),
+        )
+        .unwrap();
+        let host = Host::new(root, runner, FakeClock::new(0));
+        let served = Served::new(objects_with(host)).await.unwrap();
+        // the second time from what is kept
+        let first = served.call("milkflint.tuning", "status", json!({})).await;
+        assert!(first.is_ok());
+        let again = served.call("milkflint.tuning", "status", json!({})).await;
+        assert_eq!(first.as_ref().unwrap()["kernel"], again.unwrap()["kernel"]);
+        first.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_page_sees_what_the_router_does_now() {
+        let features = "Features for eth1:\ngeneric-receive-offload: on\nrx-gro-list: off\n\
+                        rx-udp-gro-forwarding: maybe\n";
+        let runner = FakeRunner::new()
+            .answer(
+                "/usr/libexec/milkflint/gro show",
+                Output::ok(
+                    "dev=eth1 mode=auto auto=list udp=1 max=16384 whole=0 offload=1\n\
+                     dev=../x mode=off\nmode=off\n",
+                ),
+            )
+            .answer("/usr/sbin/ethtool -k eth1", Output::ok(features))
+            .answer(
+                "/sbin/ip -d link show dev eth1",
+                Output::ok("2: eth1: <UP> gro_max_size x gso_max_size 1 gro_max_size 65536 \n"),
+            )
+            .answer(
+                "/usr/libexec/milkflint/wed status",
+                Output::ok("wanted=1\nloaded=Y\nactive=0\n"),
+            );
+        let limits = "AC AQL limit low AQL limit high\nVO 5000 5000\nBE 1500 6000\nBK 1 2\n";
+        let files = [
+            ("/sys/kernel/debug/ieee80211/phy1/aql_txq_limit", limits),
+            ("/sys/kernel/debug/ieee80211/phy1/aql_threshold", "24000\n"),
+            // no best-effort line
+            (
+                "/sys/kernel/debug/ieee80211/phy0/aql_txq_limit",
+                "AC\nVO 1 2\n",
+            ),
+            ("/sys/class/net/eth1/device/x", ""),
+            ("/sys/class/net/eth1/queues/rx-0/rps_cpus", "4\n"),
+            ("/sys/class/net/eth0/dsa/tagging", "mtk\n"),
+            ("/sys/class/net/eth0/queues/rx-0/rps_cpus", "1\n"),
+            ("/sys/class/net/lan1/queues/rx-0/rps_cpus", "6\n"),
+            ("/sys/class/net/lan1/queues/tx-0/xps_cpus", "8\n"),
+            // Wi-Fi isn't a wired port
+            ("/sys/class/net/phy0-ap0/phy80211/name", "phy0\n"),
+            ("/sys/class/net/phy0-ap0/queues/rx-0/rps_cpus", "8\n"),
+            (
+                "/proc/timer_list",
+                "v\nnow at 400000000000 nsecs\njiffies: 4294977296\n",
+            ),
+            ("/proc/self/schedstat", ""),
+            ("/sys/module/sch_cake/parameters/sparse_ahead_us", "250\n"),
+            ("/sys/module/sch_cake/parameters/wake_slack_us", "300\n"),
+            ("/sys/module/ifb/parameters/direct_xmit", "Y\n"),
+        ];
+        let s = status(&files, runner.clone()).await;
+        // they may take longer than most programs get
+        let patient = |c: &Cmd| format!("{c:?}").contains("timeout: 15s");
+        assert!(runner.seen().iter().all(patient));
+        assert_eq!(
+            s["gro"],
+            json!([{ "dev": "eth1", "mode": "auto", "auto": "list", "udp": true, "max": 16384, "whole": false,
+                "offload": true, "now": { "gro": true, "list": false, "udp": null, "max": 65536 } }])
+        );
+        assert_eq!(
+            s["radios"],
+            json!([{ "phy": "phy1", "low": 1500, "high": 6000, "threshold": 24000 }])
+        );
+        assert_eq!(s["steering"]["rps"], json!([1, 2]));
+        assert_eq!(s["kernel"], json!({ "hz": 100, "waits": true }));
+        assert_eq!(
+            s["wed"],
+            json!({ "wanted": true, "loaded": true, "active": false })
+        );
+        assert_eq!(
+            (
+                &s["knobs"]["cake_loaded"],
+                &s["knobs"]["cake_sparse_ahead"],
+                &s["knobs"]["cake_wake_slack"],
+                &s["knobs"]["ifb_direct"],
+                &s["knobs"]["cake_ecn"]
+            ),
+            (
+                &json!(true),
+                &json!(250),
+                &json!(300),
+                &json!(true),
+                &Value::Null
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_tools_or_the_drivers_nothing_is_claimed() {
+        let files = [("/sys/class/net/eth1/device/x", "")];
+        let s = status(&files, FakeRunner::new()).await;
+        assert_eq!((&s["gro"], &s["radios"]), (&json!([]), &json!([])));
+        assert_eq!(s["kernel"], json!({ "hz": null, "waits": false }));
+        assert_eq!(
+            s["wed"],
+            json!({ "wanted": false, "loaded": null, "active": false })
+        );
+        assert_eq!(s["knobs"]["cake_loaded"], false);
+        assert_eq!(s["knobs"]["ifb_direct"], Value::Null);
+        let runner =
+            FakeRunner::new().answer("/usr/libexec/milkflint/wed", Output::ok("loaded=N\n"));
+        assert_eq!(status(&files, runner).await["wed"]["loaded"], false);
+    }
+
+    #[test]
+    fn the_switches_that_are_gone_arent_reported() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let knobs = tuning_at(&dir).knobs();
+        for gone in ["lan_rps", "dsa_gro"] {
+            assert_eq!(knobs.get(gone), None, "{gone}");
+        }
+        assert_eq!(knobs.get("pdma_stag"), Some(&Value::Null));
+        Ok(())
+    }
+
+    #[test]
+    fn cpus_are_listed_once() {
         let mut set = vec![2];
         add_all(&mut set, vec![1, 2, 3]);
         assert_eq!(set, [2, 1, 3]);
@@ -600,6 +737,8 @@ mod tests {
 
     #[test]
     fn readers() {
+        let kv = words_kv("a wed=1 WED=2 =3 wed=4=5 slow=\n");
+        assert_eq!(Value::Object(kv), json!({ "wed": "4=5", "slow": "" }));
         assert_eq!(param_text("250\n"), Some(json!(250)));
         assert_eq!(param_text("-1"), None);
         assert_eq!(
@@ -623,12 +762,15 @@ mod tests {
             None,
             "too close to 300 s"
         );
+        assert_eq!(tick_rate("x\nnow at nsecs\njiffies: 5\n"), None);
+        let odd = "x\nnow at 400000000000 nsecs\njiffies: 4294967296\n";
+        assert_eq!(tick_rate(odd), None, "no kernel's rate");
     }
 
     proptest! {
         #[test]
         fn any_text_never_panics(s in "[ -~\t\n]{0,200}") {
-            let _ = (cpu_list(&s), cpu_mask(&s), aql_be(&s), tick_rate(&s), ethtool_feature(&s, "x"), gro_max_size(&s));
+            let _ = (core_model::cpu_list(&s), core_model::cpu_mask(&s), aql_be(&s), tick_rate(&s), ethtool_feature(&s, "x"), gro_max_size(&s));
         }
     }
 }

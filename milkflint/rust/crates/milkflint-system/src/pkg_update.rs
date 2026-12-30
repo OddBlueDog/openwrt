@@ -8,10 +8,15 @@
 
 pub mod updater;
 
+use std::future::ready;
+use std::io;
+use std::ops::Deref;
 use std::sync::Arc;
+use std::time::Duration;
 
-use milkflint_core::uc::{self, truthy};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
+use milkflint_core::fs::FileLock;
+use milkflint_core::uc::truthy;
+use milkflint_sys::{Cmd, Host, Root, Runner, SystemRunner};
 use milkflint_ubus::{ArgType, Call, HandlerError, Object, Policy};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -19,11 +24,32 @@ use serde_json::{Map, Value, json};
 pub const HOOKS: &str = "/usr/libexec/milkflint/pkg-update.d";
 pub const RUN: &str = "/var/run/milkflint";
 pub const UPDATER: &str = "/usr/libexec/milkflint/pkg-update";
-/// A status left busy this long (seconds) is a run that died.
-pub const STALE: i64 = 600;
+/// Held while apk installs something: one at a time, whoever asked.
+pub(crate) const LOCK: &str = "/var/run/milkflint/pkg-update.lock";
 
 const NAME_POLICY: &Policy = &[("name", ArgType::String)];
 const INSTALL_POLICY: &Policy = &[("name", ArgType::String), ("version", ArgType::String)];
+
+/// What the updater says of `name`.
+fn status_file(name: &str) -> String {
+    format!("{RUN}/pkg-update-{name}.json")
+}
+
+/// Held by the updater while it works on `name`. The kernel lets go of it
+/// when the updater ends, however it does.
+fn running(name: &str) -> String {
+    format!("{RUN}/pkg-update-{name}.lock")
+}
+
+/// Waits for a lock, without keeping the process from being stopped.
+pub(crate) async fn locked(root: &Root, path: &str) -> io::Result<FileLock> {
+    loop {
+        if let Some(guard) = FileLock::try_acquire(&root.path(path))? {
+            return Ok(guard);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 
 /// `^[a-z0-9][a-z0-9_-]*$`: a package name that is a file name, never a
 /// path.
@@ -69,39 +95,25 @@ struct InstallArgs {
     version: Option<String>,
 }
 
-/// What the handlers work on (a test's root, runner and clock).
+/// What the handlers work on: the router, or a test's.
 #[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    pub root: Root,
-    pub runner: Arc<R>,
-    pub clock: Arc<dyn Clock>,
-}
-
-impl<R: Runner> Clone for Env<R> {
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            runner: Arc::clone(&self.runner),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
+pub struct Env<R = SystemRunner>(Host<R>);
 
 impl Env<SystemRunner> {
     pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemClock),
-        }
+        Self(Host::system())
+    }
+}
+
+impl<R> Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.0
     }
 }
 
 impl<R: Runner> Env<R> {
-    pub fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
-    }
-
     /// A name with an executable hook, and nothing path-like.
     pub fn known(&self, name: Option<&str>) -> Option<String> {
         let name = name?;
@@ -109,15 +121,12 @@ impl<R: Runner> Env<R> {
             .then(|| name.to_owned())
     }
 
-    /// The updater's status, a run left busy too long counted as over, and
-    /// the installed version from apk's database.
+    /// The updater's status, one a run left when it died counted as over,
+    /// and the installed version from apk's database.
     pub fn status_of(&self, name: &str) -> Value {
-        let text = self
-            .root
-            .read(format!("{RUN}/pkg-update-{name}.json"))
-            .ok()
-            .flatten();
-        let parsed: Option<Value> = text.and_then(|t| serde_json::from_str(&t).ok());
+        // asked first: a run that ends in between has written its last word
+        let running = FileLock::held(&self.root.path(running(name)));
+        let parsed = self.root.read_json(status_file(name));
         let mut st = if let Some(Value::Object(m)) = parsed {
             m
         } else {
@@ -125,11 +134,7 @@ impl<R: Runner> Env<R> {
             drop(m.insert("busy".into(), Value::Bool(false)));
             m
         };
-        #[allow(clippy::cast_precision_loss, reason = "ucode's own double arithmetic")]
-        let age = self.now() as f64 - uc::plus(st.get("started")).as_f64();
-        #[allow(clippy::cast_precision_loss, reason = "a small constant")]
-        let stale = STALE as f64;
-        if truthy(st.get("busy")) && age >= stale {
+        if truthy(st.get("busy")) && !running {
             drop(st.insert("busy".into(), Value::Bool(false)));
             drop(st.insert("waiting".into(), Value::Bool(false)));
         }
@@ -187,27 +192,24 @@ impl<R: Runner> Env<R> {
 
 /// `milkflint.packages` with an injectable environment (for tests).
 pub fn objects_with<R: Runner + 'static>(env: Env<R>) -> Vec<Object> {
-    let (e1, e2, e3) = (env.clone(), env.clone(), env);
+    let env = Arc::new(env);
     vec![
         Object::new("milkflint.packages")
-            .method("status", NAME_POLICY, move |_c: Call, a: NameArgs| {
-                let e = e1.clone();
-                std::future::ready(Ok::<_, HandlerError>(
-                    e.known(a.name.as_deref())
-                        .map_or_else(|| json!({ "error": "name" }), |n| e.status_of(&n)),
-                ))
+            .method_on(&env, "status", NAME_POLICY, |e, _: Call, a: NameArgs| {
+                let name = e.known(a.name.as_deref());
+                ready(Ok::<_, HandlerError>(name.map_or_else(
+                    || json!({ "error": "name" }),
+                    |n| e.status_of(&n),
+                )))
             })
-            .method("check", NAME_POLICY, move |_c: Call, a: NameArgs| {
-                let e = e2.clone();
-                std::future::ready(Ok::<_, HandlerError>(e.check(&a)))
+            .method_on(&env, "check", NAME_POLICY, |e, _: Call, a: NameArgs| {
+                ready(Ok::<_, HandlerError>(e.check(&a)))
             })
-            .method(
+            .method_on(
+                &env,
                 "install",
                 INSTALL_POLICY,
-                move |_c: Call, a: InstallArgs| {
-                    let e = e3.clone();
-                    std::future::ready(Ok::<_, HandlerError>(e.install(&a)))
-                },
+                |e, _: Call, a: InstallArgs| ready(Ok::<_, HandlerError>(e.install(&a))),
             ),
     ]
 }
@@ -218,7 +220,16 @@ pub fn objects() -> Vec<Object> {
 }
 
 #[cfg(test)]
-mod tests {
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::significant_drop_tightening,
+    reason = "tests"
+)]
+mod tests;
+
+#[cfg(test)]
+mod unit {
     use super::*;
 
     #[test]

@@ -14,7 +14,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use milkflint_sys::{Cmd, Root, Runner};
+use milkflint_sys::{Cmd, Host, Root, Runner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -103,6 +103,12 @@ pub(super) fn sha256(path: &Path) -> io::Result<String> {
         }))
 }
 
+/// [`sha256`] off this thread; `None` when the file can't be read.
+pub(super) async fn sha256_of(path: PathBuf) -> Option<String> {
+    let sum = tokio::task::spawn_blocking(move || sha256(&path));
+    sum.await.ok().and_then(Result::ok)
+}
+
 /// A package's file in the cache, as apk names it there
 /// (`<name>-<version>.<hash>.apk`) and whole.
 pub(super) fn cached(root: &Root, file: &File) -> Option<PathBuf> {
@@ -151,15 +157,14 @@ pub(super) fn reason(said: &str, otherwise: Reason) -> Reason {
 /// Downloads what `name` needs and isn't here yet. apk checks every file
 /// against its feed's signed index and keeps only whole, right ones.
 pub(super) async fn fetch<R: Runner>(
-    root: &Root,
-    runner: &R,
+    host: &Host<R>,
     name: &str,
     files: &[&File],
 ) -> Result<(), (Reason, Option<String>)> {
     let missing = || -> Vec<&str> {
         files
             .iter()
-            .filter(|f| cached(root, f).is_none())
+            .filter(|f| cached(&host.root, f).is_none())
             .map(|f| f.name.as_str())
             .collect()
     };
@@ -168,7 +173,7 @@ pub(super) async fn fetch<R: Runner>(
         return Ok(());
     }
     let run = |cmd: Cmd| async {
-        runner
+        host.runner
             .run(cmd.timeout(Duration::from_mins(20)).merge_stderr())
             .await
             .map_or_else(|e| e.to_string(), |o| o.stdout_text())
@@ -259,12 +264,8 @@ pub(super) fn sums(root: &Root, files: &[&File]) -> Option<BTreeMap<String, Stri
 
 /// Bytes free for the archive: memory, and `/tmp`, which is made of it.
 pub(super) const fn fits(archive: u64, sizes: super::plan::Sizes) -> bool {
-    let free = if sizes.available < sizes.tmp_free {
-        sizes.available
-    } else {
-        sizes.tmp_free
-    };
-    archive.saturating_add(sizes.settings).saturating_add(SPARE) <= free
+    let needs = archive.saturating_add(sizes.settings).saturating_add(SPARE);
+    needs <= sizes.available && needs <= sizes.tmp_free
 }
 
 /// Makes the parcel up: everything else out of the cache, each file checked
@@ -308,17 +309,13 @@ pub(super) fn pack(
 
 /// Shows the parcel where the archive takes it from. A mount, not a copy:
 /// nothing is written to this firmware's storage.
-pub(super) async fn show<R: Runner>(root: &Root, runner: &R) -> Result<(), Problem> {
-    std::fs::create_dir_all(root.path(CARRIED))
-        .map_err(|e| Problem::said(Code::Packages, &e.to_string()))?;
-    let out = runner
-        .run(
-            Cmd::new("/bin/mount")
-                .args(["--bind", CARRY, CARRIED])
-                .merge_stderr(),
-        )
-        .await
-        .map_err(|e| Problem::said(Code::Packages, &e.to_string()))?;
+pub(super) async fn show<R: Runner>(host: &Host<R>) -> Result<(), Problem> {
+    let failed = |e: io::Error| Problem::said(Code::Packages, &e.to_string());
+    std::fs::create_dir_all(host.root.path(CARRIED)).map_err(failed)?;
+    let bind = Cmd::new("/bin/mount")
+        .args(["--bind", CARRY, CARRIED])
+        .merge_stderr();
+    let out = host.runner.run(bind).await.map_err(failed)?;
     if out.success() {
         Ok(())
     } else {
@@ -327,16 +324,14 @@ pub(super) async fn show<R: Runner>(root: &Root, runner: &R) -> Result<(), Probl
 }
 
 /// Takes [`show`]'s mount away, if it's there.
-pub(super) async fn hide<R: Runner>(root: &Root, runner: &R) {
-    let mounted = root
+pub(super) async fn hide<R: Runner>(host: &Host<R>) {
+    let mounted = host
+        .root
         .read_or_empty("/proc/mounts")
         .lines()
         .any(|l| l.split(' ').nth(1) == Some(CARRIED));
-    if mounted {
-        let out = runner.run(Cmd::new("/bin/umount").arg(CARRIED)).await;
-        if !out.is_ok_and(|o| o.success()) {
-            tracing::warn!("couldn't unmount {CARRIED}");
-        }
+    if mounted && !host.succeeds(Cmd::new("/bin/umount").arg(CARRIED)).await {
+        tracing::warn!("couldn't unmount {CARRIED}");
     }
 }
 

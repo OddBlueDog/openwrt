@@ -8,19 +8,31 @@
 //! devices sent through the VPN and Device control's `SafeSearch` people, and
 //! the health check's DNS packet and the API's HTTP replies. No I/O.
 
+mod devices;
+mod settings;
+
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
+use milkflint_core::names;
 use milkflint_core::uc::{self, Num};
-use milkflint_core::ucjson;
 use milkflint_sys::uci::{Package, UciValue};
-use milkflint_sys::vpn;
+use milkflint_sys::{uci, vpn, zones};
 use serde_json::{Map, Number, Value, json};
 
+use crate::redirect;
 pub use crate::redirect::zone_devices;
-use crate::redirect::{self, digits};
 
-use super::yaml::{self, Node, Repl};
+use super::yaml;
+
+pub use devices::{
+    Person, VpnClientPlan, VpnDevices, addresses_of, identifies, is_vpn_client, net4, own_address,
+    own_client, people, served, sorted_json, strings_of, tunnel_direct, tunnelled, uniq,
+    vpn_client_name, vpn_client_upstreams, vpn_devices, vpn_plan, zone_subnets,
+};
+pub use settings::{
+    Issue, add_user, check_settings, page_users, repair_settings, set_users, yaml_config, yq,
+};
 
 /// AdGuard Home's settings.
 pub const CONFIG: &str = "/etc/adguardhome/AdGuardHome.yaml";
@@ -32,6 +44,8 @@ pub const STATE: &str = "/var/run/milkflint/adguardhome.json";
 pub const COOKIE: &str = "/var/run/milkflint/adguardhome.cookie";
 /// Written (a time) while the page or the package updater changes it.
 pub const PAUSE: &str = "/var/run/milkflint/adguardhome.pause";
+/// The longest pause there is, in seconds: its package's upgrade.
+pub const PAUSE_MAX_S: i32 = 300;
 /// The one-time sign-in tokens for `/cgi-bin/milkflint-adguardhome`.
 pub const OPEN_DIR: &str = "/var/run/milkflint/agh-open";
 /// A token's life.
@@ -87,10 +101,6 @@ fn or_null(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null())
 }
 
-fn num_value(n: Num) -> Value {
-    n.to_json().unwrap_or(Value::Null)
-}
-
 /// ucode's `a + b`: text if either is text, else a number (`null` where
 /// ucode's would be NaN, which JSON can't hold).
 pub fn uc_add(a: &Value, b: &Value) -> Value {
@@ -101,26 +111,18 @@ pub fn uc_add(a: &Value, b: &Value) -> Value {
             uc::template(Some(b))
         ));
     }
-    let wide = |n: Num| match n {
-        Num::Int(i) => Some(i128::from(i)),
-        Num::UInt(u) => Some(i128::from(u)),
-        Num::Double(_) | Num::NaN => None,
+    let terms = (uc::plus(Some(a)), uc::plus(Some(b)));
+    let whole = match terms {
+        (Num::Int(first), Num::Int(second)) => first.checked_add(second),
+        _ => None,
     };
-    let (x, y) = (uc::plus(Some(a)), uc::plus(Some(b)));
-    if matches!(x, Num::NaN) || matches!(y, Num::NaN) {
-        return Value::Null;
-    }
-    if let (Some(p), Some(q)) = (wide(x), wide(y))
-        && let Some(sum) = p.checked_add(q)
-    {
-        if let Ok(i) = i64::try_from(sum) {
-            return Value::from(i);
-        }
-        if let Ok(u) = u64::try_from(sum) {
-            return Value::from(u);
-        }
-    }
-    num_value(Num::Double(x.as_f64() + y.as_f64()))
+    whole.map_or_else(
+        || {
+            let sum = Num::Double(terms.0.as_f64() + terms.1.as_f64());
+            sum.to_json().unwrap_or(Value::Null)
+        },
+        Value::from,
+    )
 }
 
 /// ucode's `length(v)`: bytes, items or keys; `None` for anything else.
@@ -234,31 +236,22 @@ pub fn enabled(adguardhome: Option<&Package>) -> bool {
 /// default, matching `adguardhome.init`).
 pub fn querylog_max_bytes(adguardhome: Option<&Package>) -> Option<u64> {
     let default = QUERYLOG_MAX_MB_DEFAULT.saturating_mul(MIB);
-    let Some(raw) = adguardhome
+    let asked = adguardhome
         .and_then(|p| p.get("config", "querylog_max_mb"))
         .and_then(UciValue::as_str)
-    else {
-        return Some(default);
-    };
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(default);
+        .filter(|raw| names::digits(raw))
+        .and_then(|raw| raw.parse::<u64>().ok());
+    match asked {
+        Some(0) => None,
+        Some(mb) => Some(mb.checked_mul(MIB).unwrap_or(default)),
+        None => Some(default),
     }
-    let Ok(mb) = raw.parse::<u64>() else {
-        return Some(default);
-    };
-    if mb == 0 {
-        return None;
-    }
-    Some(mb.checked_mul(MIB).unwrap_or(default))
 }
 
 /// Soft byte threshold (80% of `max_bytes`) at which the monitor clears the
 /// query log via AdGuard Home's API before it hits the `tmpfs` ceiling.
-pub const fn querylog_trim_bytes(max_bytes: u64) -> u64 {
-    let Some(fifth) = max_bytes.checked_div(5) else {
-        return 0;
-    };
-    max_bytes.saturating_sub(fifth)
+pub fn querylog_trim_bytes(max_bytes: u64) -> u64 {
+    max_bytes.saturating_sub(max_bytes.checked_div(5).unwrap_or(0))
 }
 
 /// Whether AdGuard Home's YAML writes its query log into [`QUERYLOG_DIR`].
@@ -276,35 +269,26 @@ pub fn package_version(db: &str) -> Option<String> {
 
 /// `/VmRSS:[ \t]*([0-9]+)/` of `/proc/<pid>/status`, as a number.
 pub fn vm_rss_kb(status: &str) -> Option<Value> {
-    let mut from = 0;
-    while let Some(at) = status.get(from..).and_then(|s| s.find("VmRSS:")) {
-        let start = from.saturating_add(at).saturating_add(6);
-        let rest = status.get(start..).unwrap_or_default();
+    status.split("VmRSS:").skip(1).find_map(|rest| {
         let rest = rest.trim_start_matches([' ', '\t']);
         let len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if len > 0 {
-            return uc::to_number(rest.get(..len).unwrap_or_default()).to_json();
-        }
-        from = start;
-    }
-    None
+        let kb = rest.get(..len).filter(|kb| !kb.is_empty())?;
+        uc::to_number(kb).to_json()
+    })
 }
 
 /// `/(^|\n)adguardvpn:[^:]*:([0-9]+):/` of `/etc/passwd`, as a number.
 pub fn passwd_uid(passwd: &str, user: &str) -> Option<String> {
-    for line in passwd.split('\n') {
-        let mut f = line.splitn(4, ':');
-        if f.next() != Some(user) {
-            continue;
-        }
-        let (Some(_), Some(uid), Some(_)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
-            return uc::to_number(uid).to_json().map(|v| uc::template(Some(&v)));
-        }
-    }
-    None
+    let uid = passwd.split('\n').find_map(|line| {
+        let mut f = line.split(':');
+        let uid = f
+            .next()
+            .filter(|name| *name == user)
+            .and_then(|_| f.nth(1))?;
+        f.next().filter(|_| names::digits(uid)).map(|_| uid)
+    });
+    uid.and_then(|uid| uc::to_number(uid).to_json())
+        .map(|v| uc::template(Some(&v)))
 }
 
 // ---- tokens, passwords, cookies -----------------------------------------------
@@ -390,24 +374,14 @@ pub fn cookie_session(header: &str) -> Option<String> {
 
 /// The first `agh_session=<hex>` of its `Set-Cookie` lines.
 pub fn set_cookie_session(set_cookie: &str) -> Option<String> {
-    for line in set_cookie.split('\n') {
-        let mut from = 0;
-        while let Some(at) = line.get(from..).and_then(|s| s.find("agh_session=")) {
-            let start = from.saturating_add(at);
-            let hex = start.saturating_add(12);
-            let len = line
-                .get(hex..)
-                .unwrap_or_default()
-                .bytes()
-                .take_while(u8::is_ascii_hexdigit)
-                .count();
-            if len > 0 {
-                return line.get(start..hex.saturating_add(len)).map(str::to_owned);
-            }
-            from = hex;
-        }
-    }
-    None
+    let mut found = set_cookie
+        .split('\n')
+        .flat_map(|line| line.split("agh_session=").skip(1));
+    found.find_map(|rest| {
+        let len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let hex = rest.get(..len).filter(|hex| !hex.is_empty())?;
+        Some(format!("agh_session={hex}"))
+    })
 }
 
 /// `/^application\/json[ \t]*(;|$)/`.
@@ -416,457 +390,6 @@ pub fn is_json_type(t: &str) -> bool {
         let rest = rest.trim_start_matches([' ', '\t']);
         rest.is_empty() || rest.starts_with(';')
     })
-}
-
-// ---- the first settings ----------------------------------------------------------
-
-/// `"text"` with `\` and `"` escaped.
-pub fn yq(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// AdGuard Home's settings as MilkFlint first writes them (`yaml_config`):
-/// `user` and `hash` are `None` with the router login.
-pub fn yaml_config(
-    user: Option<&str>,
-    hash: Option<&str>,
-    api_hash: &str,
-    address: &str,
-) -> String {
-    let ttl = if user.is_some() {
-        SESSION_TTL_OWN
-    } else {
-        SESSION_TTL_ROUTER
-    };
-    let mut lines = vec![
-        "# MilkFlint wrote these first settings (its AdGuard Home page). AdGuard Home".to_owned(),
-        "# rewrites this file: change its settings in its own web interface.".to_owned(),
-        "http:".to_owned(),
-        format!("  address: {address}"),
-        format!("  session_ttl: {ttl}"),
-        "users:".to_owned(),
-    ];
-    if let (Some(u), Some(h)) = (user, hash) {
-        lines.push(format!("  - name: {}", yq(u)));
-        lines.push(format!("    password: {}", yq(h)));
-    }
-    lines.push(format!("  - name: {}", yq(API_USER)));
-    lines.push(format!("    password: {}", yq(api_hash)));
-    let rest = [
-        "auth_attempts: 5",
-        "block_auth_min: 15",
-        "theme: auto",
-        "dns:",
-        "  bind_hosts:",
-        "    - 0.0.0.0",
-        "  port: 3053",
-        "  anonymize_client_ip: false",
-        "  ratelimit: 300",
-        "  ratelimit_subnet_len_ipv4: 32",
-        "  ratelimit_subnet_len_ipv6: 128",
-        "  ratelimit_whitelist:",
-        "    - 127.0.0.1",
-        "    - ::1",
-        "  refuse_any: true",
-        "  upstream_dns:",
-        "    - 127.0.0.1:53",
-        "  upstream_dns_file: \"\"",
-        "  bootstrap_dns:",
-        "    - 127.0.0.1:53",
-        "  fallback_dns: []",
-        "  upstream_mode: load_balance",
-        "  cache_enabled: true",
-        "  cache_size: 4194304",
-        "  cache_optimistic: false",
-        "  enable_dnssec: false",
-        "  edns_client_subnet:",
-        "    custom_ip: \"\"",
-        "    enabled: false",
-        "    use_custom: false",
-        "  handle_ddr: false",
-        "  use_private_ptr_resolvers: true",
-        "  local_ptr_upstreams:",
-        "    - 127.0.0.1:53",
-        "  use_dns64: false",
-        "  serve_http3: false",
-        "  use_http3_upstreams: false",
-        "  serve_plain_dns: true",
-        "  hostsfile_enabled: false",
-        "tls:",
-        "  enabled: false",
-        "  port_https: 0",
-        "  port_dns_over_tls: 0",
-        "  port_dns_over_quic: 0",
-        "querylog:",
-        "  dir_path: /tmp/adguardhome",
-        "  interval: 24h",
-        "  size_memory: 1000",
-        "  enabled: true",
-        "  file_enabled: true",
-        "statistics:",
-        "  interval: 24h",
-        "  enabled: true",
-        "filters: []",
-        "whitelist_filters: []",
-        "user_rules: []",
-        "dhcp:",
-        "  enabled: false",
-        "filtering:",
-        "  protection_enabled: true",
-        "  filtering_enabled: true",
-        "  filters_update_interval: 24",
-        "clients:",
-        "  runtime_sources:",
-        "    whois: false",
-        "    arp: true",
-        "    rdns: true",
-        "    dhcp: false",
-        "    hosts: true",
-        "  persistent: []",
-        "log:",
-        "  enabled: true",
-        "  verbose: false",
-        "schema_version: 34",
-        "",
-    ];
-    lines.extend(rest.iter().map(|l| (*l).to_owned()));
-    lines.join("\n")
-}
-
-// ---- what the chain needs from its settings ---------------------------------------
-
-/// One setting not as the chain needs it (`check_settings`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Issue {
-    /// Its dotted key (`file`, `users`, `users.api` for the special ones).
-    pub key: &'static str,
-    /// What the file has.
-    pub have: Value,
-    /// What to put back (raw values), `Null` for none.
-    pub want: Value,
-    /// Whether lookups or the router suffer (else it's a note).
-    pub breaks: bool,
-    /// Why, for the page.
-    pub what: String,
-}
-
-impl Issue {
-    /// As the page gets it.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "key": self.key,
-            "have": self.have,
-            "want": self.want,
-            "breaks": self.breaks,
-            "what": self.what,
-        })
-    }
-}
-
-fn same_json(a: &Value, b: &Value) -> bool {
-    ucjson::to_string(a) == ucjson::to_string(b)
-}
-
-fn is_text(v: &Value, text: &str) -> bool {
-    v.as_str() == Some(text)
-}
-
-/// `map(users ?? [], (u) => u?.name)`: `None` when `users` isn't a list
-/// (ucode's `map` gives `null` then).
-fn user_names(tree: Option<&Node>) -> Option<Vec<Value>> {
-    match yaml::value(tree, "users") {
-        Value::Null => Some(Vec::new()),
-        Value::Array(items) => Some(
-            items
-                .iter()
-                .map(|u| uc::prop(Some(u), "name").cloned().unwrap_or(Value::Null))
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-/// The users the page shows (all but MilkFlint's own account).
-pub fn page_users(tree: Option<&Node>) -> Vec<Value> {
-    user_names(tree)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| !n.is_null() && !is_text(n, API_USER))
-        .collect()
-}
-
-/// The chain's settings that aren't as MilkFlint needs them. `address`: its
-/// web interface's (LAN:3000); `router_login`: whether MilkFlint's router
-/// login signs in to it.
-pub fn check_settings(tree: Option<&Node>, address: &str, router_login: bool) -> Vec<Issue> {
-    let Some(t) = tree else {
-        return vec![issue(
-            "file",
-            Value::Null,
-            Value::Null,
-            true,
-            "AdGuard Home\u{2019}s settings file is missing or unreadable.".to_owned(),
-        )];
-    };
-    let mut out = Vec::new();
-    where_issues(t, address, &mut out);
-    upstream_issues(t, &mut out);
-    user_issues(t, router_login, &mut out);
-    out
-}
-
-const fn issue(key: &'static str, have: Value, want: Value, breaks: bool, what: String) -> Issue {
-    Issue {
-        key,
-        have,
-        want,
-        breaks,
-        what,
-    }
-}
-
-/// `${v ?? none}`.
-fn text_or(v: &Value, none: &str) -> String {
-    if v.is_null() {
-        none.to_owned()
-    } else {
-        uc::template(Some(v))
-    }
-}
-
-/// Where it answers: its DNS port and addresses, its web interface, its
-/// DHCP server.
-fn where_issues(t: &Node, address: &str, out: &mut Vec<Issue>) {
-    let tree = Some(t);
-    let port = yaml::value(tree, "dns.port");
-    if !is_text(&port, "3053") {
-        let what = format!(
-            "Its DNS port is {}, not 3053: your devices\u{2019} lookups don\u{2019}t reach it.",
-            text_or(&port, "not set")
-        );
-        out.push(issue("dns.port", port, json!("3053"), true, what));
-    }
-    let binds = yaml::value(tree, "dns.bind_hosts");
-    if !same_json(&binds, &json!(["0.0.0.0"])) {
-        out.push(issue(
-            "dns.bind_hosts",
-            binds,
-            json!(["0.0.0.0"]),
-            true,
-            "It listens for DNS on chosen addresses only: lookups from some of your networks don\u{2019}t reach it.".to_owned(),
-        ));
-    }
-    let web = yaml::value(tree, "http.address");
-    if !is_text(&web, address) {
-        let what = format!(
-            "Its web interface is at {}, not {address}: it should be on the home network\u{2019}s address only.",
-            text_or(&web, "no address")
-        );
-        out.push(issue("http.address", web, json!(address), true, what));
-    }
-    if is_text(&yaml::value(tree, "dhcp.enabled"), "true") {
-        out.push(issue(
-            "dhcp.enabled",
-            json!("true"),
-            json!("false"),
-            true,
-            "Its DHCP server is on: the router already gives your devices their addresses, and two DHCP servers hand out clashing ones.".to_owned(),
-        ));
-    }
-}
-
-/// What it asks: dnsmasq only, for everything; its HTTPS server and cache.
-fn upstream_issues(t: &Node, out: &mut Vec<Issue>) {
-    let tree = Some(t);
-    let dnsmasq = json!([DNSMASQ]);
-    let ups = yaml::value(tree, "dns.upstream_dns");
-    let ups_file = yaml::value(tree, "dns.upstream_dns_file");
-    if !same_json(&ups, &dnsmasq) || (!ups_file.is_null() && !is_text(&ups_file, "")) {
-        out.push(issue(
-            "dns.upstream_dns",
-            ups,
-            dnsmasq.clone(),
-            true,
-            "Its upstream DNS servers were changed: lookups skip the DNS page\u{2019}s servers, the names on your network and rebinding protection.".to_owned(),
-        ));
-    }
-    let boot = yaml::value(tree, "dns.bootstrap_dns");
-    let fall = yaml::value(tree, "dns.fallback_dns");
-    let fall_len = if fall.is_null() {
-        Some(0)
-    } else {
-        uc_length(Some(&fall))
-    };
-    if !same_json(&boot, &dnsmasq) || fall_len.is_some_and(|n| n > 0) {
-        out.push(issue(
-            "dns.bootstrap_dns",
-            json!({ "bootstrap": boot, "fallback": fall }),
-            dnsmasq.clone(),
-            true,
-            "Its bootstrap or fallback DNS servers were changed: some lookups go out past the DNS page\u{2019}s servers.".to_owned(),
-        ));
-    }
-    let ptr = yaml::value(tree, "dns.local_ptr_upstreams");
-    if !same_json(&ptr, &dnsmasq)
-        || !is_text(&yaml::value(tree, "dns.use_private_ptr_resolvers"), "true")
-    {
-        out.push(issue(
-            "dns.local_ptr_upstreams",
-            ptr,
-            dnsmasq,
-            false,
-            "Its private reverse DNS servers were changed: it may not show your devices\u{2019} names.".to_owned(),
-        ));
-    }
-    if is_text(&yaml::value(tree, "tls.enabled"), "true") {
-        let https = yaml::value(tree, "tls.port_https");
-        if let Some(p @ ("443" | "80")) = https.as_str() {
-            let what = format!(
-                "Its HTTPS server uses port {p}, the router\u{2019}s own web interface\u{2019}s."
-            );
-            out.push(issue(
-                "tls.port_https",
-                https.clone(),
-                json!("0"),
-                true,
-                what,
-            ));
-        }
-    }
-    if is_text(&yaml::value(tree, "dns.cache_enabled"), "false") {
-        out.push(issue(
-            "dns.cache_enabled",
-            json!("false"),
-            json!("true"),
-            false,
-            "Its own cache is off: every lookup it lets through waits for the router\u{2019}s DNS, even one it answered a moment ago.".to_owned(),
-        ));
-    }
-}
-
-/// Its accounts: MilkFlint's own, and (without the router login) one of
-/// the household's.
-fn user_issues(t: &Node, router_login: bool, out: &mut Vec<Issue>) {
-    let users = user_names(Some(t));
-    let has_api = users
-        .as_ref()
-        .is_some_and(|u| u.iter().any(|n| is_text(n, API_USER)));
-    if router_login {
-        if !has_api {
-            out.push(issue(
-                "users.api",
-                Value::Null,
-                Value::Null,
-                true,
-                "MilkFlint\u{2019}s own account in it is gone: anyone on your network can open it, and this page can\u{2019}t sign you in or show its figures.".to_owned(),
-            ));
-        }
-        return;
-    }
-    if !has_api {
-        out.push(issue(
-            "users.api",
-            Value::Null,
-            Value::Null,
-            false,
-            "MilkFlint\u{2019}s own account in it is gone: this page can\u{2019}t show its figures.".to_owned(),
-        ));
-    }
-    let has_own = users
-        .as_ref()
-        .is_some_and(|u| u.iter().any(|n| !is_text(n, API_USER)));
-    if !has_own {
-        out.push(issue(
-            "users",
-            Value::Null,
-            Value::Null,
-            true,
-            "It has no account of yours: anyone on your network can open it. Set a user name and password below.".to_owned(),
-        ));
-    }
-}
-
-/// `want` as [`yaml::set`] takes it.
-fn repl_of(want: &Value) -> Repl {
-    match want {
-        Value::Array(items) => Repl::List(items.iter().map(|v| uc::template(Some(v))).collect()),
-        other => Repl::Raw(uc::template(Some(other))),
-    }
-}
-
-/// The users' block: each account but `name` that has a name and a
-/// password, then `name` with `hash` (`add_user`).
-pub fn add_user(text: &str, name: &str, hash: &str) -> String {
-    let tree = yaml::parse(text);
-    let mut block = vec!["users:".to_owned()];
-    // `for (let u in users)`: a list's items, an object's keys (text: no name)
-    if let Value::Array(users) = yaml::value(tree.as_ref(), "users") {
-        for u in &users {
-            let n = uc::prop(Some(u), "name").filter(|v| !v.is_null());
-            let p = uc::prop(Some(u), "password").filter(|v| !v.is_null());
-            if let (Some(n), Some(p)) = (n, p)
-                && !is_text(n, name)
-            {
-                block.push(format!("  - name: {}", yq(&uc::template(Some(n)))));
-                block.push(format!("    password: {}", yq(&uc::template(Some(p)))));
-            }
-        }
-    }
-    block.push(format!("  - name: {}", yq(name)));
-    block.push(format!("    password: {}", yq(hash)));
-    yaml::replace_users(text, tree.as_ref(), block)
-}
-
-/// The settings with each of `fixes` put back; `users.api` with `api_hash`
-/// (`users` can't be: the page asks for a password).
-pub fn repair_settings(text: &str, fixes: &[Issue], api_hash: Option<&str>) -> String {
-    let mut text = text.to_owned();
-    for f in fixes {
-        if f.want.is_null() && f.key != "users.api" {
-            continue;
-        }
-        let t = match f.key {
-            "dns.upstream_dns" => yaml::set(&text, f.key, &repl_of(&f.want)).and_then(|t| {
-                yaml::set(&t, "dns.upstream_dns_file", &Repl::Raw("\"\"".to_owned()))
-            }),
-            "dns.bootstrap_dns" => yaml::set(&text, f.key, &repl_of(&f.want))
-                .and_then(|t| yaml::set(&t, "dns.fallback_dns", &Repl::List(Vec::new()))),
-            "dns.local_ptr_upstreams" => yaml::set(&text, f.key, &repl_of(&f.want)).and_then(|t| {
-                yaml::set(
-                    &t,
-                    "dns.use_private_ptr_resolvers",
-                    &Repl::Raw("true".to_owned()),
-                )
-            }),
-            "users.api" => api_hash.map(|h| add_user(&text, API_USER, h)),
-            key => yaml::set(&text, key, &repl_of(&f.want)),
-        };
-        if let Some(t) = t.filter(|t| !t.is_empty()) {
-            text = t;
-        }
-    }
-    text
-}
-
-/// The settings with the users replaced: `user` with `hash` (none with the
-/// router login) and MilkFlint's own account, and the sessions' life to
-/// match (`set_users`).
-pub fn set_users(text: &str, user: Option<&str>, hash: Option<&str>, api_hash: &str) -> String {
-    let tree = yaml::parse(text);
-    let mut block = vec!["users:".to_owned()];
-    if let (Some(u), Some(h)) = (user, hash) {
-        block.push(format!("  - name: {}", yq(u)));
-        block.push(format!("    password: {}", yq(h)));
-    }
-    block.push(format!("  - name: {}", yq(API_USER)));
-    block.push(format!("    password: {}", yq(api_hash)));
-    let next = yaml::replace_users(text, tree.as_ref(), block);
-    let ttl = if user.is_some() {
-        SESSION_TTL_OWN
-    } else {
-        SESSION_TTL_ROUTER
-    };
-    yaml::set(&next, "http.session_ttl", &Repl::Raw(ttl.to_owned())).unwrap_or(next)
 }
 
 // ---- its figures -------------------------------------------------------------------
@@ -929,19 +452,14 @@ fn avg_ms(t: &Value) -> Value {
 /// A top list as it gives it (`[ { "example.com": 12 }, … ]`): the first
 /// `n` whose first key is a name and whose count is an integer.
 fn top_of(list: Option<&Value>, n: usize) -> Vec<Value> {
-    let mut out = Vec::new();
-    for e in list.and_then(Value::as_array).into_iter().flatten() {
-        if out.len() >= n {
-            break;
-        }
-        if let Some((k, v)) = e.as_object().and_then(|o| o.iter().next())
-            && !k.is_empty()
-            && (v.is_i64() || v.is_u64())
-        {
-            out.push(json!({ "name": uc::substr(k, 0, Some(253)), "count": v }));
-        }
-    }
-    out
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_object()?.iter().next())
+        .filter(|(k, v)| !k.is_empty() && (v.is_i64() || v.is_u64()))
+        .take(n)
+        .map(|(k, v)| json!({ "name": uc::substr(k, 0, Some(253)), "count": v }))
+        .collect()
 }
 
 /// A series' integers, anything else 0.
@@ -973,6 +491,7 @@ pub fn insights(s: &Map<String, Value>, at: i64) -> Value {
         })
         .collect();
     json!({
+        "running": true,
         "at": at,
         "unit": if is_days(s) { "days" } else { "hours" },
         "queries": queries,
@@ -986,16 +505,16 @@ pub fn insights(s: &Map<String, Value>, at: i64) -> Value {
 }
 
 /// `${a.address}/${a.mask}` for each of a list.
-fn prefixes(list: Option<&Value>) -> Vec<Value> {
+fn prefixes(list: Option<&Value>) -> Vec<String> {
     list.and_then(Value::as_array)
         .into_iter()
         .flatten()
         .map(|a| {
-            Value::String(format!(
+            format!(
                 "{}/{}",
                 uc::template(uc::prop(Some(a), "address")),
                 uc::template(uc::prop(Some(a), "mask"))
-            ))
+            )
         })
         .collect()
 }
@@ -1004,12 +523,9 @@ fn prefixes(list: Option<&Value>) -> Vec<Value> {
 /// the page.
 pub fn networks(firewall: Option<&Package>, ifaces: &[Value]) -> Vec<Value> {
     let mut inside: IndexMap<String, Value> = IndexMap::new();
-    for (_, z) in firewall.into_iter().flat_map(|f| f.of_type("zone")) {
-        if is(z.get("masq"), "1") || is(z.get("enabled"), "0") {
-            continue;
-        }
+    for z in zones::active(firewall).filter(|z| !zones::masquerades(z)) {
         let name = uci_value(z.get("name"));
-        for n in as_list(z.get("network")) {
+        for n in uci::as_list(z.get("network")) {
             drop(inside.insert(n, name.clone()));
         }
     }
@@ -1069,8 +585,8 @@ pub fn ruleset(
 ) -> String {
     let mut text =
         format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
-    text.push_str(&redirect::nft_set("home", "ifname", home, false));
-    text.push_str(&redirect::nft_set("intercept", "ifname", intercept, false));
+    text.push_str(&redirect::device_set("home", home));
+    text.push_str(&redirect::device_set("intercept", intercept));
     text.push_str("\tchain dstnat {\n");
     text.push_str("\t\ttype nat hook prerouting priority dstnat - 5; policy accept;\n");
     text.push_str("\t\tmeta l4proto { tcp, udp } th dport 53 iifname @home fib daddr type local counter redirect to :3053 comment \"MilkFlint: lookups to the router go to AdGuard Home\"\n");
@@ -1100,18 +616,8 @@ pub fn ruleset(
             .collect();
         let v4: Vec<String> = ids.iter().filter(|a| !a.contains(':')).cloned().collect();
         let v6: Vec<String> = ids.iter().filter(|a| a.contains(':')).cloned().collect();
-        text.push_str(&redirect::nft_set(
-            &format!("vpn4_{name}"),
-            "ipv4_addr",
-            &v4,
-            true,
-        ));
-        text.push_str(&redirect::nft_set(
-            &format!("vpn6_{name}"),
-            "ipv6_addr",
-            &v6,
-            true,
-        ));
+        text.push_str(&redirect::address_set(&format!("vpn4_{name}"), &v4, false));
+        text.push_str(&redirect::address_set(&format!("vpn6_{name}"), &v6, true));
     }
     if !tunnelled.is_empty() {
         text.push_str("\tchain vpn_guard {\n");
@@ -1134,10 +640,15 @@ pub fn ruleset(
     let served = tunnelled
         .iter()
         .find(|(_, _, w)| uc::prop(Some(*w), "source").and_then(Value::as_str) == Some("router"));
-    if let (Some((name, mark, _)), Some(uid)) = (served, vpn_uid) {
+    if let (Some((name, mark, w)), Some(uid)) = (served, vpn_uid) {
         text.push_str("\tchain vpn_out {\n");
         text.push_str("\t\ttype route hook output priority mangle; policy accept;\n");
         text.push_str("\t\tfib daddr type local return\n");
+        // WireGuard's outer UDP packet can retain the proxy socket's
+        // owner. Marking it again routes the transport back into itself.
+        if let Some(port @ 1..=65535) = w.get("wg_port").and_then(Value::as_u64) {
+            writeln!(text, "\t\tudp sport {port} counter return").unwrap_or(());
+        }
         writeln!(
             text,
             "\t\tmeta skuid {uid} meta mark set meta mark & 0x0fffffff | {mark:#010x} counter comment \"MilkFlint: the VPN devices' lookups go out through {name}\""
@@ -1156,492 +667,6 @@ fn mark_of(w: &Value) -> Option<u32> {
     let slot = vpn::parse_slot(&format!("{m}/{}", vpn::VPN_MASK))?;
     u32::from(slot).checked_mul(0x1000_0000)
 }
-
-// ---- the devices sent through the VPN ------------------------------------------------
-
-/// The name of tunnel `name`'s client in it: [`VPN_CLIENT`] for `wg_out`.
-pub fn vpn_client_name(name: &str) -> String {
-    if name == vpn::IFACE {
-        VPN_CLIENT.to_owned()
-    } else {
-        format!("Through the VPN {name} (MilkFlint)")
-    }
-}
-
-/// A tunnel's client's name ([`vpn_client_name`]), any tunnel's.
-pub fn is_vpn_client(name: &str) -> bool {
-    name == VPN_CLIENT
-        || name
-            .strip_prefix("Through the VPN ")
-            .and_then(|r| r.strip_suffix(" (MilkFlint)"))
-            .is_some_and(vpn::is_tunnel_name)
-}
-
-/// MilkFlint's own clients in it (the rest were made in its web interface).
-pub fn own_client(name: Option<&Value>) -> bool {
-    match name {
-        Some(Value::String(n)) => {
-            is_vpn_client(n)
-                || n == NOVPN_CLIENT
-                || n == ROUTER_CLIENT
-                || n.starts_with(DEVCTL_PREFIX)
-        }
-        _ => false,
-    }
-}
-
-/// What the VPN client page sends through a tunnel (`vpn_devices`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VpnDevices {
-    /// `all`, `only` or neither.
-    pub home: Option<&'static str>,
-    /// `only` those home devices.
-    pub macs: Vec<String>,
-    /// The devices a zone's rule leaves out (`!<mac>`; `wg_out`'s home
-    /// network also `wg_out_skip`'s): `all` but those.
-    pub skip: Vec<String>,
-    /// The guest zones (`None` for a source that's a list).
-    pub guests: Vec<Option<String>>,
-}
-
-/// Tunnel `t`'s devices, `None` with it off or for no one.
-///
-/// From its mark rules (`<tunnel>_mark_<zone>`, matched by the exact
-/// name, and their IPv6 twins): a rule's listed MACs, else its whole zone
-/// but its `!<mac>` ones.
-pub fn vpn_devices(cfg: &vpn::Configs, t: &vpn::Tunnel) -> Option<VpnDevices> {
-    if !cfg.on(t) {
-        return None;
-    }
-    let mut out = VpnDevices {
-        home: None,
-        macs: Vec::new(),
-        skip: Vec::new(),
-        guests: Vec::new(),
-    };
-    let lc = |l: Vec<String>| -> Vec<String> { l.iter().map(|m| m.to_ascii_lowercase()).collect() };
-    let rules: Vec<_> = cfg.mark_rules(t).collect();
-    for (zone, six, r) in &rules {
-        // a twin marks the same devices as its rule
-        if *six && rules.iter().any(|(z, s, _)| z == zone && !*s) {
-            continue;
-        }
-        let (only, not) = vpn::split_macs(&as_list(r.get("src_mac")));
-        match r.get("src") {
-            Some(UciValue::Single(s)) if s == "lan" => {
-                if only.is_empty() {
-                    out.home = Some("all");
-                    out.skip.extend(lc(not));
-                    if t.name == vpn::IFACE {
-                        out.skip.extend(lc(cfg.legacy_skip()));
-                    }
-                } else {
-                    out.home = Some("only");
-                    out.macs = lc(only);
-                }
-            }
-            Some(UciValue::Single(s)) if !s.is_empty() => {
-                out.skip.extend(lc(not));
-                if !out.guests.contains(&Some(s.clone())) {
-                    out.guests.push(Some(s.clone()));
-                }
-            }
-            Some(UciValue::List(_)) => out.guests.push(None),
-            _ => {}
-        }
-    }
-    out.skip = uniq(&out.skip);
-    (out.home.is_some() || !out.guests.is_empty()).then_some(out)
-}
-
-/// An entry's list of addresses (`ids`, `skip`) as text.
-fn strings_of(w: &Value, key: &str) -> Vec<String> {
-    uc::prop(Some(w), key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|v| uc::template(Some(v)))
-        .collect()
-}
-
-/// One of MilkFlint's VPN clients as it should be: its name, addresses
-/// and upstreams.
-pub type VpnClientPlan = (String, Vec<String>, Value);
-
-/// The VPN tunnels' clients as the monitor's `vpn` needs them.
-///
-/// One a tunnel in priority order (no addresses: not tunnelled), then the
-/// one for the devices they leave out ([`NOVPN_CLIENT`]). An address a
-/// client of its web interface has (`theirs`) stays theirs; one an
-/// earlier tunnel has stays its. Each entry gets its `conflicts`: the
-/// names of the clients of its web interface that have its addresses.
-pub fn vpn_plan(
-    vpn: &mut Map<String, Value>,
-    theirs: &IndexMap<String, Value>,
-    domain: &str,
-    direct: &[String],
-) -> Vec<VpnClientPlan> {
-    let tunnelled = |w: &Value| {
-        matches!(
-            uc::prop(Some(w), "state").and_then(Value::as_str),
-            Some("tunnel" | "forwarder" | "direct")
-        )
-    };
-    let free = |l: &[String]| -> Vec<String> {
-        l.iter()
-            .filter(|id| !theirs.get(*id).is_some_and(uc::truthy))
-            .cloned()
-            .collect()
-    };
-    let mut plan: Vec<VpnClientPlan> = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
-    let mut skips: Vec<String> = Vec::new();
-    for (name, w) in vpn.iter_mut() {
-        let tunnel = tunnelled(w);
-        let w_ids = strings_of(w, "ids");
-        let conflicts: Vec<Value> = if tunnel {
-            let names: Vec<Value> = w_ids
-                .iter()
-                .filter_map(|id| theirs.get(id))
-                .filter(|n| !n.is_null())
-                .cloned()
-                .collect();
-            uniq(&names)
-        } else {
-            Vec::new()
-        };
-        let upstreams = Value::Array(vpn_client_upstreams(w, domain, direct));
-        if let Value::Object(o) = w {
-            drop(o.insert("conflicts".to_owned(), Value::Array(conflicts)));
-        }
-        let ids: Vec<String> = if tunnel {
-            free(&w_ids)
-                .into_iter()
-                .filter(|id| !taken.contains(id))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        taken.extend(ids.iter().cloned());
-        if tunnel {
-            skips.extend(free(&strings_of(w, "skip")));
-        }
-        plan.push((vpn_client_name(name), ids, upstreams));
-    }
-    let novpn: Vec<String> = uniq(&skips)
-        .into_iter()
-        .filter(|a| !taken.contains(a))
-        .collect();
-    plan.push((NOVPN_CLIENT.to_owned(), novpn, json!([])));
-    plan
-}
-
-/// Tunnel `t` is down (`state`: its watcher's state file) with its kill
-/// switch off: its devices may use the router's own DNS meanwhile.
-pub fn tunnel_direct(cfg: &vpn::Configs, t: &vpn::Tunnel, state: Option<&str>) -> bool {
-    if cfg.killswitch(t) {
-        return false;
-    }
-    let st: Option<Value> = serde_json::from_str(state.unwrap_or("null")).ok();
-    st.as_ref()
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("up"))
-        .is_some_and(|up| loose_eq(up, &Value::Bool(false)))
-}
-
-/// Whether tunnel `t` would have the VPN dnsproxy's answers: on, with
-/// devices, and no forwarder of its own ("Use VPN's DNS" off; a WireGuard
-/// tunnel's on without servers too, as before there were several).
-fn wants_dnsproxy(cfg: &vpn::Configs, t: &vpn::Tunnel) -> bool {
-    cfg.vpn_dns_servers(t).is_none() && (t.kind == vpn::Kind::WireGuard || !cfg.use_vpn_dns(t))
-}
-
-/// The tunnel the VPN dnsproxy serves: the first in priority order that's
-/// on, has devices and wants it (`wants_dnsproxy`). The others without a
-/// forwarder use its normal upstreams.
-pub fn served(cfg: &vpn::Configs) -> Option<vpn::Tunnel> {
-    cfg.tunnels()
-        .into_iter()
-        .find(|t| wants_dnsproxy(cfg, t) && vpn_devices(cfg, t).is_some())
-}
-
-/// `vpn_upstreams`: whether the DNS page's servers answer through a VPN
-/// (only that counts here: the dnsproxy's arguments are the init's).
-pub fn vpn_upstreams_on(milkflint: Option<&Package>, dnsproxy: Option<&Package>) -> bool {
-    let mode = milkflint.and_then(|m| m.get("dns", "mode"));
-    if is(mode, "encrypted") && get_is(dnsproxy, "global", "enabled", "1") {
-        return !as_list(dnsproxy.and_then(|d| d.get("servers", "upstream"))).is_empty();
-    }
-    if is(mode, "static") {
-        return as_list(milkflint.and_then(|m| m.get("dns", "managed")))
-            .iter()
-            .any(|s| {
-                let (host, port) = s
-                    .split_once('#')
-                    .map_or((s.as_str(), None), |(h, p)| (h, Some(p)));
-                !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-                    && port.is_none_or(digits)
-            });
-    }
-    false
-}
-
-/// A tunnel's client's upstreams in it.
-///
-/// dnsmasq for the home domain and the direct sites, then its forwarder
-/// or the VPN dnsproxy (`port`; or, while the tunnel is down without a
-/// kill switch, the router's own DNS).
-pub fn vpn_client_upstreams(w: &Value, domain: &str, direct: &[String]) -> Vec<Value> {
-    let mut out = vec![json!(format!("[/{domain}/]{DNSMASQ}"))];
-    out.extend(direct.iter().map(|d| json!(format!("[/{d}/]{DNSMASQ}"))));
-    if uc::prop(Some(w), "state").and_then(Value::as_str) == Some("direct") {
-        out.push(json!(DNSMASQ));
-    } else {
-        let port = or_null(uc::prop(Some(w), "port"))
-            .map_or_else(|| VPN_PORT.to_string(), |p| uc::template(Some(p)));
-        out.push(json!(format!("127.0.0.1:{port}")));
-    }
-    out
-}
-
-/// An address's network (`net4`), for netifd's addresses.
-pub fn net4(addr: &str, bits: u64) -> Option<String> {
-    let ip: std::net::Ipv4Addr = addr.parse().ok()?;
-    let bits = u32::try_from(bits).ok().filter(|b| *b <= 32)?;
-    let mask = u32::MAX
-        .checked_shl(32_u32.saturating_sub(bits))
-        .unwrap_or(0);
-    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
-    Some(format!("{net}/{bits}"))
-}
-
-/// Whether an IPv4 address is in `a.b.c.d/n` (`in_subnet4`).
-pub fn in_subnet4(ip: &str, cidr: &str) -> bool {
-    if ip.contains(':') {
-        return false;
-    }
-    let Some((net, bits)) = cidr.split_once('/') else {
-        return false;
-    };
-    if !digits_dots(net) || !digits(bits) {
-        return false;
-    }
-    let n = |a: &str| -> Option<u64> {
-        a.split('.').try_fold(0_u64, |v, x| {
-            v.checked_mul(256)?.checked_add(
-                uc::to_number(x)
-                    .as_i64()
-                    .and_then(|i| u64::try_from(i).ok())?,
-            )
-        })
-    };
-    let Some(bits) = uc::int_text(bits)
-        .and_then(|b| u32::try_from(b).ok())
-        .filter(|b| *b <= 32)
-    else {
-        return false;
-    };
-    let size = 1_u64.checked_shl(32_u32.saturating_sub(bits)).unwrap_or(1);
-    match (n(ip), n(net)) {
-        (Some(a), Some(b)) => a.checked_div(size) == b.checked_div(size),
-        _ => false,
-    }
-}
-
-/// The subnets of a zone's networks that are up (`zone_subnets`).
-pub fn zone_subnets(
-    firewall: Option<&Package>,
-    zone: Option<&str>,
-    ifaces: &[Value],
-) -> Vec<String> {
-    let mut nets: Vec<String> = Vec::new();
-    for (_, z) in firewall.into_iter().flat_map(|f| f.of_type("zone")) {
-        if zone.is_some() && z.get_str("name") == zone {
-            nets.extend(as_list(z.get("network")));
-        }
-    }
-    let mut out = Vec::new();
-    for i in ifaces {
-        let Some(name) = uc::prop(Some(i), "interface").and_then(Value::as_str) else {
-            continue;
-        };
-        if !nets.iter().any(|n| n == name) || !uc::prop(Some(i), "up").is_some_and(uc::truthy) {
-            continue;
-        }
-        for a in uc::prop(Some(i), "ipv4-address")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let addr = uc::prop(Some(a), "address").and_then(Value::as_str);
-            let mask = uc::prop(Some(a), "mask").and_then(Value::as_u64);
-            if let Some(cidr) = addr.zip(mask).and_then(|(ip, bits)| net4(ip, bits)) {
-                out.push(cidr);
-            }
-        }
-        out.extend(
-            prefixes(uc::prop(Some(i), "ipv6-prefix-assignment"))
-                .iter()
-                .map(|p| uc::template(Some(p))),
-        );
-    }
-    out
-}
-
-/// The addresses the devices with these MACs use now (`addresses_of`):
-/// IPv4 from dnsmasq's leases, the fixed ones (dhcp host sections), and
-/// `ip neigh show`'s (IPv6's too, not link-local), sorted.
-pub fn addresses_of(
-    macs: &[String],
-    leases: &str,
-    dhcp: Option<&Package>,
-    neigh: &str,
-) -> Vec<String> {
-    let want: Vec<String> = macs.iter().map(|m| m.to_ascii_lowercase()).collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut add = |a: &str| {
-        if !a.is_empty() && !out.iter().any(|x| x == a) {
-            out.push(a.to_owned());
-        }
-    };
-    for line in leases.split('\n') {
-        let f: Vec<&str> = uc::trim(line)
-            .split([' ', '\t'])
-            .filter(|w| !w.is_empty())
-            .collect();
-        if let (Some(mac), Some(ip)) = (f.get(1), f.get(2))
-            && want.contains(&mac.to_ascii_lowercase())
-            && digits_dots(ip)
-        {
-            add(ip);
-        }
-    }
-    // every fixed address: a device has a host section on each network it has
-    // one on, and a section LuCI shared may hold several MACs in one value
-    for (_, h) in dhcp.into_iter().flat_map(|d| d.of_type("host")) {
-        for m in h.get("mac").map_or_else(Vec::new, UciValue::as_words) {
-            if let Some(ip) = h.get_str("ip")
-                && want.contains(&m.to_ascii_lowercase())
-                && digits_dots(ip)
-            {
-                add(ip);
-            }
-        }
-    }
-    // /^([0-9a-f:.]+) dev \S+ lladdr ([0-9a-f:]+)/
-    for line in neigh.split('\n') {
-        let Some((ip, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        if ip.is_empty()
-            || !ip
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b':' || b == b'.')
-        {
-            continue;
-        }
-        let Some(rest) = rest.strip_prefix("dev ") else {
-            continue;
-        };
-        let dev_len = rest
-            .bytes()
-            .take_while(|b| !b.is_ascii_whitespace())
-            .count();
-        if dev_len == 0 {
-            continue;
-        }
-        let Some(rest) = rest.get(dev_len..).and_then(|r| r.strip_prefix(" lladdr ")) else {
-            continue;
-        };
-        let len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b) || *b == b':')
-            .count();
-        let mac = rest.get(..len).unwrap_or_default();
-        if !mac.is_empty()
-            && want.iter().any(|w| w == mac)
-            && !ip.starts_with("fe80:")
-            && mac != "00:00:00:00:00:00"
-        {
-            add(ip);
-        }
-    }
-    out.sort();
-    out
-}
-
-/// A person on the Device control page with `SafeSearch` on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Person {
-    /// Their section (`devctl_xxxx`).
-    pub id: String,
-    /// Their name as AdGuard Home's client is called (their first device's
-    /// MAC when they have none).
-    pub name: String,
-    /// Their devices.
-    pub macs: Vec<String>,
-}
-
-/// `/^devctl_[a-z0-9]{4}$/`.
-fn is_person(name: &str) -> bool {
-    name.strip_prefix("devctl_").is_some_and(|s| {
-        s.len() == 4
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    })
-}
-
-/// Device control's people with `SafeSearch` on and devices.
-pub fn people(milkflint: Option<&Package>) -> Vec<Person> {
-    let mut out = Vec::new();
-    for (_, p) in milkflint.into_iter().flat_map(|m| m.of_type("person")) {
-        if !is(p.get("safesearch"), "1") || !is_person(&p.name) {
-            continue;
-        }
-        let macs: Vec<String> = as_list(p.get("device"))
-            .iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect();
-        let Some(first) = macs.first() else {
-            continue;
-        };
-        let name = p
-            .get("name")
-            .map_or_else(|| first.clone(), |v| uc::template(Some(&v.to_ucode())));
-        out.push(Person {
-            id: p.name.clone(),
-            name,
-            macs,
-        });
-    }
-    out
-}
-
-/// ucode's `uniq`: each once, in order.
-pub fn uniq<T: PartialEq + Clone>(items: &[T]) -> Vec<T> {
-    let mut out: Vec<T> = Vec::with_capacity(items.len());
-    for i in items {
-        if !out.contains(i) {
-            out.push(i.clone());
-        }
-    }
-    out
-}
-
-/// `sprintf('%J', sort([ ...ids ]))`: a client's addresses in a form two
-/// lists compare in.
-pub fn sorted_json(ids: Option<&Value>) -> String {
-    let mut v: Vec<Value> = ids.and_then(Value::as_array).cloned().unwrap_or_default();
-    milkflint_core::uc_sort::sort_by(&mut v, |a, b| {
-        uc::template(Some(a)).cmp(&uc::template(Some(b)))
-    });
-    ucjson::to_string(&Value::Array(v))
-}
-
-// ---- the health check, and its API's replies --------------------------------------------
 
 /// `healthcheck.adguardhome.test. A`, with `id`.
 pub fn healthcheck_query(id: u16) -> Vec<u8> {
@@ -1681,10 +706,7 @@ pub fn parse_reply(raw: &[u8]) -> Option<Reply> {
     let mut lines = head.split("\r\n");
     let status = status_of(lines.next().unwrap_or_default());
     let mut headers: IndexMap<String, String> = IndexMap::new();
-    for l in lines {
-        let Some((name, v)) = l.split_once(':').filter(|(n, _)| !n.is_empty()) else {
-            continue;
-        };
+    for (name, v) in lines.filter_map(|l| l.split_once(':')) {
         let name = name.to_ascii_lowercase();
         let v = v.trim_start_matches(' ');
         let joined = match headers.get(&name) {
@@ -1702,23 +724,14 @@ pub fn parse_reply(raw: &[u8]) -> Option<Reply> {
 
 /// `/^HTTP\/[0-9.]+ ([0-9]+)/`.
 fn status_of(line: &str) -> u64 {
-    let Some(rest) = line.strip_prefix("HTTP/") else {
-        return 0;
-    };
-    let v = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .count();
-    if v == 0 {
-        return 0;
-    }
-    let Some(rest) = rest.get(v..).and_then(|r| r.strip_prefix(' ')) else {
-        return 0;
-    };
-    let len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    rest.get(..len)
-        .filter(|d| !d.is_empty())
-        .map_or(0, |d| d.parse::<u64>().unwrap_or(u64::MAX))
+    line.strip_prefix("HTTP/")
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(version, _)| digits_dots(version))
+        .and_then(|(_, rest)| {
+            let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            rest.get(..len)?.parse().ok()
+        })
+        .unwrap_or(0)
 }
 
 /// `api()`'s reading of a 200 reply's body: its JSON, or `true` (empty, or
@@ -1817,19 +830,23 @@ mod tests {
     #[test]
     fn set_users_and_add_user() {
         let text = "http:\n  address: a\n  session_ttl: 1h\nusers:\n  - name: old\n    password: p\n  - name: milkflint\n    password: q\ndns:\n  port: 3053\n";
-        let t = set_users(text, Some("me"), Some("H"), "A");
+        let t = set_users(text, Some("me"), Some("H"), "A").unwrap();
         assert_eq!(
             t,
             "http:\n  address: a\n  session_ttl: 720h\nusers:\n  - name: \"me\"\n    password: \"H\"\n  - name: \"milkflint\"\n    password: \"A\"\ndns:\n  port: 3053\n"
         );
-        let t = add_user(text, "milkflint", "B");
+        let t = add_user(text, "milkflint", "B").unwrap();
         assert!(t.contains("users:\n  - name: \"old\"\n    password: \"p\"\n  - name: \"milkflint\"\n    password: \"B\"\ndns:"));
         // no users key: added at the end of the file's map
-        let t = set_users("dns:\n  port: 1\n", None, None, "A");
+        let t = set_users("dns:\n  port: 1\n", None, None, "A").unwrap();
         assert_eq!(
             t,
             "dns:\n  port: 1\nusers:\n  - name: \"milkflint\"\n    password: \"A\"\n"
         );
+        // partially parsed file with missing users key: refuses to splice mid-file
+        let partial = "http:\n  address: a\n- unexpected\nusers:\n  - name: old\n    password: p\n";
+        assert_eq!(set_users(partial, Some("me"), Some("H"), "A"), None);
+        assert_eq!(add_user(partial, "milkflint", "B"), None);
     }
 
     #[test]
@@ -1914,7 +931,7 @@ mod tests {
         assert!(!r.contains("vpn_guard"));
         let v = json!({ "wg_out": {
             "state": "tunnel", "mark": "0x10000000", "source": "router",
-            "ids": ["192.168.1.0/24", "fd00::/64"]
+            "ids": ["192.168.1.0/24", "fd00::/64"], "wg_port": 42918
         } });
         let r = ruleset(&[], &[], Some(&v), Some("854"));
         assert!(!r.contains("auto-merge"));
@@ -1926,6 +943,8 @@ mod tests {
         } });
         let ro = ruleset(&[], &[], Some(&overlap), Some("854"));
         assert!(!ro.contains("auto-merge"));
+        assert!(r.contains("udp sport 42918 counter return\n\t\tmeta skuid 854 meta mark set"));
+        assert!(!ro.contains("udp sport"));
         assert!(ro.contains("elements = { 192.168.1.0-192.168.2.255 }"));
         assert!(ro.contains("elements = { fd00::/64 }"));
         assert!(r.contains(
@@ -1989,7 +1008,7 @@ mod tests {
                 home: Some("all"),
                 macs: Vec::new(),
                 skip: vec!["aa:bb:cc:00:00:01".into(), "aa:bb:cc:00:00:02".into()],
-                guests: vec![Some("guest".into())],
+                guests: vec!["guest".into()],
             })
         );
         let w = c.tunnel("wg_out").unwrap();
@@ -2022,7 +1041,7 @@ mod tests {
         let mut vpn: Map<String, Value> = serde_json::from_value(json!({
             "wg_out": { "state": "tunnel", "port": 5455, "ids": ["192.168.1.7", "192.168.1.8"], "skip": [] },
             "ovpn_out": { "state": "forwarder", "port": 5456, "ids": ["192.168.1.0/24", "192.168.1.8", "192.168.9.0/24"],
-                          "skip": ["192.168.1.7", "192.168.1.20", "192.168.1.21"] },
+                          "skip": ["192.168.1.7", "192.168.1.20", "192.168.1.21", "192.168.8.20", "192.168.9.20", "fd00:8::20"] },
             "wg_out2": { "state": "automatic", "mark": "0x30000000" }
         }))
         .unwrap();
@@ -2054,7 +1073,8 @@ mod tests {
                     json!([])
                 ),
             ],
-            "an address wg_out has first stays its; theirs stay theirs"
+            "an address wg_out has first stays its; theirs stay theirs; one left \
+             out is only on the tunnel's own networks"
         );
         assert_eq!(vpn["ovpn_out"]["conflicts"], json!(["Kids"]));
         assert_eq!(vpn["wg_out"]["conflicts"], json!([]));
@@ -2078,7 +1098,7 @@ mod tests {
         let d = vpn_devices(&c, &t).unwrap();
         assert_eq!(d.home, Some("only"));
         assert_eq!(d.macs, vec!["aa:bb:cc:dd:ee:ff".to_owned()]);
-        assert_eq!(d.guests, vec![Some("guest".to_owned())]);
+        assert_eq!(d.guests, ["guest"]);
         assert!(!c.killswitch(&t));
         // ("follow" checks)
         assert!(tunnel_direct(&c, &t, Some("{\"up\":false}")));
@@ -2111,10 +1131,6 @@ mod tests {
             vec![json!("[/home/]127.0.0.1:53"), json!("127.0.0.1:5454")]
         );
         assert_eq!(net4("192.168.1.77", 24), Some("192.168.1.0/24".into()));
-        assert!(
-            in_subnet4("192.168.1.77", "192.168.1.0/24")
-                && !in_subnet4("192.168.2.1", "192.168.1.0/24")
-        );
         let leases = "1 aa:bb:cc:dd:ee:ff 192.168.1.50 laptop *\n";
         let neigh = "192.168.1.51 dev br-lan lladdr aa:bb:cc:dd:ee:ff STALE\nfe80::1 dev br-lan lladdr aa:bb:cc:dd:ee:ff STALE\nfd00::5 dev br-lan lladdr aa:bb:cc:dd:ee:ff REACHABLE\n";
         assert_eq!(
@@ -2253,6 +1269,220 @@ mod tests {
             "querylog:\n  dir_path: /mnt/usb/adguardhome\n"
         ));
         assert!(!uses_ram_querylog("dns:\n  port: 3053\n"));
+    }
+
+    /// What the page says of settings changed in its web interface, each
+    /// put back by a repair.
+    #[test]
+    fn each_changed_setting_is_found_and_put_back() {
+        let ours = yaml_config(None, None, "$2b$10$x", "192.168.1.1:3000");
+        for (from, to, key) in [
+            (
+                "  fallback_dns: []",
+                "  fallback_dns: 9.9.9.9",
+                "dns.bootstrap_dns",
+            ),
+            (
+                "  fallback_dns: []",
+                "  fallback_dns:\n    a: 1",
+                "dns.bootstrap_dns",
+            ),
+            (
+                "use_private_ptr_resolvers: true",
+                "use_private_ptr_resolvers: false",
+                "dns.local_ptr_upstreams",
+            ),
+            (
+                "dhcp:\n",
+                "tls:\n  enabled: true\n  port_https: 443\ndhcp:\n",
+                "tls.port_https",
+            ),
+        ] {
+            let text = ours.replace(from, to);
+            assert_ne!(text, ours);
+            let issues = check_settings(yaml::parse(&text).as_ref(), "192.168.1.1:3000", true);
+            let keys: Vec<_> = issues.iter().map(|i| i.key).collect();
+            assert_eq!(keys, [key], "{to}");
+            let fixed = repair_settings(&text, &issues, None);
+            let left = check_settings(yaml::parse(&fixed).as_ref(), "192.168.1.1:3000", true);
+            assert_eq!(left, Vec::<Issue>::new(), "{fixed}");
+        }
+        // another port for its HTTPS is its owner's choice
+        let https = "tls:\n  enabled: true\n  port_https: 8443\ndhcp:\n";
+        let text = ours.replace("dhcp:\n", https);
+        let issues = check_settings(yaml::parse(&text).as_ref(), "192.168.1.1:3000", true);
+        assert_eq!(issues, Vec::<Issue>::new());
+        // a router login that is off, and accounts that aren't a list
+        let text = ours.replace(
+            "users:\n  - name: \"milkflint\"\n    password: \"$2b$10$x\"\n",
+            "users: none\n",
+        );
+        let issues = check_settings(yaml::parse(&text).as_ref(), "192.168.1.1:3000", false);
+        let keys: Vec<_> = issues.iter().map(|i| (i.key, i.breaks)).collect();
+        assert_eq!(keys, [("users.api", false), ("users", true)]);
+    }
+
+    #[test]
+    fn values_as_ucode_compares_and_adds_them() {
+        for (a, b, same) in [
+            (json!(null), json!(null), true),
+            (json!(null), json!(false), false),
+            (json!([]), json!([]), false),
+            (json!(true), json!(1), true),
+            (json!("1"), json!(true), true),
+            (json!("0"), json!(false), true),
+            (json!("x"), json!(0), false),
+            (json!(true), json!(false), false),
+        ] {
+            assert_eq!(loose_eq(&a, &b), same, "{a} {b}");
+        }
+        let most = i64::MAX;
+        assert_eq!(
+            uc_add(&json!(most), &json!(1)),
+            json!(9.223_372_036_854_776e18)
+        );
+        assert_eq!(uc_add(&json!([1]), &json!(1)), Value::Null);
+    }
+
+    #[test]
+    fn what_other_files_say() {
+        let lan = |ip: &str| {
+            let net = pkg("network", &format!("config interface 'lan'\n{ip}"));
+            web_address(Some(&net))
+        };
+        assert_eq!(
+            lan("\tlist ipaddr '10.1.0.1/16'\n\tlist ipaddr '10.2.0.1/16'\n"),
+            "10.1.0.1:3000"
+        );
+        assert_eq!(lan("\toption ipaddr '10.3.0.1'\n"), "10.3.0.1:3000");
+        assert_eq!(lan("\toption proto 'dhcp'\n"), "192.168.1.1:3000");
+        // a figure without digits, and a program without one
+        assert_eq!(vm_rss_kb("VmRSS: \nVmRSS:\t12 kB\n"), Some(json!(12)));
+        assert_eq!(vm_rss_kb("Name:\tkthreadd\n"), None);
+        for passwd in [
+            "",
+            "adguardvpn:x:854\n",
+            "adguardvpn:x:none:1:\n",
+            "xadguardvpn:x:1:1:\n",
+        ] {
+            assert_eq!(passwd_uid(passwd, "adguardvpn"), None, "{passwd}");
+        }
+        assert_eq!(set_cookie_session("a=1; Path=/"), None);
+        assert_eq!(status_of("ICY 200 OK"), 0);
+        assert_eq!(status_of("HTTP/ 200"), 0);
+        assert_eq!(status_of("HTTP/1.0 OK"), 0);
+        let odd = parse_reply(b"HTTP/1.0 204 -\r\nno colon\r\nA: b\r\n\r\n").unwrap();
+        assert_eq!((odd.status, odd.headers.len()), (204, 1));
+        assert_eq!(own_address("192.168.1.1:3000"), Some("192.168.1.1"));
+        for theirs in ["192.168.1.1", "192.168.1.1:80", "[fd00::1]:3000", ":3000"] {
+            assert_eq!(own_address(theirs), None);
+        }
+        assert!(!own_client(None) && !own_client(Some(&json!(5))));
+    }
+
+    /// The inside networks it can tell devices of, and a zone's subnets:
+    /// only those that are up.
+    #[test]
+    fn networks_that_are_up() {
+        let fw = pkg(
+            "firewall",
+            "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\tlist network 'iot'\n\
+             config zone\n\toption name 'old'\n\toption enabled '0'\n\tlist network 'old'\n\
+             config zone\n\toption name 'wan'\n\toption masq '1'\n\tlist network 'wan'\n\
+             config zone\n\toption name 'modem'\n\toption masq6 'yes'\n\tlist network 'modem'\n",
+        );
+        let iface = |name: &str, up: bool, last: u8| {
+            json!({ "interface": name, "up": up,
+                "ipv4-address": [ { "address": format!("10.0.{last}.1"), "mask": 24 }, { "address": "bad", "mask": 24 } ],
+                "ipv6-prefix-assignment": [ { "address": format!("fd00:{last}::"), "mask": 64 } ] })
+        };
+        let ifaces = [
+            json!({ "up": true }),
+            iface("lan", true, 1),
+            iface("iot", false, 2),
+            iface("old", true, 3),
+            iface("wan", true, 4),
+            iface("modem", true, 5),
+        ];
+        let seen = networks(Some(&fw), &ifaces);
+        let names: Vec<_> = seen.iter().map(|n| &n["interface"]).collect();
+        assert_eq!(names, ["lan"]);
+        assert_eq!(seen[0]["ipv6"], json!(["fd00:1::/64"]));
+        assert_eq!(
+            zone_subnets(Some(&fw), "lan", &ifaces),
+            ["10.0.1.0/24", "fd00:1::/64"]
+        );
+    }
+
+    /// As its `findByIP` does (`internal/client/index.go`): `netip.Addr`
+    /// against `netip.Addr`, or `netip.Prefix.Contains`.
+    #[test]
+    fn a_client_has_its_addresses_and_those_in_its_networks() {
+        for (id, ip) in [
+            ("192.168.1.7", "192.168.1.7"),
+            ("192.168.1.0/24", "192.168.1.77"),
+            ("192.168.1.9/24", "192.168.1.77"),
+            ("0.0.0.0/0", "192.0.2.1"),
+            ("192.168.1.7/32", "192.168.1.7"),
+            ("fd00::1", "fd00::1"),
+            ("FD00:0:0::1", "fd00::1"),
+            ("fd00:1::/64", "fd00:1::ffff:0:1"),
+            ("FD00:1:0:0::/64", "fd00:1::1"),
+            ("2001:db8::/29", "2001:dbf::1"),
+            ("::/0", "2001:db8::1"),
+        ] {
+            assert!(identifies(id, ip), "{ip} is {id}'s");
+        }
+        for (id, ip) in [
+            ("192.168.1.7", "192.168.1.8"),
+            ("192.168.1.0/24", "192.168.2.1"),
+            ("192.168.1.0/33", "192.168.1.1"),
+            ("192.168.1.0/x", "192.168.1.0"),
+            ("fd00:1::/64", "fd00::11"),
+            ("fd00:1::/64", "fd00:1:0:1::1"),
+            ("fd00:1::/129", "fd00:1::"),
+            ("::/0", "192.0.2.1"),
+            ("0.0.0.0/0", "fd00::1"),
+            ("02:00:00:00:00:01", "192.168.1.1"),
+            ("192.168.1.0/24", "laptop"),
+        ] {
+            assert!(!identifies(id, ip), "{ip} isn't {id}'s");
+        }
+    }
+
+    /// Rules that mark no one zone's devices are for no device.
+    #[test]
+    fn a_tunnel_for_no_one() {
+        let net = "config interface 'wg_out'\n\toption proto 'wireguard'\n";
+        for src in ["", "\tlist src 'lan'\n"] {
+            let fw = format!("config rule 'wg_out_mark_lan'\n{src}\toption target 'MARK'\n");
+            let c = vpn_cfg(net, &fw, "");
+            assert_eq!(vpn_devices(&c, &c.tunnel("wg_out").unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn neighbours_that_are_not_devices() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        let neigh = format!(
+            "192.168.1.5 dev br-lan  FAILED\nx dev br-lan lladdr {mac} STALE\n\
+             fe80::1 dev br-lan lladdr {mac} STALE\n192.168.1.6 dev br-lan lladdr {mac} STALE\n"
+        );
+        let of = |mac: &str| addresses_of(&[mac.to_owned()], "", None, &neigh);
+        assert_eq!(of(mac), ["192.168.1.6"]);
+        let none = format!("192.168.1.7 dev br-lan lladdr 00:00:00:00:00:00 NOARP\n{neigh}");
+        let zero = "00:00:00:00:00:00".to_owned();
+        assert_eq!(addresses_of(&[zero], "", None, &none), Vec::<String>::new());
+    }
+
+    #[test]
+    fn people_without_devices_are_left_out() {
+        let mf = pkg(
+            "milkflint",
+            "config person 'devctl_aaaa'\n\toption safesearch '1'\n\
+             config person 'devctl_bbbb'\n\toption safesearch '0'\n\tlist device '02:00:00:00:00:01'\n",
+        );
+        assert_eq!(people(Some(&mf)), Vec::<Person>::new());
     }
 
     mod props {

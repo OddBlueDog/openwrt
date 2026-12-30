@@ -23,7 +23,7 @@ mod tests;
 
 use core::fmt;
 use core::time::Duration;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -304,6 +304,23 @@ impl<'t> Uclient<'t> {
 /// Octets read off the pipe at a time.
 const PIECE: usize = 64 * 1024;
 
+/// Hands all of `out` to `body`.
+pub(crate) fn read_all(
+    mut out: impl Read,
+    body: &mut Body<'_>,
+    take: &mut dyn FnMut(&[u8]),
+) -> Result<(), Failure> {
+    let mut buffer = vec![0_u8; PIECE];
+    loop {
+        match out.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => body.feed(buffer.get(..count).unwrap_or_default(), take)?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(Failure::Start(error)),
+        }
+    }
+}
+
 impl Fetcher for Uclient<'_> {
     fn fetch(&mut self, url: &str, take: &mut dyn FnMut(&[u8])) -> Result<u64, Failure> {
         let silence = self.limits.silence.as_secs().max(1).to_string();
@@ -318,24 +335,11 @@ impl Fetcher for Uclient<'_> {
             .spawn()
             .map_err(Failure::Start)?;
         let mut body = Body::new(self.limits, self.now);
-        let mut buffer = vec![0_u8; PIECE];
-        let read = child.stdout.take().map_or_else(
-            || {
-                Err(Failure::Start(std::io::Error::other(
-                    "no output from the fetching program",
-                )))
-            },
-            |mut out| loop {
-                match out.read(&mut buffer) {
-                    Ok(0) => break Ok(()),
-                    Ok(count) => {
-                        body.feed(buffer.get(..count).unwrap_or_default(), take)?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => break Err(Failure::Start(error)),
-                }
-            },
-        );
+        let read = child
+            .stdout
+            .take()
+            .ok_or_else(|| Failure::Start(ErrorKind::BrokenPipe.into()))
+            .and_then(|out| read_all(out, &mut body, take));
         if read.is_err() {
             // stopped before its end: it is not waited for to finish
             drop(child.kill());

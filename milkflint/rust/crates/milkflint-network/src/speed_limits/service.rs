@@ -3,12 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::io;
 use std::time::Duration;
 
 use milkflint_core::fs::FileLock;
-use milkflint_sys::uci::Uci;
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
+use milkflint_sys::{Cmd, Host, Output, Root, Runner, uci};
 use serde_json::{Value, json};
 
 use super::model::{self, NetDev, Plan, Qdisc, Settings};
@@ -17,8 +16,6 @@ use super::model::{self, NetDev, Plan, Qdisc, Settings};
 pub const TC: &str = "/sbin/tc";
 /// ip.
 pub const IP: &str = "/sbin/ip";
-/// logger.
-pub const LOGGER: &str = "/usr/bin/logger";
 /// What the last run put in place.
 pub const STATE: &str = "/var/run/milkflint/speed-limits.json";
 /// Held for a run: hotplug events come in bursts.
@@ -26,51 +23,26 @@ pub const LOCK: &str = "/var/run/milkflint/speed-limits.lock";
 /// The log's tag.
 const TAG: &str = "milkflint-speed-limits";
 
-/// Files and programs: the router's, or a test's.
-#[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    /// Files.
-    pub root: Root,
-    /// Programs.
-    pub runner: Arc<R>,
-}
-
-impl Env<SystemRunner> {
-    /// The router's.
-    pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-        }
+/// `prog -force -batch -` with `lines` on stdin: `None` when it all went
+/// in, else what it said went wrong.
+async fn batch<R: Runner>(host: &Host<R>, prog: &str, lines: &str) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let cmd = Cmd::new(prog)
+        .args(["-force", "-batch", "-"])
+        .stdin(lines.as_bytes().to_vec())
+        .timeout(Duration::from_secs(30));
+    match host.run(cmd).await {
+        Some(o) if o.success() => None,
+        Some(o) => Some(o.stderr_text()),
+        None => Some(format!("{prog} couldn't run")),
     }
 }
 
-impl<R: Runner> Env<R> {
-    async fn run(&self, cmd: Cmd) -> Option<milkflint_sys::Output> {
-        self.runner.run(cmd).await.ok()
-    }
-
-    /// `logger -t milkflint-speed-limits msg` (the Logs page shows it).
-    pub async fn log(&self, msg: &str) {
-        drop(self.run(Cmd::new(LOGGER).args(["-t", TAG, msg])).await);
-    }
-
-    /// `prog -force -batch -` with `lines` on stdin: `None` when it all
-    /// went in, else what it said went wrong.
-    async fn batch(&self, prog: &str, lines: &str) -> Option<String> {
-        if lines.is_empty() {
-            return None;
-        }
-        let cmd = Cmd::new(prog)
-            .args(["-force", "-batch", "-"])
-            .stdin(lines.as_bytes().to_vec())
-            .timeout(Duration::from_secs(30));
-        match self.run(cmd).await {
-            Some(o) if o.success() => None,
-            Some(o) => Some(o.stderr_text()),
-            None => Some(format!("{prog} couldn't run")),
-        }
-    }
+/// A line for the Logs page.
+async fn log<R: Runner>(host: &Host<R>, msg: &str) {
+    host.log(TAG, &format!("speed limits: {msg}")).await;
 }
 
 /// What the last run left in place, from [`STATE`].
@@ -152,10 +124,12 @@ pub fn netdevs(root: &Root) -> BTreeMap<String, NetDev> {
 
 /// The settings, and the device names on the internet side, from the
 /// configs.
-pub fn configs(root: &Root) -> (Settings, BTreeSet<String>) {
-    let uci = Uci::new(root.clone());
-    let load = |p: &str| uci.load(p).ok().flatten();
-    let (milkflint, firewall, network) = (load("milkflint"), load("firewall"), load("network"));
+pub fn configs<R>(host: &Host<R>) -> (Settings, BTreeSet<String>) {
+    let (milkflint, firewall, network) = (
+        host.uci("milkflint"),
+        host.uci("firewall"),
+        host.uci("network"),
+    );
     (
         model::settings(milkflint.as_ref(), firewall.as_ref()),
         model::wan_devices(network.as_ref(), firewall.as_ref()),
@@ -268,11 +242,31 @@ pub struct Outcome {
     pub errors: Vec<String>,
 }
 
+impl Outcome {
+    /// A run that changed nothing.
+    const fn untouched(plan: Plan, errors: Vec<String>) -> Self {
+        Self {
+            plan,
+            steps: None,
+            errors,
+        }
+    }
+}
+
 /// One run: `clear` takes everything away whatever the settings; `dry`
-/// only works out what it would do.
-pub async fn run<R: Runner>(env: &Env<R>, clear: bool, dry: bool) -> Outcome {
-    let was = State::from_json(env.root.read_json(STATE).as_ref());
-    let (mut settings, wan) = configs(&env.root);
+/// only works out what it would do. Settings that can't be read don't say
+/// that there are no limits: those in place stay.
+pub async fn run<R: Runner>(host: &Host<R>, clear: bool, dry: bool) -> Outcome {
+    if !clear
+        && !dry
+        && let Some(e) = uci::unreadable(&host.root, &["milkflint", "firewall", "network"])
+    {
+        let stay = "couldn't read the settings, so the limits in place stay";
+        log(host, &format!("{stay}: {e}")).await;
+        return Outcome::untouched(Plan::default(), vec![e.to_string()]);
+    }
+    let was = State::from_json(host.root.read_json(STATE).as_ref());
+    let (mut settings, wan) = configs(host);
     if clear {
         settings.limits.clear();
     }
@@ -280,30 +274,34 @@ pub async fn run<R: Runner>(env: &Env<R>, clear: bool, dry: bool) -> Outcome {
     if model::off_reason(&settings).is_some() && was.ports.is_empty() && was.ifbs.is_empty() {
         let plan = model::plan(&settings, &model::Lan::default(), &BTreeSet::new());
         if !dry && plan.summary != was.summary && !was.summary.is_empty() {
-            env.log(&format!("speed limits: {}", plan.summary)).await;
-            write_state(
-                env,
+            log(host, &plan.summary).await;
+            drop(write_state(
+                host,
                 &State {
                     summary: plan.summary.clone(),
                     ..State::default()
                 },
-            );
+            ));
         }
-        return Outcome {
-            plan,
-            steps: None,
-            errors: Vec::new(),
-        };
+        return Outcome::untouched(plan, Vec::new());
     }
-    let route = env.root.read_or_empty("/proc/net/route");
-    let route6 = env.root.read_or_empty("/proc/net/ipv6_route");
-    let devs = netdevs(&env.root);
+    let route = host.root.read_or_empty("/proc/net/route");
+    let route6 = host.root.read_or_empty("/proc/net/ipv6_route");
+    let devs = netdevs(&host.root);
     let lan = model::lan(&model::routes(&route, &route6), &devs, &wan);
-    let shown = env
+    let shown = host
         .run(Cmd::new(TC).args(["-j", "qdisc", "show"]))
         .await
-        .map_or_default(|o| o.stdout_text());
-    let qdiscs = model::qdiscs(&shown);
+        .filter(Output::success)
+        .and_then(|o| model::qdiscs(&o.stdout_text()));
+    // without the list, filters of the last run's would be left behind while
+    // the queues they redirect to go
+    let Some(qdiscs) = shown else {
+        let error = format!("{TC}: couldn't list the queues, so nothing was changed");
+        log(host, &error).await;
+        let plan = model::plan(&settings, &lan, &BTreeSet::new());
+        return Outcome::untouched(plan, vec![error]);
+    };
     let plan = model::plan(&settings, &lan, &taken(&lan, &was, &qdiscs));
     let steps = steps(&plan, &was, &devs, &qdiscs);
     if dry {
@@ -315,22 +313,46 @@ pub async fn run<R: Runner>(env: &Env<R>, clear: bool, dry: bool) -> Outcome {
     }
     let mut errors = Vec::new();
     if let Some(s) = &steps {
-        write_state(env, &s.during);
-        for (prog, lines) in [(IP, &s.links), (TC, &s.tc), (IP, &s.unlinks)] {
-            if let Some(e) = env.batch(prog, lines).await {
+        // taking limits away can't leave anything the last state hasn't got
+        if let Err(e) = write_state(host, &s.during)
+            && !plan.setup.is_empty()
+        {
+            let error = format!("couldn't write {STATE}: {e}, so nothing was changed");
+            log(host, &error).await;
+            return Outcome {
+                plan,
+                steps,
+                errors: vec![error],
+            };
+        }
+        for (prog, lines) in [(IP, &s.links), (TC, &s.tc)] {
+            if let Some(e) = batch(host, prog, lines).await {
                 errors.push(format!("{prog}: {}", short(&e)));
             }
         }
+        // a filter left on a port may still redirect to an old ifb, and with
+        // that gone the kernel drops what it redirects
+        if errors.is_empty()
+            && let Some(e) = batch(host, IP, &s.unlinks).await
+        {
+            errors.push(format!("{IP}: {}", short(&e)));
+        }
         let mut after = s.after.clone();
         if !errors.is_empty() {
-            after.setup.clear();
+            // some of the old may be there still: the next run takes it off
+            after = State {
+                summary: after.summary,
+                ..s.during.clone()
+            };
         }
-        write_state(env, &after);
+        // not written: the state from before the batches has the next run do
+        // it all again
+        drop(write_state(host, &after));
         if after.summary != was.summary {
-            env.log(&format!("speed limits: {}", after.summary)).await;
+            log(host, &after.summary).await;
         }
         for e in &errors {
-            env.log(&format!("speed limits: {e}")).await;
+            log(host, e).await;
         }
     }
     Outcome {
@@ -340,23 +362,20 @@ pub async fn run<R: Runner>(env: &Env<R>, clear: bool, dry: bool) -> Outcome {
     }
 }
 
-fn write_state<R: Runner>(env: &Env<R>, s: &State) {
-    drop(env.root.write_json(STATE, &s.to_json(), 0o644));
+fn write_state<R>(host: &Host<R>, s: &State) -> io::Result<()> {
+    host.root.write_json(STATE, &s.to_json(), 0o644)
 }
 
 /// [`run`] under [`LOCK`], so runs from a burst of hotplug events take
 /// turns.
-pub async fn locked_run<R: Runner>(env: &Env<R>, clear: bool, dry: bool) -> Outcome {
-    let path = env.root.path(LOCK);
-    if let Some(dir) = path.parent() {
-        drop(std::fs::create_dir_all(dir));
-    }
+pub async fn locked_run<R: Runner>(host: &Host<R>, clear: bool, dry: bool) -> Outcome {
+    host.root.mkdir_all("/var/run/milkflint");
     let lock = if dry {
         None
     } else {
-        FileLock::acquire(&path).ok()
+        FileLock::acquire(&host.root.path(LOCK)).ok()
     };
-    let out = run(env, clear, dry).await;
+    let out = run(host, clear, dry).await;
     drop(lock);
     out
 }

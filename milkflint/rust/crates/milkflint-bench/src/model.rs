@@ -109,11 +109,6 @@ pub fn valid_member_id(s: &str) -> bool {
         .is_some_and(|d| (1..=4).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// [`valid_member_id`] of a value.
-pub fn valid_member_value(v: &Value) -> bool {
-    v.as_str().is_some_and(valid_member_id)
-}
-
 /// A run's id: 12 lower-case hex digits.
 pub fn valid_run_id(s: &str) -> bool {
     s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -146,10 +141,9 @@ pub fn valid_host(s: &str) -> bool {
         return false;
     }
     let labels: Vec<&[u8]> = s.as_bytes().split(|b| *b == b'.').collect();
-    let Some((last, rest)) = labels.split_last() else {
-        return false;
-    };
-    !rest.is_empty() && rest.iter().all(|l| label_ok(l, false)) && label_ok(last, true)
+    labels.split_last().is_some_and(|(last, rest)| {
+        !rest.is_empty() && rest.iter().all(|l| label_ok(l, false)) && label_ok(last, true)
+    })
 }
 
 /// Lower-case hex of `bytes` (`random_hex`).
@@ -208,10 +202,9 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 
 /// `v != secret` for a value that may not be text (`null != x`).
 pub fn secret_matches(v: &Value, secret: &Value) -> bool {
-    match (v.as_str(), secret.as_str()) {
-        (Some(a), Some(b)) => same_secret(a, b),
-        _ => false,
-    }
+    v.as_str()
+        .zip(secret.as_str())
+        .is_some_and(|(a, b)| same_secret(a, b))
 }
 
 /// `sprintf('%.0f', t)`: the heartbeat's text.
@@ -252,9 +245,6 @@ pub fn paired(run: &Value, one: &str, other: &str) -> bool {
         .iter()
         .any(|p| {
             let pair = uv::get(p, "pair");
-            if !uv::truthy(pair) {
-                return false;
-            }
             let (x, y) = (uv::at(pair, 0), uv::at(pair, 1));
             (uv::is(x, one) && uv::is(y, other)) || (uv::is(x, other) && uv::is(y, one))
         })
@@ -494,14 +484,10 @@ pub fn checked_schedule(s: &Value, members: &Map<String, Value>) -> Result<Value
 /// bench's run.
 pub fn run_summary(id: &str, meta: &Value, end: &Value, bytes: u64, current: bool) -> Value {
     let schedule = uv::get(meta, "schedule");
-    let members = match uv::get(meta, "members") {
-        Value::Null => Value::Array(Vec::new()),
-        Value::Array(list) => {
-            Value::Array(list.iter().map(|m| uv::get(m, "name").clone()).collect())
-        }
-        // ucode's map() of anything but a list
-        _ => Value::Null,
-    };
+    let members: Vec<&Value> = uv::list(uv::get(meta, "members"))
+        .iter()
+        .map(|m| uv::get(m, "name"))
+        .collect();
     json!({
         "id": id, "bench": uv::get(meta, "bench_name"), "plan": uv::get(schedule, "name"),
         "dry": uv::get(schedule, "dry"), "created_wall": uv::get(meta, "created_wall"),
@@ -513,7 +499,7 @@ pub fn run_summary(id: &str, meta: &Value, end: &Value, bytes: u64, current: boo
 /// A page of a stored run's part read from byte `from`: the whole lines in
 /// `chunk` (up to [`PAGE_BYTES`] read) and where the next page starts
 /// (`null`: the end).
-pub fn page(chunk: &[u8], from: i64) -> Value {
+pub fn page(chunk: &[u8], from: u64) -> Value {
     if chunk.is_empty() {
         return json!({ "lines": [], "next": null });
     }
@@ -530,7 +516,7 @@ pub fn page(chunk: &[u8], from: i64) -> Value {
         .map(|l| Value::from(String::from_utf8_lossy(l).into_owned()))
         .collect();
     let next = if full {
-        Value::from(from.saturating_add(i64::try_from(cut).unwrap_or(i64::MAX)))
+        Value::from(from.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX)))
     } else {
         Value::Null
     };
@@ -559,17 +545,19 @@ pub fn join_args(name: &Value, platform: &Value) -> Option<&'static str> {
     None
 }
 
+/// `/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/`.
+pub fn dotted(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// An address the CGI may give: IPv4's digits and dots, or IPv6's.
 pub fn valid_ip(s: &str) -> bool {
-    let v4 = {
-        let parts: Vec<&str> = s.split('.').collect();
-        parts.len() == 4
-            && parts
-                .iter()
-                .all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
-    };
     let v6 = (2..=39).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
-    v4 || v6
+    dotted(s) || v6
 }
 
 /// A browser's user agent as kept: control characters out, 200 bytes at
@@ -659,7 +647,10 @@ mod tests {
         assert_eq!(typed_code("o il-O"), "0110");
         assert_eq!(token_from(&[0xfb; 16]), "-_v7-_v7-_v7-_v7-_v7-w");
         assert_eq!(hex(&[0, 0xab]), "00ab");
-        assert!(same_secret("abc", "abc") && !same_secret("abc", "abd") && !same_secret("a", "ab"));
+        assert!(same_secret("abc", "abc"));
+        for other in ["abd", "acb", "ab"] {
+            assert!(!same_secret("abc", other), "{other}");
+        }
         assert_eq!(ms_text(2.5), "2");
         assert_eq!(ms_text(3.5), "4");
         assert_eq!(ms_text(12_345.678), "12346");
@@ -699,6 +690,31 @@ mod tests {
         );
         let bad = |s: Value| checked_schedule(&s, &m).unwrap_err();
         assert_eq!(bad(json!([])), "invalid schedule");
+        for (field, value, why) in [
+            ("label", json!(""), "invalid phase label"),
+            ("roles", json!([]), "invalid roles"),
+            ("streams", json!(9), "invalid streams"),
+            ("dir", json!("up"), "invalid direction"),
+        ] {
+            let mut phase = json!({ "kind": "idle", "start": 0, "dur": 3000 });
+            phase[field] = value;
+            assert_eq!(bad(json!({ "phases": [phase] })), why);
+        }
+        for (field, value, why) in [
+            ("options", json!([]), "invalid options"),
+            ("options", json!({ "endpoint": "x" }), "invalid endpoint"),
+            (
+                "options",
+                json!({ "latency": "x" }),
+                "invalid latency target",
+            ),
+            ("options", json!({ "custom_sites": ["x"] }), "invalid sites"),
+            ("name", json!(""), "invalid plan name"),
+        ] {
+            let mut s = json!({ "phases": [{ "kind": "idle", "start": 0, "dur": 3000 }] });
+            s[field] = value;
+            assert_eq!(bad(s), why);
+        }
         assert_eq!(bad(json!({ "phases": [] })), "invalid phases");
         assert_eq!(bad(json!({ "phases": [{ "kind": "x" }] })), "invalid phase");
         assert_eq!(
@@ -741,6 +757,25 @@ mod tests {
         );
         let long = json!({ "phases": [{ "kind": "idle", "start": 0, "dur": 3000 }], "x": "y".repeat(25000) });
         assert_eq!(bad(long), "the schedule is too long");
+    }
+
+    #[test]
+    fn a_stored_run_in_short() {
+        let meta = json!({ "members": [{ "name": "Mac" }, 5], "schedule": { "name": "p" } });
+        let s = run_summary("0a1b2c3d4e5f", &meta, &Value::Null, 7, true);
+        assert_eq!(
+            (&s["members"], &s["plan"], &s["bytes"], &s["current"]),
+            (&json!(["Mac", null]), &json!("p"), &json!(7), &json!(true))
+        );
+        // a file someone else wrote
+        let s = run_summary(
+            "0a1b2c3d4e5f",
+            &json!({ "members": 5 }),
+            &Value::Null,
+            7,
+            true,
+        );
+        assert_eq!(s["members"], json!([]));
     }
 
     #[test]

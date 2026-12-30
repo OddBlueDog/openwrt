@@ -1,6 +1,7 @@
 //! The sanitiser against providers' files and hostile ones.
 
 use proptest::prelude::*;
+use std::fmt::Write as _;
 
 use super::*;
 
@@ -548,6 +549,21 @@ fn files_named_come_from_what_the_page_passed() {
 }
 
 #[test]
+fn an_option_that_says_inline_has_its_block() {
+    let block = |tag: &str, text: &str| format!("<{tag}>\n{text}\n</{tag}>\n");
+    let blocks = block("ca", CA.trim_end()) + &block("tls-auth", TA.trim_end());
+    let i = ok(&format!(
+        "remote a\nca [inline]\ntls-auth [inline] 1\n{blocks}"
+    ));
+    let same = ok(&format!("remote a\nkey-direction 1\n{blocks}"));
+    assert_eq!(kept(&i), kept(&same));
+    assert_eq!(i.dropped, same.dropped);
+    // one without its block has nothing to go by
+    let r = sanitise("ovpn_out", "remote a\nca [inline]\n", &no_files()).unwrap_err();
+    assert_eq!((r.code, r.line), ("missing-file", Some(2)));
+}
+
+#[test]
 fn credentials_become_the_tunnels() {
     let i = ok("remote a\n<auth-user-pass>\nalice\ns3cr3t pass\n</auth-user-pass>\n");
     assert!(i.auth);
@@ -749,6 +765,232 @@ fn argument_counts() {
 }
 
 #[test]
+fn options_kept_with_as_many_words_as_openvpn_takes() {
+    for (name, min, max, in_connection) in [
+        ("remote-cert-ku", 1, 8, false),
+        ("dns", 1, 15, false),
+        ("connect-retry-max", 1, 1, true),
+        ("connect-timeout", 1, 1, true),
+        ("server-poll-timeout", 1, 1, true),
+        ("tun-mtu-extra", 1, 1, true),
+        ("link-mtu", 1, 1, true),
+        ("http-proxy-option", 1, 3, true),
+    ] {
+        let line = |n: usize| format!("{name}{}", " 1".repeat(n));
+        for n in [min, max] {
+            let i = ok(&format!("client\nremote a\n{}\n", line(n)));
+            assert!(kept(&i).contains(&line(n)), "{}", line(n));
+            assert!(i.dropped.is_empty(), "{}", line(n));
+        }
+        // (one word more than `dns` takes is more than any line may have)
+        for n in [min - 1, max + 1].into_iter().filter(|n| *n < 16) {
+            let i = ok(&format!("client\nremote a\n{}\n", line(n)));
+            assert!(!kept(&i).contains(&line(n)), "{}", line(n));
+            assert_eq!(i.dropped, [name], "{}", line(n));
+        }
+        let i = ok(&format!(
+            "client\n<connection>\nremote a\n{}\n</connection>\n",
+            line(min)
+        ));
+        assert_eq!(kept(&i).contains(&line(min)), in_connection, "{name}");
+    }
+}
+
+#[test]
+fn the_longest_line_and_the_largest_file() {
+    // as OpenVPN reads them: OPTION_LINE_SIZE, less its NUL and newline
+    assert_eq!((MAX_LINE, MAX_CONFIG), (254, 65_536));
+
+    let option = |len: usize| format!("verify-x509-name {}", "x".repeat(len - 17));
+    let i = ok(&format!("remote a\n{}\n", option(MAX_LINE)));
+    assert!(kept(&i).contains(&option(MAX_LINE)));
+    let r = refused(&format!("remote a\n{}\n", option(MAX_LINE + 1)));
+    assert_eq!((r.code, r.line), ("long-line", Some(2)));
+
+    let pem = |len: usize| {
+        format!(
+            "remote a\n<ca>\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n</ca>\n",
+            "A".repeat(len)
+        )
+    };
+    assert!(kept(&ok(&pem(MAX_LINE))).contains(&"A".repeat(MAX_LINE)));
+    assert_eq!(code(&pem(MAX_LINE + 1)), "bad-file");
+}
+
+#[test]
+fn a_revocation_list_is_a_file_like_the_others() {
+    let crl = "-----BEGIN X509 CRL-----\nMIIB\n-----END X509 CRL-----";
+    let i = ok(&format!("remote a\n<crl-verify>\n{crl}\n</crl-verify>\n"));
+    assert!(
+        i.text
+            .contains(&format!("<crl-verify>\n{crl}\n</crl-verify>\n"))
+    );
+    let r = sanitise(
+        "ovpn_out",
+        "remote a\ncrl-verify crl.pem\n",
+        &files(&[("crl.pem", crl)]),
+    )
+    .unwrap();
+    assert!(
+        r.text
+            .contains(&format!("<crl-verify>\n{crl}\n</crl-verify>\n"))
+    );
+}
+
+#[test]
+fn tabs_stay_where_they_may_be() {
+    // a tab inside a quoted word is the word's
+    let i = ok("remote a\nverify-x509-name \"CN=a\tb\" name\n");
+    assert!(i.text.contains("CN=a\tb"));
+    // around a certificate's lines it goes
+    let i = ok(
+        "remote a\n<ca>\n\t-----BEGIN CERTIFICATE-----\n \tMIIB\t\n-----END CERTIFICATE-----\n</ca>\n",
+    );
+    assert!(kept(&i).contains(&"MIIB".to_owned()));
+}
+
+#[test]
+fn a_proxys_credentials_are_plain_text() {
+    let cfg = |user: &str| {
+        format!(
+            "remote a\nhttp-proxy p.example 3128\n<http-proxy-user-pass>\n{user}\npw\n</http-proxy-user-pass>\n"
+        )
+    };
+    assert!(kept(&ok(&cfg("a\tb"))).contains(&"a\tb".to_owned()));
+    assert_eq!(code(&cfg("us\u{e9}r")), "bad-file");
+    assert_eq!(code(&cfg("user\npw\nmore")), "bad-file");
+    // what another file's end would look like
+    assert_eq!(code(&cfg("</ca>")), "bad-file");
+    assert!(kept(&ok(&cfg(&"u".repeat(MAX_LINE)))).contains(&"u".repeat(MAX_LINE)));
+    assert_eq!(code(&cfg(&"u".repeat(MAX_LINE + 1))), "bad-file");
+}
+
+#[test]
+fn the_largest_files_and_the_most_of_them() {
+    let config = |len: usize| format!("remote a\n#{}\n", "x".repeat(len - 11));
+    assert_eq!(config(MAX_CONFIG).len(), MAX_CONFIG);
+    assert_eq!(ok(&config(MAX_CONFIG)).remotes.len(), 1);
+    assert_eq!(code(&config(MAX_CONFIG + 1)), "too-big");
+
+    let with_ca = |ca: &str| {
+        sanitise(
+            "ovpn_out",
+            "remote a\nca ca.crt\n",
+            &files(&[("ca.crt", ca)]),
+        )
+    };
+    let padded = |len: usize| format!("{CA}\n{}", "#".repeat(len - CA.len() - 1));
+    assert!(with_ca(&padded(MAX_CONFIG)).is_ok());
+    assert_eq!(
+        with_ca(&padded(MAX_CONFIG + 1)).unwrap_err().code,
+        "bad-file"
+    );
+    assert_eq!(with_ca(&format!("{CA}\n\0")).unwrap_err().code, "bad-file");
+
+    let named = |n: usize| -> BTreeMap<String, SecretString> {
+        (0..n)
+            .map(|i| (format!("{i}.crt"), SecretString::new(CA.to_owned())))
+            .collect()
+    };
+    assert!(sanitise("ovpn_out", "remote a\n", &named(MAX_FILES)).is_ok());
+    assert_eq!(
+        sanitise("ovpn_out", "remote a\n", &named(MAX_FILES + 1))
+            .unwrap_err()
+            .code,
+        "too-many-files"
+    );
+
+    // what's stored, with its files inline
+    let filled = |n: usize| {
+        let body: String = (1..=n)
+            .map(|i| if i % 100 == 0 { '\n' } else { 'A' })
+            .collect();
+        format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----")
+    };
+    let rest = with_ca(&filled(150)).unwrap().text.len() - 150;
+    let most = with_ca(&filled(MAX_CONFIG - rest)).unwrap();
+    assert_eq!(most.text.len(), MAX_CONFIG);
+    assert_eq!(
+        with_ca(&filled(MAX_CONFIG - rest + 1)).unwrap_err().code,
+        "too-big"
+    );
+}
+
+#[test]
+fn options_openvpn_takes_one_way_only() {
+    // a server's own nobind stays; what's MilkFlint's for the whole file doesn't
+    let i = ok("<connection>\nremote a\nnobind\npersist-tun\n</connection>\n");
+    assert!(
+        i.text
+            .contains("<connection>\nremote a\nnobind\n</connection>\n")
+    );
+    for how in ["none", "nointeract"] {
+        let i = ok(&format!("remote a\nauth-retry {how}\n"));
+        assert!(kept(&i).contains(&format!("auth-retry {how}")));
+    }
+    for how in ["", " none x", " interact x", " other"] {
+        let i = ok(&format!("remote a\nauth-retry{how}\n"));
+        assert_eq!(i.dropped, ["auth-retry"], "{how}");
+        assert!(!i.text.contains("auth-retry"), "{how}");
+    }
+}
+
+#[test]
+fn an_option_openvpn_would_stop_on_is_left_out() {
+    // named once, however often it was there
+    let i = ok(
+        "client\nremote a\nns-cert-type client\npeer-fingerprint\npeer-fingerprint AB CD\nns-cert-type\n",
+    );
+    assert_eq!(i.dropped, ["ns-cert-type", "peer-fingerprint"]);
+    assert_eq!(kept(&i), ["client", "remote a"]);
+    // a line end inside quotes would start a line of its own
+    assert_eq!(code("remote a\ncipher \"x\ry\"\n"), "not-text");
+}
+
+#[test]
+fn a_file_of_fingerprints() {
+    let with = |option: &str, name: &str| {
+        sanitise(
+            "ovpn_out",
+            &format!("remote a\npeer-fingerprint {option}\n"),
+            &files(&[(name, "# the server\nAB:CD\n")]),
+        )
+        .unwrap()
+    };
+    let block = "<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n";
+    assert!(with("peers.txt", "peers.txt").text.contains(block));
+    assert_eq!(
+        sanitise(
+            "ovpn_out",
+            "remote a\npeer-fingerprint peers.txt\n",
+            &files(&[("peers.txt", "AB:CD; up\n")]),
+        )
+        .unwrap_err()
+        .code,
+        "bad-file"
+    );
+    // too long to be a fingerprint: a file's name
+    let long = "ab".repeat(101);
+    assert!(with(&long, &long).text.contains(block));
+}
+
+#[test]
+fn what_leaves_offload_on() {
+    for (option, dco) in [
+        ("allow-compression no", true),
+        ("allow-compression asym", false),
+        ("data-ciphers-fallback AES-256-GCM", true),
+        ("data-ciphers-fallback AES-256-CBC", false),
+    ] {
+        let i = ok(&format!("client\nremote a\n{option}\n"));
+        assert_eq!((i.dco, i.notes.is_empty()), (dco, dco), "{option}");
+    }
+    // one thing said once, whatever says it
+    let i = ok("client\nremote a\ncomp-lzo\ncompress lz4\n");
+    assert_eq!(i.notes, ["no-dco-compress"]);
+}
+
+#[test]
 fn the_stored_file_reads_back_the_same() {
     // what's written, read again, keeps every option it had
     let f = files(&[("ca.crt", CA), ("client.key", KEY)]);
@@ -842,5 +1084,34 @@ proptest! {
             prop_assert_eq!(depth, 0);
             prop_assert!(file.is_none(), "an inline file not closed");
         }
+    }
+}
+
+proptest! {
+    #[test]
+    fn ipv6_connection_blocks_keep_order_and_scope(
+        peers in proptest::collection::vec((1u16..=u16::MAX, 1u16..=u16::MAX, any::<bool>()), 1..9),
+        option in prop_oneof![Just("redirect-gateway def1"), Just("route-ipv6 ::/0"), Just("dhcp-option DNS 192.0.2.1"), Just("")],
+    ) {
+        let mut input = format!("client\r\npush \"{option}\"\r\n");
+        let mut expected = Vec::new();
+        for (suffix, port, tcp) in peers {
+            let host = format!("2001:db8::{suffix:x}");
+            let proto = if tcp { "tcp6-client" } else { "udp6" };
+            write!(input, "<connection>\r\nproto {proto}\r\nremote {host} {port}\r\n</connection>\r\n").unwrap();
+            expected.push(Remote { host, port, proto: proto.to_owned() });
+        }
+        let result = ok(&input);
+        prop_assert_eq!(&result.remotes, &expected);
+        prop_assert!(!result.text.lines().any(|line| line.starts_with("push ")));
+        prop_assert_eq!(ok(&result.text).remotes, expected);
+    }
+
+    #[test]
+    fn malformed_second_remote_rejects_the_profile_even_after_a_valid_block(
+        port in prop_oneof![Just("0".to_owned()), (65536u32..=u32::MAX).prop_map(|n| n.to_string()), "[a-z]{1,6}"],
+    ) {
+        let input = format!("<connection>\nremote first.example\n</connection>\n<connection>\nremote 2001:db8::2 {port} udp6\n</connection>\n");
+        prop_assert_eq!(code(&input), "bad-remote");
     }
 }

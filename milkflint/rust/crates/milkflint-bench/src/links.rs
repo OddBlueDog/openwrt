@@ -8,57 +8,19 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use milkflint_core::inet;
-use milkflint_sys::nl80211::{Nl80211, RateInfo, Station};
-use milkflint_sys::{Root, netlink};
+use milkflint_sys::netlink::{self, Neighbor};
+use milkflint_sys::nl80211::{IfaceInfo, Nl80211, RateInfo, Station};
+use milkflint_sys::{Root, bridge};
 use serde_json::{Map, Value, json};
 
 use crate::uv;
 
-/// A neighbour table entry, as rtnl gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Neigh {
-    /// Its address.
-    pub dst: String,
-    /// Its device's name.
-    pub dev: Option<String>,
-    /// Its hardware address (`aa:bb:…`).
-    pub lladdr: String,
-}
-
-/// A bridge forwarding entry, as rtnl gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fdb {
-    /// The bridge.
-    pub master: Option<String>,
-    /// The hardware address.
-    pub lladdr: Option<String>,
-    /// The port.
-    pub dev: Option<String>,
-    /// `ndm_state`.
-    pub state: u16,
-    /// Its VLAN.
-    pub vlan: Option<u16>,
-}
-
-/// A Wi-Fi interface (`NL80211_CMD_GET_INTERFACE`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WifiIface {
-    pub ifname: String,
-    pub ifindex: Option<u32>,
-    pub iftype: Option<u32>,
-    pub ssid: Option<String>,
-    pub freq: Option<u32>,
-    pub width: Option<u32>,
-}
-
 /// The kernel's tables the bench reads (a fake in tests).
 pub trait Net: Send + Sync + std::fmt::Debug {
     /// The IPv4 then IPv6 neighbour tables, in the kernel's order.
-    fn neighbors(&self) -> Vec<Neigh>;
-    /// The bridges' forwarding entries.
-    fn bridge(&self) -> Vec<Fdb>;
+    fn neighbors(&self) -> Vec<Neighbor>;
     /// The Wi-Fi interfaces.
-    fn wifi(&self) -> Vec<WifiIface>;
+    fn wifi(&self) -> Vec<IfaceInfo>;
     /// The stations of a Wi-Fi interface (`None`: the dump failed).
     fn stations(&self, ifindex: u32) -> Option<Vec<Station>>;
     /// The router's own IPv4 addresses.
@@ -67,22 +29,11 @@ pub trait Net: Send + Sync + std::fmt::Debug {
 
 /// The kernel itself.
 #[derive(Debug, Default)]
-pub struct SystemNet {
-    root: Root,
-    nl: Mutex<Nl80211>,
-}
+pub struct SystemNet(Mutex<Nl80211>);
 
 impl SystemNet {
-    /// Over the real `/sys` (for the interfaces' names).
-    pub const fn new(root: Root) -> Self {
-        Self {
-            root,
-            nl: Mutex::new(Nl80211::new()),
-        }
-    }
-
     fn nl(&self) -> std::sync::MutexGuard<'_, Nl80211> {
-        milkflint_core::lock(&self.nl)
+        milkflint_core::lock(&self.0)
     }
 }
 
@@ -94,58 +45,15 @@ fn ip_text(ip: std::net::IpAddr) -> String {
 }
 
 impl Net for SystemNet {
-    fn neighbors(&self) -> Vec<Neigh> {
-        let names = netlink::ifnames(&self.root);
-        let mut out = Vec::new();
-        for family in [netlink::AF_INET, netlink::AF_INET6] {
-            for n in netlink::neighbors(family).unwrap_or_default() {
-                let (Some(dst), Some(lladdr)) = (n.dst, n.lladdr_text()) else {
-                    continue;
-                };
-                out.push(Neigh {
-                    dst: ip_text(dst),
-                    dev: names.get(&n.ifindex).cloned(),
-                    lladdr,
-                });
-            }
-        }
-        out
-    }
-
-    fn bridge(&self) -> Vec<Fdb> {
-        let names = netlink::ifnames(&self.root);
-        netlink::bridge_entries()
-            .unwrap_or_default()
+    fn neighbors(&self) -> Vec<Neighbor> {
+        [netlink::AF_INET, netlink::AF_INET6]
             .into_iter()
-            .map(|e| Fdb {
-                master: e
-                    .master
-                    .and_then(|m| i32::try_from(m).ok())
-                    .and_then(|m| names.get(&m).cloned()),
-                lladdr: e.lladdr_text(),
-                dev: names.get(&e.ifindex).cloned(),
-                state: e.state,
-                vlan: e.vlan,
-            })
+            .flat_map(|family| netlink::neighbors(family).unwrap_or_default())
             .collect()
     }
 
-    fn wifi(&self) -> Vec<WifiIface> {
-        self.nl()
-            .interfaces()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|i| {
-                Some(WifiIface {
-                    ifname: i.ifname?,
-                    ifindex: i.ifindex,
-                    iftype: i.iftype,
-                    ssid: i.ssid,
-                    freq: i.wiphy_freq,
-                    width: i.channel_width,
-                })
-            })
-            .collect()
+    fn wifi(&self) -> Vec<IfaceInfo> {
+        self.nl().interfaces().unwrap_or_default()
     }
 
     fn stations(&self, ifindex: u32) -> Option<Vec<Station>> {
@@ -207,7 +115,8 @@ pub fn generation(rate: Option<&RateInfo>) -> Option<i64> {
     }
 }
 
-fn mbit(rate: Option<&RateInfo>) -> Value {
+/// A rate in Mbit/s.
+pub fn mbit(rate: Option<&RateInfo>) -> Value {
     rate.and_then(|r| r.bitrate32.or_else(|| r.bitrate.map(u32::from)))
         .map_or(Value::Null, |b| uv::double(f64::from(b) / 10.0))
 }
@@ -217,7 +126,7 @@ fn wifi_link(
     net: &dyn Net,
     dev: &str,
     mac: &str,
-    ifaces: &HashMap<String, WifiIface>,
+    ifaces: &HashMap<String, IfaceInfo>,
     station_cache: &mut HashMap<u32, Option<Vec<Station>>>,
 ) -> Map<String, Value> {
     let i = ifaces.get(dev);
@@ -239,9 +148,9 @@ fn wifi_link(
     let (Some(st), Some(i)) = (st, i) else {
         return out;
     };
-    let freq = i.freq.map_or(0, i64::from);
+    let freq = i.wiphy_freq.map_or(0, i64::from);
     let width = i
-        .width
+        .channel_width
         .and_then(|w| usize::try_from(w).ok())
         .and_then(|w| WIDTH_MHZ.get(w))
         .map_or(Value::Null, |w| Value::from(*w));
@@ -270,82 +179,56 @@ fn wifi_link(
     out
 }
 
+/// The neighbours that have a hardware address, by their own (the last
+/// entry for one counts), with it as text.
+pub fn resolved(net: &dyn Net) -> HashMap<String, (String, Neighbor)> {
+    net.neighbors()
+        .into_iter()
+        .filter_map(|n| Some((ip_text(n.dst?), (n.lladdr_text()?, n))))
+        .filter(|(_, (mac, _))| mac != "00:00:00:00:00:00")
+        .collect()
+}
+
 /// `ip -> link` for the members' addresses (`refresh_links`).
 pub fn refresh(net: &dyn Net, root: &Root, ips: &[&Value]) -> Map<String, Value> {
     let mut out = Map::new();
-    let mut neigh: HashMap<String, Neigh> = HashMap::new();
-    for n in net.neighbors() {
-        if !n.lladdr.is_empty() && n.lladdr != "00:00:00:00:00:00" && !n.dst.is_empty() {
-            drop(neigh.insert(n.dst.clone(), n));
-        }
-    }
-    let mut port: HashMap<String, Option<String>> = HashMap::new();
-    for f in net.bridge() {
-        if let (Some(master), Some(lladdr)) = (&f.master, &f.lladdr)
-            && !lladdr.is_empty()
-            && f.state & 128 == 0
-            && f.vlan.is_none()
-        {
-            drop(port.insert(format!("{master} {lladdr}"), f.dev.clone()));
-        }
-    }
-    let mut ifaces: Option<HashMap<String, WifiIface>> = None;
+    let neigh = resolved(net);
+    let heard = bridge::heard(root);
+    let names = netlink::ifnames(root);
+    let mut ifaces: Option<HashMap<String, IfaceInfo>> = None;
     let mut station_cache: HashMap<u32, Option<Vec<Station>>> = HashMap::new();
     for ip_v in ips {
         let Some(ip) = ip_v.as_str() else {
             continue;
         };
-        let Some(n) = neigh.get(ip) else {
+        let Some((mac, n)) = neigh.get(ip) else {
             continue;
         };
-        let ndev = n.dev.clone();
-        let key = format!("{} {}", ndev.as_deref().unwrap_or("null"), n.lladdr);
-        let dev = port.get(&key).cloned().flatten().or(ndev);
-        let dev_text = dev.clone().unwrap_or_else(|| "null".to_owned());
-        let wifi = !dev_text.contains('/')
-            && root
-                .read_bytes(format!("/sys/class/net/{dev_text}/phy80211/name"))
-                .ok()
-                .flatten()
-                .is_some();
+        // its port, or the device itself when no bridge has heard it
+        let port = bridge::source(n, &heard).map(|h| &h.port);
+        let dev = port.or_else(|| names.get(&n.ifindex));
+        let dev_text = dev.map_or("null", String::as_str);
+        let wifi = root.exists(format!("/sys/class/net/{dev_text}/phy80211/name"));
         let mut link = Map::new();
         if wifi {
             let ifs = ifaces.get_or_insert_with(|| {
                 net.wifi()
                     .into_iter()
-                    .filter(|i| i.freq.is_some_and(|f| f != 0) && !i.ifname.is_empty())
-                    .map(|i| (i.ifname.clone(), i))
+                    .filter(|i| i.wiphy_freq.is_some_and(|f| f != 0))
+                    .filter_map(|i| Some((i.ifname.clone()?, i)))
                     .collect()
             });
-            uv::set(&mut link, "mac", json!(n.lladdr));
-            link.extend(wifi_link(
-                net,
-                &dev_text,
-                &n.lladdr,
-                ifs,
-                &mut station_cache,
-            ));
+            uv::set(&mut link, "mac", json!(mac));
+            link.extend(wifi_link(net, dev_text, mac, ifs, &mut station_cache));
         } else {
-            let speed_text = if dev_text.contains('/') {
-                String::new()
-            } else {
-                root.read(format!("/sys/class/net/{dev_text}/speed"))
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            };
-            let speed = milkflint_core::uc::to_number(uv::trim(&speed_text));
-            let speed = if speed.as_f64() > 0.0 {
-                speed.to_json().unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
-            let dv = dev.map_or(Value::Null, Value::from);
+            // unreadable or -1 without a link
+            let speed_text = root.read_or_empty(format!("/sys/class/net/{dev_text}/speed"));
+            let speed = uv::trim(&speed_text).parse::<i64>().ok().filter(|s| *s > 0);
             uv::set(&mut link, "kind", json!("wired"));
-            uv::set(&mut link, "mac", json!(n.lladdr));
-            uv::set(&mut link, "dev", dv.clone());
-            uv::set(&mut link, "port", dv);
-            uv::set(&mut link, "speed", speed);
+            uv::set(&mut link, "mac", json!(mac));
+            uv::set(&mut link, "dev", json!(dev));
+            uv::set(&mut link, "port", json!(dev));
+            uv::set(&mut link, "speed", json!(speed));
         }
         uv::set(&mut out, ip, Value::Object(link));
     }
@@ -367,21 +250,17 @@ pub(crate) mod tests {
     /// A pretend kernel.
     #[derive(Debug, Default)]
     pub(crate) struct FakeNet {
-        pub(crate) neigh: Vec<Neigh>,
-        pub(crate) fdb: Vec<Fdb>,
-        pub(crate) wifi: Vec<WifiIface>,
+        pub(crate) neigh: Vec<Neighbor>,
+        pub(crate) wifi: Vec<IfaceInfo>,
         pub(crate) stations: HashMap<u32, Vec<Station>>,
         pub(crate) local: Vec<String>,
     }
 
     impl Net for FakeNet {
-        fn neighbors(&self) -> Vec<Neigh> {
+        fn neighbors(&self) -> Vec<Neighbor> {
             self.neigh.clone()
         }
-        fn bridge(&self) -> Vec<Fdb> {
-            self.fdb.clone()
-        }
-        fn wifi(&self) -> Vec<WifiIface> {
+        fn wifi(&self) -> Vec<IfaceInfo> {
             self.wifi.clone()
         }
         fn stations(&self, ifindex: u32) -> Option<Vec<Station>> {
@@ -392,9 +271,47 @@ pub(crate) mod tests {
         }
     }
 
+    const PHONE: [u8; 6] = [2, 0, 0, 0, 2, 0];
+    const MAC: [u8; 6] = [0x52, 0x55, 0xc0, 0xa8, 1, 2];
+
+    fn neighbor(dst: &str, ifindex: i32, mac: [u8; 6]) -> Neighbor {
+        Neighbor {
+            family: netlink::AF_INET,
+            ifindex,
+            state: 2,
+            dst: dst.parse().ok(),
+            lladdr: Some(mac.to_vec()),
+            confirmed: None,
+        }
+    }
+
+    /// The LAN [`vm_like`]'s neighbours are on: the phone on Wi-Fi, the Mac
+    /// on a cable, and `br-lan.1` the bridge's VLAN 1.
+    pub(crate) fn lan(root: &Root) {
+        let put = |path: &str, bytes: &[u8]| {
+            let path = root.path(format!("/sys/class/net/{path}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        put("br-lan/ifindex", b"5\n");
+        put("br-lan.1/ifindex", b"6\n");
+        put("br-lan/brif/eth0/port_no", b"0x1\n");
+        put("br-lan/brif/phy1-ap0/port_no", b"0x2\n");
+        // the kernel's table: an address, its port's number, not the
+        // router's own, and when it was heard
+        let entry =
+            |mac: [u8; 6], port: u8| [&mac[..], &[port, 0, 1, 0, 0, 0, 0, 0, 0, 0]].concat();
+        put(
+            "br-lan/brforward",
+            &[entry(MAC, 1), entry(PHONE, 2)].concat(),
+        );
+        put("eth0/speed", b"1000\n");
+        put("phy1-ap0/phy80211/name", b"phy1\n");
+    }
+
     pub(crate) fn vm_like() -> FakeNet {
         let sta = Station {
-            mac: Some([2, 0, 0, 0, 2, 0]),
+            mac: Some(PHONE),
             signal: Some(-27),
             tx_bitrate: Some(RateInfo {
                 bitrate: Some(195),
@@ -407,56 +324,37 @@ pub(crate) mod tests {
             }),
             ..Station::default()
         };
+        let other = Station {
+            mac: Some([2, 0, 0, 0, 9, 9]),
+            ..Station::default()
+        };
         FakeNet {
             neigh: vec![
-                Neigh {
-                    dst: "192.168.1.110".into(),
-                    dev: Some("br-lan".into()),
-                    lladdr: "02:00:00:00:02:00".into(),
+                neighbor("192.168.1.110", 5, PHONE),
+                neighbor("192.168.1.2", 5, MAC),
+                neighbor("0.0.0.0", 1, [0; 6]),
+            ],
+            wifi: vec![
+                IfaceInfo {
+                    ifname: Some("phy1-ap0".into()),
+                    ifindex: Some(9),
+                    iftype: Some(3),
+                    ssid: Some("milkflint-vm".into()),
+                    wiphy_freq: Some(5180),
+                    channel_width: Some(3),
+                    ..IfaceInfo::default()
                 },
-                Neigh {
-                    dst: "192.168.1.2".into(),
-                    dev: Some("br-lan".into()),
-                    lladdr: "52:55:c0:a8:01:02".into(),
-                },
-                Neigh {
-                    dst: "0.0.0.0".into(),
-                    dev: Some("lo".into()),
-                    lladdr: "00:00:00:00:00:00".into(),
+                // the router's own link to another network
+                IfaceInfo {
+                    ifname: Some("phy0-sta0".into()),
+                    ifindex: Some(10),
+                    iftype: Some(2),
+                    wiphy_freq: Some(2412),
+                    ..IfaceInfo::default()
                 },
             ],
-            fdb: vec![
-                Fdb {
-                    master: Some("br-lan".into()),
-                    lladdr: Some("52:55:c0:a8:01:02".into()),
-                    dev: Some("eth0".into()),
-                    state: 2,
-                    vlan: None,
-                },
-                Fdb {
-                    master: Some("br-lan".into()),
-                    lladdr: Some("02:00:00:00:02:00".into()),
-                    dev: Some("phy1-ap0".into()),
-                    state: 2,
-                    vlan: None,
-                },
-                Fdb {
-                    master: Some("br-lan".into()),
-                    lladdr: Some("02:00:00:00:02:00".into()),
-                    dev: Some("eth9".into()),
-                    state: 128,
-                    vlan: None,
-                },
-            ],
-            wifi: vec![WifiIface {
-                ifname: "phy1-ap0".into(),
-                ifindex: Some(9),
-                iftype: Some(3),
-                ssid: Some("milkflint-vm".into()),
-                freq: Some(5180),
-                width: Some(3),
-            }],
-            stations: HashMap::from([(9, vec![sta])]),
+            // the phone, and a device that's no member
+            stations: HashMap::from([(9, vec![sta, other])]),
             local: vec!["192.168.1.1".into()],
         }
     }
@@ -465,22 +363,113 @@ pub(crate) mod tests {
     fn members_links() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
-        std::fs::create_dir_all(root.path("/sys/class/net/phy1-ap0/phy80211")).unwrap();
-        std::fs::write(root.path("/sys/class/net/phy1-ap0/phy80211/name"), "phy1\n").unwrap();
-        std::fs::create_dir_all(root.path("/sys/class/net/eth0")).unwrap();
-        std::fs::write(root.path("/sys/class/net/eth0/speed"), "1000\n").unwrap();
-        let net = vm_like();
+        lan(&root);
         let ips = [
             json!("192.168.1.110"),
             json!("192.168.1.2"),
             json!("192.168.1.9"),
         ];
-        let refs: Vec<&Value> = ips.iter().collect();
-        let out = refresh(&net, &root, &refs);
+        // on the bridge itself, or on its VLAN 1, as the VLANs page sets it up
+        for ifindex in [5, 6] {
+            let mut net = vm_like();
+            for n in &mut net.neigh {
+                n.ifindex = ifindex;
+            }
+            let out = refresh(&net, &root, &ips.iter().collect::<Vec<_>>());
+            assert_eq!(
+                milkflint_core::ucjson::to_string(&Value::Object(out)),
+                "{ \"192.168.1.110\": { \"mac\": \"02:00:00:00:02:00\", \"kind\": \"wifi\", \"dev\": \"phy1-ap0\", \"ssid\": \"milkflint-vm\", \"band\": \"5\", \"channel\": 36, \"width\": 80, \"signal\": -27, \"tx_mbit\": 19.5, \"rx_mbit\": 13.0, \"generation\": 5 }, \"192.168.1.2\": { \"kind\": \"wired\", \"mac\": \"52:55:c0:a8:01:02\", \"dev\": \"eth0\", \"port\": \"eth0\", \"speed\": 1000 } }"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_on_no_port_the_tables_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        lan(&root);
+        let mut net = vm_like();
+        // before anything was sent to it: what it sends with
+        let sta = &mut net.stations.get_mut(&9).unwrap()[0];
+        sta.tx_bitrate = None;
+        sta.rx_bitrate.as_mut().unwrap().he_mcs = Some(1);
+        let link = &refresh(&net, &root, &[&json!("192.168.1.110")])["192.168.1.110"];
         assert_eq!(
-            milkflint_core::ucjson::to_string(&Value::Object(out)),
-            "{ \"192.168.1.110\": { \"mac\": \"02:00:00:00:02:00\", \"kind\": \"wifi\", \"dev\": \"phy1-ap0\", \"ssid\": \"milkflint-vm\", \"band\": \"5\", \"channel\": 36, \"width\": 80, \"signal\": -27, \"tx_mbit\": 19.5, \"rx_mbit\": 13.0, \"generation\": 5 }, \"192.168.1.2\": { \"kind\": \"wired\", \"mac\": \"52:55:c0:a8:01:02\", \"dev\": \"eth0\", \"port\": \"eth0\", \"speed\": 1000 } }"
+            (&link["generation"], &link["tx_mbit"]),
+            (&json!(6), &Value::Null)
         );
+        // its station is gone, and the other's device
+        net.stations.clear();
+        net.neigh[1].ifindex = 99;
+        let ips = [json!("192.168.1.110"), json!("192.168.1.2"), Value::Null];
+        let out = refresh(&net, &root, &ips.iter().collect::<Vec<_>>());
+        assert_eq!(
+            Value::Object(out),
+            json!({
+                "192.168.1.110": { "mac": "02:00:00:00:02:00", "kind": "wifi", "dev": "phy1-ap0" },
+                "192.168.1.2": { "mac": "52:55:c0:a8:01:02", "kind": "wired", "dev": null, "port": null, "speed": null },
+            })
+        );
+    }
+
+    #[test]
+    fn the_kernels_tables() {
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        // near says something to far's own address: it finds far's hardware address
+        let read = |path: &str| std::fs::read_to_string(path).unwrap();
+        let far = read("/proc/net/if_inet6")
+            .lines()
+            .find(|l| l.starts_with("fe80") && l.ends_with(" far"))
+            .map(|l| std::net::Ipv6Addr::from(u128::from_str_radix(&l[..32], 16).unwrap()))
+            .unwrap();
+        let near: u32 = read("/sys/class/net/near/ifindex").trim().parse().unwrap();
+        let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let _ = socket
+            .send_to(b"hello", std::net::SocketAddrV6::new(far, 9, 0, near))
+            .unwrap();
+        let net = SystemNet::default();
+        let known = (0..200).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            resolved(&net).remove(&far.to_string())
+        });
+        let (mac, n) = known.unwrap();
+        assert_eq!(mac, read("/sys/class/net/far/address").trim());
+        assert_eq!(n.ifindex, i32::try_from(near).unwrap());
+        let local = net.local_v4();
+        assert!(local.contains(&"127.0.0.1".to_owned()) && local.contains(&"192.0.2.1".to_owned()));
+        // no Wi-Fi here
+        assert!(net.wifi().is_empty() && net.stations(1).is_none());
+    }
+
+    #[test]
+    fn generations() {
+        let rate = |r: RateInfo| generation(Some(&r));
+        let d = RateInfo::default;
+        assert_eq!(
+            rate(RateInfo {
+                eht_mcs: Some(1),
+                he_mcs: Some(1),
+                ..d()
+            }),
+            Some(7)
+        );
+        assert_eq!(
+            rate(RateInfo {
+                he_mcs: Some(1),
+                ..d()
+            }),
+            Some(6)
+        );
+        assert_eq!(
+            rate(RateInfo {
+                mcs: Some(1),
+                ..d()
+            }),
+            Some(4)
+        );
+        assert_eq!((rate(d()), generation(None)), (None, None));
     }
 
     #[test]

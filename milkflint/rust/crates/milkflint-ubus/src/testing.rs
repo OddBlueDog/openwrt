@@ -19,6 +19,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::blob::BlobBuf;
+use crate::bus::Bus;
+use crate::object::Object;
 use crate::proto::{self, Fields, Header, attr, msg};
 use crate::status::Status;
 
@@ -66,6 +68,24 @@ impl State {
             .get(&id)
             .and_then(|o| self.clients.get(&o.owner))
             .cloned()
+    }
+
+    /// Objects gone; their subscribers told (`UNSUBSCRIBE`), as ubusd tells
+    /// them.
+    fn forget(&mut self, gone: &[u32]) {
+        self.objects.retain(|id, _| !gone.contains(id));
+        for (sub, target) in &self.subscriptions {
+            if let (true, Some(owner)) = (gone.contains(target), self.owner_of(*sub)) {
+                let mut body = BlobBuf::new();
+                body.put_u32(attr::OBJID, *sub).unwrap_or(());
+                body.put_u32(attr::TARGET, *target).unwrap_or(());
+                let told = frame(msg::UNSUBSCRIBE, 0, 0, &body);
+                owner.send(told).unwrap_or(());
+            }
+        }
+        self.subscriptions
+            .retain(|(sub, t)| !gone.contains(t) && !gone.contains(sub));
+        self.listeners.retain(|(obj, _)| !gone.contains(obj));
     }
 
     /// An event to every listener whose pattern matches, from ubusd (peer 0).
@@ -131,6 +151,14 @@ impl FakeUbusd {
         names
     }
 
+    /// How many objects without a name (subscriptions and listeners) there
+    /// are now.
+    #[cfg(test)]
+    pub(crate) fn nameless(&self) -> usize {
+        let state = lock(&self.state);
+        state.objects.values().filter(|o| o.name.is_none()).count()
+    }
+
     /// As ubusd restarting: every client's connection closed, every object
     /// gone, the socket back a moment later.
     ///
@@ -177,6 +205,55 @@ impl FakeUbusd {
 impl Drop for FakeUbusd {
     fn drop(&mut self) {
         self.stop_tasks();
+    }
+}
+
+/// Objects on a ubusd of their own, and a client to call them with.
+#[derive(Debug)]
+pub struct Served {
+    client: Bus,
+    server: Bus,
+    _ubusd: FakeUbusd,
+}
+
+impl Drop for Served {
+    /// A bus goes on by itself: it would look for this ubusd for as long as
+    /// the test runs.
+    fn drop(&mut self) {
+        self.client.stop();
+        self.server.stop();
+    }
+}
+
+impl Served {
+    /// Serves `objects`; `None` when they aren't up within a few seconds.
+    pub async fn new(objects: Vec<Object>) -> Option<Self> {
+        let ubusd = FakeUbusd::start().ok()?;
+        let server = Bus::start_at(ubusd.path(), objects);
+        let client = Bus::start_at(ubusd.path(), Vec::new());
+        for bus in [&server, &client] {
+            bus.connected(std::time::Duration::from_secs(5))
+                .await
+                .ok()?;
+        }
+        Some(Self {
+            client,
+            server,
+            _ubusd: ubusd,
+        })
+    }
+
+    /// The reply to a call, as `ubus call` prints it.
+    ///
+    /// # Errors
+    /// The call's status.
+    pub async fn call(
+        &self,
+        object: &str,
+        method: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, Status> {
+        self.client.call(object, method, &args).await
     }
 }
 
@@ -234,7 +311,6 @@ async fn client(stream: UnixStream, state: Arc<Mutex<State>>) {
             msg::SUBSCRIBE => ctx.subscribe(&fields),
             msg::NOTIFY => ctx.notify(&fields),
             msg::STATUS | msg::DATA => ctx.respond(&fields, &body),
-            msg::PING => ctx.status(Status::Ok),
             _ => ctx.status(Status::InvalidCommand),
         }
     }
@@ -250,39 +326,17 @@ fn join(state: &Mutex<State>, tx: Outbox) -> u32 {
     id
 }
 
-/// A client gone, its objects with it; their subscribers told
-/// (`UNSUBSCRIBE`), as ubusd tells them.
+/// A client gone, its objects with it.
 fn leave(state: &Mutex<State>, id: u32) {
     let mut s = lock(state);
     drop(s.clients.remove(&id));
-    let gone: Vec<u32> = s
-        .objects
-        .iter()
-        .filter(|(_, o)| o.owner == id)
-        .map(|(oid, _)| *oid)
-        .collect();
-    for oid in &gone {
-        drop(s.objects.remove(oid));
-    }
-    let lost: Vec<(u32, u32)> = s
-        .subscriptions
-        .iter()
-        .filter(|(_, t)| gone.contains(t))
-        .copied()
-        .collect();
-    for (sub, target) in &lost {
-        if let Some(owner) = s.owner_of(*sub) {
-            let mut body = BlobBuf::new();
-            body.put_u32(attr::OBJID, *sub).unwrap_or(());
-            body.put_u32(attr::TARGET, *target).unwrap_or(());
-            owner
-                .send(frame(msg::UNSUBSCRIBE, 0, 0, &body))
-                .unwrap_or(());
+    let mut gone = Vec::new();
+    for (oid, o) in &s.objects {
+        if o.owner == id {
+            gone.push(*oid);
         }
     }
-    s.subscriptions
-        .retain(|(sub, t)| !gone.contains(t) && !gone.contains(sub));
-    s.listeners.retain(|(obj, _)| !gone.contains(obj));
+    s.forget(&gone);
 }
 
 /// One message from one client.
@@ -339,31 +393,11 @@ impl Ctx<'_> {
     }
 
     fn remove_object(&self, f: &Fields<'_>) {
-        let Some(id) = f.objid else {
-            return self.status(Status::InvalidArgument);
-        };
+        let id = f.objid.unwrap_or(0);
         let mut s = lock(self.state);
         let owned = s.objects.get(&id).is_some_and(|o| o.owner == self.id);
         if owned {
-            drop(s.objects.remove(&id));
-            let lost: Vec<u32> = s
-                .subscriptions
-                .iter()
-                .filter(|(_, t)| *t == id)
-                .map(|(sub, _)| *sub)
-                .collect();
-            for sub in lost {
-                if let Some(owner) = s.owner_of(sub) {
-                    let mut body = BlobBuf::new();
-                    body.put_u32(attr::OBJID, sub).unwrap_or(());
-                    body.put_u32(attr::TARGET, id).unwrap_or(());
-                    owner
-                        .send(frame(msg::UNSUBSCRIBE, 0, 0, &body))
-                        .unwrap_or(());
-                }
-            }
-            s.subscriptions.retain(|(sub, t)| *sub != id && *t != id);
-            s.listeners.retain(|(obj, _)| *obj != id);
+            s.forget(&[id]);
         }
         drop(s);
         if !owned {
@@ -405,11 +439,10 @@ impl Ctx<'_> {
     }
 
     fn invoke(&self, f: &Fields<'_>) {
-        let (Some(objid), Some(method)) = (f.objid, f.method) else {
-            return self.status(Status::InvalidArgument);
-        };
+        let objid = f.objid.unwrap_or(0);
+        let method = String::from_utf8_lossy(f.method.unwrap_or_default());
         if objid == EVENT_OBJECT {
-            return self.event_object(&String::from_utf8_lossy(method), f.data.unwrap_or_default());
+            return self.event_object(&method, f.data.unwrap_or_default());
         }
         let owner = lock(self.state).owner_of(objid);
         let Some(owner) = owner else {
@@ -417,14 +450,9 @@ impl Ctx<'_> {
         };
         let mut fwd = BlobBuf::new();
         fwd.put_u32(attr::OBJID, objid).unwrap_or(());
-        fwd.put_string(attr::METHOD, &String::from_utf8_lossy(method))
+        fwd.put_string(attr::METHOD, &method).unwrap_or(());
+        fwd.put_attr(attr::DATA, f.data.unwrap_or_default())
             .unwrap_or(());
-        if let Some(data) = f.data {
-            fwd.put_attr(attr::DATA, data).unwrap_or(());
-        }
-        if f.no_reply == Some(true) {
-            fwd.put_u8(attr::NO_REPLY, 1).unwrap_or(());
-        }
         // the owner sees the caller as the peer, as ubusd forwards
         owner
             .send(frame(msg::INVOKE, self.header.seq, self.id, &fwd))
@@ -470,9 +498,7 @@ impl Ctx<'_> {
     }
 
     fn subscribe(&self, f: &Fields<'_>) {
-        let (Some(sub), Some(target)) = (f.objid, f.target) else {
-            return self.status(Status::InvalidArgument);
-        };
+        let (sub, target) = (f.objid.unwrap_or(0), f.target.unwrap_or(0));
         let mut s = lock(self.state);
         let ok = s.objects.get(&sub).is_some_and(|o| o.owner == self.id)
             && s.objects.contains_key(&target);
@@ -483,46 +509,34 @@ impl Ctx<'_> {
         self.status(if ok { Status::Ok } else { Status::NotFound });
     }
 
-    /// A notification from an object's owner, to its subscribers.
+    /// A notification from an object's owner, to its subscribers. Ours never
+    /// ask for a reply ([`Bus::notify`]).
     fn notify(&self, f: &Fields<'_>) {
-        let (Some(objid), Some(method)) = (f.objid, f.method) else {
-            return self.status(Status::InvalidArgument);
-        };
-        let no_reply = f.no_reply.unwrap_or(false);
+        let objid = f.objid.unwrap_or(0);
+        let method = String::from_utf8_lossy(f.method.unwrap_or_default());
         let s = lock(self.state);
-        let subs: Vec<(u32, Option<Outbox>)> = s
-            .subscriptions
-            .iter()
-            .filter(|(_, t)| *t == objid)
-            .map(|(sub, _)| (*sub, s.owner_of(*sub)))
-            .collect();
-        drop(s);
-        for (sub, owner) in subs {
-            let Some(owner) = owner else { continue };
-            let mut fwd = BlobBuf::new();
-            fwd.put_u32(attr::OBJID, sub).unwrap_or(());
-            fwd.put_string(attr::METHOD, &String::from_utf8_lossy(method))
-                .unwrap_or(());
-            if let Some(data) = f.data {
-                fwd.put_attr(attr::DATA, data).unwrap_or(());
-            }
-            if no_reply {
+        for (sub, target) in &s.subscriptions {
+            if let (true, Some(owner)) = (*target == objid, s.owner_of(*sub)) {
+                let mut fwd = BlobBuf::new();
+                fwd.put_u32(attr::OBJID, *sub).unwrap_or(());
+                fwd.put_string(attr::METHOD, &method).unwrap_or(());
+                fwd.put_attr(attr::DATA, f.data.unwrap_or_default())
+                    .unwrap_or(());
                 fwd.put_u8(attr::NO_REPLY, 1).unwrap_or(());
+                let told = frame(msg::INVOKE, self.header.seq, self.id, &fwd);
+                owner.send(told).unwrap_or(());
             }
-            owner
-                .send(frame(msg::INVOKE, self.header.seq, self.id, &fwd))
-                .unwrap_or(());
-        }
-        if !no_reply {
-            self.status(Status::Ok);
         }
     }
 
     /// A reply from an object's owner, passed on to its caller with the
-    /// object as the peer.
+    /// object as the peer. From anyone else, or for one that's gone: dropped.
     fn respond(&self, f: &Fields<'_>, body: &[u8]) {
         let Some(objid) = f.objid else { return };
-        let caller = lock(self.state).clients.get(&self.header.peer).cloned();
+        let s = lock(self.state);
+        let owned = s.objects.get(&objid).is_some_and(|o| o.owner == self.id);
+        let caller = s.clients.get(&self.header.peer).filter(|_| owned).cloned();
+        drop(s);
         let Some(caller) = caller else { return };
         let mut out = Vec::with_capacity(body.len().saturating_add(12));
         out.push(0);
@@ -533,5 +547,126 @@ impl Ctx<'_> {
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(body);
         caller.send(out).unwrap_or(());
+    }
+}
+
+// Miri cannot open Unix-domain sockets.
+#[cfg(test)]
+#[cfg(not(miri))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The owner of an object leaves while a call to it waits. ubusd takes
+    /// the object away and tells the caller nothing (`ubusd_proto_free_client`),
+    /// so only the call's own deadline ends it.
+    #[tokio::test]
+    async fn a_call_whose_object_goes_has_only_its_deadline() {
+        let fake = FakeUbusd::start().unwrap();
+        let called = Arc::new(tokio::sync::Notify::new());
+        let at_work = Arc::clone(&called);
+        let slow = Object::new("slow").method("wait", crate::NO_ARGS, move |_, (): ()| {
+            at_work.notify_one();
+            std::future::pending::<Result<(), crate::HandlerError>>()
+        });
+        let server = Bus::start_at(fake.path(), vec![slow]);
+        server.connected(Duration::from_secs(5)).await.unwrap();
+        let client = Bus::start_at(fake.path(), Vec::new());
+        let args = json!({});
+        let wait = Duration::from_secs(1);
+        let call = client.call_with_timeout::<_, ()>("slow", "wait", &args, wait);
+        let ((), done) = tokio::join!(
+            async {
+                called.notified().await;
+                server.stop();
+            },
+            call
+        );
+        assert_eq!(done, Err(Status::Timeout));
+        assert_eq!(fake.objects(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn served_objects_end_with_the_test_that_had_them() {
+        let running = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = running();
+        drop(Served::new(Vec::new()).await.unwrap());
+        let ended = async {
+            while running() > before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap();
+    }
+
+    /// What the real one refuses, so a test can't pass here and fail there.
+    #[tokio::test]
+    async fn it_refuses_what_ubusd_refuses() {
+        let fake = FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(fake.path(), Vec::new());
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let conn = bus.current().unwrap();
+        let to_events = async |method: &str, args: serde_json::Value| {
+            let args = crate::to_table_bytes(&args).unwrap();
+            let wait = Duration::from_secs(5);
+            let done = conn.invoke(EVENT_OBJECT, method, &args, wait).await;
+            done.map(drop)
+        };
+        let not_ours = json!({"object": 77, "pattern": "x"});
+        assert_eq!(
+            to_events("register", not_ours).await,
+            Err(Status::InvalidArgument)
+        );
+        let nameless = json!({"data": {}});
+        assert_eq!(
+            to_events("send", nameless).await,
+            Err(Status::InvalidArgument)
+        );
+        assert_eq!(
+            to_events("other", json!({})).await,
+            Err(Status::InvalidCommand)
+        );
+        assert_eq!(to_events("send", json!({"id": "x"})).await, Ok(()));
+        // an object that isn't there to remove: the caller isn't told
+        conn.remove_object_id(77).await;
+
+        let mut stream = UnixStream::connect(fake.path()).await.unwrap();
+        let mut hello = [0; 12];
+        let _: usize = stream.read_exact(&mut hello).await.unwrap();
+        let ping = frame(msg::PING, 1, 0, &BlobBuf::new());
+        stream.write_all(&ping).await.unwrap();
+        let mut answer = [0; 20];
+        let _: usize = stream.read_exact(&mut answer).await.unwrap();
+        let fields = Fields::parse(&answer[12..]).unwrap();
+        assert_eq!(
+            fields.status,
+            Some(Status::InvalidCommand.code()),
+            "none of our programs sends one"
+        );
+        // a reply about an object that isn't the sender's goes nowhere
+        let mut caller = UnixStream::connect(fake.path()).await.unwrap();
+        let _: usize = caller.read_exact(&mut hello).await.unwrap();
+        let (greeting, _) = proto::parse_start(&hello).unwrap();
+        let mut reply = BlobBuf::new();
+        reply.put_u32(attr::STATUS, 0).unwrap();
+        reply.put_u32(attr::OBJID, 77).unwrap();
+        let reply = frame(msg::STATUS, 1, greeting.peer, &reply);
+        stream.write_all(&reply).await.unwrap();
+        for client in [&mut stream, &mut caller] {
+            client.write_all(&ping).await.unwrap();
+            let _: usize = client.read_exact(&mut answer).await.unwrap();
+            let next = Fields::parse(&answer[12..]).unwrap();
+            assert_eq!(next.status, Some(Status::InvalidCommand.code()));
+        }
+        // not a message at all: hung up on
+        stream.write_all(&[9; 12]).await.unwrap();
+        assert_eq!(stream.read(&mut answer).await.unwrap(), 0);
     }
 }

@@ -1,9 +1,10 @@
 //! The feature's handlers: the files they read and write.
 
+use std::future::ready;
 use std::sync::{Arc, Mutex};
 
-use milkflint_core::ucjson;
-use milkflint_sys::{Clock, Root};
+use milkflint_core::{lock, ucjson};
+use milkflint_sys::{Host, Runner};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 
@@ -24,14 +25,13 @@ pub const HOME_FILE: &str = "/etc/milkflint/home.json";
 pub const LINE_FILE: &str = "/etc/milkflint/line.json";
 
 #[derive(Debug)]
-struct State<C> {
-    root: Root,
-    clock: Arc<C>,
+struct State<R> {
+    host: Host<R>,
     ring: Arc<Mutex<RingBuffer>>,
 }
 
-fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> History {
-    let stored = state.root.read_json(SENSORS);
+fn history<R>(state: &State<R>, args: &HistoryArgs) -> History {
+    let stored = state.host.root.read_json(SENSORS);
     let interval = stored
         .as_ref()
         .and_then(|s| s.get("interval"))
@@ -42,37 +42,31 @@ fn history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> History {
         args.since.unwrap_or(0),
     );
     History {
-        now: state.clock.unix_secs(),
+        now: state.host.clock.unix_secs(),
         interval,
         samples,
     }
 }
 
-fn home_history<C: Clock>(state: &State<C>, args: &HistoryArgs) -> HomeHistoryReply {
+fn home_history<R>(state: &State<R>, args: &HistoryArgs) -> HomeHistoryReply {
     let since = args.since.unwrap_or(0);
-    let (radios, samples) = state.ring.lock().map_or_else(
-        |_| (Vec::new(), Vec::new()),
-        |guard| {
-            let radios = guard.radios().to_vec();
-            let count = radios.len();
-            let samples = guard
-                .since(since)
-                .into_iter()
-                .map(|s| s.to_wire(count))
-                .collect();
-            (radios, samples)
-        },
-    );
+    let (radios, samples) = {
+        let ring = lock(&state.ring);
+        (ring.radios().to_vec(), ring.since(since))
+    };
     HomeHistoryReply {
-        now: state.clock.unix_secs(),
+        now: state.host.clock.unix_secs(),
         interval: metrics::INTERVAL_SECS,
+        samples: samples
+            .into_iter()
+            .map(|s| s.to_wire(radios.len()))
+            .collect(),
         radios,
-        samples,
     }
 }
 
-fn home_get<C>(state: &State<C>) -> HomeReply {
-    let stored = state.root.read_json(HOME_FILE);
+fn home_get<R>(state: &State<R>) -> HomeReply {
+    let stored = state.host.root.read_json(HOME_FILE);
     // none saved, or a file that isn't what `set` writes: the theme's layout
     let widgets = stored
         .as_ref()
@@ -83,8 +77,8 @@ fn home_get<C>(state: &State<C>) -> HomeReply {
 }
 
 /// Removes a file `set` wrote; one that isn't there is as good.
-fn forget<C>(state: &State<C>, file: &str) -> SaveReply {
-    match std::fs::remove_file(state.root.path(file)) {
+fn forget<R>(state: &State<R>, file: &str) -> SaveReply {
+    match std::fs::remove_file(state.host.root.path(file)) {
         Ok(()) => SaveReply::Saved { saved: true },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SaveReply::Saved { saved: true },
         Err(_) => SaveReply::Error { error: "write" },
@@ -92,15 +86,15 @@ fn forget<C>(state: &State<C>, file: &str) -> SaveReply {
 }
 
 /// Writes what `set` keeps, whole or not at all.
-fn keep<C>(state: &State<C>, file: &str, text: &str) -> SaveReply {
-    drop(std::fs::create_dir_all(state.root.path(HOME_DIR)));
-    match state.root.write_atomic(file, text.as_bytes(), 0o644) {
+fn keep<R>(state: &State<R>, file: &str, text: &str) -> SaveReply {
+    drop(std::fs::create_dir_all(state.host.root.path(HOME_DIR)));
+    match state.host.root.write_atomic(file, text.as_bytes(), 0o644) {
         Ok(()) => SaveReply::Saved { saved: true },
         Err(_) => SaveReply::Error { error: "write" },
     }
 }
 
-fn home_set<C>(state: &State<C>, args: SetArgs) -> SaveReply {
+fn home_set<R>(state: &State<R>, args: SetArgs) -> SaveReply {
     let Some(list) = args.widgets.filter(|w| !w.is_null()) else {
         return forget(state, HOME_FILE);
     };
@@ -114,9 +108,9 @@ fn home_set<C>(state: &State<C>, args: SetArgs) -> SaveReply {
     keep(state, HOME_FILE, &text)
 }
 
-fn line_get<C>(state: &State<C>) -> LineSpeed {
+fn line_get<R>(state: &State<R>) -> LineSpeed {
     // none typed, or a file that isn't what `set` writes: each way on its own
-    let stored = state.root.read_json(LINE_FILE);
+    let stored = state.host.root.read_json(LINE_FILE);
     let way = |name: &str| model::line_kbit(stored.as_ref().and_then(|s| s.get(name)));
     LineSpeed {
         down: way("down"),
@@ -124,7 +118,7 @@ fn line_get<C>(state: &State<C>) -> LineSpeed {
     }
 }
 
-fn line_set<C>(state: &State<C>, args: &LineSetArgs) -> SaveReply {
+fn line_set<R>(state: &State<R>, args: &LineSetArgs) -> SaveReply {
     let ways = [args.down, args.up];
     if ways
         .iter()
@@ -143,59 +137,56 @@ fn line_set<C>(state: &State<C>, args: &LineSetArgs) -> SaveReply {
     keep(state, LINE_FILE, &ucjson::to_string(&json!(speed)))
 }
 
-/// The objects, reading under `root`, telling time by `clock`, with an
-/// explicit metrics ring (for tests) and optional background sampler.
-pub fn objects_with_ring<C: Clock + 'static>(
-    root: Root,
-    clock: C,
+/// The objects, on `host`, with the history in `ring`.
+pub fn objects_with<R: Runner + 'static>(
+    host: Host<R>,
     ring: Arc<Mutex<RingBuffer>>,
-    spawn_sampler: bool,
 ) -> Vec<Object> {
-    let clock = Arc::new(clock);
-    if spawn_sampler && let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let _task = handle.spawn(metrics::run_loop(
-            root.clone(),
-            Arc::clone(&clock),
-            Arc::clone(&ring),
-        ));
-    }
-    let state = Arc::new(State { root, clock, ring });
-    let (s1, s2, s3, s4, s5, s6) = (
-        Arc::clone(&state),
-        Arc::clone(&state),
-        Arc::clone(&state),
-        Arc::clone(&state),
-        Arc::clone(&state),
-        state,
-    );
+    let state = Arc::new(State { host, ring });
     vec![
-        Object::new("milkflint.sensors").method("history", wire::HISTORY, move |_: Call, args| {
-            std::future::ready(Ok::<_, HandlerError>(history(&s1, &args)))
-        }),
+        Object::new("milkflint.sensors").method_on(
+            &state,
+            "history",
+            wire::HISTORY,
+            |s, _: Call, args: HistoryArgs| ready(Ok::<_, HandlerError>(history(&s, &args))),
+        ),
         Object::new("milkflint.home")
-            .method("get", NO_ARGS, move |_: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(home_get(&s2)))
+            .method_on(&state, "get", NO_ARGS, |s, _: Call, (): ()| {
+                ready(Ok::<_, HandlerError>(home_get(&s)))
             })
-            .method("set", wire::SET, move |_: Call, args| {
-                std::future::ready(Ok::<_, HandlerError>(home_set(&s3, args)))
+            .method_on(&state, "set", wire::SET, |s, _: Call, args: SetArgs| {
+                ready(Ok::<_, HandlerError>(home_set(&s, args)))
             })
-            .method("history", wire::HISTORY, move |_: Call, args| {
-                std::future::ready(Ok::<_, HandlerError>(home_history(&s4, &args)))
-            }),
+            .method_on(
+                &state,
+                "history",
+                wire::HISTORY,
+                |s, _: Call, args: HistoryArgs| {
+                    ready(Ok::<_, HandlerError>(home_history(&s, &args)))
+                },
+            ),
         Object::new("milkflint.line")
-            .method("get", NO_ARGS, move |_: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(line_get(&s5)))
+            .method_on(&state, "get", NO_ARGS, |s, _: Call, (): ()| {
+                ready(Ok::<_, HandlerError>(line_get(&s)))
             })
-            .method("set", wire::LINE_SET, move |_: Call, args| {
-                std::future::ready(Ok::<_, HandlerError>(line_set(&s6, &args)))
-            }),
+            .method_on(
+                &state,
+                "set",
+                wire::LINE_SET,
+                |s, _: Call, args: LineSetArgs| ready(Ok::<_, HandlerError>(line_set(&s, &args))),
+            ),
     ]
 }
 
-/// The objects, reading under `root`, telling time by `clock`, starting the
-/// 2-second in-RAM metrics sampler when a Tokio runtime is active.
-pub fn objects<C: Clock + 'static>(root: Root, clock: C) -> Vec<Object> {
-    objects_with_ring(root, clock, Arc::new(Mutex::new(RingBuffer::new())), true)
+/// The objects on the router, with the sampler that fills their history
+/// (only while they're served: the schema needs no runtime).
+pub fn objects() -> Vec<Object> {
+    let host = Host::system();
+    let ring = Arc::<Mutex<RingBuffer>>::default();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn(metrics::run_loop(host.clone(), Arc::clone(&ring))));
+    }
+    objects_with(host, ring)
 }
 
 #[cfg(test)]
@@ -210,9 +201,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use milkflint_sys::FakeClock;
+    use milkflint_sys::{FakeClock, FakeRunner, Root};
     use milkflint_ubus::Bus;
     use milkflint_ubus::testing::FakeUbusd;
+
+    fn at(root: &Root, time: u64) -> Host<FakeRunner> {
+        Host::new(root.clone(), FakeRunner::new(), FakeClock::new(time))
+    }
 
     async fn setup() -> (tempfile::TempDir, Root, FakeUbusd, Bus, Bus) {
         let dir = tempfile::tempdir().unwrap();
@@ -220,7 +215,7 @@ mod tests {
         let fake = FakeUbusd::start().unwrap();
         let server = Bus::start_at(
             fake.path(),
-            objects(root.clone(), FakeClock::new(1_700_000_000)),
+            objects_with(at(&root, 1_700_000_000), Arc::default()),
         );
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(fake.path(), Vec::new());
@@ -380,6 +375,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_cant_be_written_or_removed_is_said() {
+        let (_dir, root, _fake, _server, client) = setup().await;
+        // a folder where each file goes
+        root.mkdir_all(HOME_FILE);
+        root.mkdir_all(LINE_FILE);
+        let layout = json!({"widgets": [{"id": "cpu", "size": {"w": 1, "h": 1}}]});
+        for (object, args) in [
+            ("milkflint.home", layout),
+            ("milkflint.home", json!({})),
+            ("milkflint.line", json!({"down": 500_000})),
+            ("milkflint.line", json!({})),
+        ] {
+            let got: Value = client.call(object, "set", &args).await.unwrap();
+            assert_eq!(got, json!({"error": "write"}), "{object} {args}");
+        }
+    }
+
+    #[test]
+    fn listed_without_a_runtime() {
+        assert_eq!(objects().len(), 3);
+    }
+
+    #[tokio::test]
     async fn a_hand_edited_file_is_the_themes_layout() {
         let (_dir, root, _fake, _server, client) = setup().await;
         std::fs::create_dir_all(root.path(HOME_DIR)).unwrap();
@@ -395,7 +413,7 @@ mod tests {
     async fn home_history_returns_samples_since_over_ubus() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
-        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let ring = Arc::new(Mutex::new(RingBuffer::default()));
         {
             let mut guard = ring.lock().unwrap();
             guard.set_radios(&["phy0".to_owned(), "phy1".to_owned()]);
@@ -429,10 +447,7 @@ mod tests {
             });
         }
         let fake = FakeUbusd::start().unwrap();
-        let server = Bus::start_at(
-            fake.path(),
-            objects_with_ring(root, FakeClock::new(1_700_000_002), ring, false),
-        );
+        let server = Bus::start_at(fake.path(), objects_with(at(&root, 1_700_000_002), ring));
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(fake.path(), Vec::new());
         client.connected(Duration::from_secs(5)).await.unwrap();

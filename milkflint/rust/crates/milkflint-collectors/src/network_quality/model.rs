@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 
 use milkflint_core::{uc, uc_sort, ucjson};
 use milkflint_sys::tz;
-use milkflint_sys::uci::Section;
+use milkflint_sys::uci::{Package, Section};
 use serde_json::{Map, Value, json};
 
 use crate::ucode::{self, Throw};
 
 /// Seconds between route pings.
-pub const ROUTE_EVERY: i64 = 60;
+pub const ROUTE_EVERY: u64 = 60;
 /// Seconds before a host name is looked up again.
 pub const RESOLVE_EVERY: i64 = 3600;
 /// Seconds before a failed lookup is tried again.
@@ -139,6 +139,30 @@ pub fn ping_time(out: &str) -> Option<Value> {
     None
 }
 
+/// Multi-WAN's links marked to use as little data as they can (ui's
+/// multi-wan page sets `mf_metered`).
+pub fn metered_links(mwan3: Option<&Package>) -> Vec<String> {
+    mwan3.map_or_else(Vec::new, |p| {
+        p.of_type("interface")
+            .filter(|(_, s)| s.get_str("mf_metered") == Some("1"))
+            .map(|(_, s)| s.name.clone())
+            .collect()
+    })
+}
+
+/// Whether `ubus call mwan3 status`'s policies send new connections over one
+/// of `links`.
+pub fn carries(status: &Value, links: &[String]) -> bool {
+    status
+        .pointer("/policies/ipv4/mf_ipv4")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|member| member.get("percent").and_then(Value::as_f64) > Some(0.0))
+        .filter_map(|member| member.get("interface")?.as_str())
+        .any(|name| links.iter().any(|l| l == name))
+}
+
 /// The IPv4 default gateway from `/proc/net/route`.
 pub fn gateway(route: &str) -> Option<String> {
     route.split('\n').find_map(|line| {
@@ -186,11 +210,11 @@ pub fn minute_stat(values: &[Value]) -> Value {
     minute_stat_refs(&refs)
 }
 
-fn minute_stat_refs(values: &[&Value]) -> Value {
+fn minute_stat_refs<'a>(values: &[&'a Value]) -> Value {
     if values.is_empty() {
         return Value::Null;
     }
-    let mut got: Vec<&Value> = Vec::with_capacity(values.len());
+    let mut got: Vec<&'a Value> = Vec::with_capacity(values.len());
     let mut all_numbers = true;
     for &v in values {
         if !v.is_null() {
@@ -219,10 +243,8 @@ fn minute_stat_refs(values: &[&Value]) -> Value {
     } else {
         // ucode's sort(): musl's, ties in its order
         uc_sort::sort_by(&mut got, |a, b| ucode::compare(a, b));
-        match (got.get(mid), got.last()) {
-            (Some(&m), Some(&w)) => (m, w),
-            _ => return json!([null, null, values.len(), values.len()]),
-        }
+        let at = |v: Option<&&'a Value>| v.copied().unwrap_or(&Value::Null);
+        (at(got.get(mid)), at(got.last()))
     };
     json!([r1(m), r1(w), lost, values.len()])
 }
@@ -476,8 +498,8 @@ pub fn history(
 ) -> Result<Vec<Value>, Throw> {
     let quarters = step.checked_rem(QUARTER) == Some(0);
     let mut groups: BTreeMap<i128, Vec<Value>> = BTreeMap::new();
-    let mut day = start.saturating_sub(start.checked_rem(DAY).unwrap_or(0));
-    while day <= now {
+    let first = start.saturating_sub(start.checked_rem(DAY).unwrap_or(0));
+    for day in (first..=now).step_by(86_400) {
         let name = tz::day_name(day);
         let mut lines = read(&if quarters {
             format!("{name}-15m")
@@ -498,7 +520,7 @@ pub fn history(
             }));
         }
         for m in lines {
-            let Some(t) = uc::prop(Some(&m), "t").and_then(ucode::whole) else {
+            let Some(t) = uc::prop(Some(&m), "t").and_then(uc::whole) else {
                 continue;
             };
             if t < i128::from(start) {
@@ -510,10 +532,6 @@ pub fn history(
                 .unwrap_or(0);
             groups.entry(i).or_default().push(m);
         }
-        let Some(next_day) = day.checked_add(DAY) else {
-            break;
-        };
-        day = next_day;
     }
     groups
         .into_iter()
@@ -640,6 +658,11 @@ mod tests {
         );
         // the lower median of an even count
         assert_eq!(minute_stat(&[json!(1), json!(2)]), json!([1.0, 2.0, 0, 2]));
+        // text among them: by its number, as ucode sorted it
+        assert_eq!(
+            minute_stat(&[json!("12"), json!(9), json!(10)]),
+            json!([10.0, 12.0, 0, 3])
+        );
     }
 
     #[test]

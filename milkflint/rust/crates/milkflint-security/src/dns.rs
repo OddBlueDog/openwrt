@@ -5,6 +5,8 @@
 //! [`milkflint_sys::dns_path`]). Replaces `features/dns/rpcd.uc` and
 //! `features/dns/bin/dns-path.uc`.
 
+use std::sync::Arc;
+
 use milkflint_sys::Root;
 use milkflint_sys::dns_path::{DnsPath, Outside};
 use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
@@ -35,7 +37,7 @@ pub fn dnsproxy_running(svc: Option<&Value>) -> bool {
         })
 }
 
-async fn status(root: Root, call: Call) -> Result<Status, HandlerError> {
+async fn status(root: &Root, call: Call) -> Result<Status, HandlerError> {
     let installed = root.is_executable(DNSPROXY_INIT);
     let running = if installed {
         let svc: Option<Value> = call
@@ -47,7 +49,7 @@ async fn status(root: Root, call: Call) -> Result<Status, HandlerError> {
     } else {
         false
     };
-    let outside = DnsPath::default().lookups(&root).outside;
+    let outside = DnsPath::default().lookups(root).outside;
     Ok(Status {
         installed,
         running,
@@ -57,12 +59,12 @@ async fn status(root: Root, call: Call) -> Result<Status, HandlerError> {
 
 /// `milkflint.dns` with an injectable filesystem root (for tests).
 pub fn objects_with(root: Root) -> Vec<Object> {
-    vec![
-        Object::new("milkflint.dns").method("status", NO_ARGS, move |call, (): ()| {
-            let root = root.clone();
-            async move { status(root, call).await }
-        }),
-    ]
+    vec![Object::new("milkflint.dns").method_on(
+        &Arc::new(root),
+        "status",
+        NO_ARGS,
+        |root, call, (): ()| async move { status(&root, call).await },
+    )]
 }
 
 /// `milkflint.dns` against the router's own filesystem.

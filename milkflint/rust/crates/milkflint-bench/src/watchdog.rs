@@ -1,6 +1,6 @@
 //! `bench-watchdog PID DEADLINE RUN`: the runner's watchdog.
 //!
-//! Every 2 s it looks at the runner `PID`. Gone without saying how its run
+//! It looks at the runner `PID` every 2 s. Gone without saying how its run
 //! ended (no `end.json`), it says so. Still there at `DEADLINE` (the
 //! router's monotonic clock, in seconds), it kills it and everything it
 //! started (its process group: the prober, the DNS prober, a stuck `tc`),
@@ -13,15 +13,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_sys::signal::{Signal, send_group, send_pid};
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
+use milkflint_sys::{Host, Runner, SystemRunner};
 use serde_json::json;
 
 use crate::model::RUNS;
-use crate::os::{self, BenchClock, SystemBenchClock};
+use crate::os;
+use crate::uv;
 
 /// How often it looks (`while sleep 2`).
 pub const TICK: Duration = Duration::from_secs(2);
-const LOGGER: &str = "/usr/bin/logger";
 /// Why a run ended, as the watchdog says it.
 pub const GONE: &str = "the router stopped recording unexpectedly";
 pub const OVERRAN: &str = "the run went past its end, so its watchdog stopped it";
@@ -29,8 +29,8 @@ pub const OVERRAN: &str = "the run went past its end, so its watchdog stopped it
 /// Its arguments, as the shell script took them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
-    /// The runner, as given (its `/proc` folder's name).
-    pub pid: String,
+    /// The runner's.
+    pub pid: i64,
     /// When it's past its end (monotonic seconds); `None` for a number too
     /// big for the shell's `test`, which is never "before" it.
     pub deadline: Option<i64>,
@@ -50,8 +50,9 @@ pub fn args(given: &[OsString]) -> Option<Args> {
         && run
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    (digits(pid) && digits(deadline) && hex).then(|| Args {
-        pid: pid.to_owned(),
+    let pid = digits(pid).then(|| pid.parse().ok()).flatten()?;
+    (digits(deadline) && hex).then(|| Args {
+        pid,
         deadline: deadline.parse().ok(),
         run: run.to_owned(),
     })
@@ -61,15 +62,11 @@ pub fn args(given: &[OsString]) -> Option<Args> {
 /// Parses after the last `") "` so comm names containing spaces or
 /// parentheses don't shift field indices.
 pub fn stat_group(stat: &str) -> String {
-    let line = stat.split('\n').next().unwrap_or_default();
-    if let Some((_, rest)) = line.rsplit_once(") ") {
-        // After ") ": field 3 is state (0), field 4 is ppid (1), field 5 is pgrp (2).
-        return rest.split(' ').nth(2).unwrap_or_default().to_owned();
-    }
-    if !line.contains(' ') {
-        return line.to_owned();
-    }
-    line.split(' ').nth(4).unwrap_or_default().to_owned()
+    // after ") ": state, parent, group
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split(' ').nth(2))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The runner's group to kill, when it's one: a number above 1, not the
@@ -84,7 +81,7 @@ pub fn group_to_kill(group: &str, mine: &str) -> Option<i32> {
 /// Sends signals (a fake in tests).
 pub trait Signals: Send + Sync + std::fmt::Debug {
     /// `kill -9 PID`.
-    fn kill(&self, pid: i32);
+    fn kill(&self, pid: i64);
     /// `kill -9 -- -GROUP`.
     fn kill_group(&self, group: i32);
 }
@@ -94,8 +91,8 @@ pub trait Signals: Send + Sync + std::fmt::Debug {
 pub struct SystemSignals;
 
 impl Signals for SystemSignals {
-    fn kill(&self, pid: i32) {
-        send_pid(i64::from(pid), Signal::Kill);
+    fn kill(&self, pid: i64) {
+        send_pid(pid, Signal::Kill);
     }
 
     fn kill_group(&self, group: i32) {
@@ -106,9 +103,7 @@ impl Signals for SystemSignals {
 /// What the watchdog runs on.
 #[derive(Debug)]
 pub struct Dog<R: Runner = SystemRunner> {
-    pub root: Root,
-    pub runner: Arc<R>,
-    pub clock: Arc<dyn BenchClock>,
+    pub host: Host<R>,
     pub signals: Arc<dyn Signals>,
 }
 
@@ -124,19 +119,13 @@ pub enum Look {
 }
 
 impl<R: Runner> Dog<R> {
-    /// `grep -q bench-runner /proc/$PID/cmdline`.
-    fn running(&self, pid: &str) -> bool {
-        pid.parse::<i64>()
-            .is_ok_and(|p| os::runner_alive(&self.root, p))
-    }
-
     /// One look at the runner.
     pub fn look(&self, a: &Args) -> Look {
-        if !self.running(&a.pid) {
+        if !os::runner_alive(&self.host.root, a.pid) {
             return Look::Gone;
         }
         match a.deadline {
-            Some(d) if self.clock.now_secs() < d => Look::Wait,
+            Some(d) if os::now_ms(self.host.clock.as_ref()) < uv::f(d) * 1000.0 => Look::Wait,
             _ => Look::Overran,
         }
     }
@@ -144,44 +133,38 @@ impl<R: Runner> Dog<R> {
     /// `end.json`, unless the runner wrote it.
     pub fn ended(&self, run: &str, reason: &str) {
         let path = format!("{RUNS}/{run}/end.json");
-        if os::exists(&self.root, &path) {
-            return;
+        if !self.host.root.exists(&path) {
+            let at = uv::trunc(os::now_ms(self.host.clock.as_ref()));
+            let end = json!({ "reason": reason, "by": "watchdog", "at": at });
+            os::save_json(&self.host.root, &path, &end);
         }
-        let end = json!({ "reason": reason, "by": "watchdog", "at": self.clock.now_ms_int() });
-        os::save_json(&self.root, &path, &end);
     }
 
     /// Kills the runner and its group.
-    fn stop(&self, pid: &str) {
-        let group = stat_group(&self.root.read_or_empty(format!("/proc/{pid}/stat")));
-        let mine = stat_group(&self.root.read_or_empty("/proc/self/stat"));
+    fn stop(&self, pid: i64) {
+        let root = &self.host.root;
+        let group = stat_group(&root.read_or_empty(format!("/proc/{pid}/stat")));
+        let mine = stat_group(&root.read_or_empty("/proc/self/stat"));
         if let Some(g) = group_to_kill(&group, &mine) {
             self.signals.kill_group(g);
         }
-        if let Ok(p) = pid.parse::<i32>() {
-            self.signals.kill(p);
-        }
+        self.signals.kill(pid);
     }
 
     /// Watches until the runner is gone or has been stopped; the exit code.
     pub async fn watch(&self, a: &Args, tick: Duration) -> u8 {
         loop {
-            tokio::time::sleep(tick).await;
             match self.look(a) {
-                Look::Wait => {}
+                Look::Wait => tokio::time::sleep(tick).await,
                 Look::Gone => {
                     self.ended(&a.run, GONE);
                     return 0;
                 }
                 Look::Overran => {
-                    self.stop(&a.pid);
+                    self.stop(a.pid);
                     self.ended(&a.run, OVERRAN);
                     let msg = format!("test bench run {} went past its end: stopped", a.run);
-                    drop(
-                        self.runner
-                            .run(Cmd::new(LOGGER).args(["-t", "bench-watchdog", &msg]))
-                            .await,
-                    );
+                    self.host.log("bench-watchdog", &msg).await;
                     return 0;
                 }
             }
@@ -195,12 +178,10 @@ pub fn main(given: &[OsString]) -> u8 {
         return 1;
     };
     let dog = Dog {
-        root: Root::system(),
-        runner: Arc::new(SystemRunner),
-        clock: Arc::new(SystemBenchClock),
+        host: Host::system(),
         signals: Arc::new(SystemSignals),
     };
-    os::block_on(async move { dog.watch(&a, TICK).await }).unwrap_or(1)
+    milkflint_sys::block_on(async move { dog.watch(&a, TICK).await }).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -214,14 +195,14 @@ pub fn main(given: &[OsString]) -> u8 {
 )]
 mod tests {
     use super::*;
-    use milkflint_sys::{FakeRunner, Output};
+    use milkflint_sys::{FakeClock, FakeRunner, Output, Root};
     use std::sync::Mutex;
 
     #[derive(Debug, Default)]
     struct Kills(Mutex<Vec<String>>);
 
     impl Signals for Kills {
-        fn kill(&self, pid: i32) {
+        fn kill(&self, pid: i64) {
             self.0.lock().unwrap().push(format!("{pid}"));
         }
         fn kill_group(&self, group: i32) {
@@ -229,19 +210,30 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct At(f64);
+    #[test]
+    fn a_program_is_killed_with_its_group() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        for with_group in [false, true] {
+            let mut sleep = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = i32::try_from(sleep.id()).unwrap();
+            if with_group {
+                SystemSignals.kill_group(pid);
+            } else {
+                SystemSignals.kill(i64::from(pid));
+            }
+            assert_eq!(sleep.wait().unwrap().signal(), Some(9));
+        }
+    }
 
-    impl BenchClock for At {
-        fn now_ms(&self) -> f64 {
-            self.0
-        }
-        fn wall_ms(&self) -> f64 {
-            0.0
-        }
-        fn wall_secs(&self) -> i64 {
-            0
-        }
+    #[test]
+    fn nothing_to_watch() {
+        assert_eq!(main(&[]), 1);
+        // a process that's no recorder: the run is over
+        assert_eq!(main(&os(&["99999999", "300", "0a1b2c3d4e5f"])), 0);
     }
 
     fn os(v: &[&str]) -> Vec<OsString> {
@@ -253,7 +245,7 @@ mod tests {
         assert_eq!(
             args(&os(&["12", "300", "0a1b2c3d4e5f", "extra"])),
             Some(Args {
-                pid: "12".into(),
+                pid: 12,
                 deadline: Some(300),
                 run: "0a1b2c3d4e5f".into()
             })
@@ -269,6 +261,7 @@ mod tests {
             &["", "1", "ab"][..],
             &["1", "1"],
             &["1x", "1", "ab"],
+            &["99999999999999999999", "1", "ab"],
             &["1", "-1", "ab"],
             &["1", "1", "AB"],
             &["1", "1", "a/b"],
@@ -280,7 +273,8 @@ mod tests {
     #[test]
     fn process_groups() {
         assert_eq!(stat_group("77 (bench-runner) S 1 77 77 0 -1\n"), "77");
-        assert_eq!(stat_group("77"), "77");
+        assert_eq!(stat_group("77 (a) b) S 1 78 77"), "78");
+        assert_eq!(stat_group("77"), "");
         assert_eq!(stat_group("1 (a) S"), "");
         assert_eq!(group_to_kill("77", "80"), Some(77));
         assert_eq!(group_to_kill("80", "80"), None);
@@ -291,13 +285,8 @@ mod tests {
 
     fn fixture(
         cmdline: &str,
-        now_ms: f64,
-    ) -> (
-        tempfile::TempDir,
-        Dog<FakeRunner>,
-        Arc<Kills>,
-        Arc<FakeRunner>,
-    ) {
+        now: Duration,
+    ) -> (tempfile::TempDir, Dog<FakeRunner>, Arc<Kills>, FakeRunner) {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
         std::fs::create_dir_all(root.path("/proc/77")).unwrap();
@@ -315,26 +304,29 @@ mod tests {
         )
         .unwrap();
         let kills = Arc::new(Kills::default());
-        let runner = Arc::new(FakeRunner::new().answer("/usr/bin/logger", Output::ok("")));
+        let runner = FakeRunner::new().answer("/usr/bin/logger", Output::ok(""));
+        let clock = FakeClock::default();
+        clock.advance(now);
         let signals: Arc<dyn Signals> = Arc::<Kills>::clone(&kills);
         let dog = Dog {
-            root,
-            runner: Arc::clone(&runner),
-            clock: Arc::new(At(now_ms)),
+            host: Host::new(root, runner.clone(), clock),
             signals,
         };
         (dir, dog, kills, runner)
     }
 
     fn end(dog: &Dog<FakeRunner>) -> Option<String> {
-        dog.root.read(format!("{RUNS}/abc/end.json")).unwrap()
+        dog.host.root.read(format!("{RUNS}/abc/end.json")).unwrap()
     }
 
     #[tokio::test]
     async fn a_runner_past_its_end_is_killed_with_its_group() {
-        let (_d, dog, kills, runner) = fixture("/usr/libexec/milkflint/bench-runner\0", 500_250.5);
+        let (_d, dog, kills, runner) = fixture(
+            "/usr/libexec/milkflint/bench-runner\0",
+            Duration::from_micros(500_250_500),
+        );
         let a = Args {
-            pid: "77".into(),
+            pid: 77,
             deadline: Some(500),
             run: "abc".into(),
         };
@@ -351,25 +343,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runner_whose_group_cant_be_read_is_killed_alone() {
+        let late = Duration::from_secs(501);
+        let (_d, dog, kills, _r) = fixture("bench-runner\0", late);
+        dog.host.root.remove("/proc/77/stat");
+        let a = Args {
+            pid: 77,
+            deadline: Some(500),
+            run: "abc".into(),
+        };
+        assert_eq!(dog.watch(&a, Duration::ZERO).await, 0);
+        assert_eq!(*kills.0.lock().unwrap(), ["77"]);
+    }
+
+    #[tokio::test]
     async fn before_its_end_it_waits() {
         let (_d, dog, kills, _r) = fixture(
             "/usr/bin/ucode\0/usr/libexec/milkflint/bench-runner\0",
-            499_999.0,
+            Duration::from_millis(499_999),
         );
         let a = Args {
-            pid: "77".into(),
+            pid: 77,
             deadline: Some(500),
             run: "abc".into(),
         };
         assert_eq!(dog.look(&a), Look::Wait);
+        let gone = async {
+            dog.host.root.remove("/proc/77/cmdline");
+        };
+        let (code, ()) = tokio::join!(dog.watch(&a, Duration::from_millis(5)), gone);
+        assert_eq!((code, end(&dog).is_some()), (0, true));
         assert!(kills.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_runner_gone_ends_its_run_unless_it_said_how() {
-        let (_d, dog, kills, _r) = fixture("/bin/sh\0", 1000.0);
+        let (_d, dog, kills, _r) = fixture("/bin/sh\0", Duration::from_secs(1));
         let a = Args {
-            pid: "77".into(),
+            pid: 77,
             deadline: Some(500),
             run: "abc".into(),
         };
@@ -380,7 +391,7 @@ mod tests {
             "{ \"reason\": \"the router stopped recording unexpectedly\", \"by\": \"watchdog\", \"at\": 1000 }"
         );
         std::fs::write(
-            dog.root.path(format!("{RUNS}/abc/end.json")),
+            dog.host.root.path(format!("{RUNS}/abc/end.json")),
             "{\"reason\":\"completed\"}",
         )
         .unwrap();

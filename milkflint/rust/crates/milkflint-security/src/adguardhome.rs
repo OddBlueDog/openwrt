@@ -18,3 +18,10 @@ pub mod wire;
 pub mod yaml;
 
 pub use service::objects;
+
+// The monitor, the page and the package hook can all remove the redirect.
+async fn release_dns(root: &milkflint_sys::Root) {
+    use crate::redirect::{Previous, handover};
+    let port = model::DNS_PORT;
+    handover(root, Previous::Filter(port..=port)).await;
+}

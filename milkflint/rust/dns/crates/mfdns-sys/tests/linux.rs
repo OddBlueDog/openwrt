@@ -298,6 +298,28 @@ fn a_connection_to_the_resolver_is_not_waited_for() {
 }
 
 #[test]
+fn what_the_system_refuses_says_what_was_being_done() {
+    // no route: the container has only itself
+    let nowhere = SocketAddr::from(([203, 0, 113, 1], 53));
+    let refused = net::connect(nowhere).unwrap_err();
+    assert!(
+        matches!(&refused, Error::System { source, .. } if source.raw_os_error().is_some()),
+        "{refused}"
+    );
+    let taken = net::listen(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+    let at = taken.local_addr().unwrap();
+    assert!(net::listen(at).is_err());
+    // the resolver's leg over IPv6
+    let mut made = net::connect(at).unwrap();
+    let ready = Ready::new().unwrap();
+    ready.watch(&made, Interest::Write, 1).unwrap();
+    ready
+        .wait(&mut Events::default(), Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(made.write(b"x").unwrap(), 1);
+}
+
+#[test]
 fn a_wait_lasts_until_its_deadline_and_no_longer_than_it_must() {
     let ready = Ready::new().unwrap();
     let mut events = Events::default();

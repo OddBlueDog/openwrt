@@ -7,7 +7,7 @@
 //! sockets in `/proc` for which program listens where. It only reads.
 //!
 //! The tests below are the pretend routers the ucode module was tested on
-//! against the ucode module, covering every check.
+//! in a test VM, every check of theirs.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::Root;
-use crate::uci::{Package, UciValue};
+use crate::uci::{Package, UciValue, values};
 
 /// Hex-encoded little-endian IPv4 from `/proc/net/udp` (`0100007F` -> `127.0.0.1`).
 fn v4_addr(h: &str) -> String {
@@ -303,13 +303,12 @@ fn udp_sockets(root: &Root) -> Vec<Sock> {
             if state != "07" || !remote_any {
                 continue;
             }
-            let Some((a, p)) = local.rsplit_once(':') else {
+            let Some((a, port)) = local
+                .rsplit_once(':')
+                .and_then(|(a, p)| Some((a, i64::from_str_radix(p, 16).ok()?)))
+            else {
                 continue;
             };
-            let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
-            if !hex(a) || p.len() != 4 || !hex(p) {
-                continue;
-            }
             let addr = if !v6 {
                 (a.len() == 8).then(|| v4_addr(a))
             } else if a.bytes().all(|b| b == b'0') {
@@ -321,7 +320,7 @@ fn udp_sockets(root: &Root) -> Vec<Sock> {
             };
             out.push(Sock {
                 addr,
-                port: i64::from_str_radix(p, 16).unwrap_or(0),
+                port,
                 inode: inode.to_owned(),
             });
         }
@@ -388,20 +387,21 @@ fn local_target(addr: &str, port: i64, program: Option<&str>) -> Target {
             .as_ref()
             .map_or_else(|| format!("local:{port}"), |n| format!("local:{n}:{port}")),
         host: name.unwrap_or_else(|| format!("port {port}")),
-        addr: Some(if port == 53 {
-            addr.to_owned()
-        } else {
-            format!("{addr}#{port}")
-        }),
+        addr: Some(with_port(addr, port)),
+    }
+}
+
+/// `addr#port`, or only the address on port 53.
+fn with_port(addr: &str, port: i64) -> String {
+    if port == 53 {
+        addr.to_owned()
+    } else {
+        format!("{addr}#{port}")
     }
 }
 
 fn server_target(addr: &str, port: i64) -> Target {
-    let a = if port == 53 {
-        addr.to_owned()
-    } else {
-        format!("{addr}#{port}")
-    };
+    let a = with_port(addr, port);
     Target {
         key: a.clone(),
         host: addr.to_owned(),
@@ -409,16 +409,14 @@ fn server_target(addr: &str, port: i64) -> Target {
     }
 }
 
-fn first_nameserver(root: &Root, file: &str) -> Option<String> {
-    root.read_or_empty(file).split('\n').find_map(|line| {
-        let rest = line.strip_prefix("nameserver")?;
-        let rest = rest
-            .strip_prefix([' ', '\t'])?
-            .trim_start_matches([' ', '\t']);
-        let rest = rest.trim_end_matches([' ', '\t']);
-        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-            .then(|| rest.to_owned())
-    })
+/// The `nameserver` addresses of a resolv.conf file.
+fn nameservers(root: &Root, file: &str) -> Vec<IpAddr> {
+    let blank = [' ', '\t'];
+    root.read_or_empty(file)
+        .split('\n')
+        .filter_map(|line| line.strip_prefix("nameserver")?.strip_prefix(blank))
+        .filter_map(|addr| addr.trim_matches(blank).parse().ok())
+        .collect()
 }
 
 /// AdGuard Home filters in front (its monitor's state).
@@ -444,16 +442,6 @@ pub fn dnsfilter_port(root: &Root) -> Option<i64> {
     state.get("port").and_then(Value::as_i64)
 }
 
-/// `as_list()`: a list option's items, a single one's value when it isn't
-/// empty.
-fn as_list(v: Option<&UciValue>) -> Vec<String> {
-    match v {
-        Some(UciValue::List(l)) => l.clone(),
-        Some(UciValue::Single(s)) if !s.is_empty() => vec![s.clone()],
-        _ => Vec::new(),
-    }
-}
-
 /// An encrypted DNS server's host: `(https|h3|tls|quic)://<[A-Za-z0-9.-]+>`
 /// (`h3://` is dnsproxy's DNS over HTTPS on HTTP/3 only).
 fn url_host(url: &str) -> Option<&str> {
@@ -474,7 +462,7 @@ fn url_host(url: &str) -> Option<&str> {
 /// unencrypted, which whoever set it didn't want.
 pub fn bootstrap_servers(dnsproxy: &Package) -> Vec<SocketAddr> {
     let mut out = Vec::new();
-    for v in as_list(dnsproxy.get("servers", "bootstrap")) {
+    for v in values(dnsproxy.get("servers", "bootstrap")) {
         let v = v.trim();
         let v = v.strip_prefix("udp://").unwrap_or(v);
         let server = v.parse::<SocketAddr>().ok().or_else(|| {
@@ -488,26 +476,35 @@ pub fn bootstrap_servers(dnsproxy: &Package) -> Vec<SocketAddr> {
     out
 }
 
+/// `text` as `<address>[#<port>]`, port 53 without one.
+fn split_port(text: &str) -> Option<(&str, i64)> {
+    let Some((addr, port)) = text.split_once('#') else {
+        return Some((text, 53));
+    };
+    let ok = (1..=5).contains(&port.len()) && port.bytes().all(|c| c.is_ascii_digit());
+    Some((addr, port.parse().ok().filter(|_| ok)?))
+}
+
 /// A server set in the probe's settings: an IPv4 address, `#port` optional.
 fn manual(v: &str) -> Option<(&str, i64)> {
-    let (addr, port) = match v.split_once('#') {
-        Some((a, p)) if (1..=5).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_digit()) => {
-            (a, int(Some(p))?)
-        }
-        Some(_) => return None,
-        None => (v, 53),
-    };
-    let parts: Vec<&str> = addr.split('.').collect();
-    (parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_digit())))
-    .then_some((addr, port))
+    split_port(v).filter(|(addr, _)| crate::vpn::is_ipv4(addr))
+}
+
+impl Forward {
+    /// The DNS page's dnsproxy, going by its port and, where one is known,
+    /// its program.
+    fn is_dnsproxy(&self) -> bool {
+        self.local
+            && self.port == DNSPROXY_PORT
+            && self.program.as_deref().is_none_or(|p| p == "dnsproxy")
+    }
 }
 
 impl DnsPath {
-    /// The configs running dnsmasqs were started with (`-C`).
-    fn running_confs(&mut self, root: &Root) -> Vec<String> {
+    /// The configs running dnsmasqs were started with (`-C`): of the
+    /// processes found last time, while each is there and each of `expected`
+    /// has one. One started again since has another pid.
+    fn running_confs(&mut self, root: &Root, expected: &[String]) -> Vec<String> {
         let mut confs = Vec::new();
         let check = |pid: &str, into: &mut Vec<String>| {
             let cmdline = root.read_or_empty(format!("/proc/{pid}/cmdline"));
@@ -526,13 +523,14 @@ impl DnsPath {
             }
             false
         };
-        let mut any = false;
+        let mut all = true;
         for pid in &self.dnsmasq_pids {
-            any |= check(pid, &mut confs);
+            all &= check(pid, &mut confs);
         }
-        if any {
+        if all && !confs.is_empty() && expected.iter().all(|c| confs.contains(c)) {
             return confs;
         }
+        confs.clear();
         let found: Vec<String> = pids(root)
             .into_iter()
             .filter(|pid| {
@@ -547,21 +545,24 @@ impl DnsPath {
     /// The running dnsmasq's DNS options, `None` when no dnsmasq runs from
     /// OpenWrt's generated config; with several, the first with DNS on.
     fn dnsmasq_config(&mut self, root: &Root) -> Option<Dnsmasq> {
-        let running = self.running_confs(root);
+        let files = root.list("/var/etc").into_iter();
+        let generated: Vec<String> = files
+            .filter(|f| {
+                let instance = f.strip_prefix("dnsmasq.conf.");
+                instance.is_some_and(|i| !i.is_empty())
+            })
+            .map(|f| format!("/var/etc/{f}"))
+            .collect();
+        let running = self.running_confs(root, &generated);
         let mut best: Option<Dnsmasq> = None;
-        for f in root.list("/var/etc") {
-            let path = format!("/var/etc/{f}");
-            if f.strip_prefix("dnsmasq.conf.").is_none_or(str::is_empty) || !running.contains(&path)
-            {
-                continue;
-            }
+        for path in generated.iter().filter(|p| running.contains(p)) {
             let mut conf = Dnsmasq {
                 port: 53,
                 noresolv: false,
                 resolvfile: RESOLV_AUTO.to_owned(),
                 servers: Vec::new(),
             };
-            read_conf(root, &path, &mut conf, &mut Vec::new(), 0);
+            read_conf(root, path, &mut conf, &mut Vec::new(), 0);
             if best.as_ref().is_none_or(|b| b.port == 0 && conf.port != 0) {
                 best = Some(conf);
             }
@@ -625,6 +626,19 @@ impl DnsPath {
         got
     }
 
+    /// The sockets on these ports, and each one's program.
+    fn listening(
+        &mut self,
+        root: &Root,
+        ports: &[i64],
+    ) -> (Vec<Sock>, HashMap<String, Option<String>>) {
+        let mut socks = udp_sockets(root);
+        socks.retain(|s| ports.contains(&s.port));
+        let inodes: Vec<String> = socks.iter().map(|s| s.inode.clone()).collect();
+        let programs = self.owners(root, &inodes);
+        (socks, programs)
+    }
+
     /// `lookups()`: where devices' lookups go.
     pub fn lookups(&mut self, root: &Root) -> Lookups {
         let dnsmasq = self.dnsmasq_config(root);
@@ -649,20 +663,7 @@ impl DnsPath {
         if front_open {
             ports.push(53);
         }
-        let socks: Vec<Sock> = if ports.is_empty() {
-            Vec::new()
-        } else {
-            udp_sockets(root)
-                .into_iter()
-                .filter(|s| ports.contains(&s.port))
-                .collect()
-        };
-        let progs = if socks.is_empty() {
-            HashMap::new()
-        } else {
-            let inodes: Vec<String> = socks.iter().map(|s| s.inode.clone()).collect();
-            self.owners(root, &inodes)
-        };
+        let (socks, progs) = self.listening(root, &ports);
         for f in forwards.iter_mut().filter(|f| f.local) {
             f.program = listener(&socks, &progs, f.port, true).and_then(|(p, _)| p);
         }
@@ -694,11 +695,7 @@ impl DnsPath {
         } else {
             forwards
                 .iter()
-                .find(|f| {
-                    f.local
-                        && !(f.port == DNSPROXY_PORT
-                            && (f.program.as_deref() == Some("dnsproxy") || f.program.is_none()))
-                })
+                .find(|f| f.local && !f.is_dnsproxy())
                 .map(|f| Outside {
                     how: OutsideHow::Forward,
                     program: f.program.clone(),
@@ -722,10 +719,7 @@ impl DnsPath {
             return None;
         }
         if let Some(f) = p.forwards.first() {
-            let kind = if f.local
-                && f.port == DNSPROXY_PORT
-                && (f.program.as_deref() == Some("dnsproxy") || f.program.is_none())
-            {
+            let kind = if f.is_dnsproxy() {
                 "dnsproxy"
             } else {
                 "server"
@@ -743,26 +737,11 @@ impl DnsPath {
             .dnsmasq
             .as_ref()
             .map_or(RESOLV_AUTO, |d| d.resolvfile.as_str());
-        for line in root.read_or_empty(file).split('\n') {
-            let Some(rest) = line.strip_prefix("nameserver") else {
-                continue;
-            };
-            if !rest.starts_with([' ', '\t']) {
-                continue;
-            }
-            let addr = rest.trim_matches([' ', '\t']);
-            let is_ip = !addr.is_empty()
-                && (addr.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    || addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'));
-            if is_ip {
-                return Some(Upstream {
-                    address: addr.to_owned(),
-                    port: 53,
-                    kind: "server",
-                });
-            }
-        }
-        None
+        nameservers(root, file).first().map(|addr| Upstream {
+            address: addr.to_string(),
+            port: 53,
+            kind: "server",
+        })
     }
 
     /// `dns_targets()`: the servers the probe times, the main one first.
@@ -784,16 +763,7 @@ impl DnsPath {
         };
         if let Some((addr, port)) = manual_server.and_then(Value::as_str).and_then(manual) {
             if is_loopback(addr) {
-                let socks: Vec<Sock> = udp_sockets(root)
-                    .into_iter()
-                    .filter(|s| s.port == port)
-                    .collect();
-                let progs = if socks.is_empty() {
-                    HashMap::new()
-                } else {
-                    let inodes: Vec<String> = socks.iter().map(|s| s.inode.clone()).collect();
-                    self.owners(root, &inodes)
-                };
+                let (socks, progs) = self.listening(root, &[port]);
                 let program = listener(&socks, &progs, port, true).and_then(|(p, _)| p);
                 add(&mut out, local_target(addr, port, program.as_deref()));
             } else {
@@ -808,15 +778,11 @@ impl DnsPath {
             let get = |s: &str, o: &str| dnsproxy.and_then(|p| p.get(s, o));
             let dnsproxy_on = get("global", "enabled").and_then(UciValue::as_str) == Some("1");
             for f in &path.forwards {
-                if f.local
-                    && f.port == DNSPROXY_PORT
-                    && (f.program.as_deref() == Some("dnsproxy")
-                        || (f.program.is_none() && dnsproxy_on))
-                {
+                if f.is_dnsproxy() && (f.program.is_some() || dnsproxy_on) {
                     let before = out.len();
-                    let urls = as_list(get("servers", "upstream"))
+                    let urls = values(get("servers", "upstream"))
                         .into_iter()
-                        .chain(as_list(get("servers", "fallback")));
+                        .chain(values(get("servers", "fallback")));
                     for url in urls {
                         if let Some(host) = url_host(&url) {
                             let addr = resolve(plain_host(host));
@@ -850,8 +816,8 @@ impl DnsPath {
                     .dnsmasq
                     .as_ref()
                     .map_or(RESOLV_AUTO, |d| d.resolvfile.as_str());
-                if let Some(ns) = first_nameserver(root, file) {
-                    add(&mut out, server_target(&ns, 53));
+                if let Some(ns) = nameservers(root, file).iter().find(|a| a.is_ipv4()) {
+                    add(&mut out, server_target(&ns.to_string(), 53));
                 }
             }
         }
@@ -1487,6 +1453,210 @@ mod tests {
     }
 
     #[test]
+    fn files_as_dnsmasq_reads_them() {
+        let p = pretend(
+            &[
+                (
+                    "/var/etc/dnsmasq.conf.cfg01411c",
+                    &generated(
+                        "port\nport=70000\nport=x\nresolv-file=\nconf-file=\nconf-dir\nconf-file=/tmp/loop\nconf-dir=/tmp/d,\n",
+                    ),
+                ),
+                // it includes itself, and one that includes one that ... six deep
+                (
+                    "/tmp/loop",
+                    "conf-file=/tmp/loop\nport=5300\nconf-file=/tmp/2\n",
+                ),
+                ("/tmp/2", "conf-file=/tmp/3\n"),
+                ("/tmp/3", "conf-file=/tmp/4\n"),
+                ("/tmp/4", "server=10.0.0.4\nconf-file=/tmp/5\n"),
+                ("/tmp/5", "server=10.0.0.5\n"),
+                ("/tmp/d/#x#", "server=10.0.0.6\n"),
+            ],
+            &[],
+            None,
+        );
+        let l = DnsPath::default().lookups(&p.root);
+        let conf = l.dnsmasq.unwrap();
+        assert_eq!((conf.port, conf.resolvfile.as_str()), (5300, RESOLV_AUTO));
+        let servers: Vec<_> = l.forwards.iter().map(|f| f.addr.as_str()).collect();
+        assert_eq!(servers, ["10.0.0.4"]);
+    }
+
+    #[test]
+    fn a_second_dnsmasq_with_dns_on_is_the_one() {
+        let p = pretend(
+            &[
+                ("/var/etc/dnsmasq.conf.cfg01411c", &generated("port=0\n")),
+                ("/var/etc/dnsmasq.conf.guest", "server=10.0.0.1\n"),
+                ("/var/etc/dnsmasq.conf.old", "server=10.0.0.9\n"),
+                ("/proc/300/comm", "dnsmasq\n"),
+                (
+                    "/proc/300/cmdline",
+                    "/usr/sbin/dnsmasq\0-C\0/var/etc/dnsmasq.conf.guest\0",
+                ),
+            ],
+            &[],
+            None,
+        );
+        let mut path = DnsPath::default();
+        for _ in 0..2 {
+            let l = path.lookups(&p.root);
+            let servers: Vec<_> = l.forwards.iter().map(|f| f.addr.as_str()).collect();
+            assert_eq!(servers, ["10.0.0.1"]);
+        }
+        // they've gone: looked for again
+        for pid in [100, 101, 300] {
+            std::fs::remove_dir_all(p.root.path(format!("/proc/{pid}"))).unwrap();
+        }
+        assert_eq!(path.lookups(&p.root).dnsmasq, None);
+    }
+
+    /// Each `config dnsmasq` of `/etc/config/dhcp` has a dnsmasq of its
+    /// own, and procd starts one again without the others.
+    #[test]
+    fn a_dnsmasq_started_again_beside_another_is_found() {
+        const MAIN: &str = "/var/etc/dnsmasq.conf.cfg01411c";
+        const GUEST: &str = "/var/etc/dnsmasq.conf.guest";
+        let p = pretend(
+            &[
+                (MAIN, &generated("server=10.0.0.1\n")),
+                (GUEST, "server=10.0.0.2\n"),
+            ],
+            &[],
+            None,
+        );
+        let start = |pid: u32, conf: &str| {
+            put(&p.root, &format!("/proc/{pid}/comm"), "dnsmasq\n");
+            let argv = format!("/usr/sbin/dnsmasq\0-C\0{conf}\0");
+            put(&p.root, &format!("/proc/{pid}/cmdline"), &argv);
+        };
+        let stop = |pid: u32| {
+            std::fs::remove_dir_all(p.root.path(format!("/proc/{pid}"))).unwrap();
+        };
+        let asked = |path: &mut DnsPath| {
+            let forwards = path.lookups(&p.root).forwards;
+            forwards.into_iter().map(|f| f.addr).collect::<Vec<_>>()
+        };
+        start(300, GUEST);
+        let mut path = DnsPath::default();
+        assert_eq!(asked(&mut path), ["10.0.0.1"]);
+        // the processes known are all there, one for each config: /proc
+        // isn't read through again
+        start(200, MAIN);
+        assert_eq!(asked(&mut path), ["10.0.0.1"]);
+        assert_eq!(path.dnsmasq_pids, ["100", "101", "300"]);
+        stop(200);
+
+        stop(100);
+        stop(101);
+        assert_eq!(asked(&mut path), ["10.0.0.2"], "stopped");
+        start(400, MAIN);
+        assert_eq!(asked(&mut path), ["10.0.0.1"], "started again");
+    }
+
+    #[test]
+    fn sockets_as_the_kernel_lists_them() {
+        let p = pretend(&[], &[], Some("off"));
+        let line = |local: &str| {
+            format!(
+                "  1: {local} 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 7 2\n"
+            )
+        };
+        let v4: String = ["0100007F:0035", "0100007F", "0100007F:zz", "01:0036"]
+            .map(line)
+            .concat();
+        put(&p.root, "/proc/net/udp", &v4);
+        let v6: String = [
+            "00000000000000000000000001000000:0035",
+            "FE800000000000000000000000000001:0035",
+        ]
+        .map(line)
+        .concat();
+        put(&p.root, "/proc/net/udp6", &v6);
+        let found: Vec<_> = udp_sockets(&p.root)
+            .into_iter()
+            .map(|s| (s.addr, s.port))
+            .collect();
+        let at = |a: &str| Some(a.to_owned());
+        assert_eq!(
+            found,
+            [
+                (at("127.0.0.1"), 53),
+                (None, 54),
+                (at("::1"), 53),
+                (None, 53)
+            ]
+        );
+        // asked by the best: loopback, any address, ::1, one of its own
+        let sock = |addr: Option<&str>| Sock {
+            addr: addr.map(str::to_owned),
+            port: 53,
+            inode: "7".to_owned(),
+        };
+        let asked = |addrs: &[Option<&str>], own_only| {
+            let socks: Vec<_> = addrs.iter().map(|a| sock(*a)).collect();
+            listener(&socks, &HashMap::new(), 53, own_only).map(|(_, a)| a)
+        };
+        assert_eq!(
+            asked(&[Some("10.0.0.1"), Some("::1"), Some("::")], false),
+            at("127.0.0.1")
+        );
+        assert_eq!(asked(&[Some("10.0.0.1"), Some("::1")], false), at("::1"));
+        assert_eq!(asked(&[None, Some("10.0.0.1")], false), at("10.0.0.1"));
+        assert_eq!(asked(&[None, Some("10.0.0.1")], true), None);
+    }
+
+    #[test]
+    fn socket_owners_are_remembered_for_a_while() {
+        let p = pretend(&[], &[("127.0.0.1", 53, 9, "one", false)], Some("off"));
+        let mut path = DnsPath::default();
+        let owner = |path: &mut DnsPath| path.owners(&p.root, &["5000".to_owned()])["5000"].clone();
+        assert_eq!(owner(&mut path).as_deref(), Some("one"));
+        put(&p.root, "/proc/9/comm", "two\n");
+        assert_eq!(owner(&mut path).as_deref(), Some("one"));
+        // many others come, and it's looked up again
+        let others: Vec<String> = (0..OWNERS_MAX).map(|n| n.to_string()).collect();
+        let _ = path.owners(&p.root, &others);
+        assert_eq!(owner(&mut path).as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn the_wans_own_servers() {
+        let auto = "/tmp/resolv.conf.d/resolv.conf.auto";
+        let conf = "/var/etc/dnsmasq.conf.cfg01411c";
+        let with = |options: &str, resolv: &str| {
+            pretend(&[(conf, &generated(options)), (auto, resolv)], &[], None)
+        };
+        let odd = "nameserver\nnameservers 10.0.0.1\nnameserver none\nnameserver 2001:db8::1\n";
+        let p = with(AUTO, &format!("{odd}nameserver\t192.0.2.1 \n"));
+        assert_eq!(upstream(&p), Some(server("2001:db8::1", 53, "server")));
+        // the probe asks over IPv4 only
+        assert_eq!(keys(&targets(&p, None)), ["192.0.2.1"]);
+        assert_eq!(upstream(&with(AUTO, "")), None);
+        assert_eq!(upstream(&with("no-resolv\n", RESOLV)), None);
+    }
+
+    #[test]
+    fn an_encrypted_server_that_cant_be_read() {
+        let p = pretend(
+            &[
+                (
+                    "/var/etc/dnsmasq.conf.cfg01411c",
+                    &generated("no-resolv\nserver=127.0.0.1#5453\n"),
+                ),
+                (
+                    "/etc/config/dnsproxy",
+                    "config dnsproxy 'servers'\n\tlist upstream 'sdns://AQ'\n",
+                ),
+            ],
+            &[("127.0.0.1", 5453, 200, "dnsproxy", false)],
+            None,
+        );
+        assert_eq!(keys(&targets(&p, None)), ["local:dnsproxy:5453"]);
+    }
+
+    #[test]
     fn dnsproxys_bootstrap_servers() {
         let of = |lines: &str| {
             let text = format!("config dnsproxy 'servers'\n{lines}");
@@ -1538,7 +1708,16 @@ mod tests {
         assert_eq!(parse_server(Some("example.com")), None);
         assert_eq!(parse_server(None), None);
         assert_eq!(manual("1.2.3.4#99999"), Some(("1.2.3.4", 99_999)));
-        assert_eq!(manual("1.2.3"), None);
+        for bad in [
+            "1.2.3",
+            "1.2.3.4#",
+            "1.2.3.4#x",
+            "1.2.3.4#123456",
+            "1.2.3.4#1#2",
+            "300.1.1.1",
+        ] {
+            assert_eq!(manual(bad), None, "{bad}");
+        }
         assert_eq!(
             url_host("https://dns.google:443/dns-query"),
             Some("dns.google")

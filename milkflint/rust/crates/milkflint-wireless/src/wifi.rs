@@ -2,32 +2,29 @@
 //! driver pages read.
 //!
 //! Which of a radio's channels need radar detection (iwinfo's list doesn't
-//! say, `iw phy` does), the radar log and those channels' state now, the
-//! country rules, and what its access points run with (beamforming, spatial
-//! reuse, multi-user, Target Wake Time). Replaces `features/wifi/rpcd.uc`
-//! and `bin/radar-log` ([`radar_log`]); the driver-flag scripts (`wifi-muru`,
-//! `wifi-spr`, `wifi-twt`) stay shell.
-//!
-//! One difference on purpose: `twt_end` writes the driver's file unbuffered,
-//! so a teardown the driver refuses says so (the plugin's buffered write
-//! said ok and lost the error at close).
+//! say, `iw phy` does), the radar log ([`radar_log`] keeps it) and those
+//! channels' state now, the country rules, and what its access points run
+//! with (beamforming, spatial reuse, multi-user, Target Wake Time). The
+//! driver-flag scripts (`wifi-muru`, `wifi-spr`, `wifi-twt`) are shell.
 
 pub mod model;
+pub mod radar_log;
 
 use std::io::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
 
-use milkflint_core::uc;
-use milkflint_sys::kept::{self, RADAR_LOG, RADAR_LOG_RAM};
-use milkflint_sys::uci::Uci;
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
-use milkflint_ubus::{ArgType, Bus, HandlerError, NO_ARGS, Object, Policy};
+use milkflint_core::{names, uc};
+use milkflint_sys::{Host, Root, Runner, kept};
+use milkflint_ubus::{ArgType, HandlerError, NO_ARGS, Object, Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::{phy, reply, set};
+
 /// The kernel's regulatory database (wireless-regdb).
 pub const REGDB: &str = "/lib/firmware/regulatory.db";
+/// The page shows this many of the radar log's last events.
+const EVENTS: usize = 200;
 
 /// `{ device: 'device' }`.
 pub const DEVICE: &Policy = &[("device", ArgType::String)];
@@ -68,590 +65,511 @@ pub struct TwtEndArgs {
     pub flow: Option<String>,
 }
 
-#[derive(Debug)]
-struct Wifi<R> {
-    root: Root,
-    runner: R,
+/// The radio a page asks about: a phy, or the one behind a Wi-Fi
+/// interface. Empty for a device without one, which has none of the files
+/// read here.
+fn radio(root: &Root, device: Option<&str>) -> Result<String, &'static str> {
+    let device = device
+        .filter(|d| names::is_device_name(d))
+        .ok_or("invalid device")?;
+    if root.exists(format!("/sys/class/ieee80211/{device}/name")) {
+        return Ok(device.to_owned());
+    }
+    let phy = root.read_line(format!("/sys/class/net/{device}/phy80211/name"));
+    Ok(phy.filter(|p| names::is_device_name(p)).unwrap_or_default())
 }
 
-impl<R: Runner> Wifi<R> {
-    fn read(&self, path: impl AsRef<std::path::Path>) -> Option<String> {
-        self.root.read(path).ok().flatten()
-    }
+/// The driver's (or mac80211's) debugfs file for `phy`.
+fn debugfs(root: &Root, phy: &str, file: &str) -> Option<String> {
+    root.read_lossy(format!("/sys/kernel/debug/ieee80211/{phy}/{file}"))
+}
 
-    /// A radio (phy), or the radio behind a Wi-Fi interface.
-    fn phy_of(&self, dev: &str) -> Option<String> {
-        let phy = if self
-            .root
-            .read_bytes(format!("/sys/class/ieee80211/{dev}/name"))
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            dev.to_owned()
-        } else {
-            uc::trim(
-                &self
-                    .read(format!("/sys/class/net/{dev}/phy80211/name"))
-                    .unwrap_or_default(),
-            )
-            .to_owned()
-        };
-        model::device_name(&phy).then_some(phy)
-    }
-
-    /// An access point of `phy` is up: its hostapd control socket.
-    fn running(&self, phy: &str) -> bool {
-        let prefix = format!("{phy}-");
-        self.root
-            .list("/var/run/hostapd")
-            .iter()
-            .any(|s| s.starts_with(&prefix))
-    }
-
-    fn conf(&self, phy: &str, running: bool) -> String {
-        if running {
-            self.read(format!("/var/run/hostapd-{phy}.conf"))
+/// hostapd's config for `phy` while an access point of it is up (its
+/// control socket is there). A network's name may be any bytes.
+fn hostapd_conf(root: &Root, phy: &str) -> Option<String> {
+    let prefix = format!("{phy}-");
+    root.list("/var/run/hostapd")
+        .iter()
+        .any(|s| s.starts_with(&prefix))
+        .then(|| {
+            root.read_lossy(format!("/var/run/hostapd-{phy}.conf"))
                 .unwrap_or_default()
-        } else {
-            String::new()
-        }
-    }
-
-    async fn iw(&self, phy: &str, what: &str) -> String {
-        let cmd = Cmd::new("/usr/sbin/iw")
-            .args(["phy", phy, what])
-            .timeout(Duration::from_secs(10));
-        self.runner
-            .run(cmd)
-            .await
-            .map_or_else(|_| String::new(), |o| o.stdout_text())
-    }
-
-    fn regulatory(&self, a: &CountryArgs) -> Value {
-        let c = a
-            .country
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if c.len() != 2
-            || !c
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return json!({ "error": "invalid country" });
-        }
-        let db = self
-            .root
-            .read_bytes(REGDB)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        model::regdb_rules(&db, &c)
-            .unwrap_or_else(|| json!({ "error": "no rules for this country" }))
-    }
-
-    async fn dfs(&self, phy: Option<String>) -> Value {
-        let Some(phy) = phy else {
-            return json!({ "mhz": [] });
-        };
-        json!({ "mhz": model::radar_mhz(&self.iw(&phy, "info").await) })
-    }
-
-    async fn radar(&self, phy: Option<String>) -> Value {
-        let log = kept::radar_log(&self.root);
-        let mut events: Vec<Value> = [format!("{log}.old"), log.to_owned()]
-            .iter()
-            .flat_map(|p| {
-                self.read(p)
-                    .unwrap_or_default()
-                    .split('\n')
-                    .filter_map(model::radar_event)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let keep = events.len().saturating_sub(200);
-        drop(events.drain(..keep));
-        let milkflint = Uci::new(self.root.clone()).load("milkflint").ok().flatten();
-        let logging = milkflint
-            .as_ref()
-            .and_then(|p| p.get("logs", "radar"))
-            .and_then(|v| v.as_str())
-            != Some("0");
-        let channels = match phy {
-            Some(p) => model::dfs_channels(&self.iw(&p, "channels").await),
-            None => Vec::new(),
-        };
-        json!({ "events": events, "logging": logging, "channels": channels })
-    }
-
-    fn beamforming(&self, phy: Option<String>) -> Value {
-        let conf = phy
-            .filter(|p| self.running(p))
-            .and_then(|p| self.read(format!("/var/run/hostapd-{p}.conf")));
-        let Some(conf) = conf else {
-            return json!({ "running": false, "vht": null, "he": null });
-        };
-        let opt = model::conf_options(&conf);
-        let is = |k: &str| opt.get(k).and_then(Value::as_str) == Some("1");
-        let vhtcap = opt
-            .get("vht_capab")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let has = |t: &str| vhtcap.contains(t);
-        json!({
-            "running": true,
-            "vht": is("ieee80211ac").then(|| json!({
-                "su_beamformer": has("[SU-BEAMFORMER]"),
-                "su_beamformee": has("[SU-BEAMFORMEE]"),
-                "mu_beamformer": has("[MU-BEAMFORMER]"),
-                "mu_beamformee": has("[MU-BEAMFORMEE]"),
-                // how many antennas it sounds the channel with, and steers with when receiving
-                "sounding_dimensions": model::vht_dim(vhtcap, "SOUNDING-DIMENSION"),
-                "beamformee_antennas": model::vht_dim(vhtcap, "BF-ANTENNA"),
-            })),
-            "he": is("ieee80211ax").then(|| json!({
-                "su_beamformer": is("he_su_beamformer"),
-                "su_beamformee": is("he_su_beamformee"),
-                "mu_beamformer": is("he_mu_beamformer"),
-            })),
         })
-    }
+}
 
-    fn spatial_reuse(&self, phy: Option<String>) -> Value {
-        let Some(phy) = phy else {
-            return json!({ "running": false, "mode": null, "control": null, "offset": null });
-        };
-        let running = self.running(&phy);
-        let conf = self.conf(&phy, running);
-        let mode = self
-            .read(format!(
-                "/sys/kernel/debug/ieee80211/{phy}/mt76/spatial_reuse"
-            ))
-            .unwrap_or_default();
-        let mode = uc::trim(&mode);
-        json!({
-            "running": running,
-            "mode": (!mode.is_empty()).then_some(mode),
-            "control": model::conf_number(&conf, "he_spr_sr_control"),
-            "offset": model::conf_number(&conf, "he_spr_non_srg_obss_pd_max_offset"),
+fn regdb(root: &Root) -> Vec<u8> {
+    root.read_bytes(REGDB).ok().flatten().unwrap_or_default()
+}
+
+fn regulatory(root: &Root, a: &CountryArgs) -> Result<Value, &'static str> {
+    let c = a
+        .country
+        .as_deref()
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or("invalid country")?
+        .to_ascii_uppercase();
+    model::regdb_rules(&regdb(root), &c).ok_or("no rules for this country")
+}
+
+async fn iw(host: &Host<impl Runner>, phy: &str, what: &str) -> String {
+    if phy.is_empty() {
+        return String::new();
+    }
+    phy::iw(host, &["phy", phy, what]).await
+}
+
+async fn dfs(host: &Host<impl Runner>, a: &DeviceArgs) -> Result<Value, &'static str> {
+    let phy = radio(&host.root, a.device.as_deref())?;
+    Ok(json!({ "mhz": phy::radar_mhz(&iw(host, &phy, "info").await) }))
+}
+
+async fn radar(host: &Host<impl Runner>, a: &DeviceArgs) -> Result<Value, &'static str> {
+    let phy = radio(&host.root, a.device.as_deref())?;
+    let log = radar_log::read(&host.root, kept::radar_log(&host.root));
+    let mut events: Vec<Value> = log.lines().filter_map(model::radar_event).collect();
+    drop(events.drain(..events.len().saturating_sub(EVENTS)));
+    let milkflint = host.uci("milkflint");
+    let logging = milkflint.as_ref().and_then(|p| p.get_str("logs", "radar")) != Some("0");
+    let channels = phy::radar_channels(&iw(host, &phy, "channels").await);
+    Ok(json!({ "events": events, "logging": logging, "channels": channels }))
+}
+
+fn beamforming(root: &Root, phy: &str) -> Value {
+    // without its config nothing is known of what it runs with
+    let Some(conf) = hostapd_conf(root, phy).filter(|c| !c.is_empty()) else {
+        return json!({ "running": false, "vht": null, "he": null });
+    };
+    let opt = model::conf_options(&conf);
+    let is = |k: &str| opt.get(k) == Some(&"1");
+    let vhtcap = opt.get("vht_capab").copied().unwrap_or_default();
+    let has = |t: &str| vhtcap.contains(t);
+    json!({
+        "running": true,
+        "vht": is("ieee80211ac").then(|| json!({
+            "su_beamformer": has("[SU-BEAMFORMER]"),
+            "su_beamformee": has("[SU-BEAMFORMEE]"),
+            "mu_beamformer": has("[MU-BEAMFORMER]"),
+            "mu_beamformee": has("[MU-BEAMFORMEE]"),
+            // how many antennas it sounds the channel with, and steers with when receiving
+            "sounding_dimensions": model::vht_dim(vhtcap, "SOUNDING-DIMENSION"),
+            "beamformee_antennas": model::vht_dim(vhtcap, "BF-ANTENNA"),
+        })),
+        "he": is("ieee80211ax").then(|| json!({
+            "su_beamformer": is("he_su_beamformer"),
+            "su_beamformee": is("he_su_beamformee"),
+            "mu_beamformer": is("he_mu_beamformer"),
+        })),
+    })
+}
+
+fn spatial_reuse(root: &Root, phy: &str) -> Value {
+    let conf = hostapd_conf(root, phy);
+    let opt = model::conf_options(conf.as_deref().unwrap_or_default());
+    let number = |k: &str| opt.get(k).and_then(|v| v.parse::<i64>().ok());
+    let mode = debugfs(root, phy, "mt76/spatial_reuse").unwrap_or_default();
+    let mode = uc::trim(&mode);
+    json!({
+        "running": conf.is_some(),
+        "mode": (!mode.is_empty()).then_some(mode),
+        "control": number("he_spr_sr_control"),
+        "offset": number("he_spr_non_srg_obss_pd_max_offset"),
+    })
+}
+
+fn muru(root: &Root, phy: &str) -> Value {
+    let text = debugfs(root, phy, "mt76/muru");
+    let mut out = model::muru_flags(text.as_deref().unwrap_or_default());
+    set(&mut out, "running", hostapd_conf(root, phy).is_some());
+    set(&mut out, "supported", text.is_some());
+    Value::Object(out)
+}
+
+fn twt(root: &Root, phy: &str) -> Value {
+    let conf = hostapd_conf(root, phy);
+    let opt = model::conf_options(conf.as_deref().unwrap_or_default());
+    let offered = opt.get("ieee80211ax") == Some(&"1") && opt.get("he_twt_responder") != Some(&"0");
+    let base = format!("/sys/kernel/debug/ieee80211/{phy}");
+    let netdevs = root.list(&base);
+    let stations: Vec<(String, String)> = netdevs
+        .iter()
+        .filter(|d| d.starts_with("netdev:"))
+        .map(|d| format!("{base}/{d}/stations"))
+        .flat_map(|dir| {
+            root.list(&dir)
+                .into_iter()
+                .map(move |mac| (dir.clone(), mac))
         })
-    }
-
-    fn muru(&self, phy: Option<String>) -> Value {
-        let none = json!({ "running": false, "supported": false, "ofdma_dl": null, "ofdma_ul": null, "mimo_dl": null, "mimo_ul": null });
-        let Some(phy) = phy else { return none };
-        let running = self.running(&phy);
-        let Some(text) = self.read(format!("/sys/kernel/debug/ieee80211/{phy}/mt76/muru")) else {
-            return json!({ "running": running, "supported": false, "ofdma_dl": null, "ofdma_ul": null, "mimo_dl": null, "mimo_ul": null });
-        };
-        let mut out = serde_json::Map::new();
-        let _: Option<Value> = out.insert("running".to_owned(), json!(running));
-        let _: Option<Value> = out.insert("supported".to_owned(), json!(true));
-        out.extend(model::muru_flags(&text));
-        Value::Object(out)
-    }
-
-    fn twt(&self, phy: Option<String>) -> Value {
-        let Some(phy) = phy else {
-            return json!({ "running": false, "offered": false, "supported": false, "policy": null, "counters": null,
-                           "agreements": [], "capable": [], "stations": 0 });
-        };
-        let running = self.running(&phy);
-        let conf = self.conf(&phy, running);
-        let base = format!("/sys/kernel/debug/ieee80211/{phy}");
-        let offered = running
-            && model::conf_line_starts(&conf, "ieee80211ax=1")
-            && !model::conf_line_starts(&conf, "he_twt_responder=0");
-        let mut capable = Vec::new();
-        let mut stations = 0_u32;
-        for dir in self
-            .root
-            .list(&base)
-            .into_iter()
-            .filter(|d| d.starts_with("netdev:"))
-        {
-            for mac in self.root.list(format!("{base}/{dir}/stations")) {
-                stations = stations.saturating_add(1);
-                if self
-                    .read(format!("{base}/{dir}/stations/{mac}/he_capa"))
-                    .is_some_and(|c| c.contains("TWT-REQ"))
-                {
-                    capable.push(mac);
-                }
-            }
-        }
-        let Some(policy) = self.read(format!("{base}/mt76/twt_policy")) else {
-            return json!({ "running": running, "offered": offered, "supported": false, "policy": null, "counters": null,
-                           "agreements": [], "capable": capable, "stations": stations });
-        };
-        let (counters, agreements) = model::twt_status(
-            &self
-                .read(format!("{base}/mt76/twt_status"))
-                .unwrap_or_default(),
-        );
-        json!({
-            "running": running, "offered": offered, "supported": true, "policy": model::twt_policy(&policy),
-            "counters": counters, "agreements": agreements, "capable": capable, "stations": stations,
+        .collect();
+    let capable: Vec<&String> = stations
+        .iter()
+        .filter(|(dir, mac)| {
+            root.read_or_empty(format!("{dir}/{mac}/he_capa"))
+                .contains("TWT-REQ")
         })
-    }
+        .map(|(_, mac)| mac)
+        .collect();
+    let policy = debugfs(root, phy, "mt76/twt_policy");
+    // without a policy the driver has no TWT, whatever else it says
+    let status = policy
+        .as_ref()
+        .and_then(|_| debugfs(root, phy, "mt76/twt_status"));
+    let (counters, agreements) = model::twt_status(&status.unwrap_or_default());
+    json!({
+        "running": conf.is_some(), "offered": offered, "supported": policy.is_some(),
+        "policy": policy.map(|p| model::twt_policy(&p)), "counters": counters, "agreements": agreements,
+        "capable": capable, "stations": stations.len(),
+    })
+}
 
-    fn twt_end(&self, a: &TwtEndArgs) -> Value {
-        if !a.device.as_deref().is_some_and(model::device_name) {
-            return json!({ "error": "invalid device" });
-        }
-        let mac_ok = a.mac.as_deref().is_some_and(|m| {
-            m.len() == 17
-                && m.bytes().enumerate().all(|(i, b)| {
-                    if i % 3 == 2 {
-                        b == b':'
-                    } else {
-                        b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-                    }
-                })
-        });
-        if !mac_ok {
-            return json!({ "error": "invalid address" });
-        }
-        let flow = a.flow.as_deref().unwrap_or_default();
-        if flow != "all" && !(flow.len() == 1 && flow.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
-            return json!({ "error": "invalid flow" });
-        }
-        let Some(phy) = self.phy_of(a.device.as_deref().unwrap_or_default()) else {
-            return json!({ "error": "no such radio" });
-        };
-        let path = self.root.path(format!(
-            "/sys/kernel/debug/ieee80211/{phy}/mt76/twt_teardown"
-        ));
-        let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-        else {
-            return json!({ "error": "this driver has no such thing" });
-        };
-        let line = format!("{} {flow}\n", a.mac.as_deref().unwrap_or_default());
-        match f.write_all(line.as_bytes()) {
-            Ok(()) => json!({ "ok": true }),
-            Err(_) => json!({ "error": "no such agreement" }),
-        }
+/// Ends a device's TWT agreement. The driver's file is written unbuffered:
+/// a teardown it refuses says so.
+fn twt_end(root: &Root, a: &TwtEndArgs) -> Result<Value, &'static str> {
+    let phy = radio(root, a.device.as_deref())?;
+    let mac = a.mac.as_deref().filter(|m| names::is_mac(m));
+    let mac = mac.ok_or("invalid address")?.to_ascii_lowercase();
+    let flow = a.flow.as_deref().unwrap_or_default();
+    if !matches!(flow, "all" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+        return Err("invalid flow");
     }
-
-    /// The device argument checked, and its phy (`Err` answers the call).
-    fn device(&self, a: &DeviceArgs) -> Result<Option<String>, Value> {
-        let dev = a
-            .device
-            .as_deref()
-            .filter(|d| model::device_name(d))
-            .ok_or_else(|| json!({ "error": "invalid device" }))?;
-        Ok(self.phy_of(dev))
+    if phy.is_empty() {
+        return Err("no such radio");
     }
+    let path = format!("/sys/kernel/debug/ieee80211/{phy}/mt76/twt_teardown");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(root.path(path))
+        .map_err(|_| "this driver has no such thing")?
+        .write_all(format!("{mac} {flow}\n").as_bytes())
+        .map_err(|_| "no such agreement")?;
+    Ok(json!({ "ok": true }))
 }
 
 /// `milkflint.wifi`.
-pub fn objects_with<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
-    let wifi = Arc::new(Wifi { root, runner });
-    let ok = |v: Value| Ok::<_, HandlerError>(v);
+pub fn objects_with(host: Host<impl Runner + 'static>) -> Vec<Object> {
+    /// What `read` says of the radio asked about.
+    fn about<R>(
+        read: fn(&Root, &str) -> Value,
+    ) -> impl Fn(
+        Arc<Host<R>>,
+        milkflint_ubus::Call,
+        DeviceArgs,
+    ) -> std::future::Ready<Result<Value, HandlerError>> {
+        move |h, _, a| {
+            let phy = radio(&h.root, a.device.as_deref());
+            std::future::ready(Ok(reply(phy.map(|p| read(&h.root, &p)))))
+        }
+    }
+    let host = Arc::new(host);
+    let ok = |v: Value| std::future::ready(Ok::<_, HandlerError>(v));
     vec![
         Object::new("milkflint.wifi")
-            .method_on(&wifi, "countries", NO_ARGS, move |w, _, ()| async move {
-                let db = w.root.read_bytes(REGDB).ok().flatten().unwrap_or_default();
-                ok(json!({ "countries": model::regdb_countries(&db) }))
+            .method_on(&host, "countries", NO_ARGS, move |h, _, ()| {
+                ok(json!({ "countries": model::regdb_countries(&regdb(&h.root)) }))
             })
-            .method_on(
-                &wifi,
-                "regulatory",
-                COUNTRY,
-                move |w, _, a: CountryArgs| async move { ok(w.regulatory(&a)) },
-            )
-            .method_on(
-                &wifi,
-                "dfs",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(match w.device(&a) {
-                        Ok(phy) => w.dfs(phy).await,
-                        Err(e) => e,
-                    })
-                },
-            )
-            .method_on(
-                &wifi,
-                "radar",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(match w.device(&a) {
-                        Ok(phy) => w.radar(phy).await,
-                        Err(e) => e,
-                    })
-                },
-            )
-            .method_on(
-                &wifi,
-                "beamforming",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(w.device(&a).map_or_else(|e| e, |p| w.beamforming(p)))
-                },
-            )
-            .method_on(
-                &wifi,
-                "spatial_reuse",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(w.device(&a).map_or_else(|e| e, |p| w.spatial_reuse(p)))
-                },
-            )
-            .method_on(
-                &wifi,
-                "muru",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(w.device(&a).map_or_else(|e| e, |p| w.muru(p)))
-                },
-            )
-            .method_on(
-                &wifi,
-                "twt",
-                DEVICE,
-                move |w, _, a: DeviceArgs| async move {
-                    ok(w.device(&a).map_or_else(|e| e, |p| w.twt(p)))
-                },
-            )
-            .method_on(
-                &wifi,
-                "twt_end",
-                TWT_END,
-                move |w, _, a: TwtEndArgs| async move { ok(w.twt_end(&a)) },
-            ),
+            .method_on(&host, "regulatory", COUNTRY, move |h, _, a: CountryArgs| {
+                ok(reply(regulatory(&h.root, &a)))
+            })
+            .method_on(&host, "dfs", DEVICE, |h, _, a: DeviceArgs| async move {
+                Ok::<_, HandlerError>(reply(dfs(&h, &a).await))
+            })
+            .method_on(&host, "radar", DEVICE, |h, _, a: DeviceArgs| async move {
+                Ok::<_, HandlerError>(reply(radar(&h, &a).await))
+            })
+            .method_on(&host, "beamforming", DEVICE, about(beamforming))
+            .method_on(&host, "spatial_reuse", DEVICE, about(spatial_reuse))
+            .method_on(&host, "muru", DEVICE, about(muru))
+            .method_on(&host, "twt", DEVICE, about(twt))
+            .method_on(&host, "twt_end", TWT_END, move |h, _, a: TwtEndArgs| {
+                ok(reply(twt_end(&h.root, &a)))
+            }),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner)
-}
-
-/// The time of a radar log's last line, ms (0 for none), so a restart
-/// doesn't write again the lines of this boot still in logread's buffer.
-fn last_ms(text: &str) -> i64 {
-    let last = uc::trim(text).rsplit('\n').next().unwrap_or_default();
-    last_ms_scan(last)
-}
-
-/// The first `[digits.digits]` of a line (`/\[([0-9]+)\.([0-9]+)\]/`), ms.
-fn last_ms_scan(line: &str) -> i64 {
-    let int = |t: &str| uc::int_text(t).unwrap_or(0);
-    for (at, _) in line.match_indices('[') {
-        let rest = line.get(at.saturating_add(1)..).unwrap_or_default();
-        let s = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let Some(frac) = rest.get(s..).and_then(|r| r.strip_prefix('.')) else {
-            continue;
-        };
-        let ms = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if s > 0 && ms > 0 && frac.as_bytes().get(ms) == Some(&b']') {
-            return int(rest.get(..s).unwrap_or_default())
-                .saturating_mul(1000)
-                .saturating_add(int(frac.get(..ms).unwrap_or_default()));
-        }
-    }
-    0
-}
-
-/// A system log line radar-log keeps, as its line in the radar log.
-///
-/// `None` for any other (`/^(.{24}) \[([0-9]+)\.([0-9]+)\] [a-z]+\.[a-z]+
-/// (hostapd|radar-scan): ([A-Za-z0-9_.-]+): (DFS-[A-Z-]+.*|interface state
-/// DFS->.*)$/`), with its time (ms).
-pub fn radar_line(line: &[u8]) -> Option<(i64, Vec<u8>)> {
-    let ctime = line.get(..24)?;
-    let rest = line.get(24..)?.strip_prefix(b" [")?;
-    let s = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-    let rest2 = rest.get(s..)?.strip_prefix(b".")?;
-    let ms = rest2.iter().take_while(|c| c.is_ascii_digit()).count();
-    let mut tail = rest2.get(ms..)?.strip_prefix(b"] ")?;
-    if s == 0 || ms == 0 {
-        return None;
-    }
-    // facility.level
-    let fac = tail.iter().take_while(|c| c.is_ascii_lowercase()).count();
-    tail = tail.get(fac..)?.strip_prefix(b".")?;
-    let lvl = tail.iter().take_while(|c| c.is_ascii_lowercase()).count();
-    tail = tail.get(lvl..)?.strip_prefix(b" ")?;
-    if fac == 0 || lvl == 0 {
-        return None;
-    }
-    tail = tail
-        .strip_prefix(b"hostapd: ")
-        .or_else(|| tail.strip_prefix(b"radar-scan: "))?;
-    let iface = tail
-        .iter()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-        .count();
-    let event = tail.get(iface..)?.strip_prefix(b": ")?;
-    let dfs = event.strip_prefix(b"DFS-").is_some_and(|e| {
-        e.first()
-            .is_some_and(|c| c.is_ascii_uppercase() || *c == b'-')
-    });
-    if iface == 0 || !(dfs || event.starts_with(b"interface state DFS->")) {
-        return None;
-    }
-    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
-    let secs = uc::int_text(&text(rest.get(..s)?)).unwrap_or(0);
-    let millis = uc::int_text(&text(rest2.get(..ms)?)).unwrap_or(0);
-    let mut out = Vec::with_capacity(line.len());
-    out.extend_from_slice(ctime);
-    out.extend_from_slice(b" [");
-    out.extend_from_slice(rest.get(..s)?);
-    out.push(b'.');
-    out.extend_from_slice(rest2.get(..ms)?);
-    out.extend_from_slice(b"] ");
-    out.extend_from_slice(tail.get(..iface)?);
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(event);
-    out.push(b'\n');
-    Some((secs.saturating_mul(1000).saturating_add(millis), out))
-}
-
-/// The radar log's folder, the other place's log moved into it first (the
-/// Logs page's Keep after a restart changed: procd starts radar-log again
-/// then, as its init script passes the switch).
-fn radar_log_here(root: &Root) -> &'static str {
-    let log = kept::radar_log(root);
-    let other = if log == RADAR_LOG {
-        RADAR_LOG_RAM
-    } else {
-        RADAR_LOG
-    };
-    let folder = |p: &'static str| p.rsplit_once('/').map_or(p, |(d, _)| d);
-    if let Err(e) = kept::move_files(root, folder(other), folder(log)) {
-        tracing::warn!("{} to {}: {e}", folder(other), folder(log));
-    }
-    log
-}
-
-/// `radar-log`: keeps hostapd's radar events (and the radar scan's).
-///
-/// In the radar log ([`kept::radar_log`]: in RAM unless the logs are kept
-/// after a restart), up to 64 KB, then `.old`. Runs until logread stops
-/// (logd restarted): procd starts it again.
-pub async fn radar_log(_bus: &Bus) -> u8 {
-    const MAX: u64 = 65_536;
-    let root = Root::system();
-    let log = radar_log_here(&root);
-    if let Some((dir, _)) = log.rsplit_once('/') {
-        std::fs::create_dir_all(root.path(dir)).unwrap_or(());
-    }
-    let since = last_ms(&root.read(log).ok().flatten().unwrap_or_default()).max(last_ms(
-        &root
-            .read(format!("{log}.old"))
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-    ));
-    let path = root.path(log);
-    let open = || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-    };
-    let Ok(mut out) = open() else {
-        tracing::error!("can't open {log}");
-        return 1;
-    };
-    let cmd = Cmd::new("/sbin/logread").args(["-f", "-t", "-l", "1000000", "-e", "DFS-"]);
-    let Ok(mut lines) = SystemRunner.raw_lines(cmd) else {
-        tracing::error!("can't follow the system log");
-        return 1;
-    };
-    while let Some(line) = lines.next().await {
-        let Some((ms, kept)) = radar_line(&line).filter(|(ms, _)| *ms > since) else {
-            continue;
-        };
-        let _ = ms;
-        if out.write_all(&kept).is_err() {
-            tracing::error!("can't write {log}");
-        }
-        if std::fs::metadata(&path).map_or(0, |m| m.len()) >= MAX {
-            std::fs::rename(&path, root.path(format!("{log}.old"))).unwrap_or(());
-            match open() {
-                Ok(f) => out = f,
-                Err(_) => return 1,
-            }
-        }
-    }
-    0
+    objects_with(Host::system())
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::panic_in_result_fn,
-    clippy::let_underscore_must_use,
-    clippy::arithmetic_side_effects,
-    clippy::shadow_unrelated,
-    reason = "tests"
-)]
 mod tests {
+    use milkflint_sys::{FakeClock, FakeRunner, Output};
+    use milkflint_ubus::testing::Served;
+
     use super::*;
 
-    #[test]
-    fn the_radar_log_follows_the_logs_switch() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = Root::at(dir.path());
-        // left on the storage by an older image: moved to RAM, as a router comes
-        std::fs::create_dir_all(root.path("/root/milkflint-wifi")).unwrap();
-        std::fs::write(root.path(RADAR_LOG), "a\n").unwrap();
-        std::fs::write(root.path(format!("{RADAR_LOG}.old")), "old\n").unwrap();
-        assert_eq!(radar_log_here(&root), RADAR_LOG_RAM);
-        assert_eq!(root.read(RADAR_LOG_RAM).unwrap().as_deref(), Some("a\n"));
-        assert_eq!(
-            root.read(format!("{RADAR_LOG_RAM}.old"))
-                .unwrap()
-                .as_deref(),
-            Some("old\n")
-        );
-        assert!(!root.exists("/root/milkflint-wifi"));
-        // the logs kept after a restart: back on the storage
-        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
-        std::fs::write(
-            root.path("/etc/config/milkflint"),
-            "config logs 'logs'\n\toption persist '1'\n",
-        )
-        .unwrap();
-        assert_eq!(radar_log_here(&root), RADAR_LOG);
-        assert_eq!(root.read(RADAR_LOG).unwrap().as_deref(), Some("a\n"));
-        assert!(!root.exists("/tmp/milkflint-wifi"));
+    const DEBUG: &str = "/sys/kernel/debug/ieee80211/phy1";
+    const STATION: &str = "02:00:00:00:00:01";
+
+    /// A router with a 5 GHz radio, `phy1`, its access point `phy1-ap0`
+    /// (up), and `eth0`, which has no radio.
+    struct Router {
+        _dir: tempfile::TempDir,
+        root: Root,
+        runner: FakeRunner,
     }
 
-    #[test]
-    fn radar_lines_kept() {
-        let l = b"Sun Nov 29 20:00:00 2026 [1792851635.123] daemon.notice hostapd: phy1-ap0: DFS-CAC-START freq=5260 chan=52";
-        let (ms, kept) = radar_line(l).unwrap();
-        assert_eq!(ms, 1_792_851_635_123);
-        assert_eq!(kept, b"Sun Nov 29 20:00:00 2026 [1792851635.123] phy1-ap0: DFS-CAC-START freq=5260 chan=52\n");
-        let scan = b"Sun Nov 29 20:00:00 2026 [1.5] user.notice radar-scan: radarscan0: DFS-SCAN-END freq=5260";
-        assert!(radar_line(scan).is_some());
-        let left = b"Sun Nov 29 20:00:00 2026 [1.5] daemon.notice hostapd: phy1-ap0: interface state DFS->DISABLED";
-        assert!(radar_line(left).is_some());
-        for other in [
-            &b"Sun Nov 29 20:00:00 2026 [1.5] daemon.notice dnsmasq: phy1-ap0: DFS-CAC-START"[..],
-            b"Sun Nov 29 20:00:00 2026 [1.5] daemon.notice hostapd: phy1-ap0: DFS-cac",
-            b"Sun Nov 29 20:00:00 2026 [1.5] daemon.notice hostapd: phy1 ap0: DFS-CAC-START",
-            b"short",
+    impl Router {
+        fn new(runner: FakeRunner) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = Root::at(dir.path());
+            let router = Self {
+                _dir: dir,
+                root,
+                runner,
+            };
+            router.write("/sys/class/ieee80211/phy1/name", "phy1\n");
+            router.write("/sys/class/net/phy1-ap0/phy80211/name", "phy1\n");
+            router.write("/sys/class/net/eth0/address", "\n");
+            router.write("/var/run/hostapd/phy1-ap0", "");
+            router
+        }
+
+        fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+            let path = self.root.path(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        async fn serve(&self) -> Served {
+            let host = Host::new(self.root.clone(), self.runner.clone(), FakeClock::new(0));
+            Served::new(objects_with(host)).await.unwrap()
+        }
+    }
+
+    async fn ask(bus: &Served, method: &str, args: Value) -> Value {
+        bus.call("milkflint.wifi", method, args).await.unwrap()
+    }
+
+    async fn about(bus: &Served, method: &str, device: &str) -> Value {
+        ask(bus, method, json!({ "device": device })).await
+    }
+
+    #[tokio::test]
+    async fn a_device_is_a_radio_or_has_one() {
+        let router = Router::new(FakeRunner::new());
+        let bus = router.serve().await;
+        for method in [
+            "dfs",
+            "radar",
+            "beamforming",
+            "spatial_reuse",
+            "muru",
+            "twt",
         ] {
+            for bad in ["../phy1", "-x", ""] {
+                let error = json!({ "error": "invalid device" });
+                assert_eq!(about(&bus, method, bad).await, error, "{method} {bad}");
+            }
+        }
+        for (device, running) in [
+            ("phy1", true),
+            ("phy1-ap0", true),
+            ("eth0", false),
+            ("gone", false),
+        ] {
+            let reply = about(&bus, "muru", device).await;
+            assert_eq!(reply["running"], running, "{device}");
+        }
+        // a device without a radio has none of it
+        assert_eq!(about(&bus, "dfs", "eth0").await, json!({ "mhz": [] }));
+        assert_eq!(
+            about(&bus, "beamforming", "eth0").await,
+            json!({ "running": false, "vht": null, "he": null })
+        );
+        assert_eq!(
+            about(&bus, "spatial_reuse", "eth0").await,
+            json!({ "running": false, "mode": null, "control": null, "offset": null })
+        );
+        assert_eq!(
+            about(&bus, "twt", "eth0").await,
+            json!({ "running": false, "offered": false, "supported": false, "policy": null, "counters": null,
+                    "agreements": [], "capable": [], "stations": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn country_rules() {
+        let router = Router::new(FakeRunner::new());
+        let bus = router.serve().await;
+        let rules =
+            async |country: &str| ask(&bus, "regulatory", json!({ "country": country })).await;
+        assert_eq!(
+            ask(&bus, "countries", json!({})).await,
+            json!({ "countries": [] })
+        );
+        assert_eq!(
+            rules("GB").await,
+            json!({ "error": "no rules for this country" })
+        );
+        // GB's collection is at 16 (4 words in): no rules, ETSI's radar rules
+        router.write(REGDB, b"RGDB\0\0\0\x14GB\0\x04\0\0\0\0\x04\0\x02\0");
+        assert_eq!(
+            ask(&bus, "countries", json!({})).await,
+            json!({ "countries": ["GB"] })
+        );
+        assert_eq!(
+            rules("gb").await,
+            json!({ "country": "GB", "dfs_region": "ETSI", "rules": [] })
+        );
+        for bad in ["G", "GBR", "é", "G-"] {
             assert_eq!(
-                radar_line(other),
-                None,
-                "{}",
-                String::from_utf8_lossy(other)
+                rules(bad).await,
+                json!({ "error": "invalid country" }),
+                "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn radar_channels_and_the_log() {
+        let runner = FakeRunner::new()
+            .answer(
+                "/usr/sbin/iw phy phy1 info",
+                Output::ok("* 5260.0 MHz [52] (20.0 dBm) (radar detection)\n"),
+            )
+            .answer(
+                "/usr/sbin/iw phy phy1 channels",
+                Output::ok("* 5260 MHz [52]\n DFS state: usable\n"),
+            );
+        let router = Router::new(runner);
+        let bus = router.serve().await;
+        assert_eq!(about(&bus, "dfs", "phy1").await, json!({ "mhz": [5260] }));
+
+        let line = |s: u32| {
+            format!("Sun Nov 29 20:00:00 2026 [{s}.005] phy1-ap0: DFS-NOP-FINISHED freq=5260\n")
+        };
+        let old: String = (0..150).map(line).collect();
+        let new: String = (150..300).map(line).collect();
+        router.write(&format!("{}.old", kept::RADAR_LOG_RAM), old);
+        // one odd byte hides nothing
+        router.write(kept::RADAR_LOG_RAM, [b"\xff\n", new.as_bytes()].concat());
+        let radar = about(&bus, "radar", "phy1-ap0").await;
+        let events = radar["events"].as_array().unwrap();
+        assert_eq!(events.len(), EVENTS);
         assert_eq!(
-            last_ms("a [1.5] b\nSun Nov 29 20:00:00 2026 [12.034] x\n\n"),
-            12_034
+            (&events[0]["ms"], &events[199]["ms"]),
+            (&json!(100_005), &json!(299_005))
         );
-        assert_eq!(last_ms(""), 0);
-        assert_eq!(last_ms("x [y] [7.1] z"), 7001);
+        assert_eq!(radar["logging"], true);
+        assert_eq!(
+            radar["channels"],
+            json!([{ "mhz": 5260, "channel": 52, "state": "usable", "for_s": null }])
+        );
+        router.write(
+            "/etc/config/milkflint",
+            "config logs 'logs'\n\toption radar '0'\n",
+        );
+        assert_eq!(about(&bus, "radar", "phy1").await["logging"], false);
+    }
+
+    #[tokio::test]
+    async fn what_the_access_points_run_with() {
+        let router = Router::new(FakeRunner::new());
+        let bus = router.serve().await;
+        // a network's name may be any bytes
+        router.write(
+            "/var/run/hostapd-phy1.conf",
+            b"ieee80211ac=1\nieee80211ax=1\nssid2=\"Caf\xe9\"\nvht_capab=[SU-BEAMFORMER][SOUNDING-DIMENSION-4]\nhe_su_beamformer=1\nhe_spr_sr_control=3\nhe_spr_non_srg_obss_pd_max_offset=20\n",
+        );
+        assert_eq!(
+            about(&bus, "beamforming", "phy1").await,
+            json!({
+                "running": true,
+                "vht": { "su_beamformer": true, "su_beamformee": false, "mu_beamformer": false, "mu_beamformee": false,
+                         "sounding_dimensions": 4, "beamformee_antennas": null },
+                "he": { "su_beamformer": true, "su_beamformee": false, "mu_beamformer": false },
+            })
+        );
+        router.write(&format!("{DEBUG}/mt76/spatial_reuse"), "auto\n");
+        assert_eq!(
+            about(&bus, "spatial_reuse", "phy1").await,
+            json!({ "running": true, "mode": "auto", "control": 3, "offset": 20 })
+        );
+        let none = json!({ "running": true, "supported": false, "ofdma_dl": null, "ofdma_ul": null, "mimo_dl": null, "mimo_ul": null });
+        assert_eq!(about(&bus, "muru", "phy1").await, none);
+        router.write(&format!("{DEBUG}/mt76/muru"), "ofdma_dl 1\nofdma_ul 0\n");
+        assert_eq!(
+            about(&bus, "muru", "phy1").await,
+            json!({ "running": true, "supported": true, "ofdma_dl": true, "ofdma_ul": false, "mimo_dl": null, "mimo_ul": null })
+        );
+        // up, but without the file that says what with
+        router.root.remove("/var/run/hostapd-phy1.conf");
+        assert_eq!(
+            about(&bus, "beamforming", "phy1").await,
+            json!({ "running": false, "vht": null, "he": null })
+        );
+        // its access points gone, there's nothing to read
+        router.root.remove("/var/run/hostapd/phy1-ap0");
+        assert_eq!(about(&bus, "beamforming", "phy1").await["running"], false);
+    }
+
+    #[tokio::test]
+    async fn target_wake_time() {
+        let router = Router::new(FakeRunner::new());
+        let bus = router.serve().await;
+        let conf = "/var/run/hostapd-phy1.conf";
+        router.write(conf, "ieee80211ax=1\n");
+        let stations = format!("{DEBUG}/netdev:phy1-ap0/stations");
+        router.write(
+            &format!("{stations}/{STATION}/he_capa"),
+            "HE-MAC-CAPS:\n\tTWT-REQ\n",
+        );
+        router.write(&format!("{stations}/02:00:00:00:00:02/he_capa"), "");
+        router.write(
+            &format!("{DEBUG}/mt76/twt_status"),
+            "counters setup=3\nflow sta=x id=1\n",
+        );
+        let mut want = json!({ "running": true, "offered": true, "supported": false, "policy": null, "counters": null,
+                               "agreements": [], "capable": [STATION], "stations": 2 });
+        assert_eq!(about(&bus, "twt", "phy1").await, want);
+        router.write(
+            &format!("{DEBUG}/mt76/twt_policy"),
+            "trigger on\nmax_flows 8\n",
+        );
+        want["supported"] = json!(true);
+        want["policy"] = json!({ "trigger": "on", "max_flows": 8 });
+        want["counters"] = json!({ "setup": 3 });
+        want["agreements"] = json!([{ "sta": "x", "id": 1 }]);
+        assert_eq!(about(&bus, "twt", "phy1").await, want);
+        router.write(conf, "ieee80211ax=1\nhe_twt_responder=0\n");
+        assert_eq!(about(&bus, "twt", "phy1").await["offered"], false);
+    }
+
+    #[tokio::test]
+    async fn ending_an_agreement() {
+        let router = Router::new(FakeRunner::new());
+        let bus = router.serve().await;
+        let end = async |device: &str, mac: &str, flow: &str| {
+            let args = json!({ "device": device, "mac": mac, "flow": flow });
+            ask(&bus, "twt_end", args).await
+        };
+        let error = |e: &str| json!({ "error": e });
+        assert_eq!(end("a/b", STATION, "0").await, error("invalid device"));
+        assert_eq!(end("phy1", "02:00", "0").await, error("invalid address"));
+        for flow in ["8", "", "01", "ALL"] {
+            assert_eq!(end("phy1", STATION, flow).await, error("invalid flow"));
+        }
+        assert_eq!(end("eth0", STATION, "0").await, error("no such radio"));
+        assert_eq!(
+            end("phy1", STATION, "0").await,
+            error("this driver has no such thing")
+        );
+        let teardown = format!("{DEBUG}/mt76/twt_teardown");
+        router.write(&teardown, "");
+        assert_eq!(
+            end("phy1-ap0", "02:00:00:00:00:0A", "all").await,
+            json!({ "ok": true })
+        );
+        assert_eq!(
+            router.root.read_or_empty(&teardown),
+            "02:00:00:00:00:0a all\n"
+        );
+        // a full disk stands in for a driver that refuses
+        if std::path::Path::new("/dev/full").exists() {
+            router.root.remove(&teardown);
+            std::os::unix::fs::symlink("/dev/full", router.root.path(&teardown)).unwrap();
+            assert_eq!(end("phy1", STATION, "7").await, error("no such agreement"));
+        }
     }
 }

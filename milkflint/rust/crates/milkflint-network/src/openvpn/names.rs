@@ -11,8 +11,6 @@ pub const OPENVPN: &str = "/usr/sbin/openvpn";
 pub const OPENSSL: &str = "/usr/bin/openssl";
 /// The system log.
 pub const LOGREAD: &str = "/sbin/logread";
-/// The system log's writer.
-pub const LOGGER: &str = "/usr/bin/logger";
 /// The VPN's service (its forwarder reads a tunnel's pushed DNS servers).
 pub const VPN_INIT: &str = "/etc/init.d/milkflint-vpn";
 /// `ovpn-sync`, as installed.
@@ -174,6 +172,7 @@ mod tests {
 
     #[test]
     fn stored_files() {
+        assert!(!is_stored_file("ovpn_out.conf"));
         assert!(is_stored_file("ovpn_out-0123456789ab.conf"));
         assert!(is_stored_file("ovpn_out12-0123456789ab.conf"));
         assert!(!is_stored_file("ovpn_out-0123456789AB.conf"));

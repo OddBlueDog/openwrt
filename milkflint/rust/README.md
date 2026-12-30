@@ -34,34 +34,42 @@ the system run as root.
 
 ```text
 crates/
-  milkflint-ubus/    ubus without libubus: blobmsg + serde, the ubusd
-                     protocol, a self-healing Bus that serves and calls;
-                     testing::FakeUbusd (feature "testing") for tests
-  milkflint-core/    Error (-> ubus status), validated names, SecretString,
-                     atomic files, flock
-  milkflint-sys/     the OS boundary: Root (files under / or a fixture),
-                     Clock, Runner (programs without a shell), sched
-  milkflint-system/  rtprio, bcrypt (the C helpers' replacements)
-  milkflintd/        the binary: tool dispatch by name, serve <feature>
+  milkflint-core/        values, JSON and names as ucode has them, validated
+                         input, SecretString, atomic files, locks
+  milkflint-sys/         the OS boundary: Root (files under / or a fixture),
+                         Clock, Runner (programs without a shell), Host (the
+                         three together), UCI, netlink, nftables, signals
+  milkflint-ubus/        ubus without libubus: blobmsg + serde, the ubusd
+                         protocol, a self-healing Bus that serves and calls;
+                         testing::FakeUbusd (feature "testing") for tests
+  milkflint-collectors/  what always records: sensors, logs, airtime,
+                         network quality, devices seen, usage history
+  milkflint-network/     connections, VPN, the router's mode, speed limits,
+                         priorities, tuning, DDNS, UPnP, mDNS, diagnostics
+  milkflint-security/    device control, DNS filter, AdGuard Home, banIP,
+                         HTTPS, the connections a firewall change ends
+  milkflint-system/      dashboard, backup and reset, firmware and package
+                         updates, USB storage, a UPS, internet over USB;
+                         rtprio, bcrypt (the C helpers' replacements)
+  milkflint-wireless/    roaming, mesh, driver settings, scans, radar
+  milkflint-bench/       the Test Bench
+  milkflintd/            the binary: tool dispatch by name, serve <feature>
+coverage                 the tests on Linux in Docker, with their coverage
+check.sh                 everything to run before a commit
+fuzz/                    fuzz programs, a workspace of their own
+dns/                     the DNS filter's own program, another workspace
+dev/                     tools for trying a build in Docker or a VM
 ```
 
-Feature crates (`milkflint-collectors`, `-security`, `-network`,
-`-wireless`, `-bench`, more of `-system`) follow one layout, each
-feature split into `model.rs` (pure logic), `wire.rs` (its ubus arguments
-and replies), `service.rs` (input and output through `milkflint-sys`).
+The features' crates follow one layout: each feature is split into `model.rs`
+(pure logic), `wire.rs` (its ubus arguments and replies) and `service.rs`
+(input and output through `milkflint-sys`).
 
-## How a feature moves over
-
-1. Port its `rpcd.uc` (and `bin/*`) with the same object, methods,
-   argument types and replies. Arguments are checked as rpcd checked them
-   (unknown or mistyped: invalid argument), except that a number of any
-   width fits a number argument.
-2. Compare: in the VM, the old plugin and the new process answer the same
-   calls side by side (`rust/dev/parity`), and their JSON must match.
-3. Add it to `crates/milkflintd/src/features.rs`, delete the `.uc`; the
-   package and `pnpm push-vm` then stop installing it, and push-vm removes
-   the old plugin from the VM.
-4. End-to-end router tests must pass.
+A feature works on a `Host`. One with values or methods of its own wraps it
+in an `Env` that derefs to it (`milkflint-system/src/pkg_update.rs` is the
+short example), so files, programs, time, UCI and the log are written once.
+Its tests make the same `Host` from a temporary `Root`, a `FakeRunner` and a
+`FakeClock`.
 
 ## Checks
 
@@ -70,10 +78,28 @@ rust/check.sh
 ```
 
 rustfmt, clippy (pedantic, nursery and the no-panic, checked-arithmetic
-lints, all targets), cargo-deny, cargo-audit, cargo-nextest, rustdoc,
-clippy for the router's target, cargo-machete. `DEEP=1` adds coverage
-(cargo-llvm-cov), miri on the codecs and the release binary's size
-(budget 4.5 MB; 1.1 MB at the start).
+lints, all targets), cargo-deny, cargo-audit, cargo-nextest, the same tests
+on Linux with the coverage floor, rustdoc, clippy for the router's target
+and the fuzz programs, cargo-machete. `DEEP=1` adds miri on the codecs,
+fuzzing and the release binary's size. The budgets are 8 MiB for the
+daemon and 700 KiB for DNS. Both checks measure the executable Cargo
+reports, including a cached build in a custom target directory.
+
+The deep run gives each fuzz target `FUZZ_SECONDS` seconds (60 by default).
+The 18 main targets and nine DNS targets run one after another, so allow
+about 27 minutes for fuzzing alone. Compilation, coverage, Miri, DNS
+mutation tests and the two timed service checks take additional time.
+
+`rust/coverage` gives the lines the tests run of the code that ships, each
+crate by itself, and with `-p <crate>` the lines none does. It builds the
+tests for the router's target and runs them in a throwaway Linux container
+(Docker, no network), so what only Linux has is run too. Every crate must
+reach 98%. The check rejects a truncated LCOV record or a report missing
+any requested crate. Use `-p` for each crate in a partial report.
+
+The DNS mutation check requires a working baseline and at least one
+viable mutant per crate. A test failure or timeout counts as catching a
+mutant. Run `python3 rust/test_checks.py` to check both scripts offline.
 
 
 Rust comes from rustup (`rust-toolchain.toml` pins it; `source/Dockerfile`

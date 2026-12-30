@@ -10,13 +10,14 @@
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::ops::Deref;
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Mutex};
 
 use milkflint_core::{SecretString, inet, uc};
-use milkflint_sys::{
-    Clock, Cmd, Output, Root, Runner, SystemClock, SystemRunner, conntrack, netlink,
-};
+use milkflint_sys::conntrack::{self, Live};
+use milkflint_sys::netlink::Neighbor;
+use milkflint_sys::{Cmd, Host, Output, Root, Runner, SystemRunner};
 use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -27,12 +28,13 @@ use super::wire::{self, PubkeyArgs};
 
 /// WireGuard's tool.
 pub const WG: &str = "/usr/bin/wg";
+/// Optional `AmneziaWG` tool. The package depends on the matching kernel module.
+pub const AWG: &str = "/usr/bin/awg";
+const AWG_PROTO: &str = "/lib/netifd/proto/amneziawg.sh";
 /// dnsmasq.
 pub const DNSMASQ: &str = "/usr/sbin/dnsmasq";
 /// nft.
 pub const NFT: &str = "/usr/sbin/nft";
-/// The system log's tool.
-pub const LOGGER: &str = "/usr/bin/logger";
 /// MilkFlint's state folder.
 pub const RUN_DIR: &str = "/var/run/milkflint";
 /// The VPN's service.
@@ -42,73 +44,33 @@ pub const PASSWD: &str = "/etc/passwd";
 
 /// Where the VPN's files, programs and time are.
 #[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    /// Files.
-    pub root: Root,
-    /// Programs.
-    pub runner: Arc<R>,
-    /// The time.
-    pub clock: Arc<dyn Clock>,
-}
-
-impl<R: Runner> Clone for Env<R> {
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            runner: Arc::clone(&self.runner),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
+pub struct Env<R = SystemRunner>(pub Host<R>);
 
 impl Env<SystemRunner> {
     /// The router's.
     pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemClock),
-        }
+        Self(Host::system())
+    }
+}
+
+impl<R> Clone for Env<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<R> Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.0
     }
 }
 
 impl<R: Runner> Env<R> {
-    /// `time()`.
-    pub fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
-    }
-
-    /// `readfile(path)`: `None` when missing.
-    pub fn read(&self, path: &str) -> Option<String> {
-        let b = self.root.read_bytes(path).ok().flatten()?;
-        Some(
-            String::from_utf8(b)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        )
-    }
-
-    /// `mkdir(path, mode)`: one level, an error (it's there) ignored.
-    pub fn mkdir(&self, path: &str, mode: u32) {
-        drop(
-            std::fs::DirBuilder::new()
-                .mode(mode)
-                .create(self.root.path(path)),
-        );
-    }
-
     /// The four configs, as a fresh cursor reads them.
     pub fn configs(&self) -> Configs {
         Configs::load(&self.root)
-    }
-
-    /// Runs a program; `None` when it couldn't start.
-    pub async fn run(&self, cmd: Cmd) -> Option<Output> {
-        self.runner.run(cmd).await.ok()
-    }
-
-    /// A program's exit code is 0.
-    pub async fn ok(&self, cmd: Cmd) -> bool {
-        self.run(cmd).await.is_some_and(|o| o.success())
     }
 
     /// A program's stdout (`popen(...).read('all')`; nothing when it
@@ -122,16 +84,13 @@ impl<R: Runner> Env<R> {
 
     /// `logger -t milkflint-vpn msg` (the Logs page copies these).
     pub async fn log(&self, msg: &str) {
-        let cmd = Cmd::new(LOGGER)
-            .args(["-t", "milkflint-vpn", msg])
-            .keep_on_drop();
-        drop(self.run(cmd).await);
+        self.0.log("milkflint-vpn", msg).await;
     }
 
     /// Save a diagnostic copy, but feed nft the exact bytes we rendered.
     /// A simultaneous hotplug, or a full /tmp, must never select old rules.
     pub(super) async fn install_table(&self, path: &str, text: &str) -> Option<Output> {
-        self.mkdir(RUN_DIR, 0o755);
+        self.root.mkdir(RUN_DIR, 0o755);
         if let Err(e) = self.root.write_atomic(path, text.as_bytes(), 0o600) {
             writeln!(
                 std::io::stderr(),
@@ -150,11 +109,9 @@ impl<R: Runner> Env<R> {
 }
 
 /// Writes what a program wrote to this process's own output, as a child
-/// that shared it would have.
-pub fn pass_output(out: &Output, stdout: bool, stderr: bool) {
-    if stdout {
-        std::io::stdout().write_all(&out.stdout).unwrap_or(());
-    }
+/// that shared it would have; its errors only with `stderr`.
+pub fn pass_output(out: &Output, stderr: bool) {
+    std::io::stdout().write_all(&out.stdout).unwrap_or(());
     if stderr {
         std::io::stderr().write_all(&out.stderr).unwrap_or(());
     }
@@ -212,8 +169,9 @@ pub async fn zone_devices(bus: &Bus, cfg: &Configs) -> (Vec<Value>, Vec<Value>) 
     dns::zone_devices(cfg, &l3)
 }
 
-/// The neighbours `ip neigh show dev <dev>` lists with a hardware address.
-fn neighbours_on(root: &Root, dev: &str) -> Vec<String> {
+/// Those of `all` that `ip neigh show dev <dev>` lists with a hardware
+/// address.
+fn neighbours_on(root: &Root, all: &[Neighbor], dev: &str) -> Vec<String> {
     if dev.is_empty() || dev.contains('/') {
         return Vec::new();
     }
@@ -223,27 +181,11 @@ fn neighbours_on(root: &Root, dev: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut all = netlink::neighbors(netlink::AF_INET).unwrap_or_default();
-    all.extend(netlink::neighbors(netlink::AF_INET6).unwrap_or_default());
-    all.iter()
-        .filter(|n| n.ifindex == ifindex && n.listed_by_ip_neigh() && n.lladdr.is_some())
-        .filter_map(|n| n.dst)
-        .map(|d| {
-            let bytes = match d {
-                std::net::IpAddr::V4(a) => a.octets().to_vec(),
-                std::net::IpAddr::V6(a) => a.octets().to_vec(),
-            };
-            inet::Ip::from_bytes(&bytes).map_or_else(|| d.to_string(), |ip| inet::ntop(&ip))
-        })
-        .collect()
-}
-
-/// The addresses of devices with these MACs (`conntrack.uc`'s
-/// `addresses_of`), written as `ip` writes them.
-fn addresses_of(root: &Root, macs: &[String]) -> Vec<String> {
-    conntrack::addresses_of(root, macs)
-        .iter()
-        .map(|a| inet::canonical(a))
+    let listed =
+        |n: &Neighbor| n.ifindex == ifindex && n.listed_by_ip_neigh() && n.lladdr.is_some();
+    let all = all.iter().filter(|n| listed(n));
+    all.filter_map(|n| n.dst)
+        .map(|d| inet::canonical(&d.to_string()))
         .collect()
 }
 
@@ -259,21 +201,32 @@ pub async fn vpn_device_addresses<R: Runner>(
     let dump = interface_dump(bus).await;
     let l3 = dns::l3_devices(cfg, dump.as_ref());
     let tunnels = t.map_or_else(|| cfg.wanted_tunnels(), |t| vec![t.clone()]);
+    let marked = tunnels.iter().map(|tun| dns::marked(cfg, &l3, tun));
+    addresses(&env.root, marked, &Live::read(&env.root))
+}
+
+/// The addresses of the `marked` devices, as `ip` writes them, sorted: from
+/// the leases, the reservations and the neighbours, and those only the
+/// connection table has. Nothing says whose those are: each may be a device
+/// that's marked, or one that isn't left out.
+fn addresses(root: &Root, marked: impl Iterator<Item = dns::Marked>, live: &Live) -> Vec<String> {
+    let canonical = |a: &String| inet::canonical(a);
     let mut out: BTreeSet<String> = BTreeSet::new();
-    for tun in &tunnels {
-        let m = dns::marked(cfg, &l3, tun);
+    for m in marked {
         for macs in &m.macs {
-            out.extend(addresses_of(&env.root, macs));
+            out.extend(live.to_cut(root, macs).iter().map(canonical));
         }
         for (devs, skip) in &m.zones {
-            let not: BTreeSet<String> = addresses_of(&env.root, skip).into_iter().collect();
-            for d in devs.iter().filter_map(Value::as_str) {
-                out.extend(
-                    neighbours_on(&env.root, &d.replace('\'', ""))
-                        .into_iter()
-                        .filter(|a| !not.contains(a)),
-                );
-            }
+            let skipped = conntrack::addresses_of_with_neighbors(root, skip, &live.neighbors);
+            let not: BTreeSet<String> = skipped.iter().map(canonical).collect();
+            let names = devs.iter().filter_map(Value::as_str);
+            let names: Vec<String> = names.map(|d| d.replace('\'', "")).collect();
+            let near = names
+                .iter()
+                .flat_map(|d| neighbours_on(root, &live.neighbors, d));
+            let connected = live.on(root, &names).into_iter();
+            let there = near.chain(connected.map(|a| inet::canonical(&a.to_string())));
+            out.extend(there.filter(|a| !not.contains(a)));
         }
     }
     out.into_iter().collect()
@@ -281,17 +234,17 @@ pub async fn vpn_device_addresses<R: Runner>(
 
 /// A tunnel's forwarder's mode, from its watcher's state file.
 pub fn forwarder_mode<R: Runner>(env: &Env<R>, cfg: &Configs, t: &Tunnel) -> Mode {
-    dns::forwarder_mode(cfg, t, env.read(&t.state_file()).as_deref())
+    dns::forwarder_mode(cfg, t, env.root.read_lossy(t.state_file()).as_deref())
 }
 
 /// The tunnels whose forwarder runs, with their modes, when the account
 /// the forwarders run as is there (else none can).
 pub fn forwarders<R: Runner>(env: &Env<R>, cfg: &Configs) -> Vec<(Tunnel, Mode)> {
-    let passwd = env.read(PASSWD).unwrap_or_default();
+    let passwd = env.root.read_lossy(PASSWD).unwrap_or_default();
     if !dns::has_user(&passwd, milkflint_sys::vpn::FORWARDER_USER) {
         return Vec::new();
     }
-    dns::forwarders(cfg, |t| env.read(&t.state_file()))
+    dns::forwarders(cfg, |t| env.root.read_lossy(t.state_file()))
 }
 
 /// `clear_nft`: the forwarder's table gone.
@@ -318,7 +271,7 @@ pub async fn apply_nft<R: Runner>(env: &Env<R>, bus: &Bus, cfg: &Configs, pass: 
     let text = dns::ruleset(&tunnels, &home, &intercept);
     let out = env.install_table(dns::NFT_FILE, &text).await;
     if pass && let Some(o) = &out {
-        pass_output(o, true, true);
+        pass_output(o, true);
     }
     out.is_some_and(|o| o.success())
 }
@@ -388,8 +341,8 @@ impl<R: Runner> Obj<R> {
 pub fn tunnels_status<R: Runner>(env: &Env<R>, cfg: &Configs, instances: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for t in cfg.tunnels() {
-        let state = model::tunnel_state(env.read(&t.state_file()).as_deref());
-        let v = json!({
+        let state = model::tunnel_state(env.root.read_lossy(t.state_file()).as_deref());
+        let mut v = json!({
             "kind": t.kind.as_str(),
             "slot": t.slot,
             "on": cfg.on(&t),
@@ -398,6 +351,11 @@ pub fn tunnels_status<R: Runner>(env: &Env<R>, cfg: &Configs, instances: &Value)
             "state": state,
             "forwarder": forwarder_in(instances, &t.name),
         });
+        if cfg.amneziawg(&t.name)
+            && let Some(object) = v.as_object_mut()
+        {
+            drop(object.insert("amneziawg".to_owned(), Value::Bool(true)));
+        }
         drop(out.insert(t.name, v));
     }
     Value::Object(out)
@@ -410,7 +368,8 @@ async fn status<R: Runner>(s: Arc<Obj<R>>, bus: &Bus) -> Result<Value, HandlerEr
     // wg_out's watcher's, for the readers from before there were several
     let tunnel = model::tunnel_state(
         s.env
-            .read(&milkflint_sys::vpn::state_file(IFACE))
+            .root
+            .read_lossy(milkflint_sys::vpn::state_file(IFACE))
             .as_deref(),
     );
     let now = s.env.now();
@@ -425,9 +384,25 @@ async fn status<R: Runner>(s: Arc<Obj<R>>, bus: &Bus) -> Result<Value, HandlerEr
             .output(Cmd::new(WG).args(["show", "all", "dump"]))
             .await,
     );
-    let interfaces = model::interfaces(&dump);
+    let mut interfaces = model::interfaces(&dump);
+    let awg = s.env.root.is_executable(AWG) && s.env.root.is_executable(AWG_PROTO);
+    // A status poll on a stock setup should never load the extra module.
+    if awg
+        && cfg.network.as_ref().is_some_and(|n| {
+            n.of_type("interface").any(|(_, i)| {
+                i.get_str("proto") == Some("amneziawg") && i.get_str("disabled") != Some("1")
+            })
+        })
+    {
+        let awg_dump = Zeroizing::new(
+            s.env
+                .output(Cmd::new(AWG).args(["show", "all", "dump"]))
+                .await,
+        );
+        interfaces.extend(model::interfaces(&awg_dump));
+    }
     Ok(json!({
-        "installed": true, "now": now, "interfaces": interfaces, "tunnel": tunnel, "tunnels": tunnels,
+        "installed": true, "amneziawg": awg, "now": now, "interfaces": interfaces, "tunnel": tunnel, "tunnels": tunnels,
         "nftset": s.nftset().await
     }))
 }
@@ -467,11 +442,13 @@ async fn pubkey<R: Runner>(s: Arc<Obj<R>>, args: PubkeyArgs) -> Result<Value, Ha
 fn ports_in_use<R: Runner>(s: &Obj<R>, proto: &str, ports: fn(&[&str]) -> Vec<u16>) -> Value {
     let v4 = s
         .env
-        .read(&format!("/proc/net/{proto}"))
+        .root
+        .read_lossy(format!("/proc/net/{proto}"))
         .unwrap_or_default();
     let v6 = s
         .env
-        .read(&format!("/proc/net/{proto}6"))
+        .root
+        .read_lossy(format!("/proc/net/{proto}6"))
         .unwrap_or_default();
     json!({ "ports": ports(&[&v4, &v6]) })
 }

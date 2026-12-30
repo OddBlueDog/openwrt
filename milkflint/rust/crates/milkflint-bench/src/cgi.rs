@@ -16,7 +16,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use milkflint_core::cgi as http;
+use milkflint_core::cgi::{self as http, Request};
 use milkflint_ubus::Bus;
 use serde_json::{Map, Value, json};
 
@@ -31,30 +31,6 @@ const ARGS: [&str; 6] = ["token", "code", "member", "key", "name", "platform"];
 const CONNECT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the router is busy";
 
-/// The request as the web server gives it.
-#[derive(Debug, Clone, Default)]
-pub struct Request {
-    pub method: Option<String>,
-    pub content_type: Option<String>,
-    pub content_length: Option<String>,
-    pub remote_addr: Option<String>,
-    pub user_agent: Option<String>,
-}
-
-impl Request {
-    /// From the environment.
-    pub fn from_env() -> Self {
-        let var = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-        Self {
-            method: var("REQUEST_METHOD"),
-            content_type: var("CONTENT_TYPE"),
-            content_length: var("CONTENT_LENGTH"),
-            remote_addr: var("REMOTE_ADDR"),
-            user_agent: var("HTTP_USER_AGENT"),
-        }
-    }
-}
-
 /// A reply: its status line and body.
 pub type Reply = (&'static str, Value);
 
@@ -62,53 +38,25 @@ fn refused(status: &'static str, why: &str) -> Reply {
     (status, json!({ "error": why }))
 }
 
-/// `/^application\/json[ \t]*(;|$)/`.
-pub fn json_type(ct: &str) -> bool {
-    http::is_json_type(ct)
-}
-
-/// `replace(addr, /^::ffff:([0-9.]+)$/, '$1')`: uhttpd listening on `[::]`
-/// gives IPv4 clients as `::ffff:a.b.c.d`.
-pub fn client_ip(addr: &str) -> &str {
-    http::client_ip(addr)
-}
-
-/// The body's size to read, when it's one the CGI takes (`+CONTENT_LENGTH`
-/// in 1..=2048).
-pub fn body_size(length: Option<&str>) -> Option<usize> {
-    http::body_size(length, MAX_BODY)
-}
-
-/// The request's checks before the bench is asked: the join's arguments.
+/// The join's arguments, from a request the CGI takes.
 ///
 /// # Errors
 /// The reply that refuses it.
-pub fn checked(req: &Request, body: &[u8]) -> Result<Map<String, Value>, Reply> {
-    if req.method.as_deref() != Some("POST") {
-        return Err(refused("405 Method Not Allowed", "POST only"));
-    }
+pub fn checked(req: &Request, input: &mut impl Read) -> Result<Map<String, Value>, Reply> {
     // another site's page can't send application/json here without a CORS
     // preflight, which this never answers
-    if !json_type(req.content_type.as_deref().unwrap_or_default()) {
-        return Err(refused(
-            "415 Unsupported Media Type",
-            "application/json only",
-        ));
-    }
-    if body_size(req.content_length.as_deref()).is_none() {
+    http::check_post_json(req.method.as_deref(), req.content_type.as_deref())?;
+    let Some(size) = http::body_size(req.content_length.as_deref(), MAX_BODY) else {
         return Err(refused("413 Payload Too Large", "invalid length"));
-    }
-    let Some(Value::Object(body)) = serde_json::from_slice::<Value>(body).ok() else {
+    };
+    let Ok(Value::Object(body)) = serde_json::from_slice(&http::read_body(input, size)) else {
         return Err(refused("400 Bad Request", "invalid body"));
     };
     let mut args = Map::new();
     for k in ARGS {
-        let v = body.get(k).unwrap_or(&Value::Null);
-        if v.is_null() {
-            continue;
-        }
-        match v.as_str() {
-            Some(s) if s.len() <= 64 => uv::set(&mut args, k, v.clone()),
+        match body.get(k) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.len() <= 64 => uv::set(&mut args, k, json!(s)),
             _ => return Err(refused("400 Bad Request", &format!("invalid {k}"))),
         }
     }
@@ -118,6 +66,15 @@ pub fn checked(req: &Request, body: &[u8]) -> Result<Map<String, Value>, Reply> 
 /// `{ error }` of a reply, when it has a true one.
 fn error_of(v: &Value) -> Option<&Value> {
     Some(uv::get(v, "error")).filter(|e| uv::truthy(*e))
+}
+
+/// Why the bench took no join, as it said it.
+fn denied(reply: Option<&Value>) -> Reply {
+    let why = reply
+        .and_then(error_of)
+        .cloned()
+        .unwrap_or_else(|| json!(BUSY));
+    ("403 Forbidden", json!({ "error": why }))
 }
 
 /// Asks the bench and rpcd for the member's session.
@@ -130,14 +87,7 @@ pub async fn join(bus: &Bus, args: Map<String, Value>, ip: &str, ua: &str) -> Re
     };
     let ok = match call("milkflint.bench.join", "check", Value::Object(args.clone())).await {
         Some(ok) if error_of(&ok).is_none() => ok,
-        other => {
-            let why = other
-                .as_ref()
-                .and_then(error_of)
-                .cloned()
-                .unwrap_or_else(|| json!(BUSY));
-            return ("403 Forbidden", json!({ "error": why }));
-        }
+        other => return denied(other.as_ref()),
     };
     let created = call(
         "session",
@@ -172,24 +122,15 @@ pub async fn join(bus: &Bus, args: Map<String, Value>, ip: &str, ua: &str) -> Re
     uv::set(&mut commit, "ip", json!(ip));
     uv::set(&mut commit, "ua", json!(ua));
     match call("milkflint.bench.join", "commit", Value::Object(commit)).await {
-        Some(done) if error_of(&done).is_none() => {
+        Some(Value::Object(done)) if !done.get("error").is_some_and(uv::truthy) => {
             let mut out = Map::new();
             uv::set(&mut out, "sid", json!(sid));
-            if let Value::Object(d) = done {
-                for (k, v) in d {
-                    uv::set(&mut out, &k, v);
-                }
-            }
+            out.extend(done);
             ("200 OK", Value::Object(out))
         }
         other => {
             drop(call("session", "destroy", json!({ "ubus_rpc_session": sid })).await);
-            let why = other
-                .as_ref()
-                .and_then(error_of)
-                .cloned()
-                .unwrap_or_else(|| json!(BUSY));
-            ("403 Forbidden", json!({ "error": why }))
+            denied(other.as_ref())
         }
     }
 }
@@ -199,35 +140,21 @@ pub fn write_reply(out: &mut impl Write, (status, body): &Reply) {
     http::write_reply(out, status, body, None);
 }
 
-/// The whole request: its checks, then the bench's.
-pub async fn handle(
-    req: &Request,
-    input: &mut impl Read,
-    bus: impl AsyncFnOnce() -> Option<Bus>,
-) -> Reply {
-    let body = if let Some(size) = body_size(req.content_length.as_deref())
-        && req.method.as_deref() == Some("POST")
-        && json_type(req.content_type.as_deref().unwrap_or_default())
-    {
-        http::read_body(input, size)
-    } else {
-        Vec::new()
-    };
-    let args = match checked(req, &body) {
+/// The whole request: its checks, then the bench's, asked through the bus
+/// `connect` gives.
+pub async fn handle(req: &Request, input: &mut impl Read, connect: impl FnOnce() -> Bus) -> Reply {
+    let args = match checked(req, input) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let ip = client_ip(req.remote_addr.as_deref().unwrap_or_default()).to_owned();
-    let Some(bus) = bus().await else {
-        return refused("503 Service Unavailable", BUSY);
+    let ip = http::client_ip(req.remote_addr.as_deref().unwrap_or_default());
+    let ua = req.user_agent.as_deref().unwrap_or_default();
+    let bus = connect();
+    let reply = if bus.connected(CONNECT).await.is_ok() {
+        join(&bus, args, ip, ua).await
+    } else {
+        refused("503 Service Unavailable", BUSY)
     };
-    let reply = join(
-        &bus,
-        args,
-        &ip,
-        req.user_agent.as_deref().unwrap_or_default(),
-    )
-    .await;
     bus.stop();
     reply
 }
@@ -235,18 +162,9 @@ pub async fn handle(
 /// `/cgi-bin/milkflint-test-bench`.
 pub fn main(out: &mut impl Write) -> u8 {
     let req = Request::from_env();
-    let reply = crate::os::block_on(async {
-        handle(&req, &mut std::io::stdin().lock(), async || {
-            let bus = Bus::start(Vec::new());
-            if bus.connected(CONNECT).await.is_ok() {
-                Some(bus)
-            } else {
-                bus.stop();
-                None
-            }
-        })
-        .await
-    })
+    let reply = milkflint_sys::block_on(handle(&req, &mut std::io::stdin().lock(), || {
+        Bus::start(Vec::new())
+    }))
     .unwrap_or_else(|| refused("503 Service Unavailable", BUSY));
     write_reply(out, &reply);
     0
@@ -274,13 +192,14 @@ mod tests {
             content_length: Some(len.into()),
             remote_addr: Some("::ffff:192.168.1.20".into()),
             user_agent: Some("UA".into()),
+            cookie: None,
         }
     }
 
     #[test]
     fn the_requests_it_refuses() {
         let r = |req: Request, body: &str| {
-            checked(&req, body.as_bytes())
+            checked(&req, &mut body.as_bytes())
                 .err()
                 .map(|(s, b)| format!("{s} {}", b["error"]))
         };
@@ -352,33 +271,28 @@ mod tests {
         }
         for body in ["[]", "null", "nope", "\"x\"", "{"] {
             assert_eq!(
-                r(post("9"), body).unwrap(),
+                r(post("300"), body).unwrap(),
                 "400 Bad Request \"invalid body\"",
                 "{body}"
             );
         }
         assert_eq!(
-            r(post("9"), "{\"token\":5}").unwrap(),
+            r(post("300"), "{\"token\":5}").unwrap(),
             "400 Bad Request \"invalid token\""
         );
         assert_eq!(
-            r(post("9"), &format!("{{\"name\":\"{}\"}}", "x".repeat(65))).unwrap(),
+            r(post("300"), &format!("{{\"name\":\"{}\"}}", "x".repeat(65))).unwrap(),
             "400 Bad Request \"invalid name\""
         );
         let ok = checked(
-            &post("9"),
-            br#"{"platform":"Mac","x":1,"token":"t","code":null}"#,
+            &post("300"),
+            &mut &br#"{"platform":"Mac","x":1,"token":"t","code":null}"#[..],
         )
         .unwrap();
         assert_eq!(
             Value::Object(ok).to_string(),
             r#"{"token":"t","platform":"Mac"}"#
         );
-        assert_eq!(body_size(Some("0x10")), Some(16));
-        assert_eq!(body_size(Some("12.9")), Some(12));
-        assert_eq!(client_ip("::ffff:10.0.0.1"), "10.0.0.1");
-        assert_eq!(client_ip("::FFFF:10.0.0.1"), "::FFFF:10.0.0.1");
-        assert_eq!(client_ip("fe80::1"), "fe80::1");
     }
 
     const SESSION: &Policy = &[
@@ -394,7 +308,8 @@ mod tests {
         ("ua", ArgType::String),
     ];
 
-    async fn broker(commit_error: bool, log: Arc<Mutex<Vec<String>>>) -> (FakeUbusd, Bus) {
+    /// rpcd and the bench, `failing` at one step.
+    async fn broker(failing: &'static str, log: Arc<Mutex<Vec<String>>>) -> (FakeUbusd, Bus) {
         // the session named is the call's (rpcd's session methods take it so)
         let l = |log: &Arc<Mutex<Vec<String>>>, what: &str, c: &milkflint_ubus::Call, a: &Value| {
             let sid = c.session().map_or_else(String::new, |s| format!("[{s}] "));
@@ -409,15 +324,22 @@ mod tests {
         let session = Object::new("session")
             .method("create", SESSION, move |c, a: Value| {
                 l(&l1, "create", &c, &a);
-                async {
-                    Ok::<_, HandlerError>(
-                        json!({ "ubus_rpc_session": "f".repeat(32), "timeout": 60 }),
-                    )
+                async move {
+                    Ok::<_, HandlerError>(if failing == "create" {
+                        json!({})
+                    } else {
+                        json!({ "ubus_rpc_session": "f".repeat(32), "timeout": 60 })
+                    })
                 }
             })
             .method("grant", SESSION, move |c, a: Value| {
                 l(&l2, "grant", &c, &a);
-                async { Ok::<_, HandlerError>(json!({})) }
+                async move {
+                    if failing == "grant" {
+                        return Err(HandlerError::unknown("no"));
+                    }
+                    Ok(json!({}))
+                }
             })
             .method("destroy", SESSION, move |c, a: Value| {
                 l(&l3, "destroy", &c, &a);
@@ -434,11 +356,11 @@ mod tests {
             .method("commit", JOIN, move |c, a: Value| {
                 l(&l4, "commit", &c, &a);
                 async move {
-                    Ok::<_, HandlerError>(if commit_error {
-                        json!({ "error": "the bench is full" })
-                    } else {
-                        json!({ "member": "m2", "key": "k", "bench": "b", "name": "Mac" })
-                    })
+                    match failing {
+                        "commit" => Err(HandlerError::unknown("no")),
+                        "full" => Ok(json!({ "error": "the bench is full" })),
+                        _ => Ok(json!({ "member": "m2", "key": "k", "bench": "b", "name": "Mac" })),
+                    }
                 }
             });
         let fake = FakeUbusd::start().unwrap();
@@ -448,18 +370,9 @@ mod tests {
     }
 
     async fn run(fake: &FakeUbusd, body: &str) -> String {
-        let path = fake.path().to_path_buf();
-        let reply = handle(
-            &post(&body.len().to_string()),
-            &mut body.as_bytes(),
-            async move || {
-                let bus = Bus::start_at(path, Vec::new());
-                bus.connected(Duration::from_secs(5))
-                    .await
-                    .ok()
-                    .map(|()| bus)
-            },
-        )
+        let reply = handle(&post(&body.len().to_string()), &mut body.as_bytes(), || {
+            Bus::start_at(fake.path(), Vec::new())
+        })
         .await;
         let mut out = Vec::new();
         write_reply(&mut out, &reply);
@@ -469,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_gets_a_session_for_the_member_methods() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let (fake, server) = broker(false, Arc::clone(&log)).await;
+        let (fake, server) = broker("", Arc::clone(&log)).await;
         let out = run(&fake, r#"{"token":"good","name":null}"#).await;
         assert_eq!(
             out,
@@ -495,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn refused_by_the_bench() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let (fake, server) = broker(true, Arc::clone(&log)).await;
+        let (fake, server) = broker("full", Arc::clone(&log)).await;
         let out = run(&fake, r#"{"token":"bad"}"#).await;
         assert!(out.starts_with("Status: 403 Forbidden\r\n"), "{out}");
         assert!(
@@ -513,6 +426,27 @@ mod tests {
         server.stop();
     }
 
+    #[tokio::test]
+    async fn a_step_that_fails_leaves_no_session() {
+        for (failing, status, why, destroyed) in [
+            ("create", "503 Service Unavailable", "no session", false),
+            ("grant", "503 Service Unavailable", "no session", true),
+            ("commit", "403 Forbidden", BUSY, true),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (fake, server) = broker(failing, Arc::clone(&log)).await;
+            let out = run(&fake, r#"{"token":"good"}"#).await;
+            assert!(out.starts_with(&format!("Status: {status}\r\n")), "{out}");
+            assert!(
+                out.ends_with(&format!("{{ \"error\": \"{why}\" }}\n")),
+                "{out}"
+            );
+            let last = log.lock().unwrap().last().unwrap().clone();
+            assert_eq!(last.starts_with("destroy "), destroyed, "{last}");
+            server.stop();
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn any_request_never_panics(
@@ -525,23 +459,36 @@ mod tests {
                 method: Some("POST".into()),
                 content_type: Some(ct),
                 content_length: Some(len),
-                remote_addr: Some(addr.clone()),
-                user_agent: None,
+                remote_addr: Some(addr),
+                ..Request::default()
             };
-            let _ = checked(&req, &body);
-            let _ = client_ip(&addr);
+            let _ = checked(&req, &mut &body[..]);
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_bus() {
-        let reply = handle(&post("2"), &mut &b"{}"[..], async || None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let reply = handle(&post("2"), &mut &b"{}"[..], || {
+            Bus::start_at(dir.path().join("none.sock"), Vec::new())
+        })
+        .await;
         assert_eq!(
             reply,
             (
                 "503 Service Unavailable",
                 json!({ "error": "the router is busy" })
             )
+        );
+        // run by hand, without a web server's request
+        let mut out = Vec::new();
+        assert_eq!(
+            std::thread::spawn(move || (main(&mut out), out))
+                .join()
+                .unwrap()
+                .1
+                .get(..30),
+            Some(&b"Status: 405 Method Not Allowed"[..])
         );
     }
 }

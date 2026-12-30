@@ -7,7 +7,11 @@
 //! holds the proof that lengths, counts and compression pointers were
 //! checked, and cannot hold an unchecked one. A [`Reply`] goes the other
 //! way: an answer the filter makes itself, written into a buffer the
-//! caller owns.
+//! caller owns. A query can also be asked again under another name
+//! ([`write_renamed_query`]) and that name's answer given back as the first
+//! one's ([`write_restored_answer`]). A [`Message`] is any packet read
+//! section by section, for code that passes records on instead (multicast
+//! DNS between subnets).
 //!
 //! The crate has no dependencies, no allocator and no `unsafe`, and does
 //! no input or output: bytes in, values out. Nothing in it can panic; the
@@ -19,18 +23,22 @@
 #[cfg(test)]
 extern crate std;
 
+mod message;
 mod name;
 mod query;
 mod reader;
 mod reply;
 mod response;
+mod rewrite;
 
+pub use message::{Entries, Entry, Message, Section};
 pub use name::{Labels, MAX_LABEL, MAX_NAME, Name, NameError};
 pub use query::{Edns, Query, QueryError, id_of, refusal, set_id};
 pub use reply::{
     Answer, Asked, Authority, BufferTooSmall, Echo, ExtendedError, REPLY_MAX, Reply, Ttl,
 };
-pub use response::{Aliases, Response, ResponseError};
+pub use response::{Aliases, Response, ResponseError, cap_ttls};
+pub use rewrite::{write_renamed_query, write_restored_answer};
 
 /// A record type (RFC 1035, 3.2.2, and its successors).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +55,10 @@ impl RecordType {
     pub const HINFO: Self = Self(13);
     /// An IPv6 address.
     pub const AAAA: Self = Self(28);
+    /// How to reach a service (RFC 9460).
+    pub const SVCB: Self = Self(64);
+    /// The same, for a web site (RFC 9460).
+    pub const HTTPS: Self = Self(65);
     /// The EDNS pseudo-record (RFC 6891).
     pub const OPT: Self = Self(41);
     /// A query for every type at once.

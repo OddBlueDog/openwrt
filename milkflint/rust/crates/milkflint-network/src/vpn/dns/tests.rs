@@ -238,8 +238,9 @@ fn the_forwarders_table() {
     assert!(rr.contains(
         "meta mark & 0xf0000000 == 0x10000000 meta l4proto { tcp, udp } th dport 53 iifname @home"
     ));
-    // its own lookups are bound to the tunnel, not marked
-    assert!(!rr.contains("skuid") && !rr.contains("mark set") && !rr.contains("vpn_out"));
+    // An owner match would affect the main dnsmasq too.
+    assert!(!rr.contains("skuid"));
+    assert!(rr.contains("hook output priority mangle - 1"));
     assert!(!rr.contains("elements"));
     let none = ruleset(&[], &[], &[]);
     assert!(!none.contains("redirect"));
@@ -345,6 +346,9 @@ fn a_second_tunnels_forwarder() {
     );
     let tunnels: Vec<Tunnel> = both.into_iter().map(|(t, _)| t).collect();
     let r = ruleset(&tunnels, &[json!("br-lan")], &[]);
+    for (dev, mark) in [("wg_out", "0x10000000"), ("ovpn_out", "0x20000000")] {
+        assert!(r.contains(&format!("oifname \"{dev}\" meta l4proto {{ tcp, udp }} th dport 53 meta mark set meta mark & 0x0fffffff | {mark}")));
+    }
     let lines: Vec<&str> = r.split('\n').filter(|l| l.contains("redirect")).collect();
     assert_eq!(lines.len(), 4);
     assert!(
@@ -466,6 +470,33 @@ fn lists_as_uci_and_fw4_take_them() {
 }
 
 #[test]
+fn redirects_and_marks_follow_the_active_zones() {
+    let c = Configs {
+        firewall: Some(pkg(
+            "firewall",
+            "config zone\n option name lan\n option device br-main\n\
+             config zone\n option name lan\n option device br-other\n\
+             config zone\n option name old\n option enabled off\n option device br-old\n\
+             config zone\n option name wan\n option masq yes\n option device eth1\n\
+             config zone\n option name wan6\n option masq6 true\n option device eth2\n\
+             config redirect milkflint_dns_intercept\n option src lan\n\
+             config redirect milkflint_dns_intercept_old\n option src old\n\
+             config redirect milkflint_dns_intercept_wan\n option src wan\n option enabled no\n\
+             config rule wg_out_mark_lan\n option src lan\n\
+             config rule wg_out_mark_wan\n option src wan\n option enabled false\n",
+        )),
+        ..Configs::default()
+    };
+    let l3 = BTreeMap::new();
+    let home = vec![json!("br-main"), json!("br-other")];
+    assert_eq!(zone_devices(&c, &l3), (home.clone(), home.clone()));
+    assert_eq!(
+        marked(&c, &l3, &Tunnel::legacy()).zones,
+        [(home, Vec::new())]
+    );
+}
+
+#[test]
 fn zones_and_marked_devices() {
     let network = "config interface 'lan'\n\toption device 'br-lan'\nconfig interface 'ghost'\n\toption ifname 'eth7'\n\
                    config interface 'iot'\n\tlist device 'x'\n";
@@ -476,6 +507,7 @@ fn zones_and_marked_devices() {
                     config redirect 'milkflint_dns_intercept'\n\toption src 'guest'\n\
                     config redirect 'milkflint_dns_intercept_X'\n\toption src 'lan'\n\
                     config redirect 'milkflint_dns_intercept_w1'\n\toption src 'wan'\n\
+                    config redirect 'milkflint_dns_intercept_off'\n\toption enabled '0'\n\toption src 'off'\n\
                     config rule 'wg_out_mark_lan'\n\toption src 'lan'\n\
                     config rule 'wg_out_mark_guest'\n\toption src 'guest'\n\tlist src_mac 'AA:BB:CC:00:00:01'\n\
                     config rule 'wg_out_mark_off'\n\toption enabled '0'\n\toption src 'wan'\n\
@@ -513,7 +545,8 @@ fn zones_and_marked_devices() {
             json!("eth9")
         ]
     );
-    // the guest zone's and the masqueraded one's (`_w1`); `_X` isn't an intercept
+    // the guest zone's and the masqueraded one's (`_w1`); `_X` isn't an
+    // intercept, `_off` is turned off
     assert_eq!(
         intercept,
         [
@@ -603,4 +636,48 @@ fn the_tailnets_names_come_from_the_router() {
     let count = |a: &str| args.iter().filter(|x| *x == a).count();
     assert_eq!(count("--server=/tail1234.ts.net/127.0.0.1#53"), 1);
     assert_eq!(count("--rebind-domain-ok=/tail1234.ts.net/"), 1);
+}
+
+#[test]
+fn what_leaves_a_forwarder_or_a_zone_out() {
+    // turned off, it has no forwarder to refuse with either
+    let c = conf("", "", "\toption disabled '1'\n", None, None);
+    assert_eq!(dnsmasq_args(&c, &wg(&c), Mode::Refuse), None);
+    // names dnsmasq couldn't take
+    let c = conf(
+        "config dnsmasq\n\tlist rebind_domain '/work.example/'\n\tlist rebind_domain 'two words'\n",
+        "",
+        "",
+        None,
+        Some("\toption use_vpn_dns '1'\n\toption dns '10.0.0.1'\n"),
+    );
+    let args = dnsmasq_args(&c, &wg(&c), Mode::Normal).unwrap();
+    let rebind: Vec<&str> = args
+        .iter()
+        .filter_map(|a| a.strip_prefix("--rebind-domain-ok="))
+        .collect();
+    assert_eq!(rebind, ["/lan/", "/work.example/"]);
+    // nor a domain of the router's own that isn't one
+    let c = conf(
+        "config dnsmasq\n\toption domain 'two words'\n",
+        "",
+        "",
+        None,
+        Some("\toption use_vpn_dns '1'\n\toption dns '10.0.0.1'\n"),
+    );
+    let args = dnsmasq_args(&c, &wg(&c), Mode::Normal).unwrap();
+    assert!(args.contains(&"--stop-dns-rebind".to_owned()));
+    assert!(!args.iter().any(|a| a.contains("two words")));
+    // two zones on one device, one of them caught twice
+    let firewall = "config zone\n\toption name 'a'\n\toption device 'br-lan'\n\
+                    config zone\n\toption name 'b'\n\toption device 'br-lan'\n\tlist network 'gone'\n\
+                    config redirect 'milkflint_dns_intercept_a'\n\toption src 'a'\n\
+                    config redirect 'milkflint_dns_intercept_b'\n\toption src 'b'\n\
+                    config redirect 'milkflint_dns_intercept_c'\n\toption src 'gone'\n";
+    let c = Configs {
+        firewall: Some(pkg("firewall", firewall)),
+        ..Configs::default()
+    };
+    let one = vec![json!("br-lan")];
+    assert_eq!(zone_devices(&c, &l3_devices(&c, None)), (one.clone(), one));
 }

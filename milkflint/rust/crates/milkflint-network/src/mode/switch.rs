@@ -15,13 +15,14 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::time::Duration;
 
+use milkflint_core::fs::FileLock;
 use milkflint_core::uc::truthy;
 use milkflint_core::ucjson;
-use milkflint_sys::uci::{Cursor, Section, UciValue};
-use milkflint_sys::{Cmd, Runner};
+use milkflint_sys::uci::{Cursor, SAVEDIR, Section, Uci, UciValue};
+use milkflint_sys::{Cmd, Runner, block_on};
 use milkflint_ubus::Bus;
 use serde_json::{Map, Value, json};
 
@@ -35,29 +36,25 @@ use super::service::{Env, addressing};
 const ROUTER_SERVICES: [&str; 3] = ["firewall", "dnsmasq", "odhcpd"];
 
 /// The tool's entry point. `mode-switch stopped-halfway` is
-/// `mode-switch-watchdog`'s last step (it ran a ucode one-liner): the
-/// state file marked failed once the copies are back.
+/// `mode-switch-watchdog`'s last step: the state file marked failed once
+/// the copies are back and what the switch turned on is off.
 pub fn main(args: &[OsString]) -> u8 {
     if args.first().is_some_and(|a| a == "stopped-halfway") {
-        return stopped_halfway(&Env::system());
+        return block_on(stopped_halfway(&Env::system())).unwrap_or(1);
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    rt.block_on(async {
-        let bus = Bus::start(Vec::new());
-        let code = run(&Env::system(), &bus).await;
-        bus.stop();
-        code
-    })
+    let second = Duration::from_secs(1);
+    crate::with_bus(async |bus| run(&Env::system(), bus, second).await).unwrap_or(1)
 }
 
+/// The services the switch turned on off again (its `services_on`), then
 /// [`STATE`] marked failed halfway ([`model::stopped_halfway`]); 1 when
 /// it's left alone or can't be written.
-pub fn stopped_halfway<R: Runner>(env: &Env<R>) -> u8 {
+pub async fn stopped_halfway<R: Runner>(env: &Env<R>) -> u8 {
+    let turned = env.root.read_json(STATE).and_then(|s| {
+        let list = s.get("services_on")?.clone();
+        serde_json::from_value::<Vec<String>>(list).ok()
+    });
+    services_off(env, &turned.unwrap_or_default()).await;
     let text = env.root.read(STATE).ok().flatten();
     let Some(out) = model::stopped_halfway(text.as_deref(), env.now()) else {
         return 1;
@@ -65,16 +62,36 @@ pub fn stopped_halfway<R: Runner>(env: &Env<R>) -> u8 {
     u8::from(env.root.write_atomic(STATE, out.as_bytes(), 0o644).is_err())
 }
 
+async fn system<R: Runner>(env: &Env<R>, program: &str, args: &[&str]) -> Option<i32> {
+    let cmd = Cmd::new(program)
+        .args(args)
+        .timeout(Duration::from_secs(120));
+    env.runner.run(cmd).await.ok().and_then(|o| o.code)
+}
+
+/// Those a switch turned on, off again.
+async fn services_off<R: Runner>(env: &Env<R>, turned: &[String]) {
+    for svc in ROUTER_SERVICES {
+        if turned.iter().any(|t| t == svc) {
+            let init = format!("/etc/init.d/{svc}");
+            let _ = system(env, &init, &["stop"]).await;
+            let _ = system(env, &init, &["disable"]).await;
+        }
+    }
+}
+
 struct Switch<'a, R: Runner> {
     env: &'a Env<R>,
     bus: &'a Bus,
     st: Map<String, Value>,
+    /// The services switched on for router mode, off again if it fails.
+    turned: Vec<String>,
 }
 
 impl<R: Runner> Switch<'_, R> {
-    fn save(&self) {
+    fn save(&self) -> io::Result<()> {
         let text = ucjson::to_string(&Value::Object(self.st.clone()));
-        drop(self.env.root.write_atomic(STATE, text.as_bytes(), 0o644));
+        self.env.root.write_atomic(STATE, text.as_bytes(), 0o644)
     }
 
     fn put(&mut self, k: &str, v: Value) {
@@ -82,10 +99,7 @@ impl<R: Runner> Switch<'_, R> {
     }
 
     async fn system(&self, program: &str, args: &[&str]) -> Option<i32> {
-        let cmd = Cmd::new(program)
-            .args(args)
-            .timeout(Duration::from_secs(120));
-        self.env.runner.run(cmd).await.ok().and_then(|o| o.code)
+        system(self.env, program, args).await
     }
 
     async fn log(&self, msg: &str) {
@@ -109,7 +123,51 @@ impl<R: Runner> Switch<'_, R> {
     }
 
     fn remove_copies(&self) {
-        drop(std::fs::remove_dir_all(self.env.root.path(COPY)));
+        // The locked .complete file may be unlinked before the other
+        // files. Keep another launch out until the directory is gone.
+        if let Ok(_lock) = FileLock::acquire(&self.env.root.path(model::LOCK)) {
+            drop(std::fs::remove_dir_all(self.env.root.path(COPY)));
+        }
+    }
+
+    /// The switch is safe to start only once its originals can be read
+    /// and the watchdog is there to put them back.
+    async fn prepare(&self, target: &str, editing: bool, pid: u32) -> Result<(), String> {
+        self.copy_configs()
+            .map_err(|_| "could not back up configs")?;
+        let uci = Uci::new(self.env.root.clone());
+        for cfg in CONFIGS {
+            // An address edit uses only the LAN settings. On the way into
+            // AP mode the previous router snapshot will be replaced.
+            if (editing && !matches!(cfg, "network" | "dhcp" | "milkflint"))
+                || (target == "ap" && cfg == SAVED)
+            {
+                continue;
+            }
+            // A broken file treated as missing could replace the saved
+            // internet login with defaults on the way back to router mode.
+            if uci.load(cfg).is_err() {
+                return Err(format!("could not read /etc/config/{cfg}"));
+            }
+        }
+        let status = self
+            .system(
+                "/sbin/start-stop-daemon",
+                &["-S", "-b", "-x", WATCHDOG, "--", &pid.to_string()],
+            )
+            .await;
+        // BusyBox reports success as soon as it forks, even if exec
+        // fails. Only the watchdog can hold this fresh snapshot's lock.
+        if status == Some(0) {
+            let marker = self.env.root.path(format!("{COPY}/.complete"));
+            for _ in 0..100 {
+                if FileLock::held(&marker) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Err("could not start the mode switch watchdog".to_owned())
     }
 
     /// The services apply the configs as they are now: `reload_config`,
@@ -123,42 +181,111 @@ impl<R: Runner> Switch<'_, R> {
         }
     }
 
-    async fn put_back(&self) {
+    /// One config as it was copied; none where there was none.
+    fn put_back_config(&self, cfg: &str) -> io::Result<()> {
         let root = &self.env.root;
-        for cfg in CONFIGS {
-            let rel = format!("/etc/config/{cfg}");
-            let mode = if cfg == "wireless" { 0o600 } else { 0o644 };
-            match root.read_bytes(format!("{COPY}/{cfg}")) {
-                Ok(Some(text)) => drop(root.write_atomic(&rel, &text, mode)),
-                Ok(None) => drop(std::fs::remove_file(root.path(&rel))),
-                Err(_) => {}
-            }
+        let to = format!("/etc/config/{cfg}");
+        // a change that didn't get as far as its commit would still count,
+        // on top of the copy
+        root.remove(format!("{SAVEDIR}/{cfg}"));
+        let Some(text) = root.read_bytes(format!("{COPY}/{cfg}"))? else {
+            root.remove(to);
+            return Ok(());
+        };
+        // with the storage full, one that never changed is fine as it is
+        if root
+            .read_bytes(&to)
+            .is_ok_and(|now| now.as_ref() == Some(&text))
+        {
+            return Ok(());
         }
-        self.apply().await;
+        // with the permissions it has
+        let mode = std::fs::metadata(root.path(&to)).map_or(0o600, |m| m.mode() & 0o777);
+        root.write_atomic(to, &text, mode)
     }
 
-    async fn services_on(&self) -> Vec<String> {
-        let mut turned = Vec::new();
-        for svc in ROUTER_SERVICES {
+    /// The state file marked failed: the router is in mode `from`.
+    fn failed(&mut self, from: &str, error: &str) {
+        self.put("state", json!("failed"));
+        self.put("mode", json!(from));
+        self.put("error", json!(error));
+        self.put("finished", json!(self.env.now()));
+        drop(self.save());
+    }
+
+    /// The switch over, with the router as it was, in mode `from`.
+    async fn give_up(&mut self, from: &str, error: &str) {
+        let lost: Vec<&str> = CONFIGS
+            .into_iter()
+            .filter(|cfg| self.put_back_config(cfg).is_err())
+            .collect();
+        self.apply().await;
+        services_off(self.env, &self.turned).await;
+        self.failed(from, error);
+        // not before the state says so: until then the watchdog would need
+        // them. One that can't go back stays, as nothing else has what was in it
+        if lost.is_empty() {
+            self.remove_copies();
+        } else {
+            let lost = lost.join(", ");
+            self.log(&format!("couldn't put back {lost}: it is in {COPY}"))
+                .await;
+        }
+    }
+
+    async fn services_on(&mut self, services: &[&str]) -> Result<(), String> {
+        for &svc in services {
             let init = format!("/etc/init.d/{svc}");
-            if !self.env.root.exists(&init) {
+            if svc != "firewall" && !self.env.root.exists(&init) {
                 continue;
             }
-            if self.system(&init, &["enabled"]).await != Some(0) {
-                let _ = self.system(&init, &["enable"]).await;
-                turned.push(svc.to_owned());
+            let enabled = self.system(&init, &["enabled"]).await;
+            if enabled == Some(1) {
+                // on record first: the watchdog turns it off again if this
+                // is as far as the switch gets
+                self.turned.push(svc.to_owned());
+                self.put("services_on", json!(self.turned));
+                self.save()
+                    .map_err(|_| "could not record the services started")?;
+                // rc.common can report success after making just one of
+                // the boot links. Check that all the required links exist.
+                if self.system(&init, &["enable"]).await != Some(0)
+                    || self.system(&init, &["enabled"]).await != Some(0)
+                {
+                    return Err(format!("could not enable {svc}"));
+                }
+            } else if enabled != Some(0) {
+                return Err(format!("could not check {svc}"));
             }
-            let _ = self.system(&init, &["start"]).await;
+            if self.system(&init, &["start"]).await != Some(0) {
+                return Err(format!("could not start {svc}"));
+            }
+            // procd's start can succeed even when fw4 couldn't load the
+            // rules. Don't bring up the WAN with no firewall.
+            if svc == "firewall"
+                && self
+                    .system("/usr/sbin/nft", &["list", "chain", "inet", "fw4", "input"])
+                    .await
+                    != Some(0)
+            {
+                return Err("the firewall did not load".to_owned());
+            }
         }
-        turned
+        Ok(())
     }
 
-    async fn services_back(&self, turned: &[String]) {
-        for svc in turned {
-            let init = format!("/etc/init.d/{svc}");
-            let _ = self.system(&init, &["stop"]).await;
-            let _ = self.system(&init, &["disable"]).await;
+    async fn apply_mode(&mut self, target: &str) -> Result<(), String> {
+        // The firewall before the network changes, DNS and DHCP only
+        // after, as until then this LAN is the main router's. Start the
+        // firewall again once the internet port has its own network.
+        if target == "router" {
+            self.services_on(&["firewall"]).await?;
         }
+        self.apply().await;
+        if target == "router" {
+            self.services_on(&ROUTER_SERVICES).await?;
+        }
+        Ok(())
     }
 
     /// The gateway answers a ping, or at least ARP.
@@ -169,11 +296,10 @@ impl<R: Runner> Switch<'_, R> {
         let cmd = Cmd::new("/sbin/ip")
             .args(["-4", "neigh", "show", gw])
             .timeout(Duration::from_secs(10));
-        let out = self.env.runner.run(cmd).await.map_or_else(
-            |_| String::new(),
-            |o| String::from_utf8_lossy(&o.stdout).into_owned(),
-        );
-        out.contains("lladdr") && !out.contains("FAILED") && !out.contains("INCOMPLETE")
+        self.env.run(cmd).await.is_some_and(|o| {
+            let out = String::from_utf8_lossy(&o.stdout);
+            out.contains("lladdr") && !out.contains("FAILED") && !out.contains("INCOMPLETE")
+        })
     }
 
     /// What the LAN has once the new mode works, or `None`: up as it's
@@ -211,25 +337,23 @@ impl<R: Runner> Switch<'_, R> {
             .and_then(Value::as_str)
             .filter(|g| model::dotted_quad(g))?
             .to_owned();
-        if let Some(o) = a.as_object_mut() {
-            drop(o.insert("gateway".into(), json!(gw)));
-        }
+        let _ = a
+            .as_object_mut()
+            .map(|a| a.insert("gateway".into(), json!(gw)));
         self.answers(&gw).await.then_some(a)
     }
 }
 
-/// Runs a switch to the end; the exit status.
-pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
-    // the services are told of the changes over it (ucode ran `ubus call`)
-    // (without it the events are lost, as ucode's `ubus call` would fail)
-    let _connected = bus.connected(Duration::from_secs(5)).await.is_ok();
-    let req = env.read_json(REQUEST).unwrap_or(Value::Null);
+/// Runs a switch to the end; the exit status. A test's `second` is shorter.
+pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus, second: Duration) -> u8 {
+    let req = env.root.read_json(REQUEST).unwrap_or(Value::Null);
     drop(std::fs::create_dir_all(env.root.path(DIR)));
     let pid = std::process::id();
     let mut sw = Switch {
         env,
         bus,
         st: Map::new(),
+        turned: Vec::new(),
     };
     let Some(target) = req
         .get("mode")
@@ -240,7 +364,7 @@ pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
         sw.put("state", json!("failed"));
         sw.put("error", json!("no request"));
         sw.put("finished", json!(env.now()));
-        sw.save();
+        drop(sw.save());
         return 1;
     };
     let editing = target == "ap" && req.get("address_only") == Some(&Value::Bool(true));
@@ -255,25 +379,17 @@ pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
     sw.put("from", json!(from));
     sw.put("started", json!(env.now()));
     sw.put("pid", json!(pid));
-    sw.save();
-
-    if sw.copy_configs().is_err() {
-        sw.remove_copies();
-        sw.put("state", json!("failed"));
-        sw.put("mode", json!(from));
-        sw.put("error", json!("could not back up configs"));
-        sw.put("finished", json!(env.now()));
-        sw.save();
-        sw.log("not switched: could not back up configs").await;
+    if sw.save().is_err() {
+        // The watchdog needs this switch's pid before it can restore anything.
         return 1;
     }
-    let pid_text = pid.to_string();
-    let _ = sw
-        .system(
-            "/sbin/start-stop-daemon",
-            &["-S", "-b", "-x", WATCHDOG, "--", &pid_text],
-        )
-        .await;
+
+    if let Err(why) = sw.prepare(&target, editing, pid).await {
+        sw.remove_copies();
+        sw.failed(from, &why);
+        sw.log(&format!("not switched: {why}")).await;
+        return 1;
+    }
     sw.log(&format!("switching to {} mode", name(&target)))
         .await;
 
@@ -287,56 +403,39 @@ pub async fn run<R: Runner>(env: &Env<R>, bus: &Bus) -> u8 {
     } else if target == "ap" {
         to_ap(env, &req).await
     } else {
-        to_router(env).await;
-        None
+        to_router(env).await
     };
     if let Some(err) = err {
-        sw.put_back().await;
-        sw.put("state", json!("failed"));
-        sw.put("mode", json!(from));
-        sw.put("error", json!(err));
-        sw.put("finished", json!(env.now()));
-        sw.save();
-        sw.remove_copies();
+        sw.give_up(from, err).await;
         sw.log(&format!("not switched: {err}")).await;
         return 1;
     }
-    sw.apply().await;
-    let mut turned = Vec::new();
-    if target == "router" {
-        turned = sw.services_on().await;
-        sw.put("services_on", json!(turned));
-        sw.save();
+    if let Err(why) = sw.apply_mode(&target).await {
+        sw.give_up(from, &why).await;
+        sw.log(&format!("not switched: {why}")).await;
+        return 1;
     }
-    settle(&mut sw, &target, from, &req, &turned).await
+    let limit = u32::try_from(model::wait_s(&target)).unwrap_or(0);
+    let started = tokio::time::Instant::now();
+    let mut got = None;
+    while got.is_none() && started.elapsed() < second.saturating_mul(limit) {
+        tokio::time::sleep(second.saturating_mul(2)).await;
+        got = sw.works(&target, &req).await;
+    }
+    settle(&mut sw, &target, from, got).await
 }
 
-/// Waits for the new mode to work, and ends the switch: done, or the
-/// copies back.
+/// Ends the switch: done with what the LAN has (`got`), or the copies back.
 async fn settle<R: Runner>(
     sw: &mut Switch<'_, R>,
     target: &str,
     from: &str,
-    req: &Value,
-    turned: &[String],
+    got: Option<Value>,
 ) -> u8 {
     let env = sw.env;
     let name = |m: &str| if m == "ap" { "access point" } else { "router" };
 
-    let started = tokio::time::Instant::now();
-    let limit = Duration::from_secs(u64::try_from(model::wait_s(target)).unwrap_or(0));
-    let mut got = None;
-    while started.elapsed() < limit {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        got = sw.works(target, req).await;
-        if got.is_some() {
-            break;
-        }
-    }
-
     let Some(got) = got else {
-        sw.put_back().await;
-        sw.services_back(turned).await;
         let error = if target == "ap" {
             format!(
                 "no address and gateway from the main router within {} s",
@@ -348,12 +447,7 @@ async fn settle<R: Runner>(
                 model::wait_s("router")
             )
         };
-        sw.put("state", json!("failed"));
-        sw.put("mode", json!(from));
-        sw.put("finished", json!(env.now()));
-        sw.put("error", json!(error));
-        sw.save();
-        sw.remove_copies();
+        sw.give_up(from, &error).await;
         sw.log(&format!("back in {} mode: {error}", name(from)))
             .await;
         return 1;
@@ -365,15 +459,17 @@ async fn settle<R: Runner>(
     sw.put("address", field("ipaddr"));
     sw.put("prefix", field("prefix"));
     sw.put("gateway", field("gateway"));
-    sw.save();
+    if sw.save().is_err() {
+        sw.give_up(from, "could not record the switch").await;
+        return 1;
+    }
     sw.remove_copies();
     let at = milkflint_core::uc::template(got.get("ipaddr"));
     sw.log(&format!("in {} mode, at {at}", name(target))).await;
     0
 }
 
-fn device_section(c: &mut Cursor, name: Option<&str>) -> Option<String> {
-    let name = name?;
+fn device_section(c: &mut Cursor, name: &str) -> Option<String> {
     c.of_type("network", "device")
         .into_iter()
         .find(|s| s.get_str("name") == Some(name))
@@ -386,37 +482,29 @@ fn device_section(c: &mut Cursor, name: Option<&str>) -> Option<String> {
 struct LanBridge {
     brsec: String,
     vlan: Option<String>,
-    /// the bridge has VLANs (bridge-vlan sections): the LAN must be on one
-    filtered: bool,
+    /// the bridge's VLANs (bridge-vlan sections): with any, the LAN must be
+    /// on one
+    vlans: Vec<String>,
 }
 
 fn lan_bridge(c: &mut Cursor) -> Option<LanBridge> {
     let dev = lan_device(c)?;
-    let vlans_of = |cur: &mut Cursor, bridge: &str| -> Vec<Section> {
-        cur.of_type("network", "bridge-vlan")
-            .into_iter()
-            .filter(|s| s.get_str("device") == Some(bridge))
-            .collect()
+    let (brsec, bridge, vid) = if let Some(brsec) = device_section(c, &dev) {
+        (brsec, dev.as_str(), None)
+    } else {
+        let (bridge, vid) = model::vlan_device(&dev)?;
+        (device_section(c, bridge)?, bridge, Some(vid))
     };
-    if let Some(brsec) = device_section(c, Some(&dev)) {
-        let filtered = !vlans_of(c, &dev).is_empty();
-        return Some(LanBridge {
-            brsec,
-            vlan: None,
-            filtered,
-        });
-    }
-    let (bridge, vid) = model::vlan_device(&dev)?;
-    let brsec = device_section(c, Some(bridge))?;
-    let vlans = vlans_of(c, bridge);
+    let mut vlans = c.of_type("network", "bridge-vlan");
+    vlans.retain(|s| s.get_str("device") == Some(bridge));
     let vlan = vlans
         .iter()
-        .find(|s| s.get_str("vlan") == Some(vid))
+        .find(|s| vid.is_some() && s.get_str("vlan") == vid)
         .map(|s| s.name.clone());
     Some(LanBridge {
         brsec,
         vlan,
-        filtered: !vlans.is_empty(),
+        vlans: vlans.into_iter().map(|s| s.name).collect(),
     })
 }
 
@@ -543,21 +631,16 @@ fn set_mode(c: &mut Cursor, m: &str) {
     let _ = c.set("milkflint", "mode", "mode", m);
 }
 
-async fn commit<R: Runner>(env: &Env<R>, c: &mut Cursor) {
-    let existing: Vec<&str> = CONFIGS
+/// The changes made, or why they weren't.
+async fn commit<R: Runner>(env: &Env<R>, c: &mut Cursor) -> Option<&'static str> {
+    // one that's missing or broken has no change in it, and `uci` would only
+    // complain of it
+    let there: Vec<&str> = CONFIGS
         .into_iter()
-        .filter(|cfg| env.root.exists(format!("/etc/config/{cfg}")))
+        .filter(|cfg| c.package(cfg).is_some())
         .collect();
-    drop(c.commit(&existing, env.runner.as_ref()).await);
-}
-
-/// A request's value as the text ucode's `set` writes (a string as it is).
-fn text_of(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) => Some(s.clone()),
-        Value::Null => None,
-        other => Some(milkflint_core::uc::template(Some(other))),
-    }
+    let done = c.commit(&there, env.runner.as_ref()).await;
+    done.is_err().then_some("could not save the configs")
 }
 
 // LuCI may use an anonymous section or a name other than "lan".
@@ -571,28 +654,39 @@ pub(super) fn lan_pools(c: &mut Cursor) -> Vec<Section> {
 
 /// Access point mode: none when done, or why not.
 pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str> {
-    let saved_file = format!("/etc/config/{SAVED}");
-    if !env.root.exists(&saved_file) {
-        drop(std::fs::write(env.root.path(&saved_file), b""));
+    // what a broken one had counts for nothing in router mode
+    if env.uci(SAVED).is_none() {
+        drop(
+            env.root
+                .write_atomic(format!("/etc/config/{SAVED}"), b"", 0o600),
+        );
     }
     let mut c = Cursor::new(env.root.clone());
-    let port = env.wan_port(&mut c);
-    let lan = lan_bridge(&mut c);
-    let fw = defaults_section(&mut c);
-    let (Some(port), Some(lan)) = (port, lan) else {
+    if c.package(SAVED).is_none() {
+        return Some("could not keep router mode's settings");
+    }
+    let (Some(port), Some(lan)) = (env.wan_port(&mut c), lan_bridge(&mut c)) else {
         return Some("no WAN port or LAN bridge");
     };
     if !blocking_networks(&mut c).is_empty() {
         return Some("VLAN networks are for router mode: remove them first");
     }
     // a bridge with VLANs takes the WAN port on the LAN's VLAN; with none to join, it would carry nothing
-    if lan.filtered && lan.vlan.is_none() {
+    if !lan.vlans.is_empty() && lan.vlan.is_none() {
         return Some("the LAN isn't on one of its bridge's VLANs, so the WAN port can't join it");
     }
     let brsec = lan.brsec;
     let kept = keep_router_mode(&mut c, &brsec, lan.vlan.as_deref(), &port);
 
-    // access point mode
+    // access point mode. The configs are saved in the order they're first
+    // changed: the DHCP server is off before this LAN is the main router's,
+    // whatever the power does in between
+    if let Some(pool) = lan_pools(&mut c).first() {
+        let _ = c.set("dhcp", &pool.name, "ignore", "1");
+        let _ = c.set("dhcp", &pool.name, "dhcpv6", "disabled");
+        let _ = c.set("dhcp", &pool.name, "ra", "disabled");
+        let _ = c.set("dhcp", &pool.name, "ndp", "disabled");
+    }
     join_bridge(
         &mut c,
         &brsec,
@@ -612,17 +706,11 @@ pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str>
         let _ = c.set("network", s, "proto", "none");
         let _ = c.set("network", s, "auto", "0");
     }
-    if let Some(pool) = lan_pools(&mut c).first() {
-        let _ = c.set("dhcp", &pool.name, "ignore", "1");
-        let _ = c.set("dhcp", &pool.name, "dhcpv6", "disabled");
-        let _ = c.set("dhcp", &pool.name, "ra", "disabled");
-        let _ = c.set("dhcp", &pool.name, "ndp", "disabled");
-    }
-    if let Some(fw) = &fw {
+    if let Some(fw) = defaults_section(&mut c) {
         let on = req.get("bridge_offload").is_some_and(truthy);
         let _ = c.set(
             "firewall",
-            fw,
+            &fw,
             "flow_offloading_bridge",
             if on { "1" } else { "0" },
         );
@@ -637,8 +725,7 @@ pub async fn to_ap<R: Runner>(env: &Env<R>, req: &Value) -> Option<&'static str>
         let _ = c.set("wireless", w, "disabled", "1");
     }
     set_mode(&mut c, "ap");
-    commit(env, &mut c).await;
-    None
+    commit(env, &mut c).await
 }
 
 /// Access point mode's bridge: the WAN port is one more of the LAN
@@ -659,34 +746,35 @@ fn join_bridge(
     }
 }
 
-/// Router mode's bridge back, as [`keep_router_mode`] kept it: the LAN's
-/// VLAN without the WAN port, and the bridge's ports.
-fn put_back_bridge(c: &mut Cursor, port: Option<&UciValue>) {
-    let m = c.section(SAVED, "mode");
-    let mget = |k: &str| m.as_ref().and_then(|s| s.get(k)).cloned();
-    let brsec = match mget("bridge") {
-        Some(UciValue::Single(b)) => Some(b),
-        Some(UciValue::List(_)) => None,
-        None => lan_bridge(c).map(|l| l.brsec),
+/// Router mode's bridge back: the LAN's VLAN and the bridge's ports as
+/// [`keep_router_mode`] kept them, or, where it kept nothing, without the WAN
+/// port.
+fn put_back_bridge(c: &mut Cursor, port: Option<&str>) {
+    // found by what it is: a section without a name is called after its
+    // place, which changes when one before it goes
+    let Some(lan) = lan_bridge(c) else {
+        return;
     };
-    if let Some(UciValue::Single(v)) = mget("vlan")
-        && c.section_type("network", &v).is_some()
-    {
-        let _ = put_back_section(c, "network_vlan", "network", &v);
+    let not_port = |p: &String| p.split(':').next() != port;
+    let kept_vlan = lan
+        .vlan
+        .is_some_and(|v| put_back_section(c, "network_vlan", "network", &v));
+    if !kept_vlan {
+        // a VLAN's ports are ports of its bridge, whatever `ports` says
+        for v in lan.vlans {
+            let ports = as_list(c.get("network", &v, "ports").as_ref());
+            let ports: Vec<String> = ports.into_iter().filter(not_port).collect();
+            set_list(c, "network", &v, "ports", &ports);
+        }
     }
-    if let Some(brsec) = brsec.filter(|b| c.section_type("network", b).is_some()) {
-        let port_text = port.and_then(UciValue::as_str);
-        let ports = mget("ports").map_or_else(
-            || {
-                as_list(c.get("network", &brsec, "ports").as_ref())
-                    .into_iter()
-                    .filter(|p| Some(p.as_str()) != port_text)
-                    .collect()
-            },
-            |p| as_list(Some(&p)),
-        );
-        set_list(c, "network", &brsec, "ports", &ports);
-    }
+    let ports = c.get(SAVED, "mode", "ports").map_or_else(
+        || {
+            let now = as_list(c.get("network", &lan.brsec, "ports").as_ref());
+            now.into_iter().filter(not_port).collect()
+        },
+        |kept| as_list(Some(&kept)),
+    );
+    set_list(c, "network", &lan.brsec, "ports", &ports);
 }
 
 /// The LAN on a VLAN: the WAN port joins it, untagged and as its primary
@@ -748,11 +836,8 @@ fn keep_router_mode(c: &mut Cursor, brsec: &str, vlan: Option<&str>, port: &str)
         .into_iter()
         .filter(|q| {
             q.get_str("enabled") == Some("1")
-                && match q.get("interface") {
-                    Some(UciValue::Single(i)) => *i == port || i.starts_with(&dotted),
-                    Some(UciValue::List(l)) => l.first() == Some(&dotted),
-                    None => false,
-                }
+                && q.get_str("interface")
+                    .is_some_and(|i| i == port || i.starts_with(&dotted))
         })
         .map(|q| q.name)
         .collect();
@@ -761,15 +846,25 @@ fn keep_router_mode(c: &mut Cursor, brsec: &str, vlan: Option<&str>, port: &str)
     if let Some(u) = &upnp {
         let _ = c.set_value(SAVED, "mode", "upnpd", u);
     }
-    let wifi: Vec<String> = c
-        .of_type("wireless", "wifi-iface")
-        .into_iter()
-        .filter(|w| {
-            w.get_str("disabled") != Some("1")
-                && !as_list(w.get("network")).iter().any(|n| n == "lan")
-        })
-        .map(|w| w.name)
-        .collect();
+    let mut wifi = Vec::new();
+    for w in c.of_type("wireless", "wifi-iface") {
+        if matches!(
+            w.get_str("disabled"),
+            Some("1" | "yes" | "true" | "on" | "enabled")
+        ) || as_list(w.get("network")).iter().any(|n| n == "lan")
+        {
+            continue;
+        }
+        if let Some(previous) = w.get("disabled") {
+            let _ = c.set_value(
+                SAVED,
+                "mode",
+                &format!("wifi_disabled_{}", w.name),
+                previous,
+            );
+        }
+        wifi.push(w.name);
+    }
     set_list(c, SAVED, "mode", "wifi", &wifi);
     Kept {
         ports,
@@ -790,28 +885,24 @@ fn edit_ap_address(c: &mut Cursor, req: &Value) {
 /// The LAN's addressing in access point mode: the request's protocol, and
 /// a fixed address's details.
 fn lan_for_ap(c: &mut Cursor, req: &Value) {
-    let proto = text_of(req.get("proto"));
-    if let Some(p) = &proto {
-        let _ = c.set("network", "lan", "proto", p);
-    }
-    if proto.as_deref() == Some("static") {
+    let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
+    let _ = c.set("network", "lan", "proto", text("proto"));
+    if text("proto") == "static" {
         for k in ["ipaddr", "netmask", "gateway"] {
-            if let Some(v) = text_of(req.get(k)) {
-                let _ = c.set("network", "lan", k, &v);
-            }
+            let _ = c.set("network", "lan", k, text(k));
         }
-        let dns: Vec<String> = req
-            .get("dns")
-            .and_then(Value::as_array)
-            .map_or_else(Vec::new, |d| {
-                d.iter().filter_map(|x| text_of(Some(x))).collect()
-            });
+        let dns = req.get("dns").and_then(Value::as_array);
+        let dns: Vec<String> = dns
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().map(str::to_owned))
+            .collect();
         set_list(c, "network", "lan", "dns", &dns);
     }
 }
 
 /// Router mode as OpenWrt sets it up, where nothing was kept.
-fn router_default(c: &mut Cursor, s: &str, port: Option<&UciValue>) {
+fn router_default(c: &mut Cursor, s: &str, port: Option<&str>) {
     if s == "lan" {
         let _ = c.set_type("network", "lan", "interface");
         let _ = c.set("network", "lan", "device", "br-lan");
@@ -821,21 +912,27 @@ fn router_default(c: &mut Cursor, s: &str, port: Option<&UciValue>) {
     } else {
         let _ = c.set_type("network", s, "interface");
         if let Some(p) = port {
-            let _ = c.set_value("network", s, "device", p);
+            let _ = c.set("network", s, "device", p);
         }
         let proto = if s == "wan" { "dhcp" } else { "dhcpv6" };
         let _ = c.set("network", s, "proto", proto);
     }
 }
 
-/// Router mode: what access point mode kept put back.
-pub async fn to_router<R: Runner>(env: &Env<R>) {
+/// Router mode, what access point mode kept put back: none when done, or
+/// why not.
+pub async fn to_router<R: Runner>(env: &Env<R>) -> Option<&'static str> {
     let mut c = Cursor::new(env.root.clone());
     let m = c.section(SAVED, "mode");
     let mget = |k: &str| m.as_ref().and_then(|s| s.get(k)).cloned();
-    let port = mget("port").or_else(|| env.wan_port(&mut c).map(UciValue::Single));
+    let port = mget("port")
+        .and_then(|p| p.as_str().map(str::to_owned))
+        .or_else(|| env.wan_port(&mut c));
     for s in ["lan", "wan", "wan6"] {
-        if !put_back_section(&mut c, &format!("network_{s}"), "network", s) {
+        if !put_back_section(&mut c, &format!("network_{s}"), "network", s)
+            // router mode was kept and had no such network: it gets none
+            && (s == "lan" || m.is_none())
+        {
             // an access point set up by hand with its LAN on one of the
             // bridge's VLANs: it stays there (on the bridge itself, with
             // the VLANs still filtered, nothing would reach the router)
@@ -844,7 +941,7 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
                 .flatten()
                 .filter(|d| model::vlan_device(d).is_some());
             let _ = c.delete("network", s, None);
-            router_default(&mut c, s, port.as_ref());
+            router_default(&mut c, s, port.as_deref());
             if let Some(d) = on_vlan {
                 let _ = c.set("network", "lan", "device", &d);
             }
@@ -880,7 +977,7 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
         let flags = ["managed-config".to_owned(), "other-config".to_owned()];
         let _ = c.set_list("dhcp", &pool, "ra_flags", &flags);
     }
-    put_back_bridge(&mut c, port.as_ref());
+    put_back_bridge(&mut c, port.as_deref());
     // the bridge fast path is for access point mode only
     if let Some(fw) = defaults_section(&mut c) {
         let _ = c.delete("firewall", &fw, Some("flow_offloading_bridge"));
@@ -896,8 +993,12 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
         let _ = c.set_value("upnpd", "config", "enabled", &u);
     }
     for w in as_list(mget("wifi").as_ref()) {
-        if c.section_type("wireless", &w).is_some() {
-            let _ = c.delete("wireless", &w, Some("disabled"));
+        if c.section_type("wireless", &w).as_deref() == Some("wifi-iface") {
+            if let Some(previous) = mget(&format!("wifi_disabled_{w}")) {
+                let _ = c.set_value("wireless", &w, "disabled", &previous);
+            } else {
+                let _ = c.delete("wireless", &w, Some("disabled"));
+            }
         }
     }
     set_mode(&mut c, "router");
@@ -912,25 +1013,34 @@ pub async fn to_router<R: Runner>(env: &Env<R>) {
     ] {
         let _ = c.delete(SAVED, s, None);
     }
-    commit(env, &mut c).await;
+    commit(env, &mut c).await
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod run_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::Arc;
 
-    use milkflint_sys::{FakeClock, FakeRunner, Root};
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Root};
 
     use super::*;
 
     fn env(dir: &std::path::Path) -> Env<FakeRunner> {
-        Env {
-            root: Root::at(dir),
-            runner: Arc::new(FakeRunner::default()),
-            clock: Arc::new(FakeClock::new(1_796_067_142)),
-        }
+        Env(Host::new(
+            Root::at(dir),
+            FakeRunner::new(),
+            FakeClock::new(1_796_067_142),
+        ))
     }
 
     #[test]
@@ -941,7 +1051,7 @@ mod tests {
         for cfg in ["network", SAVED] {
             std::fs::write(env.root.path(format!("/etc/config/{cfg}")), "").unwrap();
         }
-        let mut c = Cursor::new(env.root);
+        let mut c = Cursor::new(env.root.clone());
         let _ = c.set_type("network", "lan", "interface");
         let _ = c.set("network", "lan", "device", "br-lan");
         let _ = c.set_type(SAVED, "network_lan", "interface");
@@ -974,8 +1084,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stopped_halfway_marks_the_state_file() {
+    #[tokio::test]
+    async fn stopped_halfway_marks_the_state_file() {
         let dir = tempfile::tempdir().unwrap();
         let env = env(dir.path());
         std::fs::create_dir_all(env.root.path(DIR)).unwrap();
@@ -986,7 +1096,7 @@ mod tests {
                 0o600,
             )
             .unwrap();
-        assert_eq!(stopped_halfway(&env), 0);
+        assert_eq!(stopped_halfway(&env).await, 0);
         assert_eq!(
             env.root.read(STATE).unwrap().as_deref(),
             Some(
@@ -1000,7 +1110,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o644, "as ucode's writefile made it");
 
         env.root.write_atomic(STATE, b"nonsense", 0o644).unwrap();
-        assert_eq!(stopped_halfway(&env), 1);
+        assert_eq!(stopped_halfway(&env).await, 1);
         assert_eq!(
             env.root.read(STATE).unwrap().as_deref(),
             Some("nonsense"),
@@ -1079,7 +1189,7 @@ mod tests {
         let result = env.switch(&edit);
         assert_eq!(result["started"], true);
         assert_eq!(result["seconds"], 120);
-        let req = env.read_json(REQUEST).unwrap();
+        let req = env.root.read_json(REQUEST).unwrap();
         assert_eq!(req["address_only"], true);
         assert_eq!(req["mode"], "ap");
         assert_eq!(req["ipaddr"], "192.168.1.3");
@@ -1087,8 +1197,25 @@ mod tests {
             env.switch(&json!({"mode":"address","proto":"dhcp"}))["error"],
             "busy"
         );
-        assert_eq!(env.read_json(REQUEST).unwrap(), req);
+        assert_eq!(env.root.read_json(REQUEST).unwrap(), req);
         assert_eq!(env.runner.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_switch_that_cannot_start_leaves_none_going_on() {
+        let ask = json!({ "mode": "ap", "proto": "dhcp" });
+        let (_dir, mut env) = request_env("", "");
+        env.0.runner = std::sync::Arc::new(FakeRunner::new().fail_start(io::ErrorKind::NotFound));
+        assert_eq!(env.switch(&ask), json!({ "error": "start" }));
+        assert_eq!(env.state(), Value::Null, "nothing is switching");
+
+        // an old request where the new one can't be written: mode-switch
+        // would do what was asked for then
+        let (_dir2, full) = request_env("", "");
+        full.root.mkdir_all(format!("{REQUEST}/in-the-way"));
+        assert_eq!(full.switch(&ask), json!({ "error": "start" }));
+        assert_eq!(full.runner.seen(), Vec::<Cmd>::new());
+        assert_eq!(full.state(), Value::Null);
     }
 
     #[test]
@@ -1129,10 +1256,33 @@ mod tests {
         );
         let result = env.switch(&json!({"mode":"address","proto":"dhcp"}));
         assert_eq!(result["started"], true);
-        let req = env.read_json(REQUEST).unwrap();
+        let req = env.root.read_json(REQUEST).unwrap();
         assert_eq!(req["proto"], "dhcp");
         assert_eq!(req["address_only"], true);
         assert!(req.get("ipaddr").is_none());
+    }
+
+    /// OpenWrt's guide to an access point turns dnsmasq off and may leave
+    /// the pool it came with as it was.
+    #[test]
+    fn a_pool_no_dhcp_server_reads_allows_an_address_edit() {
+        let pool = "config dhcp lan\n option interface lan\n option start 100\n option limit 150\n";
+        let (_dir, env) = request_env(" option gateway 192.168.1.1", pool);
+        let marked = "config mode mode\n option mode ap\n";
+        std::fs::write(env.root.path("/etc/config/milkflint"), marked).unwrap();
+        refused(&env, "address", "Turn off the LAN DHCP server");
+        std::fs::remove_file(env.root.path("/etc/rc.d/S19dnsmasq")).unwrap();
+        // the same, set up by hand
+        std::fs::remove_file(env.root.path("/etc/config/milkflint")).unwrap();
+        let result = env.switch(&json!({"mode":"address","proto":"dhcp"}));
+        assert_eq!(result["started"], true, "{result}");
+        assert_eq!(env.root.read_json(REQUEST).unwrap()["address_only"], true);
+
+        // a relay has the address it's to leave
+        let relay = "config relay mf_lan_relay\n option local_addr 192.168.1.2\n";
+        let (_dir2, relayed) = request_env(" option gateway 192.168.1.1", relay);
+        std::fs::remove_file(relayed.root.path("/etc/rc.d/S19dnsmasq")).unwrap();
+        refused(&relayed, "address", "Turn off the LAN DHCP server or relay");
     }
 
     #[test]
@@ -1202,16 +1352,16 @@ mod tests {
         // the LAN on VLAN 5, which the bridge has no section for
         let _ = c.set("network", "lan", "device", "br-lan.5");
         let on5 = lan_bridge(&mut c).unwrap();
-        assert_eq!((on5.vlan, on5.filtered), (None, true));
+        assert_eq!((on5.vlan, on5.vlans.len()), (None, 2));
         // on the bridge itself, while it has VLANs
         let _ = c.set("network", "lan", "device", "br-lan");
         let on_bridge = lan_bridge(&mut c).unwrap();
-        assert_eq!((on_bridge.vlan, on_bridge.filtered), (None, true));
+        assert_eq!((on_bridge.vlan, on_bridge.vlans.len()), (None, 2));
         // a plain bridge
         let _ = c.delete("network", "vlan1", None);
         let _ = c.delete("network", "vlan9", None);
         let plain = lan_bridge(&mut c).unwrap();
-        assert_eq!((plain.vlan, plain.filtered), (None, false));
+        assert_eq!((plain.vlan, plain.vlans.len()), (None, 0));
     }
 
     #[test]
@@ -1249,7 +1399,7 @@ mod tests {
         assert_eq!(ports(&mut c, "vlan1"), ["lan1:u*", "eth1:u*"]);
 
         // router mode again: as before
-        put_back_bridge(&mut c, Some(&UciValue::Single("eth1".to_owned())));
+        put_back_bridge(&mut c, Some("eth1"));
         assert_eq!(ports(&mut c, "cfg030f15"), ["lan1", "lan2"]);
         assert_eq!(ports(&mut c, "vlan1"), ["lan1:u*"]);
         assert_eq!(

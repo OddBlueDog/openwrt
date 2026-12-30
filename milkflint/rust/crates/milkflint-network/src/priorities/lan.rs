@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use milkflint_sys::{
     uci::{Package, Section, as_list},
     vpn::split_macs,
-    zones::inside_networks,
+    zones,
 };
 use serde_json::Value;
 
@@ -27,20 +27,7 @@ impl Lan {
     /// there's any.
     fn leave_out(&mut self, name: &str, fw: &Package, net: &Package) -> Result<bool, &'static str> {
         let before = self.skip.len();
-        let zone = fw
-            .of_type("zone")
-            .map(|(_, z)| z)
-            .find(|z| as_list(z.get("network")).iter().any(|n| n == name))
-            .and_then(|z| z.get_str("name"));
-        for (_, rule) in fw.of_type("rule") {
-            if rule.get_str("enabled") == Some("0")
-                || rule.get_str("target") != Some("MARK")
-                || rule
-                    .get_str("src")
-                    .is_some_and(|z| z != "*" && Some(z) != zone)
-            {
-                continue;
-            }
+        for rule in steering(fw, name) {
             let (only, except) = split_macs(&as_list(rule.get("src_mac")));
             if !only.iter().chain(&except).all(|m| mac(m)) {
                 return Err("Invalid policy routing device");
@@ -122,18 +109,29 @@ fn rules(net: &Package) -> impl Iterator<Item = &Section> {
         .filter(|r| r.get_str("disabled") != Some("1"))
 }
 
-/// The marks go on before the router chooses a route or the firewall looks
-/// at a packet, so a route that goes by them would change with them.
-fn routes_by_mark(fw: &Package, net: &Package) -> Result<(), &'static str> {
-    let marked = fw.of_type("rule").any(|(_, r)| {
-        r.get_str("enabled") != Some("0")
-            && r.get_str("target") == Some("MARK")
-            && r.get("dscp").is_some()
-    });
-    if marked || rules(net).any(|r| r.get("tos").is_some()) {
-        return Err("A route is chosen by DSCP, which the priorities would change");
-    }
-    Ok(())
+/// fw4 reads targets case-insensitively, accepting the first matching
+/// prefix (MARK comes before MASQUERADE).
+fn marks(rule: &Section) -> bool {
+    zones::enabled(rule)
+        && rule
+            .get_str("target")
+            .is_some_and(|t| !t.is_empty() && "mark".starts_with(&t.to_ascii_lowercase()))
+}
+
+/// The rules that mark what network `name` sends before the router chooses
+/// its route. fw4 has only those from a zone to anywhere (`dest '*'`) there:
+/// one without a source zone marks what the router itself sends, and the
+/// others come once the route is chosen.
+fn steering<'a>(fw: &'a Package, name: &str) -> impl Iterator<Item = &'a Section> {
+    let sources: Vec<&str> = zones::active(Some(fw))
+        .filter(|z| as_list(z.get("network")).iter().any(|n| n == name))
+        .filter_map(|z| z.get_str("name"))
+        .collect();
+    fw.of_type("rule").map(|(_, r)| r).filter(move |r| {
+        marks(r)
+            && r.get_str("dest") == Some("*")
+            && r.get_str("src").is_some_and(|z| sources.contains(&z))
+    })
 }
 
 /// Whether the Tailscale page wrote a rule. All but its exit node's leave the
@@ -165,10 +163,11 @@ impl Layout {
         ways: Ways,
     ) -> Result<Self, &'static str> {
         let mut layout = Self::default();
-        let inside = inside_networks(Some(fw));
+        let inside = zones::inside_networks(Some(fw));
         if !dump.get("interface").is_some_and(Value::is_array) {
             return Err("Missing network status");
         }
+        let mut by_mark = rules(net).any(|r| r.get("tos").is_some());
         for (name, dev, i) in interfaces(dump) {
             if !inside.iter().any(|n| n == name)
                 || i.get("proto").and_then(Value::as_str) != Some("static")
@@ -180,10 +179,17 @@ impl Layout {
             if ways == Ways::Queue && lan.leave_out(name, fw, net)? {
                 layout.warning = Some(SKIPPED);
             }
+            by_mark |= steering(fw, name).any(|r| r.get("dscp").is_some());
         }
         match ways {
             Ways::Queue => layout.one_way(net, wans(dump).len())?,
-            Ways::Any => routes_by_mark(fw, net)?,
+            // The marks go on before the router chooses a route or the
+            // firewall looks at a packet, so a route that goes by them would
+            // change with them.
+            Ways::Any if by_mark => {
+                return Err("A route is chosen by DSCP, which the priorities would change");
+            }
+            Ways::Any => {}
         }
         layout.addresses(addresses)?;
         Ok(layout)

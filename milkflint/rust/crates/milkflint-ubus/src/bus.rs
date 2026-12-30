@@ -20,13 +20,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
-use crate::blob::{BlobBuf, msg_type};
+use crate::blob::{Attrs, BlobBuf, MsgAttr, msg_type};
 use crate::notices::{self, Receiver, Sink};
-use crate::object::{Call, HandlerError, HandlerFn, Object, Outcome};
+use crate::object::{Call, HandlerError, HandlerFn, Method, Object, Outcome};
 use crate::policy::{self, write_signature};
 use crate::proto::{self, Fields, Header, attr, msg};
 use crate::status::Status;
@@ -290,13 +290,13 @@ async fn supervise(bus: Bus) {
     while !*stop.borrow() {
         match UnixStream::connect(&bus.inner.path).await {
             Ok(stream) => match Conn::open(stream).await {
-                Ok((conn, reader)) => {
+                Ok(link) => {
                     if quiet_failures > 0 {
                         info!("connected to ubusd again");
                     }
                     quiet_failures = 0;
                     backoff = BACKOFF_MIN;
-                    serve(&bus, conn, reader, &mut stop).await;
+                    serve(&bus, link, &mut stop).await;
                 }
                 Err(e) => warn!("ubusd's greeting: {e}"),
             },
@@ -321,60 +321,76 @@ async fn supervise(bus: Bus) {
     let _ = bus.inner.conn.send_replace(None);
 }
 
-/// One connection's life: register, answer, retry what didn't register.
-async fn serve(bus: &Bus, conn: Arc<Conn>, reader: Reader, stop: &mut watch::Receiver<bool>) {
-    let (done_tx, mut done) = oneshot::channel();
-    let reading = Arc::clone(&conn);
-    let reader_bus = bus.clone();
-    drop(tokio::spawn(async move {
-        let result = reading.read_loop(reader, &reader_bus).await;
-        drop(done_tx.send(result));
-    }));
+/// One connection's life. Its reading, its writing and the registering of
+/// objects end together, and the socket closes with them: ubusd then drops
+/// the objects it had of ours.
+async fn serve(bus: &Bus, link: Link, stop: &mut watch::Receiver<bool>) {
+    let Link {
+        conn,
+        from,
+        to,
+        queue,
+    } = link;
     lock(&bus.inner.lookups).clear();
-    let mut waiting: Vec<Arc<Object>> = bus.inner.objects.clone();
-    let mut announced = false;
+    let lost = tokio::select! {
+        read = conn.read_loop(from, bus) => read.err(),
+        written = write_loop(to, queue) => written.err(),
+        () = register(bus, &conn) => None,
+        _ = stop.changed() => None,
+    };
+    if let Some(e) = lost {
+        warn!("ubus connection lost: {e}");
+    }
+    let _ = bus.inner.conn.send_replace(None);
+    conn.close();
+}
+
+/// Registers the objects, then says the connection is up. Those another
+/// client still holds are tried again for as long as the connection lasts.
+///
+/// Returns when ubusd is late with an answer. It may still register the
+/// object then, under an id we never learn, and refuse it from there on:
+/// only a new connection gets the object back.
+async fn register(bus: &Bus, conn: &Arc<Conn>) {
+    let mut waiting = bus.inner.objects.clone();
     loop {
         let mut left = Vec::new();
         for object in waiting {
             match conn.add_object(&object).await {
                 Ok(id) => debug!("serving {} (id {id:08x})", object.name()),
+                Err(Status::Timeout) => {
+                    let name = object.name();
+                    warn!("no answer from ubusd about {name}: connecting again");
+                    return;
+                }
                 Err(status) => {
-                    error!(
-                        "can't register {}: {status} (another process holds it?)",
-                        object.name()
-                    );
+                    let name = object.name();
+                    error!("can't register {name}: {status} (another process holds it?)");
                     left.push(object);
                 }
             }
         }
         waiting = left;
-        if !announced {
-            announced = true;
-            let _ = bus.inner.conn.send_replace(Some(Arc::clone(&conn)));
-            notices::attach_all(bus, &conn).await;
+        if bus.current().is_none() {
+            let _ = bus.inner.conn.send_replace(Some(Arc::clone(conn)));
+            notices::attach_all(bus, conn).await;
         }
-        let wait_retry = async {
-            if waiting.is_empty() {
-                std::future::pending::<()>().await;
-            } else {
-                tokio::time::sleep(REGISTER_RETRY).await;
-            }
-        };
-        tokio::select! {
-            result = &mut done => {
-                if let Ok(Err(e)) = result {
-                    warn!("ubus connection lost: {e}");
-                } else {
-                    warn!("ubus connection closed");
-                }
-                break;
-            }
-            _ = stop.changed() => break,
-            () = wait_retry => {}
+        if waiting.is_empty() {
+            std::future::pending::<()>().await;
         }
+        tokio::time::sleep(REGISTER_RETRY).await;
     }
-    let _ = bus.inner.conn.send_replace(None);
-    conn.close();
+}
+
+/// Sends what is queued, until ubusd takes no more.
+async fn write_loop(
+    mut to: OwnedWriteHalf,
+    mut queue: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), Error> {
+    while let Some(frame) = queue.recv().await {
+        to.write_all(&frame).await?;
+    }
+    Ok(())
 }
 
 /// A reply's way back: the call's sequence number, its caller, the object.
@@ -405,23 +421,26 @@ enum Registering {
     Receiver(Receiver),
 }
 
-#[derive(Debug)]
-struct Reader {
-    stream: OwnedReadHalf,
-    writer_gone: oneshot::Receiver<()>,
+/// A connection just made, and its socket.
+struct Link {
+    conn: Arc<Conn>,
+    from: OwnedReadHalf,
+    to: OwnedWriteHalf,
+    queue: mpsc::Receiver<Vec<u8>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Conn {
+    /// To the writer: nothing goes in once the connection has ended.
     out: mpsc::Sender<Vec<u8>>,
-    /// Set when the connection is given up: its reader and writer stop,
-    /// and the socket closes (ubusd then drops the objects it served).
-    closing: watch::Sender<bool>,
     seq: AtomicU16,
     pending: Mutex<HashMap<(u16, u32), Pending>>,
     served: Mutex<HashMap<u32, Arc<Object>>>,
     /// Our nameless objects: subscriptions and listeners.
     receivers: Mutex<HashMap<u32, Receiver>>,
+    /// Held while one is added, so two tasks that hear of the same object, or
+    /// set the same listener up, don't both add one.
+    pub(crate) subscribing: tokio::sync::Mutex<()>,
 }
 
 /// Takes a pending request out of the table when its waiter is done (or
@@ -437,59 +456,46 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+/// The next message.
+async fn receive(from: &mut OwnedReadHalf) -> Result<(Header, Vec<u8>), Error> {
+    let mut start = [0; 12];
+    let _: usize = from.read_exact(&mut start).await?;
+    let (header, rest) = proto::parse_start(&start)?;
+    let mut body = vec![0; rest];
+    let _: usize = from.read_exact(&mut body).await?;
+    Ok((header, body))
+}
+
 impl Conn {
-    /// Reads ubusd's greeting and starts the writer.
-    async fn open(stream: UnixStream) -> Result<(Arc<Self>, Reader), Error> {
-        let (mut rd, mut wr) = stream.into_split();
-        let mut start = [0_u8; 12];
-        let _: usize = tokio::time::timeout(CONTROL_TIMEOUT, rd.read_exact(&mut start))
+    /// Reads ubusd's greeting.
+    async fn open(stream: UnixStream) -> Result<Link, Error> {
+        let (mut from, to) = stream.into_split();
+        let greeting = tokio::time::timeout(CONTROL_TIMEOUT, receive(&mut from));
+        let (header, _) = greeting
             .await
             .map_err(|_| Error::Malformed("no greeting from ubusd"))??;
-        let (header, rest) = proto::parse_start(&start)?;
-        let mut body = vec![0; rest];
-        let _: usize = tokio::time::timeout(CONTROL_TIMEOUT, rd.read_exact(&mut body))
-            .await
-            .map_err(|_| Error::Malformed("incomplete greeting from ubusd"))??;
         if header.ty != msg::HELLO || header.peer <= 1 {
             return Err(Error::Malformed("not ubusd's greeting"));
         }
-        let (out, mut queue) = mpsc::channel::<Vec<u8>>(OUT_QUEUE);
-        let (gone_tx, gone_rx) = oneshot::channel();
-        let (closing, mut closed) = watch::channel(false);
-        drop(tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    frame = queue.recv() => frame,
-                    _ = closed.wait_for(|c| *c) => None,
-                };
-                let Some(frame) = next else { break };
-                if let Err(e) = wr.write_all(&frame).await {
-                    warn!("ubus write: {e}");
-                    break;
-                }
-            }
-            wr.shutdown().await.unwrap_or(());
-            gone_tx.send(()).unwrap_or(());
-        }));
+        let (out, queue) = mpsc::channel(OUT_QUEUE);
         let conn = Self {
             out,
-            closing,
             seq: AtomicU16::new(0),
             pending: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
             receivers: Mutex::new(HashMap::new()),
+            subscribing: tokio::sync::Mutex::new(()),
         };
-        Ok((
-            Arc::new(conn),
-            Reader {
-                stream: rd,
-                writer_gone: gone_rx,
-            },
-        ))
+        Ok(Link {
+            conn: Arc::new(conn),
+            from,
+            to,
+            queue,
+        })
     }
 
+    /// Ends the requests still waiting for an answer.
     fn close(&self) {
-        let _ = self.closing.send_replace(true);
         lock(&self.pending).clear();
         lock(&self.served).clear();
         lock(&self.receivers).clear();
@@ -566,22 +572,9 @@ impl Conn {
             .any(|r| Arc::ptr_eq(&r.sink, sink) && r.object == path)
     }
 
-    async fn read_loop(self: &Arc<Self>, mut reader: Reader, bus: &Bus) -> Result<(), Error> {
-        let mut closed = self.closing.subscribe();
+    async fn read_loop(self: &Arc<Self>, mut from: OwnedReadHalf, bus: &Bus) -> Result<(), Error> {
         loop {
-            let mut start = [0_u8; 12];
-            tokio::select! {
-                read = reader.stream.read_exact(&mut start) => { let _: usize = read?; }
-                _ = &mut reader.writer_gone => return Err(Error::Malformed("ubus writer stopped")),
-                _ = closed.wait_for(|c| *c) => return Ok(()),
-            }
-            let (header, rest) = proto::parse_start(&start)?;
-            let mut body = vec![0; rest];
-            tokio::select! {
-                read = reader.stream.read_exact(&mut body) => { let _: usize = read?; }
-                _ = &mut reader.writer_gone => return Err(Error::Malformed("ubus writer stopped")),
-                _ = closed.wait_for(|c| *c) => return Ok(()),
-            }
+            let (header, body) = receive(&mut from).await?;
             match header.ty {
                 msg::STATUS | msg::DATA => self.deliver(header, body),
                 msg::INVOKE => self.dispatch(header, &body, bus),
@@ -600,7 +593,7 @@ impl Conn {
     }
 
     fn deliver(&self, header: Header, body: Vec<u8>) {
-        let mut pending = lock(&self.pending);
+        let pending = lock(&self.pending);
         let Some(entry) = pending.get(&(header.seq, header.peer)) else {
             return;
         };
@@ -621,9 +614,8 @@ impl Conn {
             }
             Incoming::Data(body)
         };
-        if entry.tx.send(incoming).is_err() {
-            drop(pending.remove(&(header.seq, header.peer)));
-        }
+        entry.tx.send(incoming).unwrap_or(());
+        drop(pending);
     }
 
     /// A call to one of our objects: checked here, answered in a task.
@@ -657,37 +649,20 @@ impl Conn {
             }
             return;
         }
-        let object = lock(&self.served).get(&objid).cloned();
-        let found = object.as_ref().map_or(Err(Status::NotFound), |object| {
-            let name = fields.method.ok_or(Status::InvalidArgument)?;
-            let method = object
-                .methods
-                .iter()
-                .position(|m| m.name.as_bytes() == name)
-                .ok_or(Status::MethodNotFound)?;
-            let data = fields.data.ok_or(Status::InvalidArgument)?;
-            Ok((method, data))
-        });
-        let (object, method, data) = match (object, found) {
-            (Some(object), Ok((method, data))) => (object, method, data),
-            (_, Err(status)) => {
-                if !no_reply {
-                    self.reply_status(to, status);
-                }
-                return;
-            }
-            (None, Ok(_)) => return,
-        };
-        let Some(m) = object.methods.get(method) else {
-            return;
-        };
-        if let Err(status) = policy::check(m.policy, data) {
-            debug!("{} {}: arguments refused", object.name(), m.name);
+        let refuse = |status| {
+            debug!("a call refused: {status}");
             if !no_reply {
                 self.reply_status(to, status);
             }
-            return;
-        }
+        };
+        let object = lock(&self.served).get(&objid).cloned();
+        let Some(object) = object else {
+            return refuse(Status::NotFound);
+        };
+        let (m, data) = match method_called(&object, &fields) {
+            Ok(found) => found,
+            Err(status) => return refuse(status),
+        };
         let call = Call {
             object: Arc::clone(&object.name),
             method: Arc::clone(&m.name),
@@ -864,6 +839,22 @@ impl Conn {
     }
 }
 
+/// The method a call names, and its arguments once they are checked.
+fn method_called<'a>(
+    object: &'a Object,
+    fields: &Fields<'a>,
+) -> Result<(&'a Method, &'a [u8]), Status> {
+    let name = fields.method.ok_or(Status::InvalidArgument)?;
+    let method = object
+        .methods
+        .iter()
+        .find(|m| m.name.as_bytes() == name)
+        .ok_or(Status::MethodNotFound)?;
+    let data = fields.data.ok_or(Status::InvalidArgument)?;
+    policy::check(method.policy, data)?;
+    Ok((method, data))
+}
+
 /// Runs one handler in a task of its own, within its deadline, holding a
 /// turn under the limit.
 async fn run_call(
@@ -884,10 +875,7 @@ async fn run_call(
     let mut task = tokio::spawn(async move { handler(call, data).await });
     let outcome = match tokio::time::timeout(left, &mut task).await {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(join)) if join.is_panic() => Err(HandlerError::unknown(
-            "the handler panicked (see the log above)",
-        )),
-        Ok(Err(_)) => Err(HandlerError::unknown("the handler was cancelled")),
+        Ok(Err(join)) => Err(HandlerError::unknown(join.to_string())),
         Err(_) => {
             task.abort();
             Err(HandlerError::new(
@@ -930,20 +918,17 @@ fn object_info(body: &[u8]) -> Option<ObjectInfo> {
 /// A signature's blobmsg tables as JSON: `{ method: { argument: type } }`.
 fn signature_json(sig: &[u8]) -> serde_json::Value {
     let mut methods = serde_json::Map::new();
-    for attr in crate::blob::Attrs::new(sig).filter_map(Result::ok) {
-        let Ok(m) = crate::blob::MsgAttr::parse(attr) else {
-            continue;
-        };
-        if m.ty != msg_type::TABLE {
-            continue;
-        }
+    let named = Attrs::new(sig).filter_map(|attr| MsgAttr::parse(attr.ok()?).ok());
+    for m in named.filter(|m| m.ty == msg_type::TABLE) {
         let args: serde_json::Value = from_table_bytes(m.data).unwrap_or_default();
         drop(methods.insert(String::from_utf8_lossy(m.name).into_owned(), args));
     }
     serde_json::Value::Object(methods)
 }
 
+// FakeUbusd needs Unix-domain sockets, which Miri cannot open.
 #[cfg(test)]
+#[cfg(not(miri))]
 #[allow(
     clippy::panic_in_result_fn,
     clippy::let_underscore_must_use,
@@ -1060,6 +1045,8 @@ mod tests {
         let quick = client.call::<_, Value>("test.obj", "echo", &quick_args);
         let (late, quick) = tokio::join!(late, quick);
         assert_eq!(late, Err(Status::Timeout));
+        let conn = client.current().unwrap();
+        assert!(lock(&conn.pending).is_empty(), "nothing waits any more");
         assert!(quick.is_ok());
     }
 
@@ -1155,6 +1142,411 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert!(taken);
+    }
+
+    /// A ubusd that does only what the test has it do.
+    struct Script {
+        listener: tokio::net::UnixListener,
+        dir: tempfile::TempDir,
+    }
+
+    impl Script {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::UnixListener::bind(dir.path().join("s")).unwrap();
+            Self { listener, dir }
+        }
+
+        fn serve(&self, objects: Vec<Object>) -> Bus {
+            Bus::start_at(self.dir.path().join("s"), objects)
+        }
+
+        /// The next connection, greeted, if one comes within `wait`.
+        async fn greeted(&self, wait: Duration) -> Option<UnixStream> {
+            let accepted = tokio::time::timeout(wait, self.listener.accept()).await;
+            let (mut stream, _) = accepted.ok()?.unwrap();
+            send(&mut stream, msg::HELLO, 0, 7, &BlobBuf::new()).await;
+            Some(stream)
+        }
+    }
+
+    async fn send(to: &mut UnixStream, ty: u8, seq: u16, peer: u32, body: &BlobBuf) {
+        let frame = proto::encode(Header { ty, seq, peer }, body).unwrap();
+        to.write_all(&frame).await.unwrap();
+    }
+
+    /// The next message, `None` once the connection is closed.
+    async fn receive(from: &mut UnixStream) -> Option<(Header, Vec<u8>)> {
+        let mut start = [0; 12];
+        let _: usize = from.read_exact(&mut start).await.ok()?;
+        let (header, rest) = proto::parse_start(&start).unwrap();
+        let mut body = vec![0; rest];
+        let _: usize = from.read_exact(&mut body).await.ok()?;
+        Some((header, body))
+    }
+
+    /// The next message is a request of this type: answered with a status,
+    /// and an object id before it if there is one.
+    async fn answer(to: &mut UnixStream, ty: u8, id: Option<u32>, status: Status) {
+        let (request, _) = receive(to).await.unwrap();
+        assert_eq!(request.ty, ty);
+        let mut data = BlobBuf::new();
+        if let Some(id) = id {
+            data.put_u32(attr::OBJID, id).unwrap();
+            send(to, msg::DATA, request.seq, request.peer, &data).await;
+        }
+        let mut body = BlobBuf::new();
+        body.put_attr(attr::STATUS, &status.code().to_be_bytes())
+            .unwrap();
+        send(to, msg::STATUS, request.seq, request.peer, &body).await;
+    }
+
+    /// A call to the object `id`, as ubusd passes one on.
+    fn invoke(id: Option<u32>, method: Option<&str>, args: Option<&Value>) -> BlobBuf {
+        let mut body = BlobBuf::new();
+        if let Some(id) = id {
+            body.put_u32(attr::OBJID, id).unwrap();
+        }
+        if let Some(method) = method {
+            body.put_string(attr::METHOD, method).unwrap();
+        }
+        if let Some(args) = args {
+            body.put_attr(attr::DATA, &to_table_bytes(args).unwrap())
+                .unwrap();
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn a_call_that_makes_no_sense_is_refused_or_passed_over() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(vec![object("a")]);
+        let mut to = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        answer(&mut to, msg::ADD_OBJECT, Some(42), Status::Ok).await;
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let (none, text) = (json!({}), json!({"text": "x"}));
+
+        // nobody waits for these, or nobody can be told
+        let mut cut_short = BlobBuf::new();
+        cut_short.extend(&[3, 0, 0, 99]);
+        send(&mut to, msg::INVOKE, 1, 9, &cut_short).await;
+        let nameless = invoke(None, Some("echo"), Some(&none));
+        send(&mut to, msg::INVOKE, 2, 9, &nameless).await;
+        send(&mut to, msg::STATUS, 3, 9, &BlobBuf::new()).await;
+        send(&mut to, msg::UNSUBSCRIBE, 4, 9, &BlobBuf::new()).await;
+        send(&mut to, msg::MONITOR, 5, 9, &BlobBuf::new()).await;
+        let mut quiet = invoke(Some(42), Some("nope"), Some(&none));
+        quiet.put_u8(attr::NO_REPLY, 1).unwrap();
+        send(&mut to, msg::INVOKE, 6, 9, &quiet).await;
+        let mut unheard = invoke(Some(42), Some("echo"), Some(&text));
+        unheard.put_u8(attr::NO_REPLY, 1).unwrap();
+        send(&mut to, msg::INVOKE, 7, 9, &unheard).await;
+
+        let refused = [
+            (
+                invoke(Some(43), Some("echo"), Some(&none)),
+                Status::NotFound,
+            ),
+            (invoke(Some(42), None, Some(&none)), Status::InvalidArgument),
+            (
+                invoke(Some(42), Some("nope"), Some(&none)),
+                Status::MethodNotFound,
+            ),
+            (
+                invoke(Some(42), Some("echo"), None),
+                Status::InvalidArgument,
+            ),
+            (
+                invoke(Some(42), Some("boom"), Some(&text)),
+                Status::InvalidArgument,
+            ),
+        ];
+        for (seq, (call, status)) in (10..).zip(refused) {
+            send(&mut to, msg::INVOKE, seq, 9, &call).await;
+            let (header, body) = receive(&mut to).await.unwrap();
+            assert_eq!((header.ty, header.seq, header.peer), (msg::STATUS, seq, 9));
+            let fields = Fields::parse(&body).unwrap();
+            assert_eq!(fields.status.map(Status::from_code), Some(status));
+        }
+        let good = invoke(Some(42), Some("echo"), Some(&text));
+        send(&mut to, msg::INVOKE, 20, 9, &good).await;
+        assert_eq!(receive(&mut to).await.unwrap().0.ty, msg::DATA);
+        assert_eq!(receive(&mut to).await.unwrap().0.ty, msg::STATUS);
+    }
+
+    #[tokio::test]
+    async fn more_refusals_than_ubusd_reads_dont_end_the_connection() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let mut to = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let unknown = invoke(Some(1), Some("x"), Some(&json!({})));
+        for seq in 0..3000 {
+            send(&mut to, msg::INVOKE, seq, 9, &unknown).await;
+        }
+        let asking = tokio::spawn(async move { bus.list(None).await });
+        let mut refusals = 0;
+        loop {
+            let (header, _) = receive(&mut to).await.unwrap();
+            if header.ty == msg::LOOKUP {
+                let mut ok = BlobBuf::new();
+                ok.put_u32(attr::STATUS, 0).unwrap();
+                send(&mut to, msg::STATUS, header.seq, header.peer, &ok).await;
+                break;
+            }
+            refusals += 1;
+        }
+        assert!((OUT_QUEUE..3000).contains(&refusals), "{refusals}");
+        assert_eq!(asking.await.unwrap(), Ok(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_status_without_its_code_is_a_failure() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let mut to = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        let asking = tokio::spawn(async move { bus.list(Some("x")).await });
+        let (header, _) = receive(&mut to).await.unwrap();
+        send(
+            &mut to,
+            msg::STATUS,
+            header.seq,
+            header.peer,
+            &BlobBuf::new(),
+        )
+        .await;
+        assert_eq!(asking.await.unwrap(), Err(Status::InvalidArgument));
+    }
+
+    #[tokio::test]
+    async fn an_event_that_asks_for_an_answer_gets_one() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let mut to = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let mut events = bus.listen("x");
+        answer(&mut to, msg::ADD_OBJECT, Some(50), Status::Ok).await;
+        answer(&mut to, msg::INVOKE, None, Status::Ok).await;
+        let event = invoke(Some(50), Some("x"), Some(&json!({"a": 1})));
+        send(&mut to, msg::INVOKE, 5, 9, &event).await;
+        assert_eq!(receive(&mut to).await.unwrap().0.ty, msg::STATUS);
+        let got = events.recv().await.unwrap();
+        assert_eq!(got.data::<Value>().unwrap(), json!({"a": 1}));
+        // nobody listens any more: ubusd is told
+        drop(events);
+        assert_eq!(receive(&mut to).await.unwrap().0.ty, msg::REMOVE_OBJECT);
+    }
+
+    #[tokio::test]
+    async fn a_listener_ubusd_refuses_leaves_no_object_behind() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let mut to = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let _no_object = bus.listen("x");
+        answer(&mut to, msg::ADD_OBJECT, None, Status::NoMemory).await;
+        let _refused = bus.listen("y");
+        answer(&mut to, msg::ADD_OBJECT, Some(50), Status::Ok).await;
+        answer(&mut to, msg::INVOKE, None, Status::PermissionDenied).await;
+        assert_eq!(receive(&mut to).await.unwrap().0.ty, msg::REMOVE_OBJECT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_doesnt_greet_as_ubusd_isnt_talked_to() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let (_silent, _) = ubusd.listener.accept().await.unwrap();
+        let (mut other, _) = ubusd.listener.accept().await.unwrap();
+        send(&mut other, msg::STATUS, 0, 7, &BlobBuf::new()).await;
+        assert_eq!(receive(&mut other).await, None, "hung up");
+        let (mut cut_short, _) = ubusd.listener.accept().await.unwrap();
+        cut_short.write_all(&[0, 0, 0]).await.unwrap();
+        drop(cut_short);
+        assert!(bus.current().is_none());
+        let _real = ubusd.greeted(Duration::from_secs(60)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ubusd_that_starts_later_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::start_at(dir.path().join("s"), Vec::new());
+        let early = bus.connected(Duration::from_millis(100)).await;
+        assert_eq!(early, Err(Status::ConnectionFailed));
+        let listener = tokio::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        let ubusd = Script { listener, dir };
+        let _stream = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// There's none on a computer that tests this.
+    #[tokio::test]
+    async fn the_routers_own_ubusd_is_the_one_meant() {
+        let bus = Bus::start(Vec::new());
+        assert_eq!(bus.inner.path, Path::new("/var/run/ubus/ubus.sock"));
+        bus.stop();
+    }
+
+    #[tokio::test]
+    async fn a_notification_needs_its_object_and_a_size_ubusd_takes() {
+        let (_fake, server, _client) = setup().await;
+        let nobody = server.notify("other", "x", &json!({})).await;
+        assert_eq!(nobody, Err(Status::NotFound));
+        let much = json!({ "text": "x".repeat(MAX_MSG_LEN_FOR_TEST) });
+        let too_big = server.notify("test.obj", "x", &much).await;
+        assert_eq!(too_big, Err(Status::NoMemory));
+        assert_eq!(server.notify("test.obj", "x", &json!({})).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_isnt_what_was_asked_for_is_an_error() {
+        let (_fake, _server, client) = setup().await;
+        let reply = client
+            .call::<_, Vec<u8>>("test.obj", "echo", &json!({}))
+            .await;
+        assert_eq!(reply, Err(Status::ParseError));
+    }
+
+    /// "Not found" may be the answer itself, not a stale id: the method
+    /// isn't run a second time for it.
+    #[tokio::test]
+    async fn a_method_that_finds_nothing_is_called_once() {
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let find = Object::new("find").method_on(&calls, "it", NO_ARGS, |calls, _, (): ()| {
+            let _ = calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Err::<Value, _>(HandlerError::from(Status::NotFound)))
+        });
+        let served = crate::testing::Served::new(vec![find]).await.unwrap();
+        for time in 1..=3 {
+            let reply = served.call("find", "it", json!({})).await;
+            assert_eq!(reply, Err(Status::NotFound));
+            assert_eq!(calls.load(Ordering::Relaxed), time);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ended_takes_no_more_requests() {
+        let (_fake, _server, client) = setup().await;
+        let conn = client.current().unwrap();
+        client.stop();
+        while client.current().is_some() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.lookup(None).await, Err(Status::ConnectionFailed));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_gets_no_turn_in_time_isnt_run() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = Object::new("busy")
+            .method("sleep", MS, sleep)
+            .method_on_with_timeout(
+                &ran,
+                "quick",
+                NO_ARGS,
+                Duration::from_millis(100),
+                |ran, _, (): ()| {
+                    ran.store(true, Ordering::Relaxed);
+                    std::future::ready(Ok::<_, HandlerError>(json!({})))
+                },
+            );
+        let fake = FakeUbusd::start().unwrap();
+        let _server = Bus::start_at(fake.path(), vec![busy]);
+        let client = Bus::start_at(fake.path(), Vec::new());
+        while client.list(Some("busy")).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..MAX_CONCURRENT_CALLS {
+            let c = client.clone();
+            drop(tokio::spawn(async move {
+                c.call::<_, Value>("busy", "sleep", &json!({"ms": 600}))
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let late = client.call::<_, Value>("busy", "quick", &json!({})).await;
+        assert_eq!(late, Err(Status::Timeout));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!ran.load(Ordering::Relaxed), "after its caller was told no");
+        let after = client.call::<_, Value>("busy", "quick", &json!({})).await;
+        assert_eq!(after, Ok(json!({})));
+    }
+
+    #[test]
+    fn a_signature_keeps_what_can_be_read_of_it() {
+        let mut sig = BlobBuf::new();
+        write_signature(&mut sig, "echo", ECHO).unwrap();
+        sig.put_msg(msg_type::INT32, b"odd", &[0; 4]).unwrap();
+        sig.extend(&[0, 0, 0, 99]);
+        assert_eq!(
+            signature_json(sig.as_bytes()),
+            json!({"echo": {"text": 3, "n": 5}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ubusd_that_goes_while_objects_register_is_connected_to_again_at_once() {
+        let ubusd = Script::new();
+        let _bus = ubusd.serve(vec![object("a"), object("b"), object("c")]);
+        let mut first = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(receive(&mut first).await.unwrap().0.ty, msg::ADD_OBJECT);
+        drop(first);
+        let again = ubusd.greeted(Duration::from_secs(2)).await;
+        assert!(again.is_some(), "still waiting for the one that went");
+    }
+
+    /// Too late for the object: ubusd has it, and we don't know its id.
+    #[tokio::test]
+    async fn an_object_ubusd_took_too_long_over_is_registered_on_a_new_connection() {
+        let ubusd = Script::new();
+        let _bus = ubusd.serve(vec![object("a")]);
+        let mut slow = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(receive(&mut slow).await.unwrap().0.ty, msg::ADD_OBJECT);
+        let closed = tokio::time::timeout(CONTROL_TIMEOUT * 2, receive(&mut slow)).await;
+        assert_eq!(closed, Ok(None), "ubusd forgets what this one registered");
+        let mut second = ubusd.greeted(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(receive(&mut second).await.unwrap().0.ty, msg::ADD_OBJECT);
+    }
+
+    #[tokio::test]
+    async fn a_ubusd_that_reads_nothing_doesnt_keep_the_connection_open() {
+        let ubusd = Script::new();
+        let bus = ubusd.serve(Vec::new());
+        let mut deaf = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        // more than the socket holds
+        let sending = bus.clone();
+        let sent = tokio::spawn(async move {
+            let much = json!({ "text": "x".repeat(700_000) });
+            for _ in 0..8 {
+                let _ = sending.send_event("much", &much).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bus.stop();
+        let closed = async {
+            while deaf.write_all(&[0]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(3), closed).await;
+        assert_eq!(closed, Ok(()));
+        sent.abort();
+    }
+
+    #[tokio::test]
+    async fn a_call_under_way_ends_when_ubusd_goes() {
+        let (fake, _server, client) = setup().await;
+        let args = json!({"ms": 400});
+        let call = client.call::<_, Value>("test.obj", "sleep", &args);
+        let restart = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fake.restart().unwrap();
+            Instant::now()
+        };
+        let (ended, went) = tokio::join!(call, restart);
+        assert_eq!(ended, Err(Status::ConnectionFailed));
+        assert!(went.elapsed() < Duration::from_secs(1), "not its timeout");
     }
 
     #[tokio::test]

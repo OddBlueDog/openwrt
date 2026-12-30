@@ -16,7 +16,7 @@
 //!   and to the tunnels' forwarders (their caches go, so the sites still
 //!   listed are asked afresh and their addresses go back in the sets);
 //! - no copy yet (the first run since boot), or a tunnel in use with both
-//!   sets empty: the SIGHUP alone;
+//!   sets empty: the sets made if fw4 hasn't yet, and the SIGHUP;
 //! - a name added needs nothing.
 //!
 //! Every run also keeps the tunnels' forwarders' servers file
@@ -32,12 +32,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use milkflint_core::uc::{self, truthy};
+use milkflint_sys::uci::values;
 use milkflint_sys::{Cmd, Root, Runner};
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
 
 use super::dns::{Configs, DIRECT_SERVERS, direct_servers_text};
 use super::service::{self, Env};
+use super::watch::asks;
 
 /// The copy of the list.
 pub const LIST: &str = "/var/run/milkflint/vpn-direct.list";
@@ -114,7 +116,7 @@ pub fn copy_names(text: &str) -> Vec<String> {
 
 /// A run's settings: the router's, or a test's own config, copy, table,
 /// init script, services and port.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Where the configs are read (`<it>/etc/config`).
     pub conf: Option<Root>,
@@ -170,32 +172,48 @@ async fn set_empty<R: Runner>(env: &Env<R>, table: &str, set: &str) -> bool {
     !out.contains("elements = ")
 }
 
+/// Empties a set, and whether it's empty now: one that isn't there is (fw4,
+/// reloaded since the last site was taken off, makes none).
+async fn flushed<R: Runner>(env: &Env<R>, table: &str, set: &str) -> bool {
+    let cmd = Cmd::new(service::NFT)
+        .args(["flush", "set"])
+        .args(table.split_ascii_whitespace())
+        .arg(set);
+    env.run(cmd)
+        .await
+        .is_some_and(|o| o.success() || o.stderr_text().contains("No such file or directory"))
+}
+
+/// Makes the sets that aren't there yet, as fw4 will: it's reloaded after
+/// this service, and an address the router's DNS learns before then would
+/// only be in its cache. fw4 keeps a set it finds, but refuses its whole
+/// ruleset over one of another kind: only sets as the VPN page saves them.
+async fn make_sets<R: Runner>(env: &Env<R>, cfg: &Configs, table: &str) {
+    for (set, family, kind) in [
+        (SETS[0], "ipv4", "{ type ipv4_addr; }"),
+        (SETS[1], "ipv6", "{ type ipv6_addr; }"),
+    ] {
+        let ours = [("name", set), ("family", family), ("match", "dest_ip")];
+        let saved = cfg.firewall.as_ref().and_then(|f| f.section(set));
+        if saved.is_some_and(|s| {
+            s.options.len() == ours.len() && ours.iter().all(|(o, v)| values(s.get(o)) == [*v])
+        }) {
+            let cmd = Cmd::new(service::NFT)
+                .args(["add", "set"])
+                .args(table.split_ascii_whitespace())
+                .args([set, kind]);
+            drop(env.output(cmd).await);
+        }
+    }
+}
+
 /// Whether a DNS server on `127.0.0.1:port` answers, whatever its rcode,
 /// within `tries` x 300 ms.
 async fn answers(port: u16, tries: u32) -> bool {
+    let to = SocketAddr::from(([127, 0, 0, 1], port));
     for _ in 0..tries {
-        let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
-            return false;
-        };
-        let to = SocketAddr::from(([127, 0, 0, 1], port));
-        drop(sock.send_to(QUERY, to).await);
-        let mut buf = vec![0_u8; 1500];
-        let got = match tokio::time::timeout(Duration::from_millis(300), sock.recv(&mut buf)).await
-        {
-            Ok(Ok(n)) => buf.get(..n).map(<[u8]>::to_vec),
-            _ => {
-                // nothing yet: a last look, as ucode's read after its poll
-                sock.try_recv(&mut buf)
-                    .ok()
-                    .and_then(|n| buf.get(..n).map(<[u8]>::to_vec))
-            }
-        };
-        if let Some(d) = got
-            && d.len() >= 12
-            && d.first() == Some(&0x4d)
-            && d.get(1) == Some(&0x46)
-            && d.get(2).is_some_and(|f| f & 0x80 != 0)
-        {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await;
+        if asks(sock, to, QUERY, Duration::from_millis(300)).await {
             return true;
         }
     }
@@ -246,10 +264,10 @@ fn dir_of(path: &str) -> &str {
 // configuration that never had a direct site.
 fn write_servers<R: Runner>(env: &Env<R>, o: &Options, names: &[String]) -> bool {
     let servers = direct_servers_text(names);
-    if env.read(&o.servers).unwrap_or_default() == servers {
+    if env.root.read_lossy(&o.servers).unwrap_or_default() == servers {
         return true;
     }
-    env.mkdir(dir_of(&o.servers), 0o755);
+    env.root.mkdir(dir_of(&o.servers), 0o755);
     env.root
         .write_atomic(&o.servers, servers.as_bytes(), 0o644)
         .is_ok()
@@ -260,7 +278,7 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
     let cfg = o.conf.as_ref().map_or_else(|| env.configs(), Configs::load);
     let mut skipped: Vec<String> = Vec::new();
     let now = cfg.direct(Some(&mut skipped));
-    let raw = env.read(&o.list);
+    let raw = env.root.read_lossy(&o.list);
     let was = raw.as_deref().map(copy_names);
     let gone: Vec<String> = was
         .iter()
@@ -287,20 +305,17 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
         let cmd = Cmd::new(&o.init)
             .arg("reload")
             .timeout(Duration::from_secs(30));
-        updated &= env.ok(cmd).await;
+        updated &= env.succeeds(cmd).await;
         // procd's reload is done when dnsmasq answers again
         updated &= answers(o.port, 10).await;
     }
     if a.flush {
         for set in SETS {
-            let cmd = Cmd::new(service::NFT)
-                .args(["flush", "set"])
-                .args(o.table.split_ascii_whitespace())
-                .arg(set);
-            updated &= env.ok(cmd).await;
+            updated &= flushed(env, &o.table, set).await;
         }
     }
     if a.hup {
+        make_sets(env, &cfg, &o.table).await;
         if dns_runs && answers(o.port, 10).await {
             let args = json!({ "name": o.dnsmasq, "signal": 1 });
             drop(bus.call::<_, Value>("service", "signal", &args).await);
@@ -351,7 +366,7 @@ pub async fn sync<R: Runner>(env: &Env<R>, bus: &Bus, o: &Options) -> Done {
             ))
             .await;
         }
-        env.mkdir(dir_of(&o.list), 0o755);
+        env.root.mkdir(dir_of(&o.list), 0o755);
         drop(env.root.write_atomic(&o.list, text.as_bytes(), 0o644));
     }
     Done {

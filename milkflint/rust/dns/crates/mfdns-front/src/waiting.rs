@@ -12,7 +12,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use mfdns_policy::Screen;
+use mfdns_policy::{Rewrite, Screen};
 use mfdns_stats::Outcome;
 use mfdns_wire::Echo;
 
@@ -53,6 +53,8 @@ pub(crate) struct Lookup {
     pub(crate) kind: u16,
     /// Whether the answer's CNAME targets are to be checked.
     pub(crate) screen: Screen,
+    /// The name asked for in place of its own, if one was.
+    pub(crate) rewrite: Option<Rewrite>,
     /// What the rules said when it was passed on, and by which lists.
     pub(crate) outcome: Outcome,
     pub(crate) lists: u64,

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use milkflint_sys::Root;
-use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object, Status};
+use milkflint_ubus::{HandlerError, NO_ARGS, Object, Status};
 use serde_json::{Value, json};
 
 use super::forget::{self, Kernel};
@@ -26,6 +26,18 @@ fn seen(root: &Root) -> Seen {
     }
 }
 
+async fn forget<K: Kernel>(kernel: &K, args: ForgetArgs) -> Result<Forgot, HandlerError> {
+    let Some(macs) = forget::parse_macs(args.macs.as_deref()) else {
+        return Err(HandlerError::new(
+            Status::InvalidArgument,
+            "macs: one to 256 MACs, aa:bb:cc:dd:ee:ff",
+        ));
+    };
+    forget::forget(kernel, &macs)
+        .await
+        .map_err(|_| Status::NoData.into())
+}
+
 /// The objects, reading under `root`.
 pub fn objects(root: Root) -> Vec<Object> {
     let kernel = forget::System { root: root.clone() };
@@ -34,28 +46,17 @@ pub fn objects(root: Root) -> Vec<Object> {
 
 /// The objects, reading under `root`, forgetting through `kernel`.
 pub fn objects_with<K: Kernel>(root: Root, kernel: K) -> Vec<Object> {
-    let root = Arc::new(root);
-    let kernel = Arc::new(kernel);
-    let sys = Arc::clone(&root);
+    let (root, kernel) = (Arc::new(root), Arc::new(kernel));
     vec![
         Object::new("milkflint.devices")
-            .method("seen", NO_ARGS, move |_: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(seen(&root)))
+            .method_on(&root, "seen", NO_ARGS, |r, _, (): ()| async move {
+                Ok::<_, HandlerError>(seen(&r))
             })
-            .method("links", NO_ARGS, move |_: Call, (): ()| {
-                std::future::ready(Ok::<_, HandlerError>(links(&sys)))
+            .method_on(&root, "links", NO_ARGS, |r, _, (): ()| async move {
+                Ok::<_, HandlerError>(links(&r))
             })
-            .method("forget", FORGET_POLICY, move |_: Call, args: ForgetArgs| {
-                let k = Arc::clone(&kernel);
-                async move {
-                    let Some(macs) = forget::parse_macs(args.macs.as_deref()) else {
-                        return Err(HandlerError::new(
-                            Status::InvalidArgument,
-                            "macs: one to 256 MACs, aa:bb:cc:dd:ee:ff",
-                        ));
-                    };
-                    Ok::<Forgot, HandlerError>(forget::forget(k.as_ref(), &macs).await)
-                }
+            .method_on(&kernel, "forget", FORGET_POLICY, |k, _, args| async move {
+                forget(&*k, args).await
             }),
     ]
 }
@@ -128,11 +129,17 @@ mod tests {
         assert_eq!(links, json!({"devices": {}}));
     }
 
-    /// Nothing to forget, and nothing touched: a kernel that has no table.
-    struct Empty;
+    /// Nothing to forget, and nothing touched: a kernel whose table is
+    /// empty, or one that doesn't give it.
+    struct Empty {
+        refuses: bool,
+    }
 
     impl Kernel for Empty {
         fn neighbors(&self) -> std::io::Result<Vec<milkflint_sys::netlink::Neighbor>> {
+            if self.refuses {
+                return Err(std::io::Error::other("not now"));
+            }
             Ok(Vec::new())
         }
         fn delete_neighbor(&self, _: i32, _: std::net::IpAddr) -> std::io::Result<()> {
@@ -159,7 +166,8 @@ mod tests {
     async fn forget_checks_its_macs() {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeUbusd::start().unwrap();
-        let server = Bus::start_at(fake.path(), objects_with(Root::at(dir.path()), Empty));
+        let kernel = Empty { refuses: false };
+        let server = Bus::start_at(fake.path(), objects_with(Root::at(dir.path()), kernel));
         server.connected(Duration::from_secs(5)).await.unwrap();
         let client = Bus::start_at(fake.path(), Vec::new());
         client.connected(Duration::from_secs(5)).await.unwrap();
@@ -185,5 +193,21 @@ mod tests {
             let r: Result<Value, _> = client.call("milkflint.devices", "forget", &bad).await;
             assert_eq!(r, Err(Status::InvalidArgument), "{bad}");
         }
+    }
+
+    /// Without the kernel's table nobody knows who is here: said so, not
+    /// that nothing was left of it.
+    #[tokio::test]
+    async fn forget_needs_the_kernels_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeUbusd::start().unwrap();
+        let kernel = Empty { refuses: true };
+        let server = Bus::start_at(fake.path(), objects_with(Root::at(dir.path()), kernel));
+        server.connected(Duration::from_secs(5)).await.unwrap();
+        let client = Bus::start_at(fake.path(), Vec::new());
+        client.connected(Duration::from_secs(5)).await.unwrap();
+        let macs = json!({"macs": ["02:aa:00:00:00:01"]});
+        let r: Result<Value, _> = client.call("milkflint.devices", "forget", &macs).await;
+        assert_eq!(r, Err(Status::NoData));
     }
 }

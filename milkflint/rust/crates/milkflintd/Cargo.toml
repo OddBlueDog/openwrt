@@ -28,6 +28,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 schemars = { workspace = true, optional = true }
 
+[dev-dependencies]
+milkflint-ubus = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+
 [features]
 schema = [
     "dep:schemars",

@@ -6,20 +6,24 @@
 //! or more, + a hash of their type, four: `uci/list.c` `uci_fixup_section`),
 //! then the changes saved but not committed (`/tmp/.uci/<package>`,
 //! `uci/delta.c`) on top. [`Section::to_ucode`] is ucode's section object
-//! (`.anonymous`, `.type`, `.name`, `.index`, then the options).
+//! for one section (`.anonymous`, `.type`, `.name`, then the options).
 //!
 //! Writing goes through `/sbin/uci batch` (libuci itself, its locking and
 //! its file format), never a shell: see [`Batch`]. Checked against libuci
 //! 2025.12.02 and ucode 2026.01.16 in the QEMU VM.
 
-use std::fmt::Write as _;
+mod batch;
+mod cursor;
+pub mod fake;
+
 use std::io;
-use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use crate::process::{Cmd, Runner};
 use crate::root::Root;
+
+pub use batch::Batch;
+pub use cursor::Cursor;
 
 /// Where configs are.
 pub const CONFDIR: &str = "/etc/config";
@@ -73,6 +77,22 @@ impl UciValue {
     }
 }
 
+/// `/etc/config/<package>` with its saved changes, `None` when it's missing
+/// or doesn't parse (ask [`Uci::load`] where the two differ).
+pub fn load(root: &Root, package: &str) -> Option<Package> {
+    Uci::new(root.clone()).load(package).ok().flatten()
+}
+
+/// Why the first of `packages` that can't be read can't (a mistake made
+/// editing it by hand); a missing one is none of these.
+///
+/// What [`load`] makes of such a file is that everything in it is off: a
+/// feature asks this first, and leaves what it runs alone.
+pub fn unreadable(root: &Root, packages: &[&str]) -> Option<io::Error> {
+    let uci = Uci::new(root.clone());
+    packages.iter().find_map(|p| uci.load(p).err())
+}
+
 /// Convenience wrapper for `v.map_or_else(Vec::new, UciValue::as_words)`.
 pub fn as_list(v: Option<&UciValue>) -> Vec<String> {
     v.map_or_else(Vec::new, UciValue::as_words)
@@ -115,16 +135,12 @@ impl Section {
         self.get(option).and_then(UciValue::as_str)
     }
 
-    /// ucode's section object; `index` as `foreach` and `get_all(package)`
-    /// give it (the section's place among all of the package's).
-    pub fn to_ucode(&self, index: Option<usize>) -> Value {
+    /// ucode's section object.
+    pub fn to_ucode(&self) -> Value {
         let mut m = Map::new();
         drop(m.insert(".anonymous".into(), Value::Bool(self.anonymous)));
         drop(m.insert(".type".into(), Value::String(self.stype.clone())));
         drop(m.insert(".name".into(), Value::String(self.name.clone())));
-        if let Some(i) = index {
-            drop(m.insert(".index".into(), Value::from(i)));
-        }
         for (k, v) in &self.options {
             drop(m.insert(k.clone(), v.to_ucode()));
         }
@@ -195,23 +211,31 @@ impl Package {
     /// A section by name, or by libuci's extended syntax (`@type[N]`,
     /// `@type[-1]` for the last, `@[N]` for any type).
     pub fn section(&self, name: &str) -> Option<&Section> {
-        if let Some(ext) = name.strip_prefix('@') {
-            let (stype, rest) = ext.split_once('[').unwrap_or((ext, "0]"));
-            let n: i64 = rest.strip_suffix(']')?.parse().ok()?;
-            let matching: Vec<&Section> = self
+        self.sections.get(self.section_index(name)?)
+    }
+
+    fn section_index(&self, name: &str) -> Option<usize> {
+        if name.starts_with('@') {
+            let (stype, n) = selector(name)?;
+            let mut matching = self
                 .sections
                 .iter()
-                .filter(|s| stype.is_empty() || s.stype == stype)
-                .collect();
-            let len = i64::try_from(matching.len()).ok()?;
-            let at = if n < 0 { len.checked_add(n)? } else { n };
-            return matching.get(usize::try_from(at).ok()?).copied();
+                .enumerate()
+                .filter(|(_, s)| stype.is_empty() || s.stype == stype);
+            let at = usize::try_from(n.unsigned_abs()).ok()?;
+            let (i, _) = if n < 0 {
+                matching.nth_back(at.checked_sub(1)?)?
+            } else {
+                matching.nth(at)?
+            };
+            return Some(i);
         }
-        self.sections.iter().find(|s| s.name == name)
+        self.sections.iter().position(|s| s.name == name)
     }
 
     fn section_mut(&mut self, name: &str) -> Option<&mut Section> {
-        self.sections.iter_mut().find(|s| s.name == name)
+        let i = self.section_index(name)?;
+        self.sections.get_mut(i)
     }
 
     /// An option of a section.
@@ -233,17 +257,6 @@ impl Package {
             .iter()
             .enumerate()
             .filter(move |(_, s)| s.stype == stype)
-    }
-
-    /// ucode's `get_all(package)`: `{ name: section }`, each with `.index`.
-    pub fn to_ucode(&self) -> Value {
-        Value::Object(
-            self.sections
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.name.clone(), s.to_ucode(Some(i))))
-                .collect(),
-        )
     }
 
     /// Adds a section; `made` is how many the package has had (libuci's
@@ -281,13 +294,13 @@ impl Package {
                     continue;
                 };
                 match word.as_str() {
-                    "package" => match args {
+                    "p" | "package" => match args {
                         [pkg] if valid_str(pkg, true, true) => {}
                         [] => return Err("package without name"),
                         [_] => return Err("invalid character in name field"),
                         _ => return Err("too many arguments"),
                     },
-                    "config" => {
+                    "c" | "config" => {
                         let (stype, section_name) = match args {
                             [t] => (t, None),
                             [t, n] => (t, Some(n.as_str()).filter(|n| !n.is_empty())),
@@ -316,7 +329,7 @@ impl Package {
                             current = p.sections.len().checked_sub(1);
                         }
                     }
-                    "option" | "list" => {
+                    "o" | "option" | "l" | "list" => {
                         let section = current
                             .and_then(|i| p.sections.get_mut(i))
                             .ok_or("option/list command found before the first section")?;
@@ -329,7 +342,7 @@ impl Package {
                         if !valid_str(opt, true, false) {
                             return Err("invalid character in name field");
                         }
-                        if word == "list" {
+                        if matches!(word.as_str(), "l" | "list") {
                             section.add_list(opt, value);
                         } else {
                             section.set_unless_empty(opt, value);
@@ -371,8 +384,16 @@ impl Package {
                 continue;
             }
             let option = parts.next();
-            // libuci refuses @type[N] in a delta line
-            if section.starts_with('@') {
+            // Saved changes name the resolved section. No @type[N] or
+            // malformed names, even for an option or a rename target.
+            if !valid_str(section, true, false)
+                || option.is_some_and(|o| !valid_str(o, true, false))
+                || value.is_some_and(|v| !valid_text(v))
+                || (cmd == Some('@') && !value.is_some_and(|v| valid_str(v, true, false)))
+                || (matches!(cmd, None | Some('+'))
+                    && option.is_none()
+                    && value.is_some_and(|v| !v.is_empty() && !valid_str(v, false, false)))
+            {
                 continue;
             }
             self.apply_one(cmd, section, option, value);
@@ -388,15 +409,34 @@ impl Package {
     ) {
         match (cmd, option, value) {
             (Some('-'), None, _) => self.sections.retain(|s| s.name != section),
-            (Some('-'), Some(opt), _) => {
+            (Some('-'), Some(opt), index) => {
                 if let Some(s) = self.section_mut(section) {
-                    s.options.retain(|(n, _)| n != opt);
+                    if let Some(at) = index.filter(|v| !v.is_empty())
+                        && let Some((_, UciValue::List(items))) =
+                            s.options.iter_mut().find(|(n, _)| n == opt)
+                    {
+                        // uci delete pkg.section.option=N removes just the
+                        // Nth item. libuci's sscanf takes a decimal prefix.
+                        if let Some(i) =
+                            milkflint_core::uc::int_text(at).and_then(|v| usize::try_from(v).ok())
+                            && i < items.len()
+                        {
+                            drop(items.remove(i));
+                        }
+                    } else {
+                        s.options.retain(|(n, _)| n != opt);
+                    }
                 }
             }
             // a section's type set empty deletes it, as libuci's uci_set
             (None, None, Some("")) => self.sections.retain(|s| s.name != section),
             (Some('+') | None, None, Some(stype)) => {
                 if let Some(s) = self.section_mut(section) {
+                    // libuci allocates a replacement named section when
+                    // the new type does not fit the old type's storage.
+                    if s.stype.len() != stype.len() {
+                        s.anonymous = false;
+                    }
                     stype.clone_into(&mut s.stype);
                 } else {
                     let made = self.sections.len().saturating_add(1);
@@ -454,46 +494,40 @@ impl Package {
     }
 }
 
-/// Lines with libuci's line continuations joined (an unescaped trailing
-/// backslash outside quotes/comments, or a quote left open, carries on).
+/// Join continued lines and drop comments. A backslash quotes the next
+/// character (a newline disappears) everywhere except inside single quotes.
 fn logical_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut acc = String::new();
-    for raw in text.split('\n') {
-        acc.push_str(raw);
-        let (in_quote, in_comment) = scan_quote_state(&acc);
-        let trailing_bs = acc.bytes().rev().take_while(|&b| b == b'\\').count();
-        let line_cont = !in_quote && !in_comment && trailing_bs % 2 == 1;
-        if in_quote || line_cont {
-            if line_cont {
-                let _: Option<char> = acc.pop();
-            } else {
-                acc.push('\n');
+    let mut quote = None;
+    'lines: for raw in text.split_inclusive('\n') {
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (None, '#' | '\n') => break,
+                (None | Some('"'), '\\') => {
+                    if matches!(chars.as_str(), "\n" | "\r\n") {
+                        continue 'lines;
+                    }
+                    // Keep the escape for split_commands.
+                    acc.push(c);
+                    acc.extend(chars.next());
+                    continue;
+                }
+                (None, '\'' | '"') => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                _ => {}
             }
-            continue;
+            acc.push(c);
         }
-        out.push(std::mem::take(&mut acc));
+        if quote.is_none() && !acc.is_empty() {
+            out.push(std::mem::take(&mut acc));
+        }
     }
     if !acc.is_empty() {
         out.push(acc);
     }
     out
-}
-
-/// Returns `(ends_in_open_quote, ends_in_comment)`.
-fn scan_quote_state(s: &str) -> (bool, bool) {
-    let mut quote: Option<char> = None;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (None, '#') => return (false, true),
-            (None | Some('"'), '\\') => drop(chars.next()),
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            _ => {}
-        }
-    }
-    (quote.is_some(), false)
 }
 
 /// A line's commands (split at `;` outside quotes), each its words, with
@@ -548,7 +582,6 @@ fn split_commands(line: &str) -> Result<Vec<Vec<String>>, &'static str> {
                     word.push(n);
                 }
             }
-            '#' if !in_word => break,
             ';' => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
@@ -556,7 +589,7 @@ fn split_commands(line: &str) -> Result<Vec<Vec<String>>, &'static str> {
                 }
                 commands.push(std::mem::take(&mut words));
             }
-            c if c.is_whitespace() => {
+            c if c.is_ascii_whitespace() || c == '\u{b}' => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
                     in_word = false;
@@ -589,6 +622,26 @@ fn valid_str(s: &str, name: bool, package: bool) -> bool {
         })
 }
 
+/// The brackets are mandatory. libuci parses the index with strtol
+/// and checks the end pointer, so empty brackets select index zero.
+fn selector(name: &str) -> Option<(&str, i32)> {
+    let (stype, subscript) = name.strip_prefix('@')?.split_once('[')?;
+    let index = subscript.strip_suffix(']')?;
+    let n = if index.is_empty() {
+        0
+    } else {
+        index.trim_ascii_start().parse().ok()?
+    };
+    Some((stype, n))
+}
+
+/// What libuci accepts as the value in a path=value change.
+fn valid_text(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|c| c >= b' ' || matches!(c, b'\t' | b'\n' | b'\r'))
+}
+
 /// Reads configs under a root, as a fresh ucode `cursor()` does.
 #[derive(Debug, Clone, Default)]
 pub struct Uci {
@@ -605,12 +658,18 @@ impl Uci {
     ///
     /// # Errors
     /// The file exists but can't be read, or libuci would refuse it
-    /// (`InvalidData`: ucode's cursor reads nothing from it then).
+    /// (`InvalidData`: ucode's cursor reads nothing from it then). It takes
+    /// text that isn't UTF-8, so a network's name in another encoding
+    /// doesn't hide the rest.
     pub fn load(&self, package: &str) -> io::Result<Option<Package>> {
         if package.is_empty() || package.contains(['/', '.']) {
             return Ok(None);
         }
-        let Some(text) = self.root.read(format!("{CONFDIR}/{package}"))? else {
+        let read = |dir: &str| -> io::Result<Option<String>> {
+            let bytes = self.root.read_bytes(format!("{dir}/{package}"))?;
+            Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+        };
+        let Some(text) = read(CONFDIR)? else {
             return Ok(None);
         };
         let mut p = Package::parse(package, &text).map_err(|e| {
@@ -619,7 +678,7 @@ impl Uci {
                 format!("{CONFDIR}/{package}: {e}"),
             )
         })?;
-        if let Some(delta) = self.root.read(format!("{SAVEDIR}/{package}"))? {
+        if let Some(delta) = read(SAVEDIR)? {
             p.apply_delta(&delta);
         }
         Ok(Some(p))
@@ -635,444 +694,6 @@ impl Uci {
     }
 }
 
-/// Changes for libuci to make: lines for `uci batch`, each value quoted as
-/// libuci reads it back, then `commit` of the packages touched.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Batch {
-    lines: Vec<String>,
-    packages: Vec<String>,
-}
-
-/// `'value'`, with `'` written as `'\''`.
-fn quote(value: &str) -> String {
-    let mut s = String::with_capacity(value.len().saturating_add(2));
-    s.push('\'');
-    for c in value.chars() {
-        if c == '\'' {
-            s.push_str("'\\''");
-        } else {
-            s.push(c);
-        }
-    }
-    s.push('\'');
-    s
-}
-
-/// Whether a name is one libuci takes (`[A-Za-z0-9_]`; `@` lookups too).
-fn valid_path_part(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@' | b'[' | b']'))
-}
-
-impl Batch {
-    /// No changes.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn touch(&mut self, package: &str) {
-        if !self.packages.iter().any(|p| p == package) {
-            self.packages.push(package.to_owned());
-        }
-    }
-
-    fn path(package: &str, section: &str, option: Option<&str>) -> Option<String> {
-        if !valid_path_part(package)
-            || !valid_path_part(section)
-            || !option.is_none_or(valid_path_part)
-        {
-            return None;
-        }
-        Some(option.map_or_else(
-            || format!("{package}.{section}"),
-            |o| format!("{package}.{section}.{o}"),
-        ))
-    }
-
-    fn push(&mut self, package: &str, line: Option<String>) -> &mut Self {
-        if let Some(line) = line {
-            self.touch(package);
-            self.lines.push(line);
-        }
-        self
-    }
-
-    /// `set package.section.option='value'` (a name it can't hold is
-    /// left out).
-    pub fn set(&mut self, package: &str, section: &str, option: &str, value: &str) -> &mut Self {
-        let line =
-            Self::path(package, section, Some(option)).map(|p| format!("set {p}={}", quote(value)));
-        self.push(package, line)
-    }
-
-    /// `set package.section=type`: a named section.
-    pub fn section(&mut self, package: &str, section: &str, stype: &str) -> &mut Self {
-        let line = Self::path(package, section, None)
-            .filter(|_| valid_path_part(stype))
-            .map(|p| format!("set {p}={stype}"));
-        self.push(package, line)
-    }
-
-    /// A list option set whole (deleted, then each value added).
-    pub fn set_list(
-        &mut self,
-        package: &str,
-        section: &str,
-        option: &str,
-        values: &[String],
-    ) -> &mut Self {
-        let Some(p) = Self::path(package, section, Some(option)) else {
-            return self;
-        };
-        let _ = self.push(package, Some(format!("delete {p}")));
-        for v in values {
-            let line = format!("add_list {p}={}", quote(v));
-            self.lines.push(line);
-        }
-        self
-    }
-
-    /// A list option set as ucode's cursor `set(…, [values])` sets it
-    /// (checked in the VM): two values or more in the option's place
-    /// (`set` of the first, `add_list` of the rest), one value as a list at
-    /// the section's end (`delete` of the option when it's `present`, as
-    /// ucode deletes only one that's there, then `add_list`). No values:
-    /// deleted.
-    pub fn set_list_as_ucode(
-        &mut self,
-        package: &str,
-        section: &str,
-        option: &str,
-        values: &[String],
-        present: bool,
-    ) -> &mut Self {
-        let Some(p) = Self::path(package, section, Some(option)) else {
-            return self;
-        };
-        match values {
-            [] => self.push(package, Some(format!("delete {p}"))),
-            [only] if !present => self.push(package, Some(format!("add_list {p}={}", quote(only)))),
-            [_] => self.set_list(package, section, option, values),
-            [first, rest @ ..] => {
-                let _ = self.push(package, Some(format!("set {p}={}", quote(first))));
-                for v in rest {
-                    self.lines.push(format!("add_list {p}={}", quote(v)));
-                }
-                self
-            }
-        }
-    }
-
-    /// `delete package.section[.option]`.
-    pub fn delete(&mut self, package: &str, section: &str, option: Option<&str>) -> &mut Self {
-        let line = Self::path(package, section, option).map(|p| format!("delete {p}"));
-        self.push(package, line)
-    }
-
-    /// `add_list package.section.option='value'`.
-    pub fn add_list(
-        &mut self,
-        package: &str,
-        section: &str,
-        option: &str,
-        value: &str,
-    ) -> &mut Self {
-        let line = Self::path(package, section, Some(option))
-            .map(|p| format!("add_list {p}={}", quote(value)));
-        self.push(package, line)
-    }
-
-    /// `commit package` too, with nothing changed in it (libuci writes it
-    /// again, with any changes others saved).
-    pub fn commit(&mut self, package: &str) -> &mut Self {
-        if valid_path_part(package) {
-            self.touch(package);
-        }
-        self
-    }
-
-    /// The `uci batch` script, `commit`s included.
-    pub fn script(&self) -> String {
-        let mut s = String::new();
-        for l in &self.lines {
-            s.push_str(l);
-            s.push('\n');
-        }
-        for p in &self.packages {
-            // writing to a String can't fail
-            writeln!(s, "commit {p}").unwrap_or(());
-        }
-        s
-    }
-
-    /// Whether there's nothing to do.
-    pub const fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.packages.is_empty()
-    }
-
-    /// Makes the changes and commits them, through `/sbin/uci batch`.
-    ///
-    /// # Errors
-    /// `uci` couldn't be run, or it reported an error.
-    pub async fn apply(&self, runner: &impl Runner) -> io::Result<()> {
-        self.apply_with_timeout(runner, Duration::from_secs(10))
-            .await
-    }
-
-    async fn apply_with_timeout(&self, runner: &impl Runner, timeout: Duration) -> io::Result<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let out = runner
-            .run(
-                Cmd::new("/sbin/uci")
-                    .arg("batch")
-                    .stdin(self.script())
-                    .timeout(timeout),
-            )
-            .await?;
-        if out.success() && out.stderr.is_empty() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "uci batch: {}",
-                out.stderr_text().trim()
-            )))
-        }
-    }
-}
-
-/// ucode's `cursor()` for a program that changes configs.
-///
-/// It reads configs as [`Uci`] does (saved changes included), keeps the
-/// changes made through it in memory so it reads them back as a cursor
-/// does, and records each as the libuci call ucode made for it, for
-/// [`Cursor::commit`] to make through `uci batch`. What ucode's cursor
-/// refuses (a section that isn't there, an empty list, a config with no
-/// file) changes nothing and gives `false`. Checked against ucode
-/// 2026.01.16's `set`, `delete` and `changes()` in the QEMU VM.
-#[derive(Debug, Clone, Default)]
-pub struct Cursor {
-    uci: Uci,
-    loaded: Vec<(String, Option<Package>)>,
-    batch: Batch,
-}
-
-impl Cursor {
-    /// A cursor on the configs under `root`.
-    pub fn new(root: Root) -> Self {
-        Self {
-            uci: Uci::new(root),
-            loaded: Vec::new(),
-            batch: Batch::new(),
-        }
-    }
-
-    /// The package as this cursor has it (loaded the first time; a config
-    /// libuci refuses reads as none).
-    pub fn package(&mut self, name: &str) -> Option<&Package> {
-        self.package_mut(name).map(|p| &*p)
-    }
-
-    fn package_mut(&mut self, name: &str) -> Option<&mut Package> {
-        let at = if let Some(i) = self.loaded.iter().position(|(n, _)| n == name) {
-            i
-        } else {
-            let p = self.uci.load(name).ok().flatten();
-            self.loaded.push((name.to_owned(), p));
-            self.loaded.len().saturating_sub(1)
-        };
-        self.loaded.get_mut(at).and_then(|(_, p)| p.as_mut())
-    }
-
-    /// `get_all(package, section)`.
-    pub fn section(&mut self, package: &str, section: &str) -> Option<Section> {
-        self.package(package)?.section(section).cloned()
-    }
-
-    /// `get(package, section)`: its type.
-    pub fn section_type(&mut self, package: &str, section: &str) -> Option<String> {
-        self.package(package)?
-            .section(section)
-            .map(|s| s.stype.clone())
-    }
-
-    /// `get(package, section, option)`.
-    pub fn get(&mut self, package: &str, section: &str, option: &str) -> Option<UciValue> {
-        self.package(package)?.get(section, option).cloned()
-    }
-
-    /// `foreach(package, type, ...)`'s sections, in order.
-    pub fn of_type(&mut self, package: &str, stype: &str) -> Vec<Section> {
-        self.package(package).map_or_else(Vec::new, |p| {
-            p.of_type(stype).map(|(_, s)| s.clone()).collect()
-        })
-    }
-
-    /// `set(package, section, type)`: a named section made, or its type
-    /// changed.
-    pub fn set_type(&mut self, package: &str, section: &str, stype: &str) -> bool {
-        if stype.is_empty() || Batch::path(package, section, None).is_none() {
-            return false;
-        }
-        let Some(p) = self.package_mut(package) else {
-            return false;
-        };
-        p.apply_one(None, section, None, Some(stype));
-        let _ = self.batch.section(package, section, stype);
-        true
-    }
-
-    /// `set(package, section, option, value)` for a single value: an empty
-    /// one deletes the option (nothing, where there's none).
-    pub fn set(&mut self, package: &str, section: &str, option: &str, value: &str) -> bool {
-        if Batch::path(package, section, Some(option)).is_none() {
-            return false;
-        }
-        let Some(s) = self
-            .package_mut(package)
-            .and_then(|p| p.section_mut(section))
-        else {
-            return false;
-        };
-        let had = s.get(option).is_some();
-        if value.is_empty() && !had {
-            return true;
-        }
-        s.set_or_delete(option, value);
-        let _ = if value.is_empty() {
-            self.batch.delete(package, section, Some(option))
-        } else {
-            self.batch.set(package, section, option, value)
-        };
-        true
-    }
-
-    /// `set(package, section, option, [ values ])`, as ucode does it. One
-    /// value: the option deleted and made again as a list of it (so it
-    /// moves to the section's end). More: the first set where the option
-    /// is (an empty one deletes it, or is added where there was none), the
-    /// rest added to the list. An empty list is refused.
-    pub fn set_list(
-        &mut self,
-        package: &str,
-        section: &str,
-        option: &str,
-        values: &[String],
-    ) -> bool {
-        let Some((first, rest)) = values.split_first() else {
-            return false;
-        };
-        if Batch::path(package, section, Some(option)).is_none() {
-            return false;
-        }
-        let Some(s) = self
-            .package_mut(package)
-            .and_then(|p| p.section_mut(section))
-        else {
-            return false;
-        };
-        if rest.is_empty() {
-            if s.get(option).is_some() {
-                s.options.retain(|(n, _)| n != option);
-                let _ = self.batch.delete(package, section, Some(option));
-            }
-            if let Some(sec) = self
-                .package_mut(package)
-                .and_then(|p| p.section_mut(section))
-            {
-                sec.add_list(option, first);
-            }
-            let _ = self.batch.add_list(package, section, option, first);
-            return true;
-        }
-        if s.get(option).is_some() {
-            s.set_or_delete(option, first);
-            let _ = if first.is_empty() {
-                self.batch.delete(package, section, Some(option))
-            } else {
-                self.batch.set(package, section, option, first)
-            };
-        } else if first.is_empty() {
-            s.add_list(option, first);
-            let _ = self.batch.add_list(package, section, option, first);
-        } else {
-            s.set_or_delete(option, first);
-            let _ = self.batch.set(package, section, option, first);
-        }
-        for v in rest {
-            if let Some(sec) = self
-                .package_mut(package)
-                .and_then(|p| p.section_mut(section))
-            {
-                sec.add_list(option, v);
-            }
-            let _ = self.batch.add_list(package, section, option, v);
-        }
-        true
-    }
-
-    /// `set(...)` with either kind of value.
-    pub fn set_value(
-        &mut self,
-        package: &str,
-        section: &str,
-        option: &str,
-        value: &UciValue,
-    ) -> bool {
-        match value {
-            UciValue::Single(v) => self.set(package, section, option, v),
-            UciValue::List(l) => self.set_list(package, section, option, l),
-        }
-    }
-
-    /// `delete(package, section[, option])`; `false` when it isn't there.
-    pub fn delete(&mut self, package: &str, section: &str, option: Option<&str>) -> bool {
-        if Batch::path(package, section, option).is_none() {
-            return false;
-        }
-        let Some(p) = self.package_mut(package) else {
-            return false;
-        };
-        let Some(resolved) = p
-            .section(section)
-            .filter(|s| option.is_none_or(|o| s.get(o).is_some()))
-            .map(|s| s.name.clone())
-        else {
-            return false;
-        };
-        p.apply_one(Some('-'), &resolved, option, None);
-        let _ = self.batch.delete(package, section, option);
-        true
-    }
-
-    /// The `uci batch` script the changes so far make (with `commit`s).
-    pub fn script(&self) -> String {
-        self.batch.script()
-    }
-
-    /// `commit()` of each of `packages` (whether changed or not), with the
-    /// changes made through this cursor, through `/sbin/uci batch`.
-    ///
-    /// # Errors
-    /// `uci` couldn't be run, or it reported an error.
-    pub async fn commit(&mut self, packages: &[&str], runner: &impl Runner) -> io::Result<()> {
-        for p in packages {
-            let _ = self.batch.commit(p);
-        }
-        if self.batch.packages.is_empty() {
-            self.batch = Batch::new();
-            return Ok(());
-        }
-        self.batch
-            .apply_with_timeout(runner, Duration::from_secs(30))
-            .await?;
-        self.batch = Batch::new();
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 #[allow(
     clippy::panic_in_result_fn,
@@ -1085,100 +706,248 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// ucode's cursor in the VM, on this file and these calls, recorded
-    /// `set l m, list-add l n, remove s2, list-add s2 n, set new m,
-    /// list-add new n, list-add s3 k, set s1 x2` and read back the options
-    /// in this order.
-    /// ucode's cursor in the VM, one value each: `list-add m1 x, remove s1,
-    /// list-add s1 x, remove l1, list-add l1 z, remove l2, list-add l2 p,
-    /// remove s2, list-add s2 z`, all lists, in that order.
     #[test]
-    fn lists_set_as_ucode_sets_them() {
-        let mut b = Batch::new();
-        let two = ["debl".to_owned(), "it's".to_owned()];
-        let _ = b
-            .set_list_as_ucode("banip", "global", "ban_feed", &two, true)
-            .set_list_as_ucode("banip", "global", "ban_country", &["de".into()], true)
-            .set_list_as_ucode("banip", "global", "ban_region", &["RIPE".into()], false)
-            .set_list_as_ucode("banip", "global", "ban_asn", &[], true)
-            .set_list_as_ucode("banip", "global", "bad name", &["x".into()], true);
-        assert_eq!(
-            b.script(),
-            "set banip.global.ban_feed='debl'\nadd_list banip.global.ban_feed='it'\\''s'\n\
-             delete banip.global.ban_country\nadd_list banip.global.ban_country='de'\n\
-             add_list banip.global.ban_region='RIPE'\n\
-             delete banip.global.ban_asn\ncommit banip\n"
-        );
+    fn an_options_values() {
+        let one = |s: &str| UciValue::Single(s.to_owned());
+        let list = UciValue::List(vec!["a b".to_owned(), String::new()]);
+        assert_eq!(values(Some(&list)), ["a b", ""]);
+        assert_eq!(values(Some(&one("a b"))), ["a b"]);
+        assert_eq!(values(Some(&one(""))), Vec::<String>::new());
+        assert_eq!(values(None), Vec::<String>::new());
+        // split into words, unlike the above; blanks alone are one empty word
+        assert_eq!(as_list(Some(&one(" a\t b "))), ["a", "b"]);
+        assert_eq!(as_list(Some(&one("  "))), [""]);
+        assert_eq!(as_list(Some(&one(""))), Vec::<String>::new());
     }
 
     #[test]
-    fn cursor_one_value_lists_as_ucode() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("etc/config")).unwrap();
-        std::fs::write(
-            dir.path().join("etc/config/uctest"),
-            "config thing 'a'\n\toption s1 'x'\n\tlist l1 'p'\n\tlist l2 'p'\n\tlist l2 'q'\n\toption s2 'y'\n",
-        )
-        .unwrap();
-        let mut c = Cursor::new(Root::at(dir.path()));
-        for (o, v) in [
-            ("m1", "x"),
-            ("s1", "x"),
-            ("l1", "z"),
-            ("l2", "p"),
-            ("s2", "z"),
+    fn each_kind_of_saved_change() {
+        const FILE: &str = "config one 'a'\n\toption x '1'\n\toption y '2'\n\tlist l 'p'\n\tlist l 'q'\n\
+            \nconfig one 'b'\n\nconfig two 'c'\n";
+        let after = |delta: &str| {
+            let mut p = Package::parse("t", FILE).unwrap();
+            p.apply_delta(delta);
+            p
+        };
+        let names =
+            |p: &Package| -> Vec<String> { p.sections.iter().map(|s| s.name.clone()).collect() };
+        let options = |p: &Package| -> Vec<(String, UciValue)> { p.sections[0].options.clone() };
+        let one = |k: &str, v: &str| (k.to_owned(), UciValue::Single(v.to_owned()));
+        let list = |v: &[&str]| {
+            (
+                "l".to_owned(),
+                UciValue::List(v.iter().map(|x| (*x).to_owned()).collect()),
+            )
+        };
+        let same = Package::parse("t", FILE).unwrap();
+
+        // removed: an option, one of a list's values, a section either way
+        assert_eq!(
+            options(&after("-t.a.x\n")),
+            [one("y", "2"), list(&["p", "q"])]
+        );
+        assert_eq!(
+            options(&after("~t.a.l='p'\n")),
+            [one("x", "1"), one("y", "2"), list(&["q"])]
+        );
+        assert_eq!(names(&after("-t.b\n")), ["a", "c"]);
+        assert_eq!(names(&after("t.b=''\n")), ["a", "c"]);
+        // renamed: an option in its place, and a section
+        assert_eq!(
+            options(&after("@t.a.x='z'\n")),
+            [one("z", "1"), one("y", "2"), list(&["p", "q"])]
+        );
+        assert_eq!(names(&after("@t.b='d'\n")), ["a", "d", "c"]);
+        // moved, no further than the end
+        assert_eq!(names(&after("^t.c='0'\n")), ["c", "a", "b"]);
+        assert_eq!(names(&after("^t.a='9'\n")), ["b", "c", "a"]);
+        // another package's, a type's nth, and what isn't there: nothing
+        for none in [
+            "-u.a\n",
+            "-t.@one[0]\n",
+            "t.bad-name='section'\n",
+            "t.a.bad-name='option'\n",
+            "t.a.x.extra='value'\n",
+            "t.a.x='invalid\u{7}text'\n",
+            "@t.a.x='bad-name'\n",
+            "@t.a='bad-name'\n",
+            "t.a='two words'\n",
+            "-t.a.none\n",
+            "@t.none='d'\n",
+            "@t.none.x='y'\n",
+            "@t.a.none='y'\n",
+            "^t.a='x'\n",
+            "^t.none='0'\n",
+            "-t.none.x\n",
+            "~t.none.l='p'\n",
+            "~t.a.x='1'\n",
+            "|t.none.l='p'\n",
+            "t.none.x='1'\n",
+            "|t.a\n",
+            "t\n",
+            "\n",
+            "'t.a.x=2\n",
         ] {
-            assert!(c.set_list("uctest", "a", o, &[v.to_owned()]));
+            assert_eq!(after(none), same, "{none}");
         }
-        assert_eq!(
-            c.section("uctest", "a").unwrap().to_ucode(None),
-            json!({ ".anonymous": false, ".type": "thing", ".name": "a",
-                "m1": [ "x" ], "s1": [ "x" ], "l1": [ "z" ], "l2": [ "p" ], "s2": [ "z" ] })
-        );
-        assert_eq!(
-            c.script(),
-            "add_list uctest.a.m1='x'\ndelete uctest.a.s1\nadd_list uctest.a.s1='x'\n\
-             delete uctest.a.l1\nadd_list uctest.a.l1='z'\ndelete uctest.a.l2\nadd_list uctest.a.l2='p'\n\
-             delete uctest.a.s2\nadd_list uctest.a.s2='z'\ncommit uctest\n"
-        );
     }
 
     #[test]
-    fn cursor_changes_as_ucode() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("etc/config")).unwrap();
-        std::fs::write(
-            dir.path().join("etc/config/uctest"),
-            "config thing 'a'\n\toption s1 'x'\n\tlist l 'p'\n\tlist l 'q'\n\toption s2 'y'\n\toption s3 'z'\n\toption last 'w'\n",
+    fn a_saved_delete_can_pick_one_list_entry_by_position() {
+        // uci delete t.lan.server=1 writes the index into /tmp/.uci/t.
+        // It drops one entry, even where del_list would drop both copies.
+        let mut p = Package::parse(
+            "t",
+            "config link lan\nlist server a\nlist server b\nlist server b\nlist server c\n",
         )
         .unwrap();
-        let mut c = Cursor::new(Root::at(dir.path()));
-        let l = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert!(c.set_list("uctest", "a", "l", &l(&["m", "n"])));
-        assert!(c.set_list("uctest", "a", "s2", &l(&["", "n"])));
-        assert!(c.set_list("uctest", "a", "new", &l(&["m", "n"])));
-        assert!(c.set_list("uctest", "a", "s3", &l(&["z", "k"])));
-        assert!(c.set("uctest", "a", "s1", "x2"));
-        // what ucode refused
-        assert!(!c.set_list("uctest", "a", "l", &[]));
-        assert!(!c.set("uctest", "zz", "o", "v"));
-        assert!(!c.delete("uctest", "a", Some("nope")));
-        assert!(!c.delete("uctest", "zz", None));
-        assert!(c.set("uctest", "a", "nope2", ""));
-        let a = c.section("uctest", "a").unwrap();
+        p.apply_delta("-t.lan.server='1'\n-t.lan.server='12'\n-t.lan.server='-1'\n");
+        assert_eq!(as_list(p.get("lan", "server")), ["a", "b", "c"]);
+        // libuci reads an integer prefix with sscanf("%d").
+        p.apply_delta("-t.lan.server='0'\n-t.lan.server='  +1extra'\n");
+        assert_eq!(as_list(p.get("lan", "server")), ["b"]);
+        // The last one gone, the list is there and empty, as in libuci.
+        let mut emptied = p.clone();
+        emptied.apply_delta("-t.lan.server='0'\n");
+        assert_eq!(emptied.get("lan", "server"), Some(&UciValue::List(vec![])));
+        p.apply_delta("-t.lan.server\n");
+        assert_eq!(p.get("lan", "server"), None);
+    }
+
+    #[test]
+    fn why_a_file_is_refused() {
+        let why = |text: &str| Package::parse("t", text).err();
+        assert_eq!(why("package t\nconfig a\n"), None);
+        for (text, reason) in [
+            ("package\n", "package without name"),
+            ("package 'a/b'\n", "invalid character in name field"),
+            ("package a b\n", "too many arguments"),
+            ("config\n", "insufficient arguments"),
+            ("config 'a\u{7f}'\n", "invalid character in type field"),
+            ("config a b c\n", "too many arguments"),
+            ("config a\noption\n", "insufficient arguments"),
+            ("config a\noption b c d\n", "too many arguments"),
+        ] {
+            assert_eq!(why(text), Some(reason), "{text}");
+        }
+        // an option with no value is as if it weren't there
+        let p = Package::parse("t", "config a\noption b\n").unwrap();
+        assert_eq!(p.get("a", "b"), None);
+    }
+
+    /// `h * 33 + c` from 5381, its low 31 bits.
+    #[test]
+    fn the_hash_in_an_unnamed_sections_name() {
+        assert_eq!(djbhash(None, ""), 5381);
+        assert_eq!(djbhash(None, "a"), 177_670);
+        assert_eq!(djbhash(None, "wifi-iface"), 52_245_881);
+        assert_eq!(djbhash(None, "bridge-vlan"), 1_041_605_040);
+        assert_eq!(djbhash(Some(djbhash(None, "ru")), "le"), 2_090_701_501);
+    }
+
+    #[test]
+    fn a_line_that_ends_in_a_backslash() {
+        assert_eq!(split_commands("a\\"), Ok(vec![vec!["a".to_owned()]]));
+        assert_eq!(split_commands("\"a\\"), Err("EOF with unterminated \""));
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        std::fs::create_dir_all(root.path(CONFDIR)).unwrap();
+        std::fs::write(root.path(format!("{CONFDIR}/bad")), "option a 'b'\n").unwrap();
+        let refused = unreadable(&root, &["missing", "bad"]).unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
-            a.to_ucode(None),
-            json!({ ".anonymous": false, ".type": "thing", ".name": "a", "s1": "x2",
-                "l": [ "m", "n" ], "s3": [ "z", "k" ], "last": "w", "s2": [ "n" ], "new": [ "m", "n" ] })
+            refused.to_string(),
+            "/etc/config/bad: option/list command found before the first section"
         );
-        // `set s3 z` (it was z already) records nothing in libuci; the
-        // batch's own `set` of it changes nothing either
+        assert!(unreadable(&root, &["missing"]).is_none());
+        let mut batch = Batch::default();
+        let _ = batch.set_list("a", "s", "bad name", &["x".to_owned()]);
+        assert_eq!(batch, Batch::default());
+    }
+
+    #[test]
+    fn text_that_isnt_utf8_hides_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        for (folder, text) in [
+            (
+                CONFDIR,
+                &b"config a 'x'\n\toption ssid 'Caf\xe9'\n\toption o '1'\n"[..],
+            ),
+            (SAVEDIR, &b"t.x.p='\xe9'\nt.x.q='2'\n"[..]),
+        ] {
+            std::fs::create_dir_all(root.path(folder)).unwrap();
+            std::fs::write(root.path(format!("{folder}/t")), text).unwrap();
+        }
+        let p = Uci::new(root).load("t").unwrap().unwrap();
+        assert_eq!(p.get_str("x", "o"), Some("1"));
+        assert_eq!(p.get_str("x", "q"), Some("2"));
+        assert_eq!(p.get_str("x", "ssid"), Some("Caf\u{fffd}"));
+    }
+
+    #[test]
+    fn a_line_as_libuci_splits_it() {
+        let options = |text: &str| -> Vec<(String, UciValue)> {
+            let p = Package::parse("t", &format!("config a 'x'\n{text}")).unwrap();
+            p.sections[0].options.clone()
+        };
+        let one = |k: &str, v: &str| (k.to_owned(), UciValue::Single(v.to_owned()));
+        // several commands, empty ones too, words joined, escapes, a line that carries on
         assert_eq!(
-            c.script(),
-            "set uctest.a.l='m'\nadd_list uctest.a.l='n'\ndelete uctest.a.s2\nadd_list uctest.a.s2='n'\n\
-             set uctest.a.new='m'\nadd_list uctest.a.new='n'\nset uctest.a.s3='z'\nadd_list uctest.a.s3='k'\n\
-             set uctest.a.s1='x2'\ncommit uctest\n"
+            options("option o 1; ;option p 2\n"),
+            [one("o", "1"), one("p", "2")]
         );
+        assert_eq!(options("option o a'b c'\"d\"\\ e\n"), [one("o", "ab cd e")]);
+        assert_eq!(options("option o 'a\nb'\n"), [one("o", "a\nb")]);
+        assert_eq!(options("option o a\\\nb\n"), [one("o", "ab")]);
+        // libuci ends even an unquoted word at #. Quotes and escapes
+        // protect a literal # and a quote in the comment opens nothing.
+        assert_eq!(
+            options("option o a#b 'c\noption p 2\n"),
+            [one("o", "a"), one("p", "2")]
+        );
+        for v in ["a\\#b", "'a#b'", "\"a#b\""] {
+            assert_eq!(options(&format!("option o {v}\n")), [one("o", "a#b")]);
+        }
+        assert_eq!(options("option o \"a\\\nb\"\n"), [one("o", "ab")]);
+        assert_eq!(options("option o 'a\\\nb'\n"), [one("o", "a\\\nb")]);
+        assert_eq!(options("option o a\\\r\nb\n"), [one("o", "ab")]);
+        assert_eq!(options("option o a\u{a0}b\n"), [one("o", "a\u{a0}b")]);
+        assert_eq!(options("option o a\\"), [one("o", "a")]);
+        for open in ["option o \"a", "option o \"a\\", "option o 'a"] {
+            assert!(
+                Package::parse("t", &format!("config a\n{open}\n")).is_err(),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn libucis_short_commands() {
+        let p = Package::parse("t", "p t\nc link lan\no enabled 1\nl port a\nl port b\n").unwrap();
+        assert_eq!(p.get_str("lan", "enabled"), Some("1"));
+        assert_eq!(as_list(p.get("lan", "port")), ["a", "b"]);
+    }
+
+    #[test]
+    fn sections_by_type_and_place() {
+        let p = Package::parse("t", "config a 'x'\n\nconfig b 'y'\n").unwrap();
+        let name = |s: &str| p.section(s).map(|s| s.name.as_str());
+        assert_eq!(
+            (name("@[1]"), name("@b[]"), name("@[-2]")),
+            (Some("y"), Some("y"), Some("x"))
+        );
+        for second in ["@[+1]", "@[ 1]", "@b[0]"] {
+            assert_eq!(name(second), Some("y"), "{second}");
+        }
+        for none in ["@b", "@", "@a[1]", "@a[-2]", "@a[x]", "@a[0", "@a[0 ]"] {
+            assert_eq!(name(none), None, "{none}");
+        }
+        assert_eq!(UciValue::List(vec!["a".into()]).as_str(), None);
     }
 
     const NETWORK: &str = "
@@ -1244,10 +1013,10 @@ config device
     #[test]
     fn ucode_section_objects() {
         let p = Package::parse("network", NETWORK).unwrap();
-        let lo = p.section("loopback").unwrap().to_ucode(Some(0));
+        let lo = p.section("loopback").unwrap().to_ucode();
         assert_eq!(
             lo,
-            json!({".anonymous": false, ".type": "interface", ".name": "loopback", ".index": 0,
+            json!({".anonymous": false, ".type": "interface", ".name": "loopback",
                    "device": "lo", "proto": "static", "ipaddr": ["127.0.0.1/8"]})
         );
         assert_eq!(
@@ -1312,28 +1081,6 @@ config device
         assert!(
             p.section("newsec")
                 .is_some_and(|s| s.anonymous && s.get_str("name") == Some("x"))
-        );
-    }
-
-    #[test]
-    fn batch_quotes_values() {
-        let mut b = Batch::new();
-        let _ = b
-            .set("milkflint", "logs", "note", "it's; rm -rf /")
-            .set_list(
-                "dhcp",
-                "@dnsmasq[0]",
-                "server",
-                &["1.1.1.1".into(), "9.9.9.9".into()],
-            )
-            .delete("milkflint", "old", None)
-            .set("bad.pkg", "x", "y", "ignored")
-            .set("milkflint", "x y", "z", "ignored");
-        assert_eq!(
-            b.script(),
-            "set milkflint.logs.note='it'\\''s; rm -rf /'\ndelete dhcp.@dnsmasq[0].server\n\
-             add_list dhcp.@dnsmasq[0].server='1.1.1.1'\nadd_list dhcp.@dnsmasq[0].server='9.9.9.9'\n\
-             delete milkflint.old\ncommit milkflint\ncommit dhcp\n"
         );
     }
 

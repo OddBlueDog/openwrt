@@ -5,11 +5,13 @@
 //! had them: counters as integers (`None` where ucode's `int()` gave NaN),
 //! shares as doubles cut to a thousandth ([`r3`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use milkflint_core::uc;
+use milkflint_sys::nl80211::Station;
 use serde_json::{Map, Value, json};
 
+use crate::links::mbit;
 use crate::uv;
 
 /// A run's request (`request.json`) as the runner takes it.
@@ -78,7 +80,7 @@ fn sub(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 
 /// `/proc/stat`'s CPUs, by number (a CPU missing in between is `None`).
 pub fn cpu_times(stat: &str) -> Vec<Option<Cpu>> {
-    let mut out: Vec<Option<Cpu>> = Vec::new();
+    let mut cpus: BTreeMap<usize, Cpu> = BTreeMap::new();
     for l in lines(stat) {
         let Some(rest) = l.strip_prefix("cpu") else {
             continue;
@@ -89,7 +91,8 @@ pub fn cpu_times(stat: &str) -> Vec<Option<Cpu>> {
         if digits == 0 || fields.len() == tail.len() {
             continue;
         }
-        let Some(i) = int(num).and_then(|i| usize::try_from(i).ok()) else {
+        let number = int(num).and_then(|i| usize::try_from(i).ok());
+        let Some(i) = number.filter(|i| *i < 4096) else {
             continue;
         };
         let f: Vec<Option<i64>> = fields.split(' ').map(int).collect();
@@ -99,22 +102,18 @@ pub fn cpu_times(stat: &str) -> Vec<Option<Cpu>> {
         for k in 0..f.len().min(8) {
             all = add(all, at(k));
         }
-        if i >= 4096 {
-            continue;
-        }
-        if out.len() <= i {
-            out.resize(i.saturating_add(1), None);
-        }
-        if let Some(slot) = out.get_mut(i) {
-            *slot = Some(Cpu {
-                all,
-                idle: add(at(3), at(4)),
-                irq: at(5),
-                si: at(6),
-            });
-        }
+        let cpu = Cpu {
+            all,
+            idle: add(at(3), at(4)),
+            irq: at(5),
+            si: at(6),
+        };
+        let _ = cpus.insert(i, cpu);
     }
-    out
+    let count = cpus
+        .last_key_value()
+        .map_or(0, |(i, _)| i.saturating_add(1));
+    (0..count).map(|i| cpus.remove(&i)).collect()
 }
 
 /// `/proc/softirqs`' `NET_RX` and `NET_TX` so far, per CPU.
@@ -196,11 +195,7 @@ pub fn if_counts(text: &str, wan: &str, ifb: &str) -> Vec<(String, [Option<i64>;
         let f: Vec<Option<i64>> = rest.split(' ').filter(|x| !x.is_empty()).map(int).collect();
         let g = |i: usize| f.get(i).copied().flatten();
         let row = [g(0), g(8), g(1), g(9), g(3), g(11), g(2), g(10)];
-        if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
-            slot.1 = row;
-        } else {
-            out.push((name.to_owned(), row));
-        }
+        out.push((name.to_owned(), row));
     }
     out
 }
@@ -330,29 +325,9 @@ pub fn eth_counters(sections: &[(String, String)]) -> Value {
     Value::Object(out)
 }
 
-/// A bounded job's output as its sections (`@ <name>` lines start each
-/// command's part).
-pub fn sections(text: &str) -> Vec<(String, String)> {
-    let all = format!("\n{text}");
-    let mut out: Vec<(String, String)> = Vec::new();
-    for part in all.split("\n@ ") {
-        let Some(i) = part.find('\n').filter(|i| *i > 0) else {
-            continue;
-        };
-        let (name, rest) = part.split_at(i);
-        let body = rest.get(1..).unwrap_or_default().to_owned();
-        if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
-            slot.1 = body;
-        } else {
-            out.push((name.to_owned(), body));
-        }
-    }
-    out
-}
-
 /// `RX: n us`, `TX: n us` of a station's `airtime` file and the sum of
 /// its `aql` file's `Q depth:` line's `n us`.
-pub fn station_debug(airtime: &str, aql: Option<&str>) -> (Option<i64>, Option<i64>, Option<i64>) {
+pub fn station_debug(airtime: &str, aql: Option<&str>) -> Air {
     let rx = first_us(airtime, "RX: ");
     let tx = first_us(airtime, "TX: ");
     let aql = aql.and_then(|text| {
@@ -369,6 +344,41 @@ pub fn station_debug(airtime: &str, aql: Option<&str>) -> (Option<i64>, Option<i
         Some(sum)
     });
     (rx, tx, aql)
+}
+
+/// A station's air: the router's µs of its frames and to it, and what's
+/// queued for it (`station_debug`).
+pub type Air = (Option<i64>, Option<i64>, Option<i64>);
+
+fn count(v: Option<u32>) -> i64 {
+    v.map_or(0, i64::from)
+}
+
+/// A station into its AP's sums: stations, packets sent, retries, given
+/// up on, µs of air both ways.
+pub fn add_station(sums: &mut [i64; 5], s: &Station, (rx, tx, _): Air) {
+    let one = [
+        1,
+        count(s.tx_packets),
+        count(s.tx_retries),
+        count(s.tx_failed),
+        tx.unwrap_or(0).saturating_add(rx.unwrap_or(0)),
+    ];
+    for (sum, n) in sums.iter_mut().zip(one) {
+        *sum = sum.saturating_add(n);
+    }
+}
+
+/// A member's own station on `dev`: its signal, rates and counters.
+pub fn station(dev: &str, s: &Station, (rx, tx, aql): Air) -> Value {
+    let bytes = |b64: Option<u64>, b32: Option<u32>| b64.unwrap_or_else(|| b32.unwrap_or(0).into());
+    json!({
+        "dev": dev, "signal": s.signal, "tx_mbit": mbit(s.tx_bitrate.as_ref()),
+        "rx_mbit": mbit(s.rx_bitrate.as_ref()),
+        "c": [count(s.tx_packets), count(s.tx_retries), count(s.tx_failed), count(s.rx_packets),
+              bytes(s.tx_bytes64, s.tx_bytes), bytes(s.rx_bytes64, s.rx_bytes), tx, rx],
+        "aql": aql,
+    })
 }
 
 /// The first `<tag><digits> us` in `text` (a regex's first match).
@@ -423,60 +433,34 @@ pub fn conntrack<S: std::hash::BuildHasher>(
         .map(|(id, ip)| (id.clone(), format!(" src={ip} "), format!(" dst={ip} ")))
         .collect();
     let (mut n, mut off_n) = (0_i64, 0_i64);
-    let mut m: Vec<(String, [i64; 5])> = Vec::new();
-    for l in text.split('\n') {
-        if l.is_empty() {
-            continue;
-        }
+    let mut rows = vec![[0_i64; 5]; keys.len()];
+    for l in text.split('\n').filter(|l| !l.is_empty()) {
         n = n.saturating_add(1);
         let off = l.contains("[OFFLOAD]") || l.contains("[HW_OFFLOAD]");
-        if off {
-            off_n = off_n.saturating_add(1);
+        off_n = off_n.saturating_add(i64::from(off));
+        // the original direction's destination: the router's own address,
+        // not one offloading takes
+        let to = l.split(" dst=").nth(1).and_then(|r| r.split(' ').next());
+        if to.is_some_and(|to| local.contains(to)) {
+            continue;
         }
-        for (id, s, d) in &keys {
-            if !l.contains(s.as_str()) && !l.contains(d.as_str()) {
-                continue;
-            }
-            // the original direction's destination: the router's own
-            // address, not one offloading takes
-            let d0 = l.find(" dst=").map_or(4, |i| i.saturating_add(5));
-            let window = l.as_bytes().get(d0..).unwrap_or_default();
-            let window = window.get(..window.len().min(48)).unwrap_or_default();
-            if let Some(d1) = window.iter().position(|b| *b == b' ').filter(|d1| *d1 > 0)
-                && let Some(addr) = window.get(..d1)
-                && local.contains(String::from_utf8_lossy(addr).as_ref())
-            {
-                break;
-            }
-            let row = if let Some(i) = m.iter().position(|(k, _)| k == id) {
-                m.get_mut(i).map(|(_, r)| r)
-            } else {
-                m.push((id.clone(), [0; 5]));
-                m.last_mut().map(|(_, r)| r)
-            };
-            let Some(row) = row else {
-                break;
-            };
+        let row = keys
+            .iter()
+            .zip(&mut rows)
+            .find(|((_, src, dst), _)| l.contains(src.as_str()) || l.contains(dst.as_str()));
+        if let Some((_, row)) = row {
             let tcp = l.contains(" tcp ");
             let udp = !tcp && l.contains(" udp ");
-            row[0] = row[0].saturating_add(1);
-            if off {
-                row[1] = row[1].saturating_add(1);
+            let live =
+                off || (tcp && l.contains(" ESTABLISHED ")) || (udp && l.contains("[ASSURED]"));
+            for (sum, counts) in row.iter_mut().zip([true, off, tcp, udp, live]) {
+                *sum = sum.saturating_add(i64::from(counts));
             }
-            if tcp {
-                row[2] = row[2].saturating_add(1);
-            } else if udp {
-                row[3] = row[3].saturating_add(1);
-            }
-            if off || (tcp && l.contains(" ESTABLISHED ")) || (udp && l.contains("[ASSURED]")) {
-                row[4] = row[4].saturating_add(1);
-            }
-            break;
         }
     }
     let mut mm = Map::new();
-    for (id, r) in m {
-        uv::set(&mut mm, &id, json!(r));
+    for ((id, _, _), row) in keys.iter().zip(rows).filter(|(_, row)| row[0] > 0) {
+        uv::set(&mut mm, id, json!(row));
     }
     json!({ "n": n, "off": off_n, "m": mm })
 }
@@ -735,6 +719,12 @@ mod tests {
         );
         assert_eq!(cpu_times("cpu2 1 2 3\n")[..2], [None, None]);
         assert_eq!(cpu_times("cpu2 1 2 3\n")[2].unwrap().all, Some(6));
+        assert_eq!(cpu_times("cpu4096 1 2 3\ncpu99999999999999999999 1\n"), []);
+        assert_eq!(
+            net_softirqs("NET_TX: \nNET_RX:\n"),
+            (vec![], vec![None]),
+            "a line cut short"
+        );
     }
 
     #[test]
@@ -786,6 +776,61 @@ mod tests {
     }
 
     #[test]
+    fn the_last_sample_in_short() {
+        let cake = |sent: i64, packets: i64| json!({ "eth1 8001:": [0, packets, 0, 0, [[sent, 0, 0, 0, 0, 900, 100, 0, 0]]] });
+        let line = json!({
+            "t": 5.0, "dt": 2.0, "cpu": [null, [0.5, 0.1, 0.0]], "self": [0.1, 0.0, 0.0],
+            "if": { "eth1": [1000, 500] }, "cake": cake(9000, 400),
+        });
+        let line = line.as_object().unwrap();
+        let l = live(line, "eth1", "ifb4eth1", &cake(1000, 100), &json!([3, 9]));
+        assert_eq!(
+            Value::Object(l),
+            json!({
+                "t": 5.0, "cpu": [null, [0.5, 0.1]], "self": [0.1, 0.0, 0.0],
+                "wan": [4000, 2000], "up": [100, 900], "off": [3, 9],
+            })
+        );
+        // no connections counted so far
+        let l = live(line, "eth1", "ifb4eth1", &Value::Null, &Value::Null);
+        assert_eq!(l.get("off"), None);
+    }
+
+    #[test]
+    fn what_is_new_since_the_last_sample_has_no_difference() {
+        let row = [Some(1); 8];
+        let cpu = Cpu {
+            all: Some(9),
+            idle: Some(1),
+            irq: Some(1),
+            si: Some(1),
+        };
+        let was = Reading {
+            t: 0.0,
+            cpu: vec![Some(cpu)],
+            th: vec![("9".into(), "dnsmasq".into(), Some(1))],
+            ..Reading::default()
+        };
+        let is = Reading {
+            t: 1000.0,
+            cpu: vec![None],
+            ifs: vec![("phy0-ap0".into(), row)],
+            // 9 is another program's number by now
+            th: vec![
+                ("9".into(), "rpcd".into(), Some(5)),
+                ("10".into(), "rpcd".into(), Some(5)),
+            ],
+            ..Reading::default()
+        };
+        let mut line = Map::new();
+        deltas(&mut line, &was, &is);
+        assert_eq!(
+            (&line["cpu"], &line["if"], &line["th"]),
+            (&json!([null]), &json!({}), &json!({}))
+        );
+    }
+
+    #[test]
     fn processes_ticks() {
         let s = "123 (a) b) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15";
         assert_eq!(proc_ticks(s, false), Some(11 + 12));
@@ -828,6 +873,15 @@ mod tests {
             ucjson::to_string(&a),
             "{ \"ifb4eth1 8001:\": [ 10, 100, 1, 0, [ [ 1000, 0, 0, 0, 5000, 900, 100, 1, 0 ], [ 50, 0, 0, 0, 0, 5000, 2000, 0, 0 ] ] ] }"
         );
+        // a class's CAKE goes by its parent; tins that aren't a list are none
+        let class = r#"[{"kind":"cake","handle":"8002:","parent":"1:2","tins":5},{"kind":"cake"}]"#;
+        assert_eq!(
+            cake_now(
+                &[("eth1".to_owned(), class.to_owned())],
+                ["eth1", "ifb4eth1"]
+            ),
+            json!({ "eth1 1:2": [0, 0, 0, 0, null], "eth1 null": [0, 0, 0, 0, []] })
+        );
         // 2000 bytes at 100 us and 50 at 2000 us; the second tin sent a 41st
         assert_eq!(cake_delay(&b, &a, true, "ifb4eth1"), json!([146, 900]));
         assert_eq!(cake_delay(&b, &a, false, "ifb4eth1"), Value::Null);
@@ -835,16 +889,19 @@ mod tests {
     }
 
     #[test]
-    fn bounded_output_and_ethtool() {
-        let s = sections(
-            "@ eth1\nNIC statistics:\n     rx_dropped: 5\n     tx_packets: 9\n     RX_FIFO_errors: 2\n@ eth0\n",
-        );
-        assert_eq!(s, vec![("eth1".to_owned(), "NIC statistics:\n     rx_dropped: 5\n     tx_packets: 9\n     RX_FIFO_errors: 2".to_owned()), ("eth0".to_owned(), String::new())]);
+    fn the_ethernet_drivers_counters() {
+        let s = [
+            (
+                "eth1".to_owned(),
+                "NIC statistics:\n     rx_dropped: 5\n     tx_packets: 9\n     RX_FIFO_errors: 2"
+                    .to_owned(),
+            ),
+            ("eth0".to_owned(), String::new()),
+        ];
         assert_eq!(
             eth_counters(&s),
             json!({ "eth1": { "rx_dropped": 5, "RX_FIFO_errors": 2 } })
         );
-        assert_eq!(sections(""), vec![]);
     }
 
     #[test]
@@ -857,6 +914,12 @@ mod tests {
             (Some(12), Some(5), Some(33))
         );
         assert_eq!(station_debug("", None), (None, None, None));
+        // a tag without its number isn't it
+        assert_eq!(first_us("RX: none, RX: 7 us", "RX: "), Some(7));
+        assert_eq!(
+            all_us("1 us 22 30 ms 99999999999999999999 us 4 us5"),
+            [1, 4]
+        );
     }
 
     #[test]
@@ -891,8 +954,7 @@ mod tests {
             let _ = softnet(&s);
             let _ = if_counts(&s, "eth1", "ifb4eth1");
             let _ = proc_ticks(&s, true);
-            let _ = sections(&s);
-            let _ = eth_counters(&sections(&s));
+            let _ = eth_counters(&[("eth1".to_owned(), s.clone())]);
             let _ = station_debug(&s, Some(&s));
             let _ = conntrack(&s, &[("m1".to_owned(), "1.2.3.4".to_owned())], &HashSet::new());
         }

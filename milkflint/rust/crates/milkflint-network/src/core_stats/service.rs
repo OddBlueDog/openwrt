@@ -2,14 +2,15 @@
 //! programs they run (`tc`, `ethtool`, the `ports` tool) and the neighbour
 //! table (netlink).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use milkflint_core::names::digits;
 use milkflint_core::uc;
-use milkflint_sys::uci::Uci;
-use milkflint_sys::{Clock, Cmd, Root, Runner, netlink};
-use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
+use milkflint_sys::netlink::{self, Neighbor};
+use milkflint_sys::uci::UciValue;
+use milkflint_sys::{Cmd, Host, Output, Root, Runner, SystemRunner, bridge};
+use milkflint_ubus::{NO_ARGS, Object, Status};
 use serde_json::{Value, json};
 
 use super::model::{self, Irq};
@@ -21,43 +22,110 @@ pub const TX_GIC: i64 = 229;
 /// The Wi-Fi radios' readings, left by the sensor recorder.
 pub const WIFI_TEMPS: &str = "/tmp/milkflint/wifi-temps.json";
 
-/// What the handlers read with.
-#[derive(Debug)]
-pub struct Sys<R, C> {
-    /// Files.
-    pub root: Root,
-    /// Programs.
-    pub runner: R,
-    /// Time.
-    pub clock: C,
+/// The CPUs an interrupt is delivered to: where the kernel put it, or where
+/// it may go on a kernel that doesn't say.
+fn irq_cpus(root: &Root, irq: i64) -> Vec<u32> {
+    ["effective_affinity_list", "smp_affinity_list"]
+        .iter()
+        .find_map(|f| {
+            let text = root.read(format!("/proc/irq/{irq}/{f}")).ok().flatten()?;
+            Some(model::cpu_list(&text)).filter(|cpus| !cpus.is_empty())
+        })
+        .unwrap_or_default()
 }
 
-impl<R: Runner, C: Clock> Sys<R, C> {
-    fn read(&self, path: &str) -> Option<String> {
-        self.root.read(path).ok().flatten()
+/// The CPUs the frame engine's interrupts are delivered to, in order.
+///
+/// Without NAPI threads that's where its packets are handled, in softirq.
+/// Empty without the frame engine.
+pub fn ethernet_irq_cpus(root: &Root) -> Vec<u32> {
+    let text = root
+        .read("/proc/interrupts")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut cpus: Vec<u32> = model::interrupts(&text)
+        .iter()
+        .filter(|i| {
+            i.name.contains("ethernet")
+                && i.gic
+                    .is_some_and(|gic| gic == TX_GIC || RING_GIC.contains(&gic))
+        })
+        .flat_map(|i| irq_cpus(root, i.irq))
+        .collect();
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// What the handlers read with.
+#[derive(Debug)]
+pub struct Sys<R = SystemRunner>(pub Host<R>);
+
+impl<R> std::ops::Deref for Sys<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<R: Runner> Sys<R> {
+    /// A program's name can be any bytes, and the kernel gives them as they
+    /// are.
+    pub(crate) fn read(&self, path: &str) -> Option<String> {
+        self.root.read_lossy(path)
     }
 
-    fn read_or_empty(&self, path: &str) -> String {
+    pub(crate) fn read_or_empty(&self, path: &str) -> String {
         self.read(path).unwrap_or_default()
     }
 
     /// `/proc`'s numeric entries, in its order.
-    fn pids(&self) -> Vec<String> {
+    pub(crate) fn pids(&self) -> Vec<String> {
         self.root
             .list("/proc")
             .into_iter()
-            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|p| digits(p))
             .collect()
     }
 
-    async fn run(&self, program: &str, args: &[&str]) -> String {
+    async fn output(&self, program: &str, args: &[&str]) -> Option<Output> {
         let cmd = Cmd::new(program)
             .args(args.iter().copied())
             .timeout(Duration::from_secs(10));
-        self.runner
-            .run(cmd)
+        self.run(cmd).await
+    }
+
+    /// A program's output, empty when it couldn't run.
+    async fn text(&self, program: &str, args: &[&str]) -> String {
+        self.output(program, args)
             .await
-            .map_or_else(|_| String::new(), |o| o.stdout_text())
+            .map_or_else(String::new, |o| o.stdout_text())
+    }
+
+    /// A device's queues of one kind (`rx-`, `tx-`), in the order of their
+    /// numbers.
+    pub(crate) fn queues(&self, dev: &str, kind: &str) -> Vec<String> {
+        let mut queues: Vec<(u64, String)> = self
+            .root
+            .list(format!("/sys/class/net/{dev}/queues"))
+            .into_iter()
+            .filter_map(|q| Some((q.strip_prefix(kind)?.parse().ok()?, q)))
+            .collect();
+        queues.sort_unstable();
+        queues.into_iter().map(|(_, q)| q).collect()
+    }
+
+    /// The CPUs in a queue's `rps_cpus` or `xps_cpus`.
+    pub(crate) fn queue_cpus(&self, dev: &str, queue: &str, file: &str) -> Vec<u32> {
+        model::cpu_mask(&self.read_or_empty(&format!("/sys/class/net/{dev}/queues/{queue}/{file}")))
+    }
+
+    /// A sensor's number; none when it can't give one now, as a network
+    /// port's chip that is off.
+    fn reading(&self, path: &str) -> Option<Value> {
+        uc::num(Some(&self.read(path)?))
     }
 
     /// Thermal zones and hwmon sensors, a radio's from the recorder's file.
@@ -65,7 +133,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         let wifi: Option<Value> = self
             .read(WIFI_TEMPS)
             .and_then(|t| serde_json::from_str(&t).ok());
-        let now = i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX);
+        let now = self.now();
         let taken = wifi
             .as_ref()
             .and_then(|w| w.get("t"))
@@ -77,16 +145,10 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         });
         let mut out = Vec::new();
         for tz in self.root.list("/sys/class/thermal") {
-            let zone = tz
-                .strip_prefix("thermal_zone")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if !zone {
+            if !tz.strip_prefix("thermal_zone").is_some_and(digits) {
                 continue;
             }
-            let Some(t) = uc::num(
-                self.read(&format!("/sys/class/thermal/{tz}/temp"))
-                    .as_deref(),
-            ) else {
+            let Some(t) = self.reading(&format!("/sys/class/thermal/{tz}/temp")) else {
                 continue;
             };
             let name = self
@@ -109,8 +171,8 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             }
             let wiphy = dev.rsplit_once("/ieee80211/").and_then(|(_, phy)| {
                 phy.strip_prefix("phy")
-                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    .map(|_| phy.to_owned())
+                    .is_some_and(digits)
+                    .then(|| phy.to_owned())
             });
             let port = if dev.contains("/mdio_bus/") {
                 self.phy_port(&dev)
@@ -121,12 +183,10 @@ impl<R: Runner, C: Clock> Sys<R, C> {
                 let Some(n) = f
                     .strip_prefix("temp")
                     .and_then(|r| r.strip_suffix("_input"))
+                    .filter(|n| digits(n))
                 else {
                     continue;
                 };
-                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
                 let t = if wiphy.is_some() {
                     wifi.as_ref()
                         .and_then(|w| w.get("temps"))
@@ -134,7 +194,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
                         .filter(|v| !v.is_null())
                         .cloned()
                 } else {
-                    uc::num(self.read(&format!("{base}/{f}")).as_deref())
+                    self.reading(&format!("{base}/{f}"))
                 };
                 let Some(t) = t else { continue };
                 let label = self
@@ -155,15 +215,11 @@ impl<R: Runner, C: Clock> Sys<R, C> {
 
     /// The network port whose device-tree node points at an Ethernet PHY's.
     fn phy_port(&self, dev: &str) -> Option<String> {
-        let rel = dev
-            .strip_prefix(&self.root.path("/").to_string_lossy().into_owned())
-            .map_or_else(
-                || dev.to_owned(),
-                |r| format!("/{}", r.trim_start_matches('/')),
-            );
+        let root = self.root.path("/");
+        let rel = dev.strip_prefix(&*root.to_string_lossy()).unwrap_or(dev);
         let phandle = self
             .root
-            .read_bytes(format!("{rel}/of_node/phandle"))
+            .read_bytes(format!("/{}/of_node/phandle", rel.trim_start_matches('/')))
             .ok()
             .flatten()?;
         self.root.list("/sys/class/net").into_iter().find(|n| {
@@ -183,20 +239,34 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         let ppp = self
             .read(&format!("/sys/class/net/{dev}/type"))
             .is_some_and(|t| t.trim() == "512");
-        let pppoe = dev.strip_prefix("pppoe-").is_some_and(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        });
-        if !ppp || !pppoe {
+        if !ppp {
             return Some(dev.to_owned());
         }
-        let network = Uci::new(self.root.clone()).load("network").ok().flatten();
-        let device = network
-            .as_ref()
-            .and_then(|p| p.get(dev.get(6..).unwrap_or_default(), "device"))
-            .map(|v| match v {
-                milkflint_sys::uci::UciValue::Single(s) => s.clone(),
-                milkflint_sys::uci::UciValue::List(l) => l.join(" "),
-            });
+        let network = self.uci("network");
+        let device = network.as_ref().and_then(|p| {
+            // pppd's explicit interface name need not start with "pppoe-".
+            // It can also look like another interface's default name.
+            let active = || {
+                p.of_type("interface")
+                    .map(|(_, s)| s)
+                    .filter(|s| s.get_str("disabled") != Some("1"))
+            };
+            active()
+                .find(|s| s.get_str("proto") == Some("pppoe") && s.get_str("pppname") == Some(dev))
+                .or_else(|| {
+                    let suffix = dev.strip_prefix("pppoe-")?;
+                    active().find(|s| {
+                        s.name == suffix
+                            && s.get_str("proto").is_none_or(|proto| proto == "pppoe")
+                            && s.get_str("pppname").is_none_or(str::is_empty)
+                    })
+                })
+                .and_then(|s| s.get("device"))
+                .map(|v| match v {
+                    UciValue::Single(s) => s.clone(),
+                    UciValue::List(l) => l.join(" "),
+                })
+        });
         let mut port = device.unwrap_or_default();
         if port.is_empty()
             || !port
@@ -223,8 +293,9 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         }
     }
 
-    /// Which CPUs do the network work: the frame engine's NAPI threads' and
-    /// RPS on the WAN port.
+    /// Which CPUs do the network work: the frame engine's NAPI threads', or
+    /// its interrupts' when it has no threads (softirq), and RPS on the WAN
+    /// port.
     pub fn steering(&self, dev: Option<&str>) -> Value {
         let mut napi: Vec<u32> = Vec::new();
         for pid in self.pids() {
@@ -234,28 +305,23 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             {
                 continue;
             }
-            for c in model::cpus_allowed(&self.read_or_empty(&format!("/proc/{pid}/status"))) {
-                if !napi.contains(&c) {
-                    napi.push(c);
-                }
-            }
+            napi.extend(model::cpus_allowed(
+                &self.read_or_empty(&format!("/proc/{pid}/status")),
+            ));
         }
-        let mut rps: Vec<u32> = Vec::new();
-        if let Some(dev) = dev {
-            for q in self.root.list(format!("/sys/class/net/{dev}/queues")) {
-                if q.starts_with("rx-") {
-                    for c in model::cpu_mask(
-                        &self.read_or_empty(&format!("/sys/class/net/{dev}/queues/{q}/rps_cpus")),
-                    ) {
-                        if !rps.contains(&c) {
-                            rps.push(c);
-                        }
-                    }
-                }
-            }
+        if napi.is_empty() {
+            napi = ethernet_irq_cpus(&self.root);
         }
-        napi.sort_unstable();
-        rps.sort_unstable();
+        let mut rps: Vec<u32> = dev.map_or_else(Vec::new, |dev| {
+            self.queues(dev, "rx-")
+                .iter()
+                .flat_map(|q| self.queue_cpus(dev, q, "rps_cpus"))
+                .collect()
+        });
+        for cpus in [&mut napi, &mut rps] {
+            cpus.sort_unstable();
+            cpus.dedup();
+        }
         json!({ "cpus": model::cpu_count(&self.read_or_empty("/proc/stat")), "napi": napi, "rps": rps })
     }
 
@@ -264,13 +330,10 @@ impl<R: Runner, C: Clock> Sys<R, C> {
     }
 
     fn irq_value(&self, i: Option<&Irq>) -> Value {
-        i.map_or(Value::Null, |i| {
-            let list = self
-                .read(&format!("/proc/irq/{}/effective_affinity_list", i.irq))
-                .or_else(|| self.read(&format!("/proc/irq/{}/smp_affinity_list", i.irq)))
-                .unwrap_or_default();
-            json!({ "irq": i.irq, "cpus": model::cpu_list(&list), "count": i.count })
-        })
+        i.map_or(
+            Value::Null,
+            |i| json!({ "irq": i.irq, "cpus": irq_cpus(&self.root, i.irq), "count": i.count }),
+        )
     }
 
     fn net_threads(&self) -> Vec<Value> {
@@ -296,7 +359,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
     }
 
     async fn rss_table(&self) -> Value {
-        let out = self.run("/usr/libexec/milkflint/ports", &["rss"]).await;
+        let out = self.text("/usr/libexec/milkflint/ports", &["rss"]).await;
         let dev = out.trim();
         let dev = if !dev.is_empty()
             && dev
@@ -307,7 +370,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         } else {
             "eth1"
         };
-        let text = self.run("/usr/sbin/ethtool", &["-x", dev]).await;
+        let text = self.text("/usr/sbin/ethtool", &["-x", dev]).await;
         model::rss_table(dev, &text).unwrap_or(Value::Null)
     }
 
@@ -368,11 +431,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             "eth_threads": if rings_napi { Vec::new() } else { eth.iter().map(|t| thread(Some(t))).collect() },
             "wifi": {
                 "irqs": irqs.iter().filter(|x| x.name.starts_with("mt79") || x.name.starts_with("mt76")).map(|i| {
-                    let mut v = json!({ "name": i.name });
-                    if let (Some(o), Value::Object(rest)) = (v.as_object_mut(), self.irq_value(Some(i))) {
-                        o.extend(rest);
-                    }
-                    v
+                    json!({ "name": i.name, "irq": i.irq, "cpus": irq_cpus(&self.root, i.irq), "count": i.count })
                 }).collect::<Vec<_>>(),
                 "threads": threads.iter().filter(|t| !name_of(t).starts_with("napi/mtk_eth-")).map(|t| thread(Some(&t))).collect::<Vec<_>>(),
             },
@@ -391,20 +450,10 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             {
                 continue;
             }
-            let mut qs: Vec<String> = self
-                .root
-                .list(format!("/sys/class/net/{dev}/queues"))
-                .into_iter()
-                .filter(|q| q.starts_with("rx-"))
-                .collect();
-            qs.sort_by_key(|q| q.get(3..).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
-            let mut queues: Vec<Vec<u32>> = qs
+            let mut queues: Vec<Vec<u32>> = self
+                .queues(&dev, "rx-")
                 .iter()
-                .map(|q| {
-                    model::cpu_mask(
-                        &self.read_or_empty(&format!("/sys/class/net/{dev}/queues/{q}/rps_cpus")),
-                    )
-                })
+                .map(|q| self.queue_cpus(&dev, q, "rps_cpus"))
                 .collect();
             // with mtk_eth's dsa_gro, the switch's ports hand on at their own first queues
             let dsa_gro = self
@@ -414,23 +463,13 @@ impl<R: Runner, C: Clock> Sys<R, C> {
                 for port in self.root.list("/sys/class/net") {
                     if self
                         .root
-                        .real_path(format!("/sys/class/net/{port}/lower_{dev}"))
-                        .is_some()
+                        .exists(format!("/sys/class/net/{port}/lower_{dev}"))
                     {
-                        for c in
-                            model::cpu_mask(&self.read_or_empty(&format!(
-                                "/sys/class/net/{port}/queues/rx-0/rps_cpus"
-                            )))
-                        {
-                            if !first.contains(&c) {
-                                first.push(c);
-                            }
-                        }
+                        first.extend(self.queue_cpus(&port, "rx-0", "rps_cpus"));
                     }
                 }
-            }
-            if let Some(first) = queues.first_mut() {
                 first.sort_unstable();
+                first.dedup();
             }
             out.push(json!({ "dev": dev, "queues": queues }));
         }
@@ -443,25 +482,12 @@ impl<R: Runner, C: Clock> Sys<R, C> {
             if !dev.starts_with("ifb") {
                 continue;
             }
-            let mut tx: Vec<String> = self
-                .root
-                .list(format!("/sys/class/net/{dev}/queues"))
-                .into_iter()
-                .filter(|q| {
-                    q.strip_prefix("tx-")
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                })
+            let queues: Vec<Vec<u32>> = self
+                .queues(&dev, "tx-")
+                .iter()
+                .map(|q| self.queue_cpus(&dev, q, "xps_cpus"))
                 .collect();
-            tx.sort_by_key(|q| q.get(3..).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
-            if tx.len() > 1 {
-                let queues: Vec<Vec<u32>> =
-                    tx.iter()
-                        .map(|q| {
-                            model::cpu_mask(&self.read_or_empty(&format!(
-                                "/sys/class/net/{dev}/queues/{q}/xps_cpus"
-                            )))
-                        })
-                        .collect();
+            if queues.len() > 1 {
                 out.push(json!({ "dev": dev, "queues": queues }));
             }
         }
@@ -512,30 +538,22 @@ impl<R: Runner, C: Clock> Sys<R, C> {
     }
 
     /// IPv4 neighbours with the kernel's reachability state.
-    pub fn neighbors(&self) -> Value {
-        let names: HashMap<i32, String> = self
-            .root
-            .list("/sys/class/net")
+    fn neighbors(&self, table: Vec<Neighbor>) -> Value {
+        let names = netlink::ifnames(&self.root);
+        let heard = bridge::heard(&self.root);
+        let list: Vec<Value> = table
             .into_iter()
             .filter_map(|n| {
-                let idx = self
-                    .read(&format!("/sys/class/net/{n}/ifindex"))?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                Some((idx, n))
-            })
-            .collect();
-        let list: Vec<Value> = netlink::neighbors(netlink::AF_INET)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|n| {
-                let dev = names.get(&n.ifindex).cloned();
+                let dev = names.get(&n.ifindex)?;
                 let mac = n.lladdr_text()?;
-                if dev.as_deref() == Some("lo") || mac == "00:00:00:00:00:00" || mac.is_empty() {
+                if dev == "lo" || mac == "00:00:00:00:00:00" || mac.is_empty() {
                     return None;
                 }
-                Some(json!({ "ip": n.dst.map(|ip| ip.to_string()), "mac": mac, "dev": dev, "state": n.state }))
+                Some(json!({
+                    "ip": n.dst?.to_string(), "mac": mac, "dev": dev, "state": n.state,
+                    "active": bridge::online(&n, &heard),
+                    "via_wifi": bridge::source(&n, &heard).is_some_and(|h| h.wireless),
+                }))
             })
             .collect();
         json!({ "neighbors": list })
@@ -555,10 +573,7 @@ impl<R: Runner, C: Clock> Sys<R, C> {
 
     // A command can fail after printing valid-looking output.
     async fn checked(&self, program: &str, args: &[&str]) -> Option<String> {
-        let cmd = Cmd::new(program)
-            .args(args.iter().copied())
-            .timeout(Duration::from_secs(10));
-        let out = self.runner.run(cmd).await.ok()?;
+        let out = self.output(program, args).await?;
         if !out.success() || out.truncated {
             return None;
         }
@@ -599,22 +614,23 @@ impl<R: Runner, C: Clock> Sys<R, C> {
         let same = same_installation(&state, &after);
         let sample = text.as_deref().and_then(counters).filter(|_| same);
         let mut out = if same { state } else { after };
-        if let Some(obj) = out.as_object_mut() {
-            let ok = sample.is_some();
-            let (hits, bytes) = sample.unwrap_or_default();
-            obj.extend([
-                ("counters_ok".to_owned(), json!(ok)),
-                ("hits".to_owned(), json!(hits)),
-                ("bytes".to_owned(), json!(bytes)),
-                (
-                    "dscp_learn".to_owned(),
-                    json!(self.kernel_flag("nf_conntrack", "dscp_learn")),
-                ),
-                (
-                    "dscp_restore".to_owned(),
-                    json!(self.kernel_flag("sch_cake", "dscp_restore")),
-                ),
-            ]);
+        let ok = sample.is_some();
+        let (hits, bytes) = sample.unwrap_or_default();
+        let (learn, restore) = (
+            self.kernel_flag("nf_conntrack", "dscp_learn"),
+            self.kernel_flag("sch_cake", "dscp_restore"),
+        );
+        for (name, value) in [
+            ("counters_ok", json!(ok)),
+            ("hits", json!(hits)),
+            ("bytes", json!(bytes)),
+            ("dscp_learn", json!(learn)),
+            ("dscp_restore", json!(restore)),
+        ] {
+            drop(
+                out.as_object_mut()
+                    .map(|o| o.insert(name.to_owned(), value)),
+            );
         }
         out
     }
@@ -643,15 +659,23 @@ impl<R: Runner, C: Clock> Sys<R, C> {
                 )
             })
             .collect();
+        let is_non_wan = |dev: &str| {
+            dev.starts_with("ifb")
+                || dev.starts_with("br-")
+                || dev.starts_with("wg_")
+                || dev.starts_with("ovpn_")
+                || dev.starts_with("tailscale")
+        };
         let wan = qdiscs
             .iter()
-            .find(|q| {
-                !q.get("dev")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .starts_with("ifb")
+            .filter_map(|q| q.get("dev").and_then(Value::as_str))
+            .find(|dev| !is_non_wan(dev))
+            .or_else(|| {
+                qdiscs
+                    .iter()
+                    .filter_map(|q| q.get("dev").and_then(Value::as_str))
+                    .find(|dev| !dev.starts_with("ifb"))
             })
-            .and_then(|q| q.get("dev").and_then(Value::as_str))
             .map(str::to_owned);
         let port = self.session_port(wan.as_deref());
         json!({ "qdiscs_ok": ok, "qdiscs": qdiscs, "steering": self.steering(port.as_deref()) })
@@ -677,44 +701,31 @@ fn milli(t: &Value) -> Value {
 }
 
 /// The `milkflint` object.
-pub fn objects<R: Runner + 'static, C: Clock + 'static>(sys: Sys<R, C>) -> Vec<Object> {
-    let sys = Arc::new(sys);
-    let for_neighbors = Arc::clone(&sys);
-    let for_stats = Arc::clone(&sys);
-    let for_sqm = Arc::clone(&sys);
-    let for_priorities = Arc::clone(&sys);
-    let for_rtt = Arc::clone(&sys);
-    let for_pipeline = Arc::clone(&sys);
-    let for_processes = sys;
+pub fn objects<R: Runner + 'static>(host: Host<R>) -> Vec<Object> {
+    let sys = Arc::new(Sys(host));
     vec![
         Object::new("milkflint")
-            .method("neighbors", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_neighbors);
-                async move { Ok::<_, HandlerError>(s.neighbors()) }
+            .method_on(&sys, "neighbors", NO_ARGS, |s, _, (): ()| async move {
+                let table = netlink::neighbors(netlink::AF_INET).or(Err(Status::NoData))?;
+                Ok(s.neighbors(table))
             })
-            .method("stats", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_stats);
-                async move { Ok::<_, HandlerError>(s.stats()) }
+            .method_on(&sys, "stats", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.stats())
             })
-            .method("sqm_status", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_sqm);
-                async move { Ok::<_, HandlerError>(s.sqm_status().await) }
+            .method_on(&sys, "sqm_status", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.sqm_status().await)
             })
-            .method("priorities", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_priorities);
-                async move { Ok::<_, HandlerError>(s.priority_status().await) }
+            .method_on(&sys, "priorities", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.priority_status().await)
             })
-            .method("cake_rtt", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_rtt);
-                async move { Ok::<_, HandlerError>(s.cake_rtt()) }
+            .method_on(&sys, "cake_rtt", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.cake_rtt())
             })
-            .method("pipeline", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_pipeline);
-                async move { Ok::<_, HandlerError>(s.pipeline().await) }
+            .method_on(&sys, "pipeline", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.pipeline().await)
             })
-            .method("processes", NO_ARGS, move |_: Call, (): ()| {
-                let s = Arc::clone(&for_processes);
-                async move { Ok::<_, HandlerError>(s.processes()) }
+            .method_on(&sys, "processes", NO_ARGS, |s, _, (): ()| async move {
+                Ok(s.processes())
             }),
     ]
 }

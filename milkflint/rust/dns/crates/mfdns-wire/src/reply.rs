@@ -13,11 +13,11 @@ pub const REPLY_MAX: usize = 512;
 
 /// The largest UDP answer the filter says it can take, in the OPT record of
 /// an answer it makes (the value the 2020 DNS flag day settled on).
-const UDP_PAYLOAD: u16 = 1232;
+pub(crate) const UDP_PAYLOAD: u16 = 1232;
 
 /// A compression pointer to the question's name, which always starts right
 /// after the header: every record written here is owned by that name.
-const QUESTION_NAME: [u8; 2] = [0xC0, 0x0C];
+pub(crate) const QUESTION_NAME: [u8; 2] = [0xC0, 0x0C];
 
 /// The option code of an Extended DNS Error (RFC 8914).
 const OPTION_EXTENDED_ERROR: u16 = 15;
@@ -181,12 +181,7 @@ impl Reply {
             self.record(&mut out, RecordType::SOA, &data)?;
         }
         if let Some(edns) = asked.echo.edns {
-            // the root, OPT, our payload size as the class, then extended
-            // rcode 0, version 0 and the flags as the time to live
-            out.put(&[0])?;
-            out.u16(RecordType::OPT.0)?;
-            out.u16(UDP_PAYLOAD)?;
-            out.put(&[0, 0, if edns.dnssec_ok() { 0x80 } else { 0 }, 0])?;
+            out.opt(edns)?;
             match self.extended_error {
                 None => out.u16(0)?,
                 Some(ExtendedError(code)) => {
@@ -219,13 +214,13 @@ impl Reply {
 }
 
 /// Appends to a buffer, refusing what does not fit.
-struct Writer<'b> {
-    buffer: &'b mut [u8],
-    used: usize,
+pub(crate) struct Writer<'b> {
+    pub(crate) buffer: &'b mut [u8],
+    pub(crate) used: usize,
 }
 
 impl Writer<'_> {
-    fn put(&mut self, bytes: &[u8]) -> Result<(), BufferTooSmall> {
+    pub(crate) fn put(&mut self, bytes: &[u8]) -> Result<(), BufferTooSmall> {
         let end = self.used.checked_add(bytes.len()).ok_or(BufferTooSmall)?;
         self.buffer
             .get_mut(self.used..end)
@@ -235,7 +230,17 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn u16(&mut self, value: u16) -> Result<(), BufferTooSmall> {
+    pub(crate) fn u16(&mut self, value: u16) -> Result<(), BufferTooSmall> {
         self.put(&value.to_be_bytes())
+    }
+
+    /// An OPT record up to its data's length: the root, OPT, our payload
+    /// size as the class, then extended rcode 0, version 0 and the flags
+    /// as the time to live.
+    pub(crate) fn opt(&mut self, edns: Edns) -> Result<(), BufferTooSmall> {
+        self.put(&[0])?;
+        self.u16(RecordType::OPT.0)?;
+        self.u16(UDP_PAYLOAD)?;
+        self.put(&[0, 0, if edns.dnssec_ok() { 0x80 } else { 0 }, 0])
     }
 }

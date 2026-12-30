@@ -184,6 +184,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_the_settings_page_is_told_of_the_rules() {
+        let text =
+            "@@||a.example^\n@@b.example\n||c.example^\n@@||d.example^$dnstype=A\nbad*.example\n";
+        let mut problems = Vec::new();
+        let parsed = parse_own_rules(text.as_bytes(), |line, why| problems.push((line, why)));
+        assert_eq!((parsed.report().lines, problems.len()), (5, 1));
+        assert_eq!(problems.first().map(|(line, _)| *line), Some(5));
+        // let through whole: not a host alone, nor one type, nor blocked
+        assert!(parsed.allows_subtree("a.example"));
+        for name in ["b.example", "c.example", "d.example", "e.example"] {
+            assert!(!parsed.allows_subtree(name), "{name}");
+        }
+    }
+
     /// The table's records as "name kind reach" lines, after checking it
     /// is the table the front will accept.
     fn records(rules: &OwnRules) -> Vec<String> {
@@ -218,6 +233,7 @@ mod tests {
                     *.wild.example\n\
                     0.0.0.0 one.example two.example\n\
                     address=/dnsmasq.example/#\n\
+                    server=/www.dnsmasq.example/#\n\
                     ||Upper.EXAMPLE^\n\
                     ||weighty.example^$important\n\
                     ||crlf.example^\r\n\
@@ -238,9 +254,10 @@ mod tests {
                 "upper.example Block Subtree",
                 "weighty.example Block Subtree",
                 "wild.example Block Descendants",
+                "www.dnsmasq.example Allow Subtree",
             ]
         );
-        assert_eq!((report.lines, report.rules), (14, 12));
+        assert_eq!((report.lines, report.rules), (15, 13));
         assert_eq!(report.not_taken(), 0);
         assert_eq!((report.over_limit, report.disabled), (0, 0));
     }

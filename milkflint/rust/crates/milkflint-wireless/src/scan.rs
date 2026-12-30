@@ -1,6 +1,5 @@
 //! Feature "wifi-scan": `milkflint.wifiscan`, a scan of nearby Wi-Fi
-//! networks and what the last one found. Replaces `features/wifi-scan/`
-//! (`rpcd.uc` and `bin/wifi-scan`).
+//! networks and what the last one found.
 //!
 //! The scan runs in the background as `/usr/libexec/milkflint/wifi-scan
 //! phy…` (this binary, [`scan_main`]): its radios leave their channel for
@@ -9,29 +8,28 @@
 //! `NL80211_SCAN_FLAG_AP` lets a beaconing access point scan and `FLUSH`
 //! empties the cache first, so only networks heard now are listed. It
 //! writes [`STATE`], which `results` reads.
-//!
-//! One difference on purpose: the scan asks for any network (an empty
-//! SSID). The plugin's nl80211 module sent its empty string with the NUL
-//! after it, a one-byte SSID no network has, so no access point answered
-//! the probes and only beacons were heard.
 
 pub mod model;
 
 use std::ffi::OsString;
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use milkflint_core::{names, uc, ucjson};
-use milkflint_sys::nl80211::{self, Nl80211, ScanEvent, ScanEvents};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
-use milkflint_ubus::{ArgType, HandlerError, Object, Policy};
-use serde::Deserialize;
+use milkflint_core::ucjson;
+use milkflint_sys::nl80211::{self, Bss, IFTYPE_AP, IfaceInfo, Nl80211, ScanEvent, ScanEvents};
+use milkflint_sys::{Cmd, Host, Root, Runner};
+use milkflint_ubus::{ArgType, HandlerError, NO_ARGS, Object, Policy};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::phy::{self, Kernel};
+use crate::{last_scan, reply, set};
 
 /// The last scan's state and results.
 pub const STATE: &str = "/tmp/milkflint/wifi-scan.json";
 /// A scan that hasn't finished by then died (it gives up after 30 s).
-const STALE_S: f64 = 60.0;
+const STALE_S: u64 = 60;
 /// How long a scan may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL: &str = "/usr/libexec/milkflint/wifi-scan";
@@ -47,216 +45,151 @@ pub struct StartArgs {
     pub phys: Option<Value>,
 }
 
-/// ucode's `time() - v` for a JSON value (text read as a number; NaN for
-/// none).
-fn age(now: i64, started: Option<&Value>) -> f64 {
-    #[allow(clippy::cast_precision_loss, reason = "ucode's own double arithmetic")]
-    let now = now as f64;
-    now - uc::plus(started).as_f64()
+fn is_running(s: &Map<String, Value>) -> bool {
+    s.get("state").and_then(Value::as_str) == Some("running")
 }
 
-fn running(s: Option<&Value>, now: i64) -> bool {
-    s.is_some_and(|s| {
-        s.get("state").and_then(Value::as_str) == Some("running")
-            && age(now, s.get("started")) < STALE_S
-    })
-}
-
-#[derive(Debug)]
-struct Scan<R, C> {
-    root: Root,
-    runner: R,
-    clock: C,
-}
-
-impl<R: Runner, C: Clock> Scan<R, C> {
-    fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
+/// The state lives in /tmp for this boot. Use elapsed time to decide
+/// when a scan is stale, even if NTP has since reset the wall clock.
+fn running<R>(host: &Host<R>, s: &Map<String, Value>) -> bool {
+    if !is_running(s) {
+        return false;
     }
-
-    /// Scans these radios from their access points, all at once.
-    fn start(&self, args: &StartArgs) -> Value {
-        let Some(phys) = args
-            .phys
-            .as_ref()
-            .and_then(Value::as_array)
-            .filter(|p| !p.is_empty() && p.len() <= 8)
-        else {
-            return json!({ "error": "invalid phys" });
-        };
-        let mut names = Vec::with_capacity(phys.len());
-        for p in phys {
-            let name = p.as_str().filter(|n| names::is_phy(n));
-            match name {
-                Some(n)
-                    if self
-                        .root
-                        .read_bytes(format!("/sys/class/ieee80211/{n}/index"))
-                        .ok()
-                        .flatten()
-                        .is_some() =>
-                {
-                    if names.iter().any(|seen| seen == n) {
-                        return json!({ "error": "invalid phys" });
-                    }
-                    names.push(n.to_owned());
-                }
-                _ => return json!({ "error": "invalid phy" }),
-            }
-        }
-        let now = self.now();
-        if running(self.root.read_json(STATE).as_ref(), now) {
-            return json!({ "error": "busy" });
-        }
-        let state = json!({ "state": "running", "started": now, "phys": phys });
-        if let Err(e) = self.root.write_json(STATE, &state, 0o644) {
-            tracing::error!("couldn't write {STATE}: {e}");
-            return json!({ "error": "couldn't save scan state" });
-        }
-        if let Err(e) = self.runner.start(Cmd::new(TOOL).args(&names)) {
-            tracing::error!("couldn't start the scan: {e}");
-            write_state(&self.root, &json!({ "state": "failed", "started": now }));
-            return json!({ "error": "couldn't start the scan" });
-        }
-        json!({ "started": true })
+    if let Some(at) = s.get("started_mono").and_then(Value::as_u64) {
+        return host
+            .clock
+            .monotonic()
+            .as_secs()
+            .checked_sub(at)
+            .is_some_and(|age| age < STALE_S);
     }
-
-    /// The last scan (state none, running, done or failed) and the clock.
-    fn results(&self) -> Result<Value, HandlerError> {
-        let now = self.now();
-        let mut s = self.root.read_json(STATE).unwrap_or(Value::Null);
-        if s.is_null() {
-            s = json!({ "state": "none" });
-        }
-        // the plugin set a property on what it read: an array took it and was
-        // answered (no table: rpcd's "no data"); anything else threw
-        if s.is_array() {
-            return Err(milkflint_ubus::Status::NoData.into());
-        }
-        let stale =
-            s.get("state").and_then(Value::as_str) == Some("running") && !running(Some(&s), now);
-        let obj = s
-            .as_object_mut()
-            .ok_or_else(|| HandlerError::unknown("the scan's state isn't an object"))?;
-        if stale {
-            let _: Option<Value> = obj.insert("state".to_owned(), json!("failed"));
-        }
-        let _: Option<Value> = obj.insert("now".to_owned(), json!(now));
-        Ok(s)
-    }
+    // A scan started by an older version has only the displayed time.
+    s.get("started")
+        .and_then(Value::as_i64)
+        .is_some_and(|at| host.now().abs_diff(at) < STALE_S)
 }
 
-fn write_state(root: &Root, state: &Value) {
-    if let Err(e) = root.write_json(STATE, state, 0o644) {
+/// Scans these radios from their access points, all at once.
+fn start(host: &Host<impl Runner>, args: &StartArgs) -> Result<Value, &'static str> {
+    let root = &host.root;
+    let phys = args.phys.as_ref().and_then(Value::as_array);
+    let phys = phys.filter(|p| (1..=8).contains(&p.len()));
+    let mut names: Vec<&str> = Vec::new();
+    for phy in phys.ok_or("invalid phys")? {
+        let phy = phy.as_str().filter(|p| phy::number(root, p).is_some());
+        let phy = phy.ok_or("invalid phy")?;
+        if names.contains(&phy) {
+            return Err("invalid phys");
+        }
+        names.push(phy);
+    }
+    let now = host.now();
+    if running(host, &last_scan(root, STATE)) {
+        return Err("busy");
+    }
+    let state = json!({
+        "state": "running", "started": now, "phys": names,
+        "started_mono": host.clock.monotonic().as_secs(),
+    });
+    root.write_json(STATE, &state, 0o644).map_err(|e| {
         tracing::error!("couldn't write {STATE}: {e}");
+        "couldn't save scan state"
+    })?;
+    if let Err(e) = host.runner.start(Cmd::new(TOOL).args(&names)) {
+        tracing::error!("couldn't start the scan: {e}");
+        let failed = json!({ "state": "failed", "started": now });
+        drop(root.write_json(STATE, &failed, 0o644));
+        return Err("couldn't start the scan");
     }
+    Ok(json!({ "started": true }))
+}
+
+/// The last scan (state none, running, done or failed) and the clock.
+fn results<R>(host: &Host<R>) -> Value {
+    let now = host.now();
+    let mut s = last_scan(&host.root, STATE);
+    if is_running(&s) && !running(host, &s) {
+        set(&mut s, "state", "failed");
+    }
+    drop(s.remove("started_mono"));
+    set(&mut s, "now", now);
+    Value::Object(s)
 }
 
 /// `milkflint.wifiscan`.
-pub fn objects_with<R: Runner + 'static, C: Clock + 'static>(
-    root: Root,
-    runner: R,
-    clock: C,
-) -> Vec<Object> {
-    let scan = Arc::new(Scan {
-        root,
-        runner,
-        clock,
-    });
+pub fn objects_with(host: Host<impl Runner + 'static>) -> Vec<Object> {
+    let host = Arc::new(host);
+    let ok = |v: Value| std::future::ready(Ok::<_, HandlerError>(v));
     vec![
         Object::new("milkflint.wifiscan")
-            .method_on(&scan, "start", START, |s, _, a: StartArgs| async move {
-                Ok::<_, HandlerError>(s.start(&a))
+            .method_on(&host, "start", START, move |h, _, a: StartArgs| {
+                ok(reply(start(&h, &a)))
             })
-            .method_on(
-                &scan,
-                "results",
-                milkflint_ubus::NO_ARGS,
-                |s, _, ()| async move { s.results() },
-            ),
+            .method_on(&host, "results", NO_ARGS, move |h, _, ()| ok(results(&h))),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner, SystemClock)
+    objects_with(Host::system())
 }
 
-/// A radio being scanned from.
-#[derive(Debug)]
+/// A radio being scanned from: its access point's channel, and how it went.
+#[derive(Debug, Default, Serialize)]
 struct Radio {
     phy: String,
-    wiphy: Option<u32>,
-    ifindex: Option<u32>,
-    fields: Map<String, Value>,
+    ifname: Option<String>,
+    band: Option<&'static str>,
+    mhz: Option<u32>,
+    width: Option<u32>,
+    center: Option<u32>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
-}
-
-impl Radio {
-    fn to_json(&self) -> Value {
-        let mut m = self.fields.clone();
-        let _: Option<Value> = m.insert("error".to_owned(), json!(self.error));
-        if let Some(d) = self.duration_ms {
-            let _: Option<Value> = m.insert("duration_ms".to_owned(), json!(d));
-        }
-        Value::Object(m)
-    }
+    #[serde(skip)]
+    wiphy: Option<u32>,
+    #[serde(skip)]
+    ifindex: Option<u32>,
 }
 
 /// The radios named, each with its access point (where one runs).
-fn radios(root: &Root, ifaces: &[nl80211::IfaceInfo], args: &[OsString]) -> Vec<Radio> {
-    args.iter()
-        .map(|arg| {
-            let phy = arg.to_string_lossy().into_owned();
-            let index = root
-                .read(format!("/sys/class/ieee80211/{phy}/index"))
-                .ok()
-                .flatten();
-            let index = index.as_deref().map_or("-1", uc::trim);
-            let wiphy = uc::to_number(index)
-                .as_i64()
-                .and_then(|w| u32::try_from(w).ok());
-            let ap = ifaces.iter().find(|i| {
-                wiphy.is_some()
-                    && i.wiphy == wiphy
-                    && i.iftype == Some(nl80211::IFTYPE_AP)
-                    && i.wiphy_freq.is_some_and(|f| f != 0)
-            });
-            let mut fields = Map::new();
-            for (k, v) in [
-                ("phy", json!(phy)),
-                ("ifname", json!(ap.and_then(|i| i.ifname.clone()))),
-                (
-                    "band",
-                    json!(ap.and_then(|i| i.wiphy_freq).and_then(model::band_of)),
-                ),
-                ("mhz", json!(ap.and_then(|i| i.wiphy_freq))),
-                (
-                    "width",
-                    json!(ap.and_then(|i| model::chan_width(i.channel_width))),
-                ),
-                ("center", json!(ap.and_then(|i| i.center_freq1))),
-            ] {
-                let _: Option<Value> = fields.insert(k.to_owned(), v);
-            }
-            Radio {
+fn radios(root: &Root, ifaces: &[IfaceInfo], args: &[OsString]) -> Vec<Radio> {
+    let radio = |arg: &OsString| {
+        let phy = arg.to_string_lossy().into_owned();
+        let wiphy = phy::number(root, &phy);
+        let runs = |i: &&IfaceInfo| {
+            wiphy.is_some()
+                && i.wiphy == wiphy
+                && i.iftype == Some(IFTYPE_AP)
+                && i.wiphy_freq.is_some_and(|f| f != 0)
+        };
+        let Some(ap) = ifaces.iter().find(runs) else {
+            return Radio {
                 phy,
-                wiphy,
-                ifindex: ap.and_then(|i| i.ifindex),
-                fields,
-                error: ap.is_none().then(|| "no access point running".to_owned()),
-                duration_ms: None,
-            }
-        })
-        .collect()
+                error: Some("no access point running".to_owned()),
+                ..Radio::default()
+            };
+        };
+        Radio {
+            phy,
+            ifname: ap.ifname.clone(),
+            band: ap.wiphy_freq.and_then(model::band_of),
+            mhz: ap.wiphy_freq,
+            width: model::chan_width(ap.channel_width),
+            center: ap.center_freq1,
+            wiphy,
+            ifindex: ap.ifindex,
+            ..Radio::default()
+        }
+    };
+    args.iter().map(radio).collect()
 }
 
 /// A refused scan's error: `busy` for the kernel's `EBUSY`, which the page
 /// explains (another scan, or a radar (DFS) channel the radio mustn't leave
 /// while it listens for radar); the error's text otherwise.
-fn trigger_error(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::ResourceBusy {
+fn trigger_error(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::ResourceBusy {
         "busy".to_owned()
     } else {
         nl80211::error_text(e)
@@ -272,8 +205,8 @@ enum Attempt {
 
 fn scan_radios(
     radios: &mut [Radio],
-    mut trigger: impl FnMut(u32) -> std::io::Result<()>,
-    mut next: impl FnMut(Duration) -> std::io::Result<Option<ScanEvent>>,
+    mut trigger: impl FnMut(u32) -> io::Result<()>,
+    mut next: impl FnMut(Duration) -> io::Result<Option<ScanEvent>>,
 ) {
     let start = Instant::now();
     let retry_window = Duration::from_secs(1);
@@ -285,7 +218,7 @@ fn scan_radios(
         let at = Instant::now();
         match trigger(index) {
             Ok(()) => pending.push((r, index, Attempt::Started(at))),
-            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                 pending.push((r, index, Attempt::Busy));
             }
             Err(e) => r.error = Some(trigger_error(&e)),
@@ -350,7 +283,7 @@ fn scan_radios(
 fn networks(
     radios: &mut [Radio],
     own: &[String],
-    mut dump: impl FnMut(u32) -> std::io::Result<Vec<nl80211::Bss>>,
+    mut dump: impl FnMut(u32) -> io::Result<Vec<Bss>>,
 ) -> Vec<Value> {
     let mut found = Map::new();
     for r in radios {
@@ -371,9 +304,8 @@ fn networks(
             let Some(n) = model::network(&bss, &r.phy) else {
                 continue;
             };
-            let key = n
-                .get("bssid")
-                .map_or_else(|| "null".to_owned(), |b| uc::template(Some(b)));
+            let bssid = n.get("bssid").and_then(Value::as_str);
+            let key = bssid.unwrap_or_default().to_owned();
             if own.contains(&key) {
                 continue;
             }
@@ -389,35 +321,35 @@ fn networks(
 /// `wifi-scan phy0 phy1`: scans the radios and writes [`STATE`]. Always
 /// succeeds (0): what went wrong is in the state, per radio.
 pub fn scan_main(args: &[OsString]) -> u8 {
-    let root = Root::system();
-    let clock = SystemClock;
-    let now = || i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX);
-    let started = now();
-    let mut nl = Nl80211::new();
+    // listen before triggering: a scan can end before a later listener would hear it
+    let events = ScanEvents::open().map(|mut events| move |left| events.next(left));
+    scan(&Host::system(), &mut Nl80211::new(), events, args);
+    0
+}
+
+fn scan<R>(
+    host: &Host<R>,
+    nl: &mut impl Kernel,
+    events: io::Result<impl FnMut(Duration) -> io::Result<Option<ScanEvent>>>,
+    args: &[OsString],
+) {
+    let started = host.now();
     let ifaces = nl.interfaces().unwrap_or_default();
     let own: Vec<String> = ifaces
         .iter()
-        .filter(|i| i.iftype == Some(nl80211::IFTYPE_AP))
+        .filter(|i| i.iftype == Some(IFTYPE_AP))
         .filter_map(|i| i.mac.map(nl80211::format_mac))
         .collect();
-    let mut radios = radios(&root, &ifaces, args);
-    // listen before triggering: a scan can end before a later listener would hear it
-    match ScanEvents::open() {
-        Ok(mut events) => {
+    let mut radios = radios(&host.root, &ifaces, args);
+    match events {
+        Ok(next) => {
             let flags = nl80211::SCAN_FLAG_AP | nl80211::SCAN_FLAG_FLUSH;
-            scan_radios(
-                &mut radios,
-                |i| nl.trigger_scan(i, flags),
-                |left| events.next(left),
-            );
+            scan_radios(&mut radios, |i| nl.trigger_scan(i, flags), next);
         }
         Err(e) => {
             tracing::error!("no scan events: {e}");
-            let msg = nl80211::error_text(&e);
-            for r in &mut radios {
-                if r.error.is_none() {
-                    r.error = Some(msg.clone());
-                }
+            for r in radios.iter_mut().filter(|r| r.error.is_none()) {
+                r.error = Some(nl80211::error_text(&e));
             }
         }
     }
@@ -425,12 +357,13 @@ pub fn scan_main(args: &[OsString]) -> u8 {
     let state = json!({
         "state": "done",
         "started": started,
-        "finished": now(),
-        "radios": radios.iter().map(Radio::to_json).collect::<Vec<_>>(),
+        "finished": host.now(),
+        "radios": radios,
         "networks": networks,
     });
-    write_state(&root, &state);
-    0
+    if let Err(e) = host.root.write_json(STATE, &state, 0o644) {
+        tracing::error!("couldn't write {STATE}: {e}");
+    }
 }
 
 /// `milkflintd dev-wifi-scan-fixture BSS.json [own-mac…]`, a dev check.
@@ -439,9 +372,9 @@ pub fn scan_main(args: &[OsString]) -> u8 {
 /// capability, information_elements: [{ type, data (base64) }] }]`, as
 /// exported from a test radio), with the
 /// state the scanner would write on stdout.
-pub fn fixture_main(args: &[OsString], out: &mut dyn std::io::Write) -> u8 {
+pub fn fixture_main(args: &[OsString], out: &mut dyn io::Write) -> u8 {
     use milkflint_core::b64;
-    use milkflint_sys::nl80211::{Bss, Ie, parse_mac};
+    use milkflint_sys::nl80211::{Ie, parse_mac};
     let Some((file, own)) = args.split_first() else {
         return 2;
     };
@@ -496,97 +429,213 @@ pub fn fixture_main(args: &[OsString], out: &mut dyn std::io::Write) -> u8 {
 
 #[cfg(test)]
 #[allow(
-    clippy::panic_in_result_fn,
-    clippy::let_underscore_must_use,
     clippy::arithmetic_side_effects,
     clippy::shadow_unrelated,
     reason = "tests"
 )]
 mod tests {
-    use super::*;
+    use milkflint_sys::nl80211::Ie;
     use milkflint_sys::{FakeClock, FakeRunner};
+    use milkflint_ubus::testing::Served;
 
-    fn scan() -> (tempfile::TempDir, Scan<FakeRunner, FakeClock>, FakeRunner) {
+    use super::*;
+    use crate::phy::testing::{FakeRadio, access_point};
+
+    const TOOL_RUN: &str = "/usr/libexec/milkflint/wifi-scan phy0 phy1";
+
+    fn host<R: Runner>(runner: R) -> (tempfile::TempDir, Host<R>, FakeClock) {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
-        for p in ["phy0", "phy1"] {
-            let f = root.path(format!("/sys/class/ieee80211/{p}/index"));
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, "0\n").unwrap();
+        for (phy, index) in [("phy0", "0\n"), ("phy1", "1\n")] {
+            root.mkdir_all(format!("/sys/class/ieee80211/{phy}"));
+            let path = root.path(format!("/sys/class/ieee80211/{phy}/index"));
+            std::fs::write(path, index).unwrap();
         }
-        std::fs::create_dir_all(root.path("/tmp")).unwrap();
-        let runner = FakeRunner::new();
         let clock = FakeClock::new(1000);
-        (
-            dir,
-            Scan {
-                root,
-                runner: runner.clone(),
-                clock,
-            },
-            runner,
-        )
+        (dir, Host::new(root, runner, clock.clone()), clock)
     }
 
-    #[test]
-    fn starting() {
-        let (_dir, s, runner) = scan();
-        let start = |v: Value| s.start(&StartArgs { phys: Some(v) });
-        assert_eq!(start(json!([])), json!({ "error": "invalid phys" }));
+    type Next = fn(Duration) -> io::Result<Option<ScanEvent>>;
+
+    fn state(host: &Host<impl Runner>, text: &str) {
+        host.root.mkdir_all("/tmp/milkflint");
+        std::fs::write(host.root.path(STATE), text).unwrap();
+    }
+
+    fn args(phys: Value) -> StartArgs {
+        StartArgs { phys: Some(phys) }
+    }
+
+    #[tokio::test]
+    async fn starting() {
+        let runner = FakeRunner::new();
+        let (_dir, host, _) = host(runner.clone());
+        let bus = Served::new(objects_with(host)).await.unwrap();
+        let call = async |method: &str, args: Value| {
+            let reply = bus.call("milkflint.wifiscan", method, args).await;
+            reply.unwrap()
+        };
+        for (phys, error) in [
+            (json!([]), "invalid phys"),
+            (json!(["phy0", "phy0"]), "invalid phys"),
+            (json!(vec!["phy0"; 9]), "invalid phys"),
+            (json!(["phy9"]), "invalid phy"),
+            (json!(["phy0; reboot"]), "invalid phy"),
+            (json!([0]), "invalid phy"),
+        ] {
+            let reply = call("start", json!({ "phys": phys })).await;
+            assert_eq!(reply, json!({ "error": error }), "{phys}");
+        }
+        let none = call("start", json!({})).await;
+        assert_eq!(none, json!({ "error": "invalid phys" }));
         assert_eq!(
-            start(json!(["phy0", "phy0"])),
-            json!({ "error": "invalid phys" })
+            call("results", json!({})).await,
+            json!({ "state": "none", "now": 1000 })
         );
+        let both = json!({ "phys": ["phy0", "phy1"] });
         assert_eq!(
-            start(json!(vec!["phy0"; 9])),
-            json!({ "error": "invalid phys" })
+            call("start", both.clone()).await,
+            json!({ "started": true })
         );
-        assert_eq!(start(json!(["phy9"])), json!({ "error": "invalid phy" }));
-        assert_eq!(
-            start(json!(["phy0; reboot"])),
-            json!({ "error": "invalid phy" })
-        );
-        assert_eq!(start(json!([0])), json!({ "error": "invalid phy" }));
-        assert_eq!(
-            s.start(&StartArgs::default()),
-            json!({ "error": "invalid phys" })
-        );
-        assert_eq!(start(json!(["phy0", "phy1"])), json!({ "started": true }));
         let seen: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
-        assert_eq!(seen, ["/usr/libexec/milkflint/wifi-scan phy0 phy1"]);
-        assert_eq!(start(json!(["phy0"])), json!({ "error": "busy" }));
+        assert_eq!(seen, [TOOL_RUN]);
+        assert_eq!(call("start", both).await, json!({ "error": "busy" }));
         assert_eq!(
-            s.results().unwrap(),
+            call("results", json!({})).await,
             json!({ "state": "running", "started": 1000, "phys": ["phy0", "phy1"], "now": 1000 })
         );
     }
 
     #[test]
-    fn stale_and_odd_states() {
-        let (_dir, s, _) = scan();
-        std::fs::create_dir_all(s.root.path("/tmp/milkflint")).unwrap();
+    fn wall_clock_steps_neither_end_a_live_scan_nor_revive_a_dead_one() {
+        let runner = FakeRunner::new();
+        let (_dir, host, clock) = host(runner.clone());
+        let phys = args(json!(["phy0"]));
+        assert!(start(&host, &phys).is_ok());
+        for now in [10_000, 25] {
+            clock.set_wall(now);
+            assert_eq!(results(&host)["state"], "running");
+            assert_eq!(start(&host, &phys), Err("busy"));
+        }
+        assert_eq!(runner.seen().len(), 1);
+        clock.advance(Duration::from_secs(60));
+        clock.set_wall(1000);
+        assert_eq!(results(&host)["state"], "failed");
+        assert!(start(&host, &phys).is_ok());
+    }
+
+    #[test]
+    fn a_scan_that_died_is_over_after_a_minute() {
+        let (_dir, host, clock) = host(FakeRunner::new());
+        assert!(start(&host, &args(json!(["phy0"]))).is_ok());
+        clock.advance(Duration::from_secs(59));
+        assert_eq!(results(&host)["state"], "running");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(results(&host)["state"], "failed");
+        // the clock set back doesn't bring it back
+        clock.set_wall(500);
+        assert_eq!(results(&host)["state"], "failed");
+        clock.set_wall(995);
+        assert_eq!(results(&host)["state"], "failed");
+        // A pending scan written before an upgrade only has wall time.
+        state(&host, r#"{ "state": "running", "started": 1000 }"#);
+        assert_eq!(results(&host)["state"], "running");
+        for odd in ["[1]", "not json", "\"x\""] {
+            state(&host, odd);
+            assert_eq!(results(&host)["state"], "none", "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_cant_start_can_be_tried_again() {
+        let runner = FakeRunner::new().fail_start(io::ErrorKind::NotFound);
+        let (_dir, host, _) = host(runner);
+        let phys = args(json!(["phy0"]));
+        assert_eq!(start(&host, &phys), Err("couldn't start the scan"));
+        assert_eq!(results(&host)["state"], "failed");
+        let host = Host::new(host.root, FakeRunner::new(), FakeClock::new(1001));
+        assert!(start(&host, &phys).is_ok());
+    }
+
+    #[test]
+    fn a_scan_that_cant_be_recorded_isnt_started() {
+        let runner = FakeRunner::new();
+        let (_dir, host, _) = host(runner.clone());
+        host.root.mkdir_all("/tmp");
+        std::fs::write(host.root.path("/tmp/milkflint"), "in the way").unwrap();
         assert_eq!(
-            s.results().unwrap(),
-            json!({ "state": "none", "now": 1000 })
+            start(&host, &args(json!(["phy0"]))),
+            Err("couldn't save scan state")
         );
-        s.root
-            .write_atomic(STATE, br#"{"state":"running","started":"900"}"#, 0o644)
-            .unwrap();
+        assert_eq!(runner.seen().len(), 0);
+        // nor does the scan itself fall over it
+        scan(&host, &mut FakeRadio::new(), Ok(|_| Ok(None)), &[]);
+    }
+
+    fn bss(last: u8, signal_mbm: i32) -> Bss {
+        Bss {
+            bssid: Some([2, 0, 0, 0, 0, last]),
+            frequency: Some(5180),
+            signal_mbm: Some(signal_mbm),
+            information_elements: Some(vec![Ie {
+                kind: 0,
+                data: b"Next door".to_vec(),
+            }]),
+            ..Bss::default()
+        }
+    }
+
+    #[test]
+    fn a_scan_from_its_radio_to_the_page() {
+        let mut nl = FakeRadio::new();
+        let (_dir, host, _) = host(nl.clone());
+        let own = Bss {
+            bssid: access_point().mac,
+            ..bss(0, -1000)
+        };
+        let elsewhere = Bss {
+            frequency: Some(60_000),
+            ..bss(9, -1000)
+        };
+        // the strongest of a network's records counts
+        nl.air().heard = vec![bss(1, -7000), bss(1, -5000), bss(1, -9000), own, elsewhere];
+        let mut events = [
+            Ok(Some(ScanEvent::Done(Some(0)))),
+            Ok(Some(ScanEvent::Done(Some(1)))),
+        ]
+        .into_iter();
+        let next = |_| events.next().unwrap();
+        let phys = [OsString::from("phy1"), OsString::from("phy0")];
+        scan(&host, &mut nl, Ok(next), &phys);
+        assert_eq!(nl.air().asked, ["scan 7 6", "results 7"]);
+        let mut s = results(&host);
+        let took = s["radios"][0].as_object_mut().unwrap();
+        assert!(took.remove("duration_ms").unwrap().is_u64());
         assert_eq!(
-            s.results().unwrap(),
-            json!({ "state": "failed", "started": "900", "now": 1000 })
+            s["radios"],
+            json!([
+                { "phy": "phy1", "ifname": "phy1-ap0", "band": "5g", "mhz": 5180, "width": 80, "center": 5210, "error": null },
+                { "phy": "phy0", "ifname": null, "band": null, "mhz": null, "width": null, "center": null,
+                  "error": "no access point running" }
+            ])
         );
-        s.root
-            .write_atomic(STATE, br#"{"state":"running","started":"950"}"#, 0o644)
-            .unwrap();
-        assert_eq!(s.results().unwrap()["state"], "running");
-        s.root.write_atomic(STATE, b"[1]", 0o644).unwrap();
-        assert!(s.results().is_err());
-        s.root.write_atomic(STATE, b"not json", 0o644).unwrap();
+        let networks = s["networks"].as_array().unwrap();
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0]["bssid"], "02:00:00:00:00:01");
+        assert_eq!(networks[0]["ssid"], "Next door");
+        assert_eq!(networks[0]["signal"], -50);
         assert_eq!(
-            s.results().unwrap(),
-            json!({ "state": "none", "now": 1000 })
+            (&s["state"], &s["finished"]),
+            (&json!("done"), &json!(1000))
         );
+
+        // without the kernel's events there's no scan to wait for
+        let deaf: io::Result<Next> = Err(io::Error::from_raw_os_error(2));
+        scan(&host, &mut nl, deaf, &phys);
+        let s = results(&host);
+        assert_eq!(s["radios"][0]["error"], "No such file or directory");
+        assert_eq!(s["radios"][1]["error"], "no access point running");
+        assert_eq!(nl.air().asked.len(), 2);
     }
 
     fn radio(index: u32) -> Radio {
@@ -594,19 +643,22 @@ mod tests {
             phy: format!("phy{index}"),
             wiphy: Some(index),
             ifindex: Some(index),
-            fields: Map::new(),
-            error: None,
-            duration_ms: None,
+            ..Radio::default()
         }
+    }
+
+    fn busy() -> io::Error {
+        io::ErrorKind::ResourceBusy.into()
     }
 
     #[test]
     fn an_old_scan_completion_can_only_start_the_retry() {
-        let mut radios = [radio(1), radio(2), radio(3)];
+        let mut radios = [radio(1), radio(2), radio(3), radio(4)];
         let mut calls = Vec::new();
         let mut events = [
             ScanEvent::Done(Some(2)),
             ScanEvent::Aborted(Some(1)),
+            ScanEvent::Done(Some(4)),
             ScanEvent::Done(Some(1)),
         ]
         .into_iter();
@@ -614,19 +666,23 @@ mod tests {
             &mut radios,
             |i| {
                 calls.push(i);
-                match i {
-                    1 if calls.len() == 1 => Err(std::io::ErrorKind::ResourceBusy.into()),
-                    3 => Err(std::io::ErrorKind::InvalidInput.into()),
+                match (i, calls.len()) {
+                    // 4 is busy twice: another program scans from it
+                    (1, 1) | (4, _) => Err(busy()),
+                    (3, _) => Err(io::ErrorKind::InvalidInput.into()),
                     _ => Ok(()),
                 }
             },
             |_| Ok(events.next()),
         );
-        assert_eq!(calls, [1, 2, 3, 1]);
+        assert_eq!(calls, [1, 2, 3, 4, 1, 4]);
         assert_eq!(events.len(), 0);
-        assert!(radios[0].duration_ms.is_some() && radios[0].error.is_none());
-        assert!(radios[1].duration_ms.is_some() && radios[1].error.is_none());
-        assert!(radios[2].error.is_some());
+        let done = |r: &Radio| r.duration_ms.is_some() && r.error.is_none();
+        assert!(done(&radios[0]) && done(&radios[1]));
+        // any other refusal is the answer, in its own words
+        let refused = trigger_error(&io::ErrorKind::InvalidInput.into());
+        assert_eq!(radios[2].error, Some(refused));
+        assert_eq!(radios[3].error.as_deref(), Some("busy"));
     }
 
     #[test]
@@ -635,19 +691,13 @@ mod tests {
         let mut events = [ScanEvent::Done(Some(2)), ScanEvent::Aborted(Some(3))].into_iter();
         scan_radios(
             &mut radios,
-            |i| {
-                if i == 1 {
-                    Err(std::io::ErrorKind::ResourceBusy.into())
-                } else {
-                    Ok(())
-                }
-            },
+            |i| if i == 1 { Err(busy()) } else { Ok(()) },
             |_| Ok(events.next()),
         );
         let mut calls = Vec::new();
         let found = networks(&mut radios, &[], |i| {
             calls.push(i);
-            Err(std::io::Error::other("dump failed"))
+            Err(io::Error::other("dump failed"))
         });
         assert_eq!(found.len(), 0);
         assert_eq!(calls, [2]);
@@ -658,41 +708,51 @@ mod tests {
     }
 
     #[test]
-    fn failed_launch_allows_immediate_retry() {
-        let (_dir, mut s, _) = scan();
-        let args = StartArgs {
-            phys: Some(json!(["phy0"])),
-        };
-        s.runner = FakeRunner::new().fail_start(std::io::ErrorKind::NotFound);
-        assert!(s.start(&args).get("error").is_some());
-        assert_eq!(s.results().unwrap()["state"], "failed");
-        s.runner = FakeRunner::new();
-        assert_eq!(s.start(&args)["started"], true);
-    }
-
-    #[test]
-    fn unrecordable_scans_do_not_launch() {
-        let (_dir, s, runner) = scan();
-        std::fs::write(s.root.path("/tmp/milkflint"), "blocked").unwrap();
-        let reply = s.start(&StartArgs {
-            phys: Some(json!(["phy0"])),
-        });
-        assert!(reply.get("error").is_some());
-        assert_eq!(runner.seen().len(), 0);
+    fn a_lost_connection_ends_the_wait() {
+        let mut radios = [radio(1), radio(2)];
+        let lost = || io::Error::from_raw_os_error(105);
+        scan_radios(&mut radios, |_| Ok(()), |_| Err(lost()));
+        for r in radios {
+            assert_eq!(r.error, Some(nl80211::error_text(&lost())));
+        }
     }
 
     #[test]
     fn a_busy_radio_is_named_for_the_page() {
         // EBUSY: another scan, or a radar channel the radio mustn't leave
-        assert_eq!(
-            trigger_error(&std::io::Error::from_raw_os_error(16)),
-            "busy"
-        );
+        assert_eq!(trigger_error(&io::Error::from_raw_os_error(16)), "busy");
         // anything else keeps the kernel's words, without "(os error N)"
-        assert_eq!(
-            trigger_error(&std::io::Error::from_raw_os_error(19)),
-            nl80211::error_text(&std::io::Error::from_raw_os_error(19))
-        );
-        assert!(!trigger_error(&std::io::Error::from_raw_os_error(19)).contains("os error"));
+        let gone = io::Error::from_raw_os_error(19);
+        assert_eq!(trigger_error(&gone), nl80211::error_text(&gone));
+        assert!(!trigger_error(&gone).contains("os error"));
+    }
+
+    #[test]
+    fn a_kernel_without_wifi_is_said() {
+        // off the router's own files, in the container the tests run in
+        if std::env::var_os("MILKFLINT_LINUX").is_none() {
+            return;
+        }
+        assert_eq!(scan_main(&["phy0".into()]), 0);
+        let s = last_scan(&Root::system(), STATE);
+        assert_eq!(s["radios"][0]["error"], "no access point running");
+        assert_eq!(s["networks"], json!([]));
+    }
+
+    #[test]
+    fn the_dev_check_reads_networks_from_a_file() {
+        let run = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let mut out = Vec::new();
+            let code = fixture_main(&args, &mut out);
+            (code, serde_json::from_slice(&out).unwrap_or(Value::Null))
+        };
+        assert_eq!(run(&[]), (2, Value::Null));
+        assert_eq!(run(&["/nonexistent"]), (1, Value::Null));
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+        let (code, state) = run(&[&format!("{data}wifi-scan-bss.json"), "02:00:00:00:EE:00"]);
+        let want = std::fs::read_to_string(format!("{data}wifi-scan-ucode.json")).unwrap();
+        let want: Value = serde_json::from_str(&want).unwrap();
+        assert_eq!((code, &state["networks"]), (0, &want["networks"]));
     }
 }

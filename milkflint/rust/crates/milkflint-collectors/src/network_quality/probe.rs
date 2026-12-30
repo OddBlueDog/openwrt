@@ -15,9 +15,7 @@
 //!
 //! As the ucode probe measured: pings by `/bin/ping -c 1 -W <s>` (busybox's
 //! own round-trip time, read from its output), DNS lookups as ucode's
-//! `resolv` module made them (one `A` question with EDNS0, asked again
-//! after a second, given up after two; the time from asking to the answer),
-//! here natively over a UDP socket instead of in ucode.
+//! `resolv` module made them (`lookup.rs`).
 //!
 //! An encrypted DNS server is known by its host name, looked up where
 //! dnsproxy looks it up: at its bootstrap servers. The router's own DNS goes
@@ -25,31 +23,30 @@
 //! names. A server or a route whose address isn't known isn't asked, and a
 //! sample has no time for it (nor for the main server: `dns_asked` is false).
 //! `null` is one that didn't answer.
-//!
-//! For tests: `NETQUALITY_PING` (a program standing in for ping),
-//! `NETQUALITY_STATE`, `NETQUALITY_HISTORY`, `NETQUALITY_HISTORY_RAM`
-//! (where it writes).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt as _;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use milkflint_core::{uc, ucjson};
 use milkflint_sys::tz;
-use milkflint_sys::uci::{Package, Uci};
-use milkflint_sys::{Clock, Cmd, Root, Runner, kept};
+use milkflint_sys::uci::{self, Package};
+use milkflint_sys::{Cmd, Host, Root, Runner, kept};
 use serde_json::{Map, Value, json};
-use tokio::net::UdpSocket;
 use tracing::warn;
 
 use super::dns;
-use super::dns_path::{DNSPROXY_PORT, DnsPath, Lookups, Target, bootstrap_servers};
+use super::dns_path::{DNSPROXY_PORT, DnsPath, Forward, Lookups, Target, bootstrap_servers};
 use super::icmp;
+use super::lookup::{dns_lookup, question_id, resolve};
 use super::model::{
     self, PATH_EVERY, QUARTER, RESOLVE_EVERY, RESOLVE_RETRY, ROUTE_EVERY, Settings,
 };
+use crate::append;
+use crate::told::Told;
 
 /// Where the probe keeps its files.
 pub const DIR: &str = "/tmp/milkflint";
@@ -69,37 +66,10 @@ pub const CARRIED: &str = "last-hour.json";
 /// How old the newest carried sample may be to be taken back: the hour, and
 /// the minutes a flash and the first boot take.
 const CARRIED_MAX_AGE: i64 = 3600 + 15 * 60;
+/// The clock was set when it moved this many seconds more or less than the
+/// time that went by.
+const CLOCK_SET: u64 = 60;
 const PING: &str = "/bin/ping";
-/// A DNS lookup's whole time, and when it's asked again (resolv's
-/// `timeout: 2000` with its two tries).
-const DNS_TIMEOUT: Duration = Duration::from_millis(2000);
-const DNS_TRIES: u32 = 2;
-
-/// Where it reads and writes (the environment's overrides for tests).
-#[derive(Debug, Clone)]
-pub struct Paths {
-    /// The samples' file.
-    pub state: String,
-    /// The day files' folder on the router's storage.
-    pub history: String,
-    /// The day files' folder in RAM.
-    pub history_ram: String,
-    /// The ping program.
-    pub ping: String,
-}
-
-impl Paths {
-    /// The router's, or the test environment's.
-    pub fn from_env() -> Self {
-        let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
-        Self {
-            state: var("NETQUALITY_STATE", STATE),
-            history: var("NETQUALITY_HISTORY", HISTORY),
-            history_ram: var("NETQUALITY_HISTORY_RAM", HISTORY_RAM),
-            ping: var("NETQUALITY_PING", PING),
-        }
-    }
-}
 
 /// An address looked up: kept when a later lookup fails, so a DNS fault
 /// shows in the DNS probe, not as routes lost.
@@ -145,14 +115,20 @@ fn uci_stamp(root: &Root, pkg: &str) -> UciStamp {
     )
 }
 
-fn f64_to_value(ms: Option<f64>) -> Value {
-    ms.and_then(serde_json::Number::from_f64)
-        .map_or(Value::Null, Value::Number)
+/// Whether there are day files in `dir`.
+pub(super) fn has_days(root: &Root, dir: &str) -> bool {
+    root.list(dir).iter().any(|n| {
+        Path::new(n)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    })
 }
 
-/// A whole number for the time and counts it keeps.
-fn secs(clock: &impl Clock) -> i64 {
-    i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX)
+/// Whether the day files are kept on the router's storage
+/// (`milkflint.logs.persist_netquality`). They stay where they are while
+/// the settings can't be read.
+pub(super) fn on_storage(root: &Root) -> bool {
+    kept::chosen_since(root, "persist_netquality", || has_days(root, HISTORY))
 }
 
 /// The last hour a sysupgrade carried over ([`CARRIED`]): read once, as the
@@ -160,15 +136,15 @@ fn secs(clock: &impl Clock) -> i64 {
 /// sample is recent, so a copy left behind can't bring back an old hour, and
 /// while Network Quality is kept after a restart. An earlier image's flash
 /// carried it either way: with the switch off it's removed unread.
-fn carried(root: &Root, paths: &Paths, now: i64) -> Value {
-    let path = format!("{}/{CARRIED}", paths.history);
+fn carried(root: &Root, now: i64) -> Value {
+    let path = format!("{HISTORY}/{CARRIED}");
     let Some(text) = root.read(&path).ok().flatten() else {
         return Value::Null;
     };
     if let Err(e) = std::fs::remove_file(root.path(&path)) {
         warn!("{path}: {e}");
     }
-    if !kept::chosen_since(root, "persist_netquality") {
+    if !on_storage(root) {
         return Value::Null;
     }
     let prev: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -200,26 +176,38 @@ fn move_days(root: &Root, from: &str, to: &str) -> std::io::Result<usize> {
     moved
 }
 
+/// A round's times, in ms (`null`: no answer).
+struct Times {
+    /// When, epoch seconds.
+    t: i64,
+    gateway: Value,
+    internet: Value,
+    /// Each DNS server's that was asked.
+    servers: Map<String, Value>,
+    /// The routes', when they were due.
+    routes: Option<Value>,
+}
+
 /// The probe and what it carries from round to round.
 #[derive(Debug)]
-pub struct Probe<R, C> {
-    root: Root,
-    runner: R,
-    clock: C,
-    paths: Paths,
+pub struct Probe<R> {
+    host: Host<R>,
     /// The nameservers (tests); `None`: `/etc/resolv.conf`'s.
     nameservers: Option<Vec<SocketAddr>>,
     dns_path: DnsPath,
     path: Option<Lookups>,
     path_at: i64,
     settings_cache: Option<(UciStamp, Settings)>,
-    dnsproxy_cache: Option<(UciStamp, Option<Package>)>,
+    dnsproxy_cache: Option<(UciStamp, Option<Arc<Package>>)>,
     addrs: HashMap<String, Addr>,
     /// Pre-serialized `ucjson` strings for the last hour's samples (O(1) per
     /// round instead of re-cloning and re-formatting all 720 samples every 5 s).
     samples: VecDeque<String>,
     samples_bytes: usize,
     state_buf: String,
+    state_told: Told,
+    /// The last round's time, by the clock and by the steady one.
+    last: Option<(i64, i64)>,
     minute: Option<i64>,
     minute_rounds: Vec<Value>,
     gw_addr: Option<Value>,
@@ -228,30 +216,30 @@ pub struct Probe<R, C> {
     quarter: Option<i64>,
     quarter_minutes: Vec<Value>,
     /// The day files' folder now (`None` before the first minute).
-    history_dir: Option<String>,
+    history_dir: Option<&'static str>,
     /// The folder the other one's day files were last moved into: until a
     /// move there works, it's tried again each minute.
-    moved_to: Option<String>,
-    history_dir_ready: bool,
+    moved_to: Option<&'static str>,
     last_pruned: Option<(String, i64)>,
     native_icmp: bool,
     icmp_id: u16,
     icmp_seq: u16,
 }
 
-impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
+impl<R: Runner + 'static> Probe<R> {
     /// A probe carrying on from the last run's samples (a restart of the
     /// service), or from those a sysupgrade carried over ([`CARRIED`]), and
     /// from its gateway if it answered.
-    pub fn new(root: Root, runner: R, clock: C, paths: Paths) -> Self {
-        let prev: Value = root
-            .read(&paths.state)
+    pub fn new(host: Host<R>) -> Self {
+        let prev: Value = host
+            .root
+            .read(STATE)
             .ok()
             .flatten()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
         let prev = if prev.is_null() {
-            carried(&root, &paths, secs(&clock))
+            carried(&host.root, host.now())
         } else {
             prev
         };
@@ -275,10 +263,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             _ => (None, false),
         };
         Self {
-            root,
-            runner,
-            clock,
-            paths,
+            host,
             nameservers: None,
             dns_path: DnsPath::default(),
             path: None,
@@ -289,6 +274,8 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             samples,
             samples_bytes,
             state_buf: String::new(),
+            state_told: Told::default(),
+            last: None,
             minute: None,
             minute_rounds: Vec::new(),
             gw_addr,
@@ -298,7 +285,6 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             quarter_minutes: Vec::new(),
             history_dir: None,
             moved_to: None,
-            history_dir_ready: false,
             last_pruned: None,
             native_icmp: false,
             icmp_id: question_id(),
@@ -325,45 +311,40 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     /// Loads `milkflint.netquality`, reusing the parsed settings when the
     /// underlying UCI files have not changed.
     fn settings(&mut self) -> Settings {
-        let stamp = uci_stamp(&self.root, "milkflint");
+        let stamp = uci_stamp(&self.host.root, "milkflint");
+        // (settings that can't be read don't say that they are the defaults)
         if let Some((cached_stamp, cached)) = &self.settings_cache
-            && *cached_stamp == stamp
+            && (*cached_stamp == stamp
+                || uci::unreadable(&self.host.root, &["milkflint"]).is_some())
         {
             return cached.clone();
         }
-        let uci = Uci::new(self.root.clone());
-        let milkflint = uci.load("milkflint").ok().flatten();
+        let milkflint = self.host.uci("milkflint");
         let mut s =
             Settings::from_section(milkflint.as_ref().and_then(|p| p.section("netquality")));
-        s.persist = kept::chosen_in(milkflint.as_ref(), "persist_netquality");
+        s.persist = on_storage(&self.host.root);
         self.settings_cache = Some((stamp, s.clone()));
         s
     }
 
-    /// Loads UCI `dnsproxy` only when needed, cached by file metadata.
-    fn dnsproxy_pkg(&mut self) -> Option<&Package> {
-        let stamp = uci_stamp(&self.root, "dnsproxy");
-        let stale = self
-            .dnsproxy_cache
-            .as_ref()
-            .is_none_or(|(cached_stamp, _)| *cached_stamp != stamp);
-        if stale {
-            let pkg = Uci::new(self.root.clone()).load("dnsproxy").ok().flatten();
-            self.dnsproxy_cache = Some((stamp, pkg));
+    /// UCI `dnsproxy`, parsed again only when its files have changed.
+    fn dnsproxy(&mut self) -> Option<Arc<Package>> {
+        let stamp = uci_stamp(&self.host.root, "dnsproxy");
+        if let Some((cached_stamp, cached)) = &self.dnsproxy_cache
+            && *cached_stamp == stamp
+        {
+            return cached.clone();
         }
-        self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
-    }
-
-    /// One ping's round-trip time in ms, `null` when nothing answered.
-    async fn ping(&self, host: Option<&str>, timeout: u64) -> Value {
-        ping(&self.runner, &self.paths.ping, host, timeout).await
+        let pkg = self.host.uci("dnsproxy").map(Arc::new);
+        self.dnsproxy_cache = Some((stamp, pkg.clone()));
+        pkg
     }
 
     /// The router's own nameservers.
     fn nameservers(&self) -> Vec<SocketAddr> {
         self.nameservers
             .clone()
-            .unwrap_or_else(|| dns::nameservers(&self.root.read_or_empty("/etc/resolv.conf")))
+            .unwrap_or_else(|| dns::nameservers(&self.host.root.read_or_empty("/etc/resolv.conf")))
     }
 
     /// The address kept for a host name.
@@ -375,7 +356,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     /// the last time, a minute after a failure. `bootstrap`: servers to ask
     /// before the router's own. Whether any were due.
     async fn look_up(&mut self, hosts: Vec<String>, bootstrap: Vec<SocketAddr>) -> bool {
-        let now = secs(&self.clock);
+        let now = self.host.now();
         let due: HashSet<String> = hosts
             .into_iter()
             .filter(|h| self.addrs.get(h).is_none_or(|c| c.due(now)))
@@ -393,7 +374,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             }));
         }
         while let Some(Ok((host, found))) = set.join_next().await {
-            let next = secs(&self.clock).saturating_add(if found.is_some() {
+            let next = self.host.now().saturating_add(if found.is_some() {
                 RESOLVE_EVERY
             } else {
                 RESOLVE_RETRY
@@ -417,67 +398,48 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
 
     /// The DNS servers devices' lookups go to, the main one first.
     async fn dns_targets(&mut self, s: &Settings) -> Vec<Target> {
-        let now = secs(&self.clock);
-        if self.path.is_none()
-            || now.saturating_sub(self.path_at) >= PATH_EVERY
-            || now < self.path_at
-        {
-            self.path = Some(self.dns_path.lookups(&self.root));
+        let now = self.host.now();
+        let fresh = now >= self.path_at && now.saturating_sub(self.path_at) < PATH_EVERY;
+        let path = if let Some(path) = self.path.take().filter(|_| fresh) {
+            path
+        } else {
             self.path_at = now;
-        }
-        let needs_dnsproxy = self.path.as_ref().is_some_and(|p| {
-            p.forwards
-                .iter()
-                .any(|f| f.local && f.port == DNSPROXY_PORT)
-        });
-        if needs_dnsproxy {
-            let _ = self.dnsproxy_pkg();
-        }
-        let dnsproxy = if needs_dnsproxy {
-            self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
+            self.dns_path.lookups(&self.host.root)
+        };
+        let to_dnsproxy = |f: &Forward| f.local && f.port == DNSPROXY_PORT;
+        let dnsproxy = if path.forwards.iter().any(to_dnsproxy) {
+            self.dnsproxy()
         } else {
             None
         };
-        // The host names it asks for, and what it gives with the addresses kept.
-        let mut hosts: Vec<String> = Vec::new();
-        let first = {
-            let Some(path) = self.path.as_ref() else {
-                return Vec::new();
-            };
-            let addrs = &self.addrs;
-            let mut record = |h: &str| {
-                hosts.push(h.to_owned());
-                addrs.get(h).and_then(|c| c.addr.clone())
-            };
-            self.dns_path.dns_targets(
-                &self.root,
-                dnsproxy,
-                s.dns_server.as_ref(),
-                &mut record,
-                path,
-            )
-        };
+        let dnsproxy = dnsproxy.as_deref();
+        let (mut targets, hosts) = self.targets(s, &path, dnsproxy);
         let bootstrap = dnsproxy.map_or_else(Vec::new, bootstrap_servers);
-        if !self.look_up(hosts, bootstrap).await {
-            return first;
+        if self.look_up(hosts, bootstrap).await {
+            targets = self.targets(s, &path, dnsproxy).0;
         }
-        let dnsproxy_pkg = if needs_dnsproxy {
-            self.dnsproxy_cache.as_ref().and_then(|(_, p)| p.as_ref())
-        } else {
-            None
-        };
-        let Some(path) = self.path.as_ref() else {
-            return Vec::new();
-        };
+        self.path = Some(path);
+        targets
+    }
+
+    /// Those servers with the addresses kept, and the host names among them.
+    fn targets(
+        &mut self,
+        s: &Settings,
+        path: &Lookups,
+        dnsproxy: Option<&Package>,
+    ) -> (Vec<Target>, Vec<String>) {
+        let mut hosts = Vec::new();
         let addrs = &self.addrs;
-        let mut cached = |h: &str| addrs.get(h).and_then(|c| c.addr.clone());
-        self.dns_path.dns_targets(
-            &self.root,
-            dnsproxy_pkg,
-            s.dns_server.as_ref(),
-            &mut cached,
-            path,
-        )
+        let mut kept = |host: &str| {
+            hosts.push(host.to_owned());
+            addrs.get(host)?.addr.clone()
+        };
+        let manual = s.dns_server.as_ref();
+        let targets = self
+            .dns_path
+            .dns_targets(&self.host.root, dnsproxy, manual, &mut kept, path);
+        (targets, hosts)
     }
 
     /// One ping to each route's server, all at once: `{ uk: ms|null, ... }`,
@@ -487,9 +449,8 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         let mut set = tokio::task::JoinSet::new();
         for (i, h) in hosts.into_iter().enumerate() {
             let Some(h) = h else { continue };
-            let runner = self.runner.clone();
-            let program = self.paths.ping.clone();
-            drop(set.spawn(async move { (i, ping(&runner, &program, Some(&h), 2).await) }));
+            let host = self.host.clone();
+            drop(set.spawn(async move { (i, ping(&host, Some(&h), 2).await) }));
         }
         let mut got = vec![None; routes.len()];
         while let Some(Ok((i, v))) = set.join_next().await {
@@ -500,116 +461,88 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         route_times(routes, got)
     }
 
-    /// Runs gateway, internet, DNS, and (when due) route probes concurrently
-    /// using native in-process ICMP over IPv4 (falling back to `/bin/ping` for
-    /// non-IPv4 targets or if opening a raw socket fails).
+    /// Pings `hosts`, each with its timeout in seconds, all at once: IPv4
+    /// addresses over one raw socket, others by `/bin/ping`. One that isn't
+    /// known isn't asked. `None` where there are no raw sockets.
+    async fn ping_all(&mut self, hosts: &[(Option<&str>, u64)]) -> Option<Vec<Option<Value>>> {
+        let router = &self.host;
+        let v4 = |host: Option<&str>| host?.parse::<Ipv4Addr>().ok();
+        let batch: Vec<(Ipv4Addr, Duration)> = hosts
+            .iter()
+            .filter_map(|&(host, timeout)| Some((v4(host)?, Duration::from_secs(timeout))))
+            .collect();
+        let others = async {
+            let mut times = Vec::new();
+            for &(host, timeout) in hosts.iter().filter(|(h, _)| v4(*h).is_none()) {
+                times.push(match host {
+                    Some(_) => Some(ping(router, host, timeout).await),
+                    None => None,
+                });
+            }
+            times
+        };
+        let native = icmp::ping_batch(&batch, self.icmp_id, &mut self.icmp_seq, &*router.clock);
+        let (native, others) = tokio::join!(native, others);
+        let (mut native, mut others) = (native?.into_iter(), others.into_iter());
+        let time = |&(host, _): &(Option<&str>, u64)| {
+            if v4(host).is_some() {
+                native.next().map(Value::from)
+            } else {
+                others.next().flatten()
+            }
+        };
+        Some(hosts.iter().map(time).collect())
+    }
+
+    /// The gateway, the internet target, the DNS servers and (when due) the
+    /// routes' servers, all timed at once.
     async fn probe_native(
         &mut self,
         s: &Settings,
         gw: Option<&str>,
         dns_ts: &[Target],
         routes_due: bool,
-    ) -> Option<(Value, Value, Map<String, Value>, Option<Value>)> {
-        let route_hosts = if routes_due {
+    ) -> Option<Times> {
+        let t = self.host.now();
+        let known = if routes_due {
             self.route_addrs(&s.routes).await
         } else {
             Vec::new()
         };
-
-        // Collect all IPv4 targets into a single raw ICMP batch, keeping track
-        // of any non-IPv4 targets (hostname or IPv6) for subprocess fallback.
-        let mut batch: Vec<(Ipv4Addr, Duration)> =
-            Vec::with_capacity(route_hosts.len().saturating_add(2));
-        let mut push_ip = |host: Option<&str>, timeout_s: u64| -> (Option<usize>, Option<String>) {
-            let Some(h) = host else {
-                return (None, None);
-            };
-            h.parse::<Ipv4Addr>().map_or_else(
-                |_| (None, Some(h.to_owned())),
-                |ip| {
-                    let idx = batch.len();
-                    batch.push((ip, Duration::from_secs(timeout_s)));
-                    (Some(idx), None)
-                },
-            )
-        };
-
-        let (gw_idx, gw_fb) = push_ip(gw, 1);
-        let (inet_idx, inet_fb) = push_ip(s.ping_target.as_str(), 2);
-        let mut route_slots: Vec<(Option<usize>, Option<String>)> =
-            Vec::with_capacity(route_hosts.len());
-        for h in &route_hosts {
-            route_slots.push(push_ip(h.as_deref(), 2));
-        }
-
-        let runner = self.runner.clone();
-        let program = self.paths.ping.clone();
-        let fallback_fut = async {
-            let gw_v = match gw_fb.as_deref() {
-                Some(h) => Some(ping(&runner, &program, Some(h), 1).await),
-                None => None,
-            };
-            let inet_v = match inet_fb.as_deref() {
-                Some(h) => Some(ping(&runner, &program, Some(h), 2).await),
-                None => None,
-            };
-            let mut r_vs = Vec::with_capacity(route_slots.len());
-            for (_, fb) in &route_slots {
-                let v = match fb.as_deref() {
-                    Some(h) => Some(ping(&runner, &program, Some(h), 2).await),
-                    None => None,
-                };
-                r_vs.push(v);
-            }
-            (gw_v, inet_v, r_vs)
-        };
-
-        let dns_fut = probe_dns_servers(dns_ts, s.dns_domain.as_str());
-        let icmp_fut = icmp::ping_batch(&batch, self.icmp_id, &mut self.icmp_seq, &self.clock);
-
-        let (icmp_res, (gw_fb_v, inet_fb_v, route_fb_vs), servers) =
-            tokio::join!(icmp_fut, fallback_fut, dns_fut);
-
-        let rtts = icmp_res?;
-        let pick = |idx: Option<usize>, fb: Option<Value>| -> Value {
-            idx.map_or_else(
-                || fb.unwrap_or(Value::Null),
-                |i| f64_to_value(rtts.get(i).copied().flatten()),
-            )
-        };
-        let gw_ms = pick(gw_idx, gw_fb_v);
-        let internet = pick(inet_idx, inet_fb_v);
-        let routes_val = routes_due.then(|| {
-            let found = route_slots
-                .into_iter()
-                .zip(route_fb_vs)
-                // neither: its address isn't known, so it wasn't pinged
-                .map(|((idx, host), fb)| (idx.is_some() || host.is_some()).then(|| pick(idx, fb)));
-            route_times(&s.routes, found)
-        });
-        Some((gw_ms, internet, servers, routes_val))
+        let mut hosts = vec![(gw, 1), (s.ping_target.as_str(), 2)];
+        hosts.extend(known.iter().map(|h| (h.as_deref(), 2)));
+        let dns = probe_dns_servers(dns_ts, s.dns_domain.as_str());
+        let (times, servers) = tokio::join!(self.ping_all(&hosts), dns);
+        let mut times = times?.into_iter();
+        let mut next = || times.next().flatten().unwrap_or(Value::Null);
+        Some(Times {
+            t,
+            gateway: next(),
+            internet: next(),
+            servers,
+            routes: routes_due.then(|| route_times(&s.routes, times)),
+        })
     }
 
     /// Where the day files go, as `s` has it: the files already in the
     /// other folder moved here first (at the first minute, and when the
     /// switch changes; a move that failed is tried again each minute), so
     /// the history carries on.
-    fn history_dir(&mut self, s: &Settings) -> String {
+    fn history_dir(&mut self, s: &Settings) -> &'static str {
         let (want, other) = if s.persist {
-            (self.paths.history.clone(), self.paths.history_ram.clone())
+            (HISTORY, HISTORY_RAM)
         } else {
-            (self.paths.history_ram.clone(), self.paths.history.clone())
+            (HISTORY_RAM, HISTORY)
         };
-        if self.moved_to.as_ref() != Some(&want) {
+        if self.moved_to != Some(want) {
             // the sysupgrade's last hour stays for [`carried`]: it's read at the start
-            match move_days(&self.root, &other, &want) {
-                Ok(_) => self.moved_to = Some(want.clone()),
+            match move_days(&self.host.root, other, want) {
+                Ok(_) => self.moved_to = Some(want),
                 Err(e) => warn!("{other} to {want}: {e}"),
             }
         }
-        if self.history_dir.as_ref() != Some(&want) {
-            self.history_dir = Some(want.clone());
-            self.history_dir_ready = false;
+        if self.history_dir != Some(want) {
+            self.history_dir = Some(want);
             self.last_pruned = None;
         }
         want
@@ -617,18 +550,11 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
 
     /// Appends a line to a history file.
     fn append(&self, name: &str, line: &Value) {
-        let dir = self
-            .history_dir
-            .as_deref()
-            .unwrap_or(&self.paths.history_ram);
-        let path = self.root.path(format!("{dir}/{name}"));
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(model::history_line(line).as_bytes()));
-        if let Err(e) = written {
-            warn!("{}: {e}", path.display());
+        let dir = self.history_dir.unwrap_or(HISTORY_RAM);
+        let path = self.host.root.path(format!("{dir}/{name}"));
+        if let Err(e) = append::line(&path, &model::history_line(line)) {
+            let path = path.display();
+            warn!("{path}: {e}");
         }
     }
 
@@ -656,20 +582,40 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         self.quarter_minutes.push(line);
     }
 
+    /// The day's minutes before `t` that no quarter hour has yet: a restart
+    /// or a power cut came before its end.
+    fn unsummed(&self, folder: &str, day: &str, t: i64) -> Vec<Value> {
+        let lines = |name: String| {
+            let text = self.host.root.read_lossy(format!("{folder}/{name}.jsonl"));
+            model::day_lines(&text.unwrap_or_default())
+        };
+        let at = |l: &Value| l.get("t").and_then(Value::as_i64);
+        let quarters = lines(format!("{day}-15m"));
+        let from = quarters
+            .last()
+            .and_then(at)
+            .map_or(0, |q| q.saturating_add(QUARTER));
+        let mut left = lines(day.to_owned());
+        left.retain(|l| at(l).is_some_and(|m| (from..t).contains(&m)));
+        left
+    }
+
     /// The line for the minute starting at `t`, then the day files older
     /// than `history_days` deleted (pruned once per UTC day or setting change).
     fn record_minute(&mut self, t: i64, s: &Settings) {
         let line = model::minute_line(t, &self.minute_rounds, &s.routes, self.gw_answers);
         let folder = self.history_dir(s);
-        let dir = self.root.path(&folder);
-        if !self.history_dir_ready {
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                warn!("{}: {e}", dir.display());
-            } else {
-                self.history_dir_ready = true;
-            }
+        let dir = self.host.root.path(folder);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            let dir = dir.display();
+            warn!("{dir}: {e}");
         }
         let day = tz::day_name(t);
+        if self.quarter.is_none() {
+            for before in self.unsummed(folder, &day, t) {
+                self.record_quarter(before);
+            }
+        }
         self.append(&format!("{day}.jsonl"), &line);
         self.record_quarter(line);
         let needs_prune = self
@@ -677,7 +623,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             .as_ref()
             .is_none_or(|(d, days)| *d != day || *days != s.history_days);
         if needs_prune {
-            let names = self.root.list(&folder);
+            let names = self.host.root.list(folder);
             for f in model::expired_days(&names, t, s.history_days) {
                 drop(std::fs::remove_file(dir.join(f)));
             }
@@ -688,8 +634,8 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
     /// One round; returns how long to wait before the next.
     pub async fn round(&mut self) -> Duration {
         let s = self.settings();
-        let started = self.clock.monotonic();
-        let gw = model::gateway(&self.root.read_or_empty("/proc/net/route"));
+        let started = self.host.clock.monotonic();
+        let gw = model::gateway(&self.host.root.read_or_empty("/proc/net/route"));
         let dns_ts = self.dns_targets(&s).await;
         if let Some(g) = gw
             .as_ref()
@@ -699,31 +645,28 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             self.gw_answers = false;
         }
 
-        let (t, gw_ms, internet, servers, routes_val) = if self.native_icmp {
-            let t = secs(&self.clock);
-            let routes_due = !s.routes.is_empty() && t.saturating_sub(self.route_at) >= ROUTE_EVERY;
-            if let Some((gw_ms, internet, servers, routes_val)) = self
-                .probe_native(&s, gw.as_deref(), &dns_ts, routes_due)
-                .await
-            {
-                if routes_due {
-                    self.route_at = t;
-                }
-                (t, gw_ms, internet, servers, routes_val)
-            } else {
-                // Raw socket unavailable (e.g. non-root): fall back permanently.
-                self.native_icmp = false;
-                self.probe_subprocess(&s, gw.as_deref(), &dns_ts).await
-            }
+        let due = self.routes_due(&s, self.host.now()).await;
+        let native = if self.native_icmp {
+            self.probe_native(&s, gw.as_deref(), &dns_ts, due).await
         } else {
-            self.probe_subprocess(&s, gw.as_deref(), &dns_ts).await
+            None
         };
+        let times = if let Some(times) = native {
+            times
+        } else {
+            // without raw sockets (not root) there won't be any later either
+            self.native_icmp = false;
+            self.probe_subprocess(&s, gw.as_deref(), &dns_ts, due).await
+        };
+        let t = times.t;
+        self.clock_set(t);
 
-        if !gw_ms.is_null() {
+        if !times.gateway.is_null() {
             self.gw_answers = true;
         }
         // `None`: its address isn't known, so it wasn't asked
-        let main = dns_ts.first().and_then(|d| servers.get(&d.key)).cloned();
+        let main = dns_ts.first().and_then(|d| times.servers.get(&d.key));
+        let main = main.cloned();
         // no answer: where lookups go may have changed, so the next round
         // looks again rather than counting them lost until then
         if main == Some(Value::Null) {
@@ -731,15 +674,15 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
         }
         let mut sample = Map::new();
         drop(sample.insert("t".to_owned(), json!(t)));
-        drop(sample.insert("gateway".to_owned(), gw_ms));
-        drop(sample.insert("internet".to_owned(), internet));
-        drop(sample.insert("dns_servers".to_owned(), Value::Object(servers)));
+        drop(sample.insert("gateway".to_owned(), times.gateway));
+        drop(sample.insert("internet".to_owned(), times.internet));
+        drop(sample.insert("dns_servers".to_owned(), Value::Object(times.servers)));
         if main.is_none() {
             drop(sample.insert("dns_asked".to_owned(), json!(false)));
         }
         // there either way: a page from an earlier version needs it
         drop(sample.insert("dns".to_owned(), main.unwrap_or(Value::Null)));
-        if let Some(routes) = routes_val {
+        if let Some(routes) = times.routes {
             drop(sample.insert("routes".to_owned(), routes));
         }
         let sample = Value::Object(sample);
@@ -762,28 +705,75 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             }
         }
         self.write_state(&s, gw.as_deref(), &dns_ts);
-        let took = self.clock.monotonic().saturating_sub(started);
+        let took = self.host.clock.monotonic().saturating_sub(started);
         let interval = Duration::from_secs(u64::try_from(s.interval).unwrap_or(5));
         interval.saturating_sub(took)
     }
 
+    /// A round at `t`. If the clock was set since the last one, as it is
+    /// when a router without a battery has started, the times of those
+    /// before it were wrong: the minute they're in isn't recorded, and the
+    /// quarter hour starts over as after a restart.
+    fn clock_set(&mut self, t: i64) {
+        let steady = self.host.steady();
+        if let Some((then, steady_then)) = self.last.replace((t, steady))
+            && t.saturating_sub(then)
+                .abs_diff(steady.saturating_sub(steady_then))
+                > CLOCK_SET
+        {
+            self.minute = None;
+            self.minute_rounds.clear();
+            self.quarter = None;
+            self.quarter_minutes.clear();
+        }
+    }
+
+    /// Whether the routes' servers are asked this round: every
+    /// [`ROUTE_EVERY`], but not over a backup line kept for little use.
+    async fn routes_due(&mut self, s: &Settings, t: i64) -> bool {
+        // (either way: the clock may be set back)
+        if s.routes.is_empty() || t.abs_diff(self.route_at) < ROUTE_EVERY {
+            return false;
+        }
+        self.route_at = t;
+        !self.on_metered_backup().await
+    }
+
+    /// Whether Multi-WAN is sending traffic over a link marked to use little
+    /// data.
+    async fn on_metered_backup(&self) -> bool {
+        let metered = model::metered_links(self.host.uci("mwan3").as_ref());
+        if metered.is_empty() {
+            return false;
+        }
+        let status =
+            Cmd::new("/bin/ubus").args(["call", "mwan3", "status", r#"{"section":"policies"}"#]);
+        let out = self.host.run(status).await.unwrap_or_default();
+        let policies = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        model::carries(&policies, &metered)
+    }
+
+    /// The same, one after another, the pings by `/bin/ping`.
     async fn probe_subprocess(
         &mut self,
         s: &Settings,
         gw: Option<&str>,
         dns_ts: &[Target],
-    ) -> (i64, Value, Value, Map<String, Value>, Option<Value>) {
-        let gw_ms = self.ping(gw, 1).await;
-        let t = secs(&self.clock);
-        let internet = self.ping(s.ping_target.as_str(), 2).await;
-        let servers = probe_dns_servers(dns_ts, s.dns_domain.as_str()).await;
-        let routes_val = if !s.routes.is_empty() && t.saturating_sub(self.route_at) >= ROUTE_EVERY {
-            self.route_at = t;
-            Some(self.route_round(&s.routes).await)
-        } else {
-            None
-        };
-        (t, gw_ms, internet, servers, routes_val)
+        routes_due: bool,
+    ) -> Times {
+        let gateway = ping(&self.host, gw, 1).await;
+        let t = self.host.now();
+        Times {
+            t,
+            gateway,
+            internet: ping(&self.host, s.ping_target.as_str(), 2).await,
+            servers: probe_dns_servers(dns_ts, s.dns_domain.as_str()).await,
+            routes: if routes_due {
+                Some(self.route_round(&s.routes).await)
+            } else {
+                None
+            },
+        }
     }
 
     fn write_state(&mut self, s: &Settings, gw: Option<&str>, dns_ts: &[Target]) {
@@ -820,10 +810,7 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             .saturating_add(self.samples.len().saturating_mul(2))
             .saturating_add(24);
         self.state_buf.clear();
-        if self.state_buf.capacity() < need {
-            self.state_buf
-                .reserve(need.saturating_sub(self.state_buf.capacity()));
-        }
+        self.state_buf.reserve(need);
         self.state_buf.push_str(head_prefix);
         self.state_buf.push_str(", \"samples\": [");
         for (i, sample_json) in self.samples.iter().enumerate() {
@@ -831,19 +818,15 @@ impl<R: Runner + Clone + 'static, C: Clock> Probe<R, C> {
             self.state_buf.push_str(sample_json);
         }
         self.state_buf.push_str(" ] }");
-        if let Err(e) = self
-            .root
-            .write_atomic(&self.paths.state, self.state_buf.as_bytes(), 0o644)
-        {
-            warn!("{}: {e}", self.paths.state);
-        }
+        let root = &self.host.root;
+        let saved = root.write_atomic(STATE, self.state_buf.as_bytes(), 0o644);
+        self.state_told.say(STATE, saved);
     }
 
     /// Runs until the process is stopped.
     pub async fn run(&mut self) {
-        let dir = self.root.path(DIR);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            warn!("{}: {e}", dir.display());
+        if let Err(e) = std::fs::create_dir_all(self.host.root.path(DIR)) {
+            warn!("{DIR}: {e}");
         }
         loop {
             let wait = self.round().await;
@@ -895,192 +878,21 @@ fn route_times(routes: &[model::Route], times: impl IntoIterator<Item = Option<V
     )
 }
 
-/// `ping -c 1 -W <timeout> <host>`'s round-trip time in ms, `null` when
-/// nothing answered or the host can't be one.
-async fn ping(runner: &impl Runner, program: &str, host: Option<&str>, timeout: u64) -> Value {
-    let Some(host) = host.filter(|h| model::host_ok(h)) else {
+/// `ping -c 1 -W <timeout> <target>`'s round-trip time in ms, `null` when
+/// nothing answered or the target can't be one.
+async fn ping<R: Runner>(host: &Host<R>, target: Option<&str>, timeout: u64) -> Value {
+    let Some(target) = target.filter(|h| model::host_ok(h)) else {
         return Value::Null;
     };
-    let cmd = Cmd::new(program)
-        .args(["-c", "1", "-W", &timeout.to_string(), host])
+    let cmd = Cmd::new(PING)
+        .args(["-c", "1", "-W", &timeout.to_string(), target])
         // -W counts from the echo sent; a host name is looked up first
         .timeout(Duration::from_secs(timeout.saturating_add(10)))
         .max_stdout(64 * 1024);
-    runner
-        .run(cmd)
+    host.run(cmd)
         .await
-        .ok()
         .and_then(|out| model::ping_time(&out.stdout_text()))
         .unwrap_or(Value::Null)
-}
-
-/// A random question id.
-fn question_id() -> u16 {
-    let mut b = [0_u8; 2];
-    getrandom::fill(&mut b).unwrap_or(());
-    u16::from_be_bytes(b)
-}
-
-/// A socket for each family the servers need.
-async fn sockets(servers: &[SocketAddr]) -> (Option<UdpSocket>, Option<UdpSocket>) {
-    let v4 = if servers.iter().any(SocketAddr::is_ipv4) {
-        UdpSocket::bind("0.0.0.0:0").await.ok()
-    } else {
-        None
-    };
-    let v6 = if servers.iter().any(SocketAddr::is_ipv6) {
-        UdpSocket::bind("[::]:0").await.ok()
-    } else {
-        None
-    };
-    (v4, v6)
-}
-
-async fn readable(sock: Option<&UdpSocket>) -> std::io::Result<()> {
-    match sock {
-        Some(s) => s.readable().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn recv_any(
-    v4: Option<&UdpSocket>,
-    v6: Option<&UdpSocket>,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
-    loop {
-        for sock in [v4, v6].into_iter().flatten() {
-            match sock.try_recv_from(buf) {
-                Ok(pair) => return Ok(pair),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
-            }
-        }
-        tokio::select! {
-            r = readable(v4) => { r?; }
-            r = readable(v6) => { r?; }
-        }
-    }
-}
-
-/// Asks `servers` for `name`'s `A` records as resolv does (all at once,
-/// again after `timeout / tries`, again at once after a server failure;
-/// an answer of another kind, such as a refusal, waited past) and gives
-/// the first answer or "no such name" that's `wanted`, with the time it
-/// took; nothing once every server has given one that isn't.
-async fn ask(
-    servers: &[SocketAddr],
-    name: &str,
-    wanted: fn(&dns::Reply) -> bool,
-) -> Option<(dns::Reply, Duration)> {
-    let t0 = Instant::now();
-    let id = question_id();
-    let q = dns::query(id, name)?;
-    let (v4, v6) = sockets(servers).await;
-    let send = async |to: &SocketAddr| {
-        let sock = if to.is_ipv4() {
-            v4.as_ref()
-        } else {
-            v6.as_ref()
-        };
-        if let Some(s) = sock {
-            // an unreachable network: asked again later
-            drop(s.send_to(&q, *to).await);
-        }
-    };
-    let retry = DNS_TIMEOUT.checked_div(DNS_TRIES).unwrap_or(DNS_TIMEOUT);
-    let deadline = t0.checked_add(DNS_TIMEOUT)?;
-    let mut servfail_retries = servers.len().saturating_mul(2);
-    let mut unwanted = HashSet::new();
-    let mut next_send = t0;
-    let mut buf = [0_u8; 4096];
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        if now >= next_send {
-            for to in servers {
-                send(to).await;
-            }
-            next_send = next_send.checked_add(retry)?;
-        }
-        let until = next_send.min(deadline);
-        let got =
-            tokio::time::timeout_at(until.into(), recv_any(v4.as_ref(), v6.as_ref(), &mut buf))
-                .await;
-        let (parsed, from) = match got {
-            Ok(Ok((n, from))) => (buf.get(..n).and_then(dns::parse), from),
-            Ok(Err(_)) => {
-                // Transient socket error (e.g. ICMP port unreachable): avoid busy-spinning
-                // until the next retry or deadline.
-                let pause =
-                    Duration::from_millis(50).min(until.saturating_duration_since(Instant::now()));
-                if !pause.is_zero() {
-                    tokio::time::sleep(pause).await;
-                }
-                continue;
-            }
-            Err(_) => continue,
-        };
-        if !servers.contains(&from) {
-            continue;
-        }
-        let Some(reply) = parsed.filter(|r| r.id == id) else {
-            continue;
-        };
-        match reply.rcode {
-            0 | 3 if wanted(&reply) => return Some((reply, t0.elapsed())),
-            0 | 3 => {
-                let _: bool = unwanted.insert(from);
-                if servers.iter().all(|s| unwanted.contains(s)) {
-                    return None;
-                }
-            }
-            2 if servfail_retries > 0 => {
-                servfail_retries = servfail_retries.saturating_sub(1);
-                send(&from).await;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Time to resolve `domain` at `server` (`addr` or `addr#port`), in ms;
-/// `null` on failure or for a name it may not ask.
-async fn dns_lookup(domain: &str, server: &str) -> Value {
-    if !model::domain_ok(domain) {
-        return Value::Null;
-    }
-    let Some(addr) = dns::server(server) else {
-        return Value::Null;
-    };
-    match ask(&[addr], domain, |_| true).await {
-        Some((reply, took)) if reply.addresses(domain).next().is_some() => {
-            serde_json::Number::from_f64(took.as_secs_f64() * 1000.0)
-                .map_or(Value::Null, Value::Number)
-        }
-        _ => Value::Null,
-    }
-}
-
-/// A host name's IPv4 address, from the first of `through` to know it (each
-/// a list of servers asked at once).
-async fn resolve(through: &[Vec<SocketAddr>], host: &str) -> Option<String> {
-    if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Some(host.to_owned());
-    }
-    if !model::domain_ok(host) {
-        return None;
-    }
-    for servers in through.iter().filter(|s| !s.is_empty()) {
-        // of several, one that filters may say "no such name" first
-        let known = ask(servers, host, |r| r.host().is_some()).await;
-        if let Some(a) = known.and_then(|(reply, _)| reply.host()) {
-            return Some(a.to_string());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1092,8 +904,9 @@ async fn resolve(through: &[Vec<SocketAddr>], host: &str) -> Option<String> {
     reason = "tests"
 )]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
+    use super::super::tests::{Says, dns_server};
     use super::*;
     use milkflint_sys::{FakeClock, FakeRunner, Output};
 
@@ -1117,15 +930,6 @@ mod tests {
         (dir, root)
     }
 
-    fn paths(_: &Root) -> Paths {
-        Paths {
-            state: STATE.to_owned(),
-            history: HISTORY.to_owned(),
-            history_ram: HISTORY_RAM.to_owned(),
-            ping: "/bin/ping".to_owned(),
-        }
-    }
-
     fn pinged(ms: &str) -> Output {
         Output::ok(format!(
             "PING x (x): 56 data bytes\n64 bytes from x: seq=0 ttl=64 time={ms} ms\n"
@@ -1147,6 +951,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routes_are_left_alone_over_a_backup_kept_for_little_use() {
+        let (_dir, root) = fixture("config netquality 'netquality'\n");
+        let status = |share: u8| {
+            Output::ok(format!(
+                r#"{{"policies":{{"ipv4":{{"mf_ipv4":[{{"interface":"wan_usb","percent":{share}}}]}}}}}}"#
+            ))
+        };
+        let runner = FakeRunner::new()
+            .answer("/bin/ubus call mwan3 status", status(100))
+            .answer("/bin/ubus call mwan3 status", status(0));
+        let clock = FakeClock::new(1_795_974_065);
+        let mut p = Probe::new(Host::new(root.clone(), runner.clone(), clock));
+        let s = p.settings();
+        // no Multi-WAN, or no link marked: nothing is asked
+        assert!(p.routes_due(&s, 1000).await);
+        assert!(!p.routes_due(&s, 1001).await);
+        assert_eq!(runner.seen().len(), 0);
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config interface 'wan_usb'\n\toption mf_metered '1'\n",
+        )
+        .unwrap();
+        // the backup is carrying: left out, and not asked about again until due
+        assert!(!p.routes_due(&s, 2000).await);
+        assert!(!p.routes_due(&s, 2001).await);
+        // back on the main line
+        assert!(p.routes_due(&s, 3000).await);
+        // and where Multi-WAN doesn't say
+        assert!(p.routes_due(&s, 4000).await);
+        assert_eq!(runner.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn routes_go_on_after_the_clock_is_set_back() {
+        let (_dir, root) = fixture("config netquality 'netquality'\n");
+        let mut p = Probe::new(Host::new(
+            root,
+            FakeRunner::new(),
+            FakeClock::new(1_795_974_065),
+        ));
+        let s = p.settings();
+        assert!(p.routes_due(&s, 1_795_974_065).await);
+        assert!(!p.routes_due(&s, 1_795_974_064).await);
+        // an hour back: not an hour without the routes
+        assert!(p.routes_due(&s, 1_795_970_465).await);
+        assert!(!p.routes_due(&s, 1_795_970_470).await);
+    }
+
+    #[tokio::test]
     async fn a_round_without_routes() {
         let (_dir, root) = fixture(
             "config netquality 'netquality'\n\toption enabled '1'\n\toption routes '0'\n\toption dns_domain 'bad domain'\n",
@@ -1155,7 +1008,7 @@ mod tests {
             .answer("/bin/ping -c 1 -W 1 10.0.2.2", pinged("0.135"))
             .answer("/bin/ping -c 1 -W 2 1.1.1.1", pinged("9.930"));
         let clock = FakeClock::new(1_795_974_065);
-        let mut p = Probe::new(root.clone(), runner.clone(), clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner.clone(), clock.clone()));
         let wait = p.round().await;
         assert_eq!(wait, Duration::from_secs(5));
         let text = root.read(STATE).unwrap().unwrap();
@@ -1165,9 +1018,22 @@ mod tests {
         );
         assert_eq!(runner.seen().len(), 2);
         // a restart carries the samples and the gateway's answers on
-        let p2 = Probe::new(root.clone(), runner, clock, paths(&root));
+        let p2 = Probe::new(Host::new(root.clone(), runner, clock));
         assert_eq!(p2.samples().len(), 1);
         assert!(p2.gw_answers);
+    }
+
+    #[tokio::test]
+    async fn servers_without_a_name_to_ask_for() {
+        let server = |key: &str, addr: Option<&str>| Target {
+            key: key.into(),
+            host: key.into(),
+            addr: addr.map(str::to_owned),
+        };
+        // (one whose own address isn't known has no time at all)
+        let servers = [server("a", Some("127.0.0.1#9")), server("b", None)];
+        let times = probe_dns_servers(&servers, None).await;
+        assert_eq!(Value::Object(times), json!({ "a": null }));
     }
 
     #[tokio::test]
@@ -1189,21 +1055,21 @@ mod tests {
 
         // the first start on the new image, a few minutes after the flash: taken, and gone
         std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
-        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+        let p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
         assert_eq!(p.samples().len(), 2);
         assert!(p.gw_answers);
         assert!(!root.exists(&carried_file));
 
         // one left behind for hours (the probe was off): not taken, and gone too
         std::fs::write(root.path(&carried_file), hour(now - 2 * 3600)).unwrap();
-        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+        let p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
         assert_eq!(p.samples().len(), 0);
         assert!(!root.exists(&carried_file));
 
         // a restart of the service carries on from /tmp, and leaves the carried file alone
         std::fs::write(root.path(STATE), hour(now)).unwrap();
         std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
-        let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+        let p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
         assert_eq!(p.samples().len(), 2);
         assert!(root.exists(&carried_file));
 
@@ -1216,7 +1082,7 @@ mod tests {
             let (_dir, root) = fixture(&config);
             std::fs::create_dir_all(root.path(HISTORY)).unwrap();
             std::fs::write(root.path(&carried_file), hour(now - 240)).unwrap();
-            let p = Probe::new(root.clone(), FakeRunner::new(), clock.clone(), paths(&root));
+            let p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
             assert_eq!(p.samples().len(), 0);
             assert!(!root.exists(&carried_file));
         }
@@ -1236,7 +1102,7 @@ mod tests {
         // 2026-11-29 23:44:00 UTC, a round every 5 s past midnight
         let start = 1_795_995_840;
         let clock = FakeClock::new(start);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         for _ in 0..(20 * 12) {
             let _ = p.round().await;
             clock.advance(Duration::from_secs(5));
@@ -1274,6 +1140,27 @@ mod tests {
         assert_eq!(p.samples().len(), 240);
     }
 
+    #[test]
+    fn a_line_a_power_cut_left_half_written_spoils_only_itself() {
+        let (_dir, root) = fixture("config netquality 'netquality'\n");
+        let p = Probe::new(Host::new(
+            root.clone(),
+            FakeRunner::new(),
+            FakeClock::new(0),
+        ));
+        let day = format!("{HISTORY_RAM}/2026-11-29.jsonl");
+        root.mkdir_all(HISTORY_RAM);
+        std::fs::write(root.path(&day), "{\"t\":60}\n{\"t\":12").unwrap();
+        p.append("2026-11-29.jsonl", &json!({ "t": 180 }));
+        p.append("2026-11-29.jsonl", &json!({ "t": 240 }));
+        let text = root.read(&day).unwrap().unwrap();
+        assert_eq!(text, "{\"t\":60}\n{\"t\":12\n{\"t\":180}\n{\"t\":240}\n");
+        assert_eq!(
+            model::day_lines(&text),
+            [json!({ "t": 60 }), json!({ "t": 180 }), json!({ "t": 240 })]
+        );
+    }
+
     #[tokio::test]
     async fn old_days_are_deleted() {
         let (_dir, root) = fixture(
@@ -1293,7 +1180,7 @@ mod tests {
             runner = runner.answer("/bin/ping", Output::ok(""));
         }
         let clock = FakeClock::new(1_795_974_050);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         for _ in 0..4 {
             let _ = p.round().await;
             clock.advance(Duration::from_secs(5));
@@ -1304,11 +1191,102 @@ mod tests {
     }
 
     /// `n` minutes of rounds, 5 s apart.
-    async fn minutes(p: &mut Probe<FakeRunner, FakeClock>, clock: &FakeClock, n: u64) {
+    async fn minutes(p: &mut Probe<FakeRunner>, clock: &FakeClock, n: u64) {
         for _ in 0..n * 12 {
             let _ = p.round().await;
             clock.advance(Duration::from_secs(5));
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_was_deleted_is_made_again() {
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption routes '0'\n\toption dns_domain 'x y'\n",
+        );
+        let clock = FakeClock::new(1_795_953_600);
+        let mut p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
+        minutes(&mut p, &clock, 2).await;
+        std::fs::remove_dir_all(root.path(HISTORY_RAM)).unwrap();
+        minutes(&mut p, &clock, 2).await;
+        let day = root.read_or_empty(format!("{HISTORY_RAM}/2026-11-29.jsonl"));
+        assert_eq!(day.lines().count(), 2);
+    }
+
+    /// A router without a battery starts at the last time it knew. What was
+    /// lost before the time servers set the clock is no outage of that day.
+    #[tokio::test]
+    async fn rounds_from_before_the_clock_was_set_are_in_no_minute() {
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption routes '0'\n\toption dns_domain 'x y'\n",
+        );
+        // 2026-11-28 12:00:30 UTC, in truth noon the next day
+        let noon = 1_795_953_600;
+        let clock = FakeClock::new(noon + 30 - 86_400);
+        let mut p = Probe::new(Host::new(root.clone(), FakeRunner::new(), clock.clone()));
+        for _ in 0..3 {
+            let _ = p.round().await;
+            clock.advance(Duration::from_secs(5));
+        }
+        clock.set_wall(noon);
+        minutes(&mut p, &clock, 2).await;
+        // ... and an hour too far
+        clock.set_wall(noon - 3600);
+        minutes(&mut p, &clock, 1).await;
+        let _ = p.round().await;
+        assert_eq!(root.list(HISTORY_RAM), ["2026-11-29.jsonl"]);
+        let day = root.read_or_empty(format!("{HISTORY_RAM}/2026-11-29.jsonl"));
+        let kept: Vec<Value> = model::day_lines(&day);
+        let at: Vec<_> = kept.iter().map(|l| (&l["t"], &l["internet"][3])).collect();
+        assert_eq!(
+            at,
+            [
+                (&json!(noon), &json!(12)),
+                (&json!(noon - 3600), &json!(12)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_minutes_before_a_restart_are_in_their_quarter() {
+        let (_dir, root) = fixture("config netquality 'netquality'\n\toption routes '0'\n");
+        // 2026-11-29 12:00:00 UTC
+        let noon = 1_795_953_600;
+        let probe = || {
+            Probe::new(Host::new(
+                root.clone(),
+                FakeRunner::new(),
+                FakeClock::new(0),
+            ))
+        };
+        let quarters = || -> Vec<(i64, i64)> {
+            let text = root.read_or_empty(format!("{HISTORY_RAM}/2026-11-29-15m.jsonl"));
+            model::day_lines(&text)
+                .iter()
+                .map(|l| (l["t"].as_i64().unwrap(), l["internet"][3].as_i64().unwrap()))
+                .collect()
+        };
+        let s = Settings::from_section(None);
+        let minute = |p: &mut Probe<FakeRunner>, m: i64| {
+            p.minute_rounds = vec![json!({ "internet": 9 })];
+            p.record_minute(noon + m * 60, &s);
+        };
+        let mut first = probe();
+        for m in 0..20 {
+            minute(&mut first, m);
+        }
+        assert_eq!(quarters(), [(noon, 15)]);
+        // a power cut five minutes into the second quarter, back in the fourth
+        let mut second = probe();
+        for m in 46..62 {
+            minute(&mut second, m);
+        }
+        assert_eq!(quarters(), [(noon, 15), (noon + 900, 5), (noon + 2700, 14)]);
+        // and a restart in the middle of one
+        let mut third = probe();
+        for m in 62..77 {
+            minute(&mut third, m);
+        }
+        assert_eq!(quarters().last(), Some(&(noon + 3600, 15)));
     }
 
     #[tokio::test]
@@ -1329,7 +1307,7 @@ mod tests {
             runner = runner.answer("/bin/ping", Output::ok(""));
         }
         let clock = FakeClock::new(1_795_976_465);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         minutes(&mut p, &clock, 1).await;
         assert!(root.exists(format!("{HISTORY}/2026-11-28.jsonl")));
         // in the way no more: the next minute moves them
@@ -1337,6 +1315,24 @@ mod tests {
         minutes(&mut p, &clock, 1).await;
         assert!(root.exists(format!("{HISTORY_RAM}/2026-11-28.jsonl")));
         assert!(!root.exists(HISTORY));
+    }
+
+    /// Started (after a crash) while `milkflint` is broken by hand: that
+    /// doesn't say that nothing is kept after a restart.
+    #[tokio::test]
+    async fn the_day_files_stay_while_the_settings_cannot_be_read() {
+        for (here, other) in [(HISTORY, HISTORY_RAM), (HISTORY_RAM, HISTORY)] {
+            let (_dir, root) = fixture("config netquality 'netquality\n");
+            root.mkdir_all(here);
+            let day = root.path(format!("{here}/2026-11-29.jsonl"));
+            std::fs::write(&day, "{\"t\":1}\n").unwrap();
+            let clock = FakeClock::new(1_795_976_465);
+            let host = Host::new(root.clone(), FakeRunner::new(), clock.clone());
+            minutes(&mut Probe::new(host), &clock, 1).await;
+            assert!(!has_days(&root, other), "{other}");
+            let days = std::fs::read_to_string(&day).unwrap();
+            assert!(days.lines().count() > 1, "written on in {here}: {days}");
+        }
     }
 
     #[tokio::test]
@@ -1357,7 +1353,7 @@ mod tests {
         }
         // 2026-11-29 14:21:05 UTC
         let clock = FakeClock::new(1_795_976_465);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         std::fs::write(root.path(format!("{HISTORY}/{CARRIED}")), "{}").unwrap();
         minutes(&mut p, &clock, 2).await;
         // off: in RAM, the older line first; the carried hour stays for its reader
@@ -1386,123 +1382,87 @@ mod tests {
         assert!(!root.exists(HISTORY_RAM));
     }
 
-    #[tokio::test]
-    async fn a_dns_server_that_answers() {
-        // a pretend DNS server on a port of its own
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = server.local_addr().unwrap();
-        let answering = tokio::spawn(async move {
-            let mut buf = [0_u8; 512];
-            for _ in 0..2 {
-                let (n, from) = server.recv_from(&mut buf).await.unwrap();
-                let q = &buf[..n];
-                let mut a = q[..2].to_vec();
-                a.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                // the question back (without the OPT record), and an A
-                let qend = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 5;
-                a.extend_from_slice(&q[12..qend]);
-                a.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
-                let _ = server.send_to(&a, from).await.unwrap();
-            }
-        });
-        let v = dns_lookup("openwrt.org", &format!("127.0.0.1#{}", at.port())).await;
-        assert!(
-            v.as_f64().is_some_and(|ms| (0.0..2000.0).contains(&ms)),
-            "{v}"
-        );
-        // the answer is for the name as asked, in its case
-        let other = dns_lookup("OpenWrt.org", &format!("127.0.0.1#{}", at.port())).await;
-        assert!(other.is_number());
-        answering.await.unwrap();
-        assert_eq!(dns_lookup("bad name", "127.0.0.1").await, Value::Null);
-        assert_eq!(
-            dns_lookup("openwrt.org", "not-an-address").await,
-            Value::Null
-        );
+    /// The loop, on a router whose /tmp takes nothing: it goes on.
+    #[tokio::test(start_paused = true)]
+    async fn rounds_until_its_stopped() {
+        let (_dir, root) = fixture(&format!(
+            "config netquality 'netquality'\n\toption interval '10'\n{NO_ROUTES}"
+        ));
+        std::fs::remove_dir(root.path(DIR)).unwrap();
+        std::fs::write(root.path(DIR), "").unwrap();
+        let runner = FakeRunner::new();
+        let logged = crate::told::tests::Logged::count();
+        let mut p = Probe::new(Host::new(
+            root.clone(),
+            runner.clone(),
+            FakeClock::new(1_795_974_065),
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(25), p.run()).await;
+        assert!(ended.is_err());
+        // the gateway and the internet target, three times
+        assert_eq!(runner.seen().len(), 6);
+        assert_eq!(p.samples().len(), 3);
+        assert_eq!(root.read(DIR).unwrap().as_deref(), Some(""));
+        // the folder, and the state: said once
+        assert_eq!(logged.lines(), 2);
     }
 
+    /// Pings over a raw socket where there may be one, by /bin/ping where
+    /// not; a target that isn't an IPv4 address by /bin/ping either way.
     #[tokio::test]
-    async fn nothing_answering_takes_the_whole_timeout() {
-        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = silent.local_addr().unwrap();
-        let t0 = Instant::now();
-        let v = dns_lookup("openwrt.org", &format!("127.0.0.1#{}", at.port())).await;
-        assert_eq!(v, Value::Null);
-        let took = t0.elapsed();
-        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3000));
-        // and it asked twice, a second apart
-        let silent = silent.into_std().unwrap();
-        silent.set_nonblocking(true).unwrap();
-        let mut buf = [0_u8; 512];
-        let mut n = 0;
-        while silent.recv_from(&mut buf).is_ok() {
-            n += 1;
+    async fn native_pings_or_the_programs() {
+        let (_dir, root) = fixture(
+            "config netquality 'netquality'\n\toption ping_target '::1'\n\toption dns_domain 'bad domain'\n\toption route_uk '127.0.0.2'\n\toption route_eu '127.3'\n\toption route_us 'bad name'\n",
+        );
+        // the gateway: 127.0.0.1
+        std::fs::write(
+            root.path("/proc/net/route"),
+            ROUTE.replace("0202000A", "0100007F"),
+        )
+        .unwrap();
+        let mut runner = FakeRunner::new();
+        for _ in 0..2 {
+            runner = runner
+                .answer("/bin/ping -c 1 -W 1 127.0.0.1", pinged("0.100"))
+                .answer("/bin/ping -c 1 -W 2 ::1", pinged("0.200"))
+                .answer("/bin/ping -c 1 -W 2 127.0.0.2", pinged("0.300"))
+                .answer("/bin/ping -c 1 -W 2 127.3", pinged("0.400"));
         }
-        assert_eq!(n, 2);
+        let clock = FakeClock::new(1_795_974_065);
+        let mut p = Probe::new(Host::new(root, runner.clone(), clock.clone())).with_native_icmp();
+        let _ = p.round().await;
+        let raw = milkflint_sys::sock::Stamped::icmp().is_ok();
+        assert_eq!(p.native_icmp, raw);
+        let s = p.samples().pop().unwrap();
+        assert_eq!(s["internet"], json!(0.2));
+        assert!(
+            s["gateway"].is_number() && s["routes"]["uk"].is_number(),
+            "{s}"
+        );
+        if raw {
+            let programs: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
+            assert_eq!(
+                programs,
+                ["/bin/ping -c 1 -W 2 ::1", "/bin/ping -c 1 -W 2 127.3"]
+            );
+            assert_eq!(s["routes"]["eu"], json!(0.4));
+        }
+        // its address isn't known: not asked, not lost
+        assert_eq!(s["routes"].get("us"), None);
+        // the routes aren't due again so soon
+        clock.advance(Duration::from_secs(5));
+        let _ = p.round().await;
+        let next = p.samples().pop().unwrap();
+        assert!(next["gateway"].is_number());
+        assert_eq!(next.get("routes"), None);
     }
 
-    /// What a pretend DNS server says to a name.
-    #[derive(Debug, Clone, Copy)]
-    enum Says {
-        /// This address.
-        A(&'static str),
-        /// An alias of another name, which has this address.
-        Alias(&'static str, &'static str),
-        /// No such name.
-        NoName,
-        /// It exists, without an address.
-        Empty,
-        /// It won't answer that.
-        Refused,
-    }
-
-    /// A pretend DNS server on a port of its own, and the names it was asked
-    /// for. A name it isn't told about gets no answer.
-    async fn dns_server(
-        told: &'static [(&'static str, Says)],
-    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = sock.local_addr().unwrap();
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&asked);
-        drop(tokio::spawn(async move {
-            let mut buf = [0_u8; 512];
-            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-                let q = &buf[..n];
-                let qend = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 5;
-                let (name, _) = milkflint_sys::resolv::read_name(q, 12).unwrap();
-                log.lock().unwrap().push(name.clone());
-                let Some((_, says)) = told.iter().find(|(n, _)| *n == name) else {
-                    continue;
-                };
-                let record = |owner: &[u8], ty: u8, data: &[u8]| {
-                    let mut r = owner.to_vec();
-                    r.extend_from_slice(&[0, ty, 0, 1, 0, 0, 0, 60, 0]);
-                    r.push(u8::try_from(data.len()).unwrap());
-                    r.extend_from_slice(data);
-                    r
-                };
-                let ip = |a: &str| a.parse::<Ipv4Addr>().unwrap().octets();
-                let (rcode, records) = match says {
-                    Says::A(a) => (0, vec![record(&[0xc0, 12], 1, &ip(a))]),
-                    Says::Alias(to, a) => {
-                        let to = milkflint_sys::resolv::encode_name(to).unwrap();
-                        (0, vec![record(&[0xc0, 12], 5, &to), record(&to, 1, &ip(a))])
-                    }
-                    Says::NoName => (3, Vec::new()),
-                    Says::Empty => (0, Vec::new()),
-                    Says::Refused => (5, Vec::new()),
-                };
-                let mut r = q[..2].to_vec();
-                r.extend_from_slice(&[0x81, 0x80 | rcode, 0, 1, 0]);
-                r.push(u8::try_from(records.len()).unwrap());
-                r.extend_from_slice(&[0, 0, 0, 0]);
-                r.extend_from_slice(&q[12..qend]);
-                r.extend(records.concat());
-                let _ = sock.send_to(&r, from).await;
-            }
-        }));
-        (at, asked)
+    #[tokio::test]
+    async fn the_routers_own_nameservers() {
+        let (_dir, root) = fixture("");
+        std::fs::write(root.path("/etc/resolv.conf"), "nameserver 192.0.2.53\n").unwrap();
+        let p = Probe::new(Host::new(root, FakeRunner::new(), FakeClock::new(0)));
+        assert_eq!(p.nameservers(), ["192.0.2.53:53".parse().unwrap()]);
     }
 
     /// A router whose dnsmasq forwards to dnsproxy, which uses `servers`
@@ -1583,13 +1543,9 @@ mod tests {
     }
 
     /// A probe whose own nameserver is `own`, and the clock it runs by.
-    fn probe(
-        root: &Root,
-        runner: FakeRunner,
-        own: SocketAddr,
-    ) -> (Probe<FakeRunner, FakeClock>, FakeClock) {
+    fn probe(root: &Root, runner: FakeRunner, own: SocketAddr) -> (Probe<FakeRunner>, FakeClock) {
         let clock = FakeClock::new(1_795_974_065);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         p.nameservers = Some(vec![own]);
         (p, clock)
     }
@@ -1612,7 +1568,7 @@ mod tests {
             "\tlist upstream 'https://dns.first.example/dns-query'\n\tlist upstream 'https://dns.second.example/dns-query'\n",
         );
         let (mut p, clock) = probe(&root, runner, own);
-        let times = |p: &Probe<FakeRunner, FakeClock>| {
+        let times = |p: &Probe<FakeRunner>| {
             let mut s = p.samples().pop().unwrap();
             let s = s.as_object_mut().unwrap();
             (
@@ -1736,12 +1692,16 @@ mod tests {
         assert!(own_asked.lock().unwrap().is_empty());
 
         // nothing knows it any more: the address stays
-        std::fs::write(
-            root.path("/etc/config/dnsproxy"),
+        // Like a UCI commit, replace the file. A same-size rewrite can
+        // share its timestamp with the original on the VM's tmpfs.
+        root.write_atomic(
+            "/etc/config/dnsproxy",
             format!(
                 "config dnsproxy 'global'\n\toption enabled '1'\n\nconfig dnsproxy 'servers'\n{}",
                 servers(own)
-            ),
+            )
+            .as_bytes(),
+            0o600,
         )
         .unwrap();
         clock.advance(Duration::from_secs(3601));
@@ -1812,13 +1772,11 @@ mod tests {
     #[tokio::test]
     async fn pings_only_hosts() {
         let runner = FakeRunner::new().answer("/bin/ping", pinged("1.000"));
-        assert_eq!(ping(&runner, "/bin/ping", Some("-f"), 1).await, Value::Null);
-        assert_eq!(ping(&runner, "/bin/ping", None, 1).await, Value::Null);
+        let host = Host::new(Root::at("/none"), runner.clone(), FakeClock::new(0));
+        assert_eq!(ping(&host, Some("-f"), 1).await, Value::Null);
+        assert_eq!(ping(&host, None, 1).await, Value::Null);
         assert_eq!(runner.seen().len(), 0);
-        assert_eq!(
-            ping(&runner, "/bin/ping", Some("1.1.1.1"), 1).await,
-            json!(1.0)
-        );
+        assert_eq!(ping(&host, Some("1.1.1.1"), 1).await, json!(1.0));
         assert_eq!(runner.seen()[0].display(), "/bin/ping -c 1 -W 1 1.1.1.1");
     }
 
@@ -1836,7 +1794,7 @@ mod tests {
         }
         let start = 1_795_974_000_u64;
         let clock = FakeClock::new(start);
-        let mut p = Probe::new(root.clone(), runner, clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner, clock.clone()));
         for _ in 0..15 {
             let _ = p.round().await;
             let text = root.read(STATE).unwrap().unwrap();
@@ -1861,7 +1819,7 @@ mod tests {
             .answer("/bin/ping -c 1 -W 1 10.0.2.2", pinged("0.200"))
             .answer("/bin/ping -c 1 -W 2 8.8.8.8", pinged("11.000"));
         let clock = FakeClock::new(1_795_974_065);
-        let mut p = Probe::new(root.clone(), runner.clone(), clock.clone(), paths(&root));
+        let mut p = Probe::new(Host::new(root.clone(), runner.clone(), clock.clone()));
         assert_eq!(p.round().await, Duration::from_secs(5));
         // Update config (different size + mtime invalidates cache)
         std::fs::write(
@@ -1876,5 +1834,8 @@ mod tests {
             ran.iter().any(|c| c == "/bin/ping -c 1 -W 2 8.8.8.8"),
             "{ran:?}"
         );
+        // settings that can't be read: as they were
+        std::fs::write(root.path("/etc/config/milkflint"), "config 'half\n").unwrap();
+        assert_eq!(p.settings().interval, 15);
     }
 }

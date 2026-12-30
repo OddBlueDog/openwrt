@@ -3,37 +3,36 @@
 //! and per-radio Wi-Fi bands).
 //!
 //! Designed for embedded routers:
-//! - Fixed-size `[MetricSample; 64]` ring buffer (~6 KiB total RAM, L1-cache
-//!   resident, zero heap allocations per tick, O(1) push, O(log N + k) `since`
-//!   query via binary search).
+//! - A ring of the last 64 samples (~6 KiB, `since` by binary search).
 //! - Direct `/proc` reads into stack or reused buffers, zero subprocesses, and
 //!   zero Wi-Fi firmware queries (reads mac80211's `debugfs` station list when
 //!   available, falling back to quiet-aware throttled `nl80211` otherwise).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use milkflint_core::lock;
 use milkflint_sys::netlink::{self, Address, Neighbor};
 use milkflint_sys::nl80211::{self, IfaceInfo, Nl80211};
-use milkflint_sys::uci::{Uci, UciValue};
-use milkflint_sys::{Clock, Root};
+use milkflint_sys::uci::Uci;
+use milkflint_sys::{Host, Root, Runner, wifi_quiet};
 
 use super::wire::HomeHistorySample;
 
 /// Seconds between recorded samples (matches the UI's `POLL_MS = 2000`).
 pub const INTERVAL_SECS: u64 = 2;
 
-/// Ring buffer capacity (power of 2 for bitmask wraparound).
+/// Samples kept.
 ///
 /// 64 samples at 2 s = 128 s, giving a small cushion past the 2-minute (60
 /// sample) window every Home graph displays so the left edge never gaps on
 /// slight poll jitter.
 pub const CAPACITY: usize = 64;
-const MASK: usize = CAPACITY - 1;
 
 /// Maximum Wi-Fi radios tracked for per-band sparklines.
 pub const MAX_RADIOS: usize = 4;
@@ -46,13 +45,6 @@ const NEIGHBOR_REFRESH_TICKS: u32 = 5;
 
 /// Ticks between topology refreshes (15 * 2 s = 30 s).
 const TOPO_REFRESH_TICKS: u32 = 15;
-
-/// Quiet file written by `logs-keeper` while the Wi-Fi firmware is in trouble.
-const WIFI_QUIET: &str = "/tmp/milkflint/wifi-quiet";
-const QUIET_MAX_AHEAD: i64 = 600;
-
-/// Linux `NUD_REACHABLE | NUD_DELAY | NUD_PROBE`: answered recently.
-const NUD_REACHABLE_MASK: u16 = 0x02 | 0x08 | 0x10;
 
 /// Sentinel values so `MetricSample` stays compact and `Copy` with no `Option`
 /// tag padding.
@@ -148,121 +140,59 @@ impl MetricSample {
     }
 }
 
-/// Fixed-capacity circular buffer of [`MetricSample`]s in chronological order.
-#[derive(Debug)]
+/// The last [`CAPACITY`] samples, oldest first.
+#[derive(Debug, Default)]
 pub struct RingBuffer {
-    samples: [MetricSample; CAPACITY],
-    head: usize,
-    len: usize,
+    samples: VecDeque<MetricSample>,
     radios: Vec<String>,
 }
 
-impl Default for RingBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RingBuffer {
-    /// Creates an empty ring buffer (~6 KiB).
-    pub const fn new() -> Self {
-        Self {
-            samples: [MetricSample::EMPTY; CAPACITY],
-            head: 0,
-            len: 0,
-            radios: Vec::new(),
-        }
-    }
-
-    /// Number of stored samples (`0..=CAPACITY`).
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether no samples have been recorded yet.
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Current radio phy names matching each sample's `radio_bps` slots.
     pub fn radios(&self) -> &[String] {
         &self.radios
     }
 
-    /// Updates the radio phy list; if the slot mapping changed, clears old
-    /// `radio_bps` entries so mismatched slots are never misattributed.
+    /// Updates the radio phy list (at most [`MAX_RADIOS`]); if the slot
+    /// mapping changed, clears old `radio_bps` entries so mismatched slots
+    /// are never misattributed.
     pub fn set_radios(&mut self, next: &[String]) {
         if self.radios == next {
             return;
         }
-        self.radios.clear();
-        self.radios.extend(next.iter().take(MAX_RADIOS).cloned());
+        next.clone_into(&mut self.radios);
         for s in &mut self.samples {
             s.radio_bps = [NONE_U64; MAX_RADIOS];
         }
     }
 
-    /// Appends a sample in O(1) time with zero allocations.
+    /// Appends a sample; the oldest makes room for it.
     ///
     /// Keeps timestamps strictly increasing: a backwards clock step (e.g. NTP
     /// sync) resets stale samples so [`Self::since`]'s binary search stays
     /// sound; a duplicate second updates the newest slot in place.
     pub fn push(&mut self, sample: MetricSample) {
-        if self.len > 0 {
-            let last_idx = self.head.wrapping_sub(1) & MASK;
-            if let Some(last) = self.samples.get_mut(last_idx) {
-                if sample.t < last.t {
-                    self.head = 0;
-                    self.len = 0;
-                } else if sample.t == last.t {
-                    *last = sample;
-                    return;
-                }
+        if let Some(last) = self.samples.back_mut() {
+            if sample.t == last.t {
+                *last = sample;
+                return;
+            }
+            if sample.t < last.t {
+                self.samples.clear();
             }
         }
-        if let Some(slot) = self.samples.get_mut(self.head) {
-            *slot = sample;
+        if self.samples.len() == CAPACITY {
+            let _: Option<MetricSample> = self.samples.pop_front();
         }
-        self.head = self.head.wrapping_add(1) & MASK;
-        if self.len < CAPACITY {
-            self.len = self.len.saturating_add(1);
-        }
+        self.samples.push_back(sample);
     }
 
-    /// Returns all samples with `t > since` in chronological order in
-    /// O(log N + k) time.
+    /// All samples with `t > since`, oldest first; all there are for a
+    /// `since` below 0.
     pub fn since(&self, since: i64) -> Vec<MetricSample> {
-        if self.len == 0 {
-            return Vec::new();
-        }
-        let (first, second): (&[MetricSample], &[MetricSample]) = if self.len < CAPACITY {
-            (self.samples.get(..self.len).unwrap_or_default(), &[])
-        } else {
-            (
-                self.samples.get(self.head..).unwrap_or_default(),
-                self.samples.get(..self.head).unwrap_or_default(),
-            )
-        };
-        if since < 0 {
-            let mut out = Vec::with_capacity(self.len);
-            out.extend_from_slice(first);
-            out.extend_from_slice(second);
-            return out;
-        }
-        let threshold = u64::try_from(since).unwrap_or(0);
-        let a_start = first.partition_point(|s| s.t <= threshold);
-        let a = first.get(a_start..).unwrap_or_default();
-        let b = if a_start < first.len() {
-            // Everything in `second` is strictly newer than `first`.
-            second
-        } else {
-            let b_start = second.partition_point(|s| s.t <= threshold);
-            second.get(b_start..).unwrap_or_default()
-        };
-        let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        out
+        let old = |s: &MetricSample| u64::try_from(since).is_ok_and(|since| s.t <= since);
+        let from = self.samples.partition_point(old);
+        self.samples.iter().skip(from).copied().collect()
     }
 }
 
@@ -275,21 +205,9 @@ pub struct CpuCounters {
     pub idle: u64,
 }
 
-/// Parses an ASCII unsigned decimal integer from `bytes`.
-fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0_u64;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val
-            .saturating_mul(10)
-            .saturating_add(u64::from(b.saturating_sub(b'0')));
-    }
-    Some(val)
+/// A decimal number as the kernel writes one.
+fn number<T: FromStr>(bytes: &[u8]) -> Option<T> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 /// Parses the aggregate `cpu` line from the beginning of `/proc/stat` in O(1)
@@ -314,10 +232,7 @@ fn parse_proc_stat_cores(buf: &[u8]) -> [Option<CpuCounters>; MAX_CORES] {
             break;
         };
         let mut parts = row.splitn(2, u8::is_ascii_whitespace);
-        if let Some(i) = parts
-            .next()
-            .and_then(parse_u64_ascii)
-            .and_then(|n| usize::try_from(n).ok())
+        if let Some(i) = parts.next().and_then(number::<usize>)
             && let Some(slot) = cores.get_mut(i)
         {
             *slot = parts.next().and_then(parse_cpu_fields);
@@ -336,7 +251,7 @@ fn parse_cpu_fields(rest: &[u8]) -> Option<CpuCounters> {
         let Some(slot) = fields.get_mut(count) else {
             break;
         };
-        *slot = parse_u64_ascii(tok)?;
+        *slot = number(tok)?;
         count = count.saturating_add(1);
     }
     if count < 4 {
@@ -368,46 +283,17 @@ pub fn compute_cpu_bp(prev: CpuCounters, cur: CpuCounters) -> Option<u16> {
 }
 
 /// Parses `/proc/meminfo` (first ~512 bytes) into memory-in-use basis points
-/// (`0..=10_000`), matching the UI's `memoryInUse` formula:
-/// `total - (available ?? (free + buffered + cached))`.
+/// (`0..=10_000`), as the UI's `memoryInUse`: `total - available`.
 pub fn parse_proc_meminfo(buf: &[u8]) -> Option<u16> {
-    let mut total: Option<u64> = None;
-    let mut free: Option<u64> = None;
-    let mut available: Option<u64> = None;
-    let mut buffers: Option<u64> = None;
-    let mut cached: Option<u64> = None;
-
-    for line in buf.split(|&b| b == b'\n') {
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        let key = line.get(..colon).unwrap_or_default();
-        let val = line
-            .get(colon.saturating_add(1)..)
-            .unwrap_or_default()
-            .split(|&b| b == b' ' || b == b'\t' || b == b'\r')
-            .find(|t| !t.is_empty())
-            .and_then(parse_u64_ascii);
-        match key {
-            b"MemTotal" => total = val,
-            b"MemFree" => free = val,
-            b"MemAvailable" => available = val,
-            b"Buffers" => buffers = val,
-            b"Cached" => cached = val,
-            _ => {}
-        }
-        if total.is_some() && available.is_some() {
-            break;
-        }
-    }
-    let mem_total = total.filter(|&t| t > 0)?;
-    let mem_avail = available.or_else(|| {
-        Some(
-            free?
-                .saturating_add(buffers.unwrap_or(0))
-                .saturating_add(cached.unwrap_or(0)),
-        )
-    })?;
+    let kib = |name: &[u8]| -> Option<u64> {
+        buf.split(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(name))?
+            .split(u8::is_ascii_whitespace)
+            .find(|word| !word.is_empty())
+            .and_then(number)
+    };
+    let mem_total = kib(b"MemTotal:").filter(|&t| t > 0)?;
+    let mem_avail = kib(b"MemAvailable:")?;
     let used = mem_total.saturating_sub(mem_avail);
     let total_u128 = u128::from(mem_total);
     let bp = u128::from(used)
@@ -424,7 +310,7 @@ pub fn scan_proc_net_dev(buf: &[u8], mut each: impl FnMut(&[u8], u64, u64)) {
         let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let iface = trim_ascii(line.get(..colon).unwrap_or_default());
+        let iface = line.get(..colon).unwrap_or_default().trim_ascii();
         if iface.is_empty() {
             continue;
         }
@@ -432,11 +318,11 @@ pub fn scan_proc_net_dev(buf: &[u8], mut each: impl FnMut(&[u8], u64, u64)) {
         let mut iter = rest
             .split(|&b| b == b' ' || b == b'\t' || b == b'\r')
             .filter(|t| !t.is_empty());
-        let Some(rx) = iter.next().and_then(parse_u64_ascii) else {
+        let Some(rx) = iter.next().and_then(number) else {
             continue;
         };
         // Skip rx fields 1..=7 to reach field 8 (tx_bytes).
-        let Some(tx) = iter.nth(7).and_then(parse_u64_ascii) else {
+        let Some(tx) = iter.nth(7).and_then(number) else {
             continue;
         };
         each(iface, rx, tx);
@@ -457,98 +343,51 @@ pub fn compute_rate_bps(prev: u64, cur: u64, dt_ms: u64) -> Option<u64> {
     Some(u64::try_from(bps.min(u128::from(NONE_U64 - 1))).unwrap_or(NONE_U64 - 1))
 }
 
+/// Adds a rate to a sum that may have none yet.
+fn add(sum: &mut u64, bps: u64) {
+    let so_far = if *sum == NONE_U64 { 0 } else { *sum };
+    *sum = so_far.saturating_add(bps).min(NONE_U64 - 1);
+}
+
 /// Default IPv4 route from `/proc/net/route`: `(iface, gateway)`.
 ///
 /// Picks the active (`RTF_UP = 0x1`) default route (`dest == 0, mask == 0`)
 /// with the lowest metric.
 pub fn parse_default_route(buf: &[u8]) -> Option<(String, Option<Ipv4Addr>)> {
-    let mut best: Option<(u32, &[u8], Option<Ipv4Addr>)> = None;
-    for line in buf.split(|&b| b == b'\n').skip(1) {
-        let mut cols = line
-            .split(|&b| b == b'\t' || b == b' ' || b == b'\r')
-            .filter(|t| !t.is_empty());
-        let (Some(iface), Some(dest), Some(gw), Some(flags)) =
-            (cols.next(), cols.next(), cols.next(), cols.next())
-        else {
-            continue;
+    let routes = buf.split(|&b| b == b'\n').skip(1).filter_map(|line| {
+        let cols: Vec<&[u8]> = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|t| !t.is_empty())
+            .collect();
+        // Iface, Destination, Gateway, Flags, RefCnt, Use, Metric, Mask
+        let [iface, dest, gw, flags, _, _, metric, mask, ..] = cols[..] else {
+            return None;
         };
-        // cols 4, 5, 6, 7: RefCnt, Use, Metric, Mask
-        let (Some(_refcnt), Some(_use_cnt), Some(metric_b), Some(mask)) =
-            (cols.next(), cols.next(), cols.next(), cols.next())
-        else {
-            continue;
-        };
-        if dest != b"00000000" || mask != b"00000000" {
-            continue;
-        }
-        let flags_val = parse_hex_u32(flags).unwrap_or(0);
-        // RTF_UP = 0x0001
-        if flags_val & 0x1 == 0 {
-            continue;
-        }
-        let metric = parse_u64_ascii(metric_b)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(u32::MAX);
-        let gateway = parse_hex_u32(gw)
+        let up = hex(flags).is_some_and(|flags| flags & 0x1 != 0);
+        let default = hex(dest) == Some(0) && hex(mask) == Some(0);
+        let gateway = hex(gw)
             .filter(|&raw| raw != 0)
             .map(|raw| Ipv4Addr::from(raw.to_ne_bytes()));
-        if best.is_none_or(|(m, _, _)| metric < m) {
-            best = Some((metric, iface, gateway));
-        }
-    }
-    best.map(|(_, iface, gw)| (String::from_utf8_lossy(iface).into_owned(), gw))
+        (up && default).then(|| (number(metric).unwrap_or(u32::MAX), iface, gateway))
+    });
+    // the first of the lowest
+    let (_, iface, gateway) = routes.min_by_key(|(metric, ..)| *metric)?;
+    Some((String::from_utf8_lossy(iface).into_owned(), gateway))
+}
+
+/// A number in hexadecimal, as `/proc/net/route` has them.
+fn hex(bytes: &[u8]) -> Option<u32> {
+    u32::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok()
 }
 
 /// Parses an integer count from `/proc/sys/net/netfilter/nf_conntrack_count`.
 pub fn parse_conntrack_count(buf: &[u8]) -> Option<u32> {
-    let val = parse_u64_ascii(trim_ascii(buf))?;
-    u32::try_from(val).ok().filter(|&v| v != NONE_U32)
-}
-
-const fn trim_ascii(mut b: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = b.split_last() {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
-}
-
-fn parse_hex_u32(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || bytes.len() > 8 {
-        return None;
-    }
-    let mut out = 0_u32;
-    for &b in bytes {
-        let d = match b {
-            b'0'..=b'9' => b.saturating_sub(b'0'),
-            b'a'..=b'f' => b.saturating_sub(b'a').saturating_add(10),
-            b'A'..=b'F' => b.saturating_sub(b'A').saturating_add(10),
-            _ => return None,
-        };
-        out = out.wrapping_shl(4) | u32::from(d);
-    }
-    Some(out)
+    number(buf.trim_ascii()).filter(|&v| v != NONE_U32)
 }
 
 fn ipv4_in_subnet(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
-    if prefix == 0 {
-        return true;
-    }
-    let mask = if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX.wrapping_shl(u32::from(32_u8.saturating_sub(prefix)))
-    };
+    let host_bits = 32_u32.saturating_sub(u32::from(prefix));
+    let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
     (u32::from(ip) & mask) == (u32::from(net) & mask)
 }
 
@@ -556,8 +395,11 @@ fn ipv4_in_subnet(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
 ///
 /// `inside` is the router's address and prefix on each (the LAN, guest
 /// networks, subnets); the router's own addresses and the default gateway
-/// aren't devices.
-pub fn collect_inside_neighbor_macs(
+/// aren't devices. One heard on an access point is there while it's among the
+/// stations, counted apart; behind a mesh node or a 4-address client it never is.
+fn collect_inside_neighbor_macs(
+    heard: &milkflint_sys::bridge::Learned,
+    aps: &[WifiIface],
     neighbors: &[Neighbor],
     inside: &[(Ipv4Addr, u8)],
     gateway: Option<Ipv4Addr>,
@@ -565,28 +407,22 @@ pub fn collect_inside_neighbor_macs(
 ) {
     out.clear();
     for n in neighbors {
-        if n.state & NUD_REACHABLE_MASK == 0 {
-            continue;
-        }
-        let Some(IpAddr::V4(ip)) = n.dst else {
-            continue;
-        };
-        if gateway == Some(ip)
-            || inside.iter().any(|(own, _)| *own == ip)
-            || !inside.iter().any(|(net, p)| ipv4_in_subnet(ip, *net, *p))
+        if !milkflint_sys::bridge::online(n, heard)
+            || milkflint_sys::bridge::source(n, heard)
+                .is_some_and(|h| !h.relayed && aps.iter().any(|ap| ap.ifname == h.port))
         {
             continue;
         }
-        let Some(mac_slice) = n.lladdr.as_deref() else {
+        let (Some(IpAddr::V4(ip)), Some(Ok(mac))) =
+            (n.dst, n.lladdr.as_deref().map(<[u8; 6]>::try_from))
+        else {
             continue;
         };
-        let Ok(mac) = <[u8; 6]>::try_from(mac_slice) else {
-            continue;
-        };
-        if mac == [0; 6] || out.contains(&mac) {
-            continue;
+        let routers = gateway == Some(ip) || inside.iter().any(|(own, _)| *own == ip);
+        let here = inside.iter().any(|(net, p)| ipv4_in_subnet(ip, *net, *p));
+        if here && !routers && mac != [0; 6] && !out.contains(&mac) {
+            out.push(mac);
         }
-        out.push(mac);
     }
 }
 
@@ -609,24 +445,6 @@ fn read_into(root: &Root, path: &str, buf: &mut Vec<u8>) -> bool {
     File::open(root.path(path))
         .and_then(|mut f| f.read_to_end(buf))
         .is_ok()
-}
-
-/// Whether the Wi-Fi firmware quiet window is inactive (safe to query nl80211
-/// if debugfs is unavailable).
-fn wifi_calm(root: &Root, now: u64) -> bool {
-    let mut buf = [0_u8; 32];
-    let Some(bytes) = read_prefix(root, WIFI_QUIET, &mut buf) else {
-        return true;
-    };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return true;
-    };
-    let trimmed = text.trim();
-    let Ok(until) = trimmed.parse::<i64>() else {
-        return true;
-    };
-    let now_i = i64::try_from(now).unwrap_or(i64::MAX);
-    !(until > now_i && until.saturating_sub(now_i) <= QUIET_MAX_AHEAD)
 }
 
 /// Kernel netlink / nl80211 boundary so the sampler runs deterministically in
@@ -679,8 +497,8 @@ struct WifiIface {
     phy: String,
     /// Slot index in `RingBuffer::radios` (`0..MAX_RADIOS`).
     radio_slot: usize,
-    prev_rx: Option<u64>,
-    prev_tx: Option<u64>,
+    /// Its bytes received and sent at the last tick.
+    prev: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -691,7 +509,6 @@ struct Topology {
     inside: Vec<(Ipv4Addr, u8)>,
     gateway: Option<Ipv4Addr>,
     wifi: Vec<WifiIface>,
-    radios: Vec<String>,
 }
 
 /// Stateful 2-second metrics sampler holding reusable buffers and previous
@@ -717,6 +534,130 @@ pub struct Sampler<K> {
     nl_wifi_macs: Vec<[u8; 6]>,
     /// Cached reachable LAN neighbour MACs (refreshed every 10 s).
     wired_macs: Vec<[u8; 6]>,
+}
+
+/// Resolve the active Multi-WAN IPv4 uplink's Linux netdev from `/etc/config/mwan3`
+/// and `/var/run/mwan3/iface_state/*` so soft failover (where the dead primary
+/// keeps the lowest-metric default route in the `main` table) still measures
+/// live WAN throughput on the active online backup link.
+fn mwan3_active_wan_dev(
+    root: &Root,
+    network: Option<&milkflint_sys::uci::Package>,
+    lan_dev: &str,
+) -> Option<String> {
+    let mwan3 = Uci::new(root.clone()).load("mwan3").ok().flatten()?;
+    if mwan3.get_str("globals", "enabled") == Some("0") {
+        return None;
+    }
+    let globals_on = mwan3.get_str("globals", "enabled") == Some("1");
+    let ifaces: Vec<(usize, &str)> = mwan3
+        .of_type("interface")
+        .filter(|(_, s)| s.get_str("enabled") == Some("1") && s.get_str("family") != Some("ipv6"))
+        .map(|(idx, s)| (idx, s.name.as_str()))
+        .collect();
+    if ifaces.len() < 2 || (!globals_on && mwan3.section("globals").is_none()) {
+        return None;
+    }
+
+    // Prefer members referenced by the managed IPv4 default policy (`mf_ipv4`);
+    // fall back to all member sections for custom LuCI mwan3 configs.
+    let policy_members = milkflint_sys::uci::values(mwan3.get("mf_ipv4", "use_member"));
+    let use_policy_filter = !policy_members.is_empty();
+    let metric = |iface: &str| {
+        mwan3
+            .of_type("member")
+            .map(|(_, m)| m)
+            .filter(|m| !use_policy_filter || policy_members.contains(&m.name))
+            .filter(|m| m.get_str("interface") == Some(iface))
+            .map(|m| {
+                m.get_str("metric")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1)
+            })
+            .min()
+            .unwrap_or(u32::MAX)
+    };
+    // the lowest metric first, then as they're listed
+    let mut ordered: Vec<(u32, usize, &str)> = ifaces
+        .into_iter()
+        .map(|(idx, name)| (metric(name), idx, name))
+        .collect();
+    ordered.sort_unstable();
+
+    ordered
+        .into_iter()
+        .filter(|(_, _, name)| {
+            let state = root.read_line(format!("/var/run/mwan3/iface_state/{name}"));
+            state.as_deref() == Some("online")
+        })
+        .find_map(|(_, _, name)| resolve_mwan3_netdev(root, network, name, lan_dev))
+}
+
+fn resolve_mwan3_netdev(
+    root: &Root,
+    network: Option<&milkflint_sys::uci::Package>,
+    iface: &str,
+    lan_dev: &str,
+) -> Option<String> {
+    let base = iface.strip_suffix("_4").unwrap_or(iface);
+    if let Some(pkg) = network
+        && pkg.get_str(base, "proto") == Some("pppoe")
+        && let Some(name) = pkg.get_str(base, "pppname")
+        && !matches!(name, "" | "." | "..")
+        && !name.contains('/')
+        && name != lan_dev
+        && root.exists(format!("/sys/class/net/{name}"))
+    {
+        return Some(name.to_owned());
+    }
+    for cand in [format!("pppoe-{iface}"), format!("pppoe-{base}")] {
+        if cand != lan_dev && root.exists(format!("/sys/class/net/{cand}")) {
+            return Some(cand);
+        }
+    }
+    let dev = network
+        .and_then(|pkg| {
+            pkg.get_str(iface, "device")
+                .or_else(|| pkg.get_str(base, "device"))
+        })
+        .filter(|d| !d.is_empty() && *d != lan_dev)?;
+    // a QMI or MBIM modem's is its control device; its network device beside it
+    if let Some(modem) = dev.strip_prefix("/dev/") {
+        return root
+            .list(format!("/sys/class/usbmisc/{modem}/device/net"))
+            .into_iter()
+            .next();
+    }
+    root.exists(format!("/sys/class/net/{dev}"))
+        .then(|| dev.to_owned())
+}
+
+fn select_wan_dev(
+    root: &Root,
+    network: Option<&milkflint_sys::uci::Package>,
+    lan_dev: &str,
+    uci_wan: Option<String>,
+    default_route: Option<(String, Option<Ipv4Addr>)>,
+) -> (Option<String>, Option<Ipv4Addr>) {
+    match default_route {
+        Some((iface, _gw)) if iface != lan_dev => {
+            let active = mwan3_active_wan_dev(root, network, lan_dev).unwrap_or(iface);
+            (Some(active), None)
+        }
+        Some((_, gw)) => (None, gw), // AP mode: default route goes via br-lan
+        None => {
+            // No IPv4 default route (e.g. WAN down or IPv6-only).
+            let fallback = mwan3_active_wan_dev(root, network, lan_dev).or_else(|| {
+                if root.exists("/sys/class/net/pppoe-wan") {
+                    Some("pppoe-wan".to_owned())
+                } else {
+                    uci_wan.filter(|d| root.exists(format!("/sys/class/net/{d}")))
+                }
+            });
+            (fallback, None)
+        }
+    }
 }
 
 impl<K: KernelSource> Sampler<K> {
@@ -775,10 +716,8 @@ impl<K: KernelSource> Sampler<K> {
         // 1. Read UCI network config (lan.device, wan.device)
         let uci = Uci::new(self.root.clone()).load("network").ok().flatten();
         let uci_str = |section: &str, opt: &str| -> Option<String> {
-            uci.as_ref().and_then(|p| match p.get(section, opt)? {
-                UciValue::Single(s) if !s.is_empty() => Some(s.clone()),
-                UciValue::Single(_) | UciValue::List(_) => None,
-            })
+            let value = uci.as_ref()?.get_str(section, opt)?;
+            (!value.is_empty()).then(|| value.to_owned())
         };
         let lan_dev = uci_str("lan", "device").unwrap_or_else(|| "br-lan".to_owned());
         let uci_wan = uci_str("wan", "device");
@@ -788,19 +727,8 @@ impl<K: KernelSource> Sampler<K> {
             .then(|| parse_default_route(&self.scratch))
             .flatten();
 
-        let (next_wan, gateway) = match default_route {
-            Some((iface, _gw)) if iface != lan_dev => (Some(iface), None),
-            Some((_, gw)) => (None, gw), // AP mode: default route goes via br-lan
-            None => {
-                // No IPv4 default route (e.g. WAN down or IPv6-only).
-                let fallback = if self.root.exists("/sys/class/net/pppoe-wan") {
-                    Some("pppoe-wan".to_owned())
-                } else {
-                    uci_wan.filter(|d| self.root.exists(format!("/sys/class/net/{d}")))
-                };
-                (fallback, None)
-            }
-        };
+        let (next_wan, gateway) =
+            select_wan_dev(&self.root, uci.as_ref(), &lan_dev, uci_wan, default_route);
 
         if self.topo.wan_dev != next_wan {
             self.topo.wan_dev = next_wan;
@@ -820,13 +748,15 @@ impl<K: KernelSource> Sampler<K> {
         }
         self.topo.inside = self.addresses_on(&devs);
 
-        // 4. Wi-Fi AP interfaces via nl80211
-        let ifaces = self.kernel.wifi_interfaces();
-        let mut phys: Vec<u32> = ifaces
-            .iter()
-            .filter(|i| i.serves_devices())
-            .filter_map(|i| i.wiphy)
+        // 4. Wi-Fi AP interfaces via nl80211: name, index, phy
+        let aps: Vec<(String, u32, u32)> = self
+            .kernel
+            .wifi_interfaces()
+            .into_iter()
+            .filter(IfaceInfo::serves_devices)
+            .filter_map(|i| Some((i.ifname?, i.ifindex?, i.wiphy?)))
             .collect();
+        let mut phys: Vec<u32> = aps.iter().map(|(_, _, phy)| *phy).collect();
         phys.sort_unstable();
         phys.dedup();
         phys.truncate(MAX_RADIOS);
@@ -835,53 +765,36 @@ impl<K: KernelSource> Sampler<K> {
         // the phys back to phy0/phy1 after a driver reload while their index
         // moves on, so `phy{index}` would miss debugfs from then on (and fall
         // back to nl80211 station dumps, which ask the firmware)
-        let mut next_radios: Vec<String> = phys.iter().map(|p| format!("phy{p}")).collect();
-        for info in &ifaces {
-            if let (Some(ifname), Some(wiphy)) = (&info.ifname, info.wiphy)
-                && let Some(slot) = phys.iter().position(|&p| p == wiphy)
-                && let Some(name) = self
-                    .root
-                    .read_line(format!("/sys/class/net/{ifname}/phy80211/name"))
-                    .filter(|n| !n.is_empty())
-                && let Some(entry) = next_radios.get_mut(slot)
-            {
-                *entry = name;
-            }
-        }
-        if let Ok(mut guard) = self.ring.lock() {
-            guard.set_radios(&next_radios);
-        }
-        self.topo.radios = next_radios;
+        let root = &self.root;
+        let name = |phy: &u32| {
+            aps.iter()
+                .filter(|(_, _, of)| of == phy)
+                .find_map(|(ap, ..)| root.read_line(format!("/sys/class/net/{ap}/phy80211/name")))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("phy{phy}"))
+        };
+        let radios: Vec<String> = phys.iter().map(name).collect();
+        lock(&self.ring).set_radios(&radios);
 
-        // Preserve previous byte counters for unchanged AP interfaces so a
-        // topology refresh never causes a missing tick on Wi-Fi charts.
-        let mut next_wifi = Vec::new();
-        for info in ifaces {
-            if !info.serves_devices() {
-                continue;
-            }
-            let (Some(ifname), Some(ifindex), Some(wiphy)) =
-                (info.ifname, info.ifindex, info.wiphy)
-            else {
-                continue;
-            };
-            let Some(radio_slot) = phys.iter().position(|&p| p == wiphy) else {
-                continue;
-            };
-            let Some(phy) = self.topo.radios.get(radio_slot).cloned() else {
-                continue;
-            };
-            let prev = self.topo.wifi.iter().find(|w| w.ifname == ifname);
-            next_wifi.push(WifiIface {
-                ifname,
-                ifindex,
-                phy,
-                radio_slot,
-                prev_rx: prev.and_then(|p| p.prev_rx),
-                prev_tx: prev.and_then(|p| p.prev_tx),
-            });
-        }
-        self.topo.wifi = next_wifi;
+        // the byte counters of an AP that's still there stay, so a topology
+        // refresh never causes a missing tick on Wi-Fi charts
+        let old = std::mem::take(&mut self.topo.wifi);
+        self.topo.wifi = aps
+            .iter()
+            .filter_map(|(ifname, ifindex, wiphy)| {
+                let radio_slot = phys.iter().position(|p| p == wiphy)?;
+                Some(WifiIface {
+                    ifname: ifname.clone(),
+                    ifindex: *ifindex,
+                    phy: radios.get(radio_slot)?.clone(),
+                    radio_slot,
+                    prev: old
+                        .iter()
+                        .find(|w| w.ifname == *ifname)
+                        .and_then(|w| w.prev),
+                })
+            })
+            .collect();
     }
 
     fn collect_wifi_macs(&mut self, now_unix: u64) {
@@ -895,40 +808,33 @@ impl<K: KernelSource> Sampler<K> {
                 "/sys/kernel/debug/ieee80211/{}/netdev:{}/stations",
                 ap.phy, ap.ifname
             );
-            match std::fs::read_dir(self.root.path(&dir)) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        if let Some(mac) = entry.file_name().to_str().and_then(nl80211::parse_mac) {
-                            let _ = self.wifi_macs.insert(mac);
-                        }
-                    }
-                }
-                Err(_) => {
-                    any_missing_debugfs = true;
-                }
-            }
+            let Ok(stations) = std::fs::read_dir(self.root.path(&dir)) else {
+                any_missing_debugfs = true;
+                continue;
+            };
+            self.wifi_macs.extend(
+                stations
+                    .flatten()
+                    .filter_map(|s| nl80211::parse_mac(s.file_name().to_str()?)),
+            );
         }
         if !any_missing_debugfs {
             return;
         }
         // Fallback when debugfs isn't mounted: throttle nl80211 dumps and
         // respect the logs-keeper's firmware quiet window.
-        if self.ticks_since_nl_sta >= NEIGHBOR_REFRESH_TICKS && wifi_calm(&self.root, now_unix) {
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        if self.ticks_since_nl_sta >= NEIGHBOR_REFRESH_TICKS && wifi_quiet::calm(&self.root, now) {
             self.ticks_since_nl_sta = 0;
             self.nl_wifi_macs.clear();
             for ap in &self.topo.wifi {
-                for mac in self.kernel.wifi_station_macs(ap.ifindex) {
-                    if !self.nl_wifi_macs.contains(&mac) {
-                        self.nl_wifi_macs.push(mac);
-                    }
-                }
+                let macs = self.kernel.wifi_station_macs(ap.ifindex);
+                self.nl_wifi_macs.extend(macs);
             }
         } else {
             self.ticks_since_nl_sta = self.ticks_since_nl_sta.saturating_add(1);
         }
-        for &mac in &self.nl_wifi_macs {
-            let _ = self.wifi_macs.insert(mac);
-        }
+        self.wifi_macs.extend(&self.nl_wifi_macs);
     }
 
     fn sample_net_dev(&mut self, dt_ms: u64, sample: &mut MetricSample) {
@@ -936,68 +842,42 @@ impl<K: KernelSource> Sampler<K> {
             return;
         }
         let mut wan_seen = false;
-        let mut wifi_down_sum = 0_u64;
-        let mut wifi_up_sum = 0_u64;
-        let mut wifi_any = false;
-        let mut radio_sum = [0_u64; MAX_RADIOS];
-        let mut radio_any = [false; MAX_RADIOS];
-
-        let wan_name = self.topo.wan_dev.as_deref();
+        let wan_name = self.topo.wan_dev.as_deref().unwrap_or_default();
         let wan_prev = &mut self.topo.wan_prev;
         let wifi_list = &mut self.topo.wifi;
 
         scan_proc_net_dev(&self.scratch, |iface, rx, tx| {
-            if let Some(w) = wan_name
-                && iface == w.as_bytes()
-            {
+            if !wan_name.is_empty() && iface == wan_name.as_bytes() {
                 wan_seen = true;
-                if let Some((prx, ptx)) = *wan_prev {
-                    if let Some(down) = compute_rate_bps(prx, rx, dt_ms) {
-                        sample.wan_down = down;
-                    }
-                    if let Some(up) = compute_rate_bps(ptx, tx, dt_ms) {
-                        sample.wan_up = up;
-                    }
+                if let Some((prx, ptx)) = wan_prev.replace((rx, tx)) {
+                    sample.wan_down = compute_rate_bps(prx, rx, dt_ms).unwrap_or(NONE_U64);
+                    sample.wan_up = compute_rate_bps(ptx, tx, dt_ms).unwrap_or(NONE_U64);
                 }
-                *wan_prev = Some((rx, tx));
             }
-            for ap in wifi_list.iter_mut() {
-                if iface == ap.ifname.as_bytes() {
-                    if let (Some(prx), Some(ptx)) = (ap.prev_rx, ap.prev_tx)
-                        && let (Some(down), Some(up)) = (
-                            compute_rate_bps(ptx, tx, dt_ms),
-                            compute_rate_bps(prx, rx, dt_ms),
-                        )
-                    {
-                        wifi_down_sum = wifi_down_sum.saturating_add(down);
-                        wifi_up_sum = wifi_up_sum.saturating_add(up);
-                        wifi_any = true;
-                        if let (Some(rs), Some(ra)) = (
-                            radio_sum.get_mut(ap.radio_slot),
-                            radio_any.get_mut(ap.radio_slot),
-                        ) {
-                            *rs = rs.saturating_add(down).saturating_add(up);
-                            *ra = true;
-                        }
+            for ap in wifi_list
+                .iter_mut()
+                .filter(|ap| iface == ap.ifname.as_bytes())
+            {
+                let Some((prx, ptx)) = ap.prev.replace((rx, tx)) else {
+                    continue;
+                };
+                // what the access point sent is the devices' download
+                if let (Some(down), Some(up)) = (
+                    compute_rate_bps(ptx, tx, dt_ms),
+                    compute_rate_bps(prx, rx, dt_ms),
+                ) {
+                    add(&mut sample.wifi_down, down);
+                    add(&mut sample.wifi_up, up);
+                    if let Some(radio) = sample.radio_bps.get_mut(ap.radio_slot) {
+                        add(radio, down.saturating_add(up));
                     }
-                    ap.prev_rx = Some(rx);
-                    ap.prev_tx = Some(tx);
                 }
             }
         });
 
-        if self.topo.wan_dev.is_some() && !wan_seen {
+        if !wan_seen && self.topo.wan_dev.is_some() {
             self.wan_missing = true;
             self.topo.wan_prev = None;
-        }
-        if wifi_any {
-            sample.wifi_down = wifi_down_sum.min(NONE_U64 - 1);
-            sample.wifi_up = wifi_up_sum.min(NONE_U64 - 1);
-        }
-        for (slot, (&any, &sum)) in radio_any.iter().zip(radio_sum.iter()).enumerate() {
-            if any && let Some(out) = sample.radio_bps.get_mut(slot) {
-                *out = sum.min(NONE_U64 - 1);
-            }
         }
     }
 
@@ -1069,6 +949,8 @@ impl<K: KernelSource> Sampler<K> {
             } else {
                 let neigh = self.kernel.ipv4_neighbors();
                 collect_inside_neighbor_macs(
+                    &milkflint_sys::bridge::heard(&self.root),
+                    &self.topo.wifi,
                     &neigh,
                     &self.topo.inside,
                     self.topo.gateway,
@@ -1088,15 +970,14 @@ impl<K: KernelSource> Sampler<K> {
         sample.wifi_clients = u16::try_from(wifi_count).unwrap_or(u16::MAX);
         sample.devices = u16::try_from(wifi_count.saturating_add(wired_count)).unwrap_or(u16::MAX);
 
-        if let Ok(mut guard) = self.ring.lock() {
-            guard.push(sample);
-        }
+        lock(&self.ring).push(sample);
     }
 }
 
 /// Runs the 2-second sampling loop until the runtime shuts down.
-pub async fn run_loop<C: Clock>(root: Root, clock: Arc<C>, ring: Arc<Mutex<RingBuffer>>) {
-    let mut sampler = Sampler::new(root, SystemKernel::default(), ring);
+pub async fn run_loop<R: Runner>(host: Host<R>, ring: Arc<Mutex<RingBuffer>>) {
+    let clock = host.clock;
+    let mut sampler = Sampler::new(host.root, SystemKernel::default(), ring);
     let period = Duration::from_secs(INTERVAL_SECS);
     loop {
         let started = clock.monotonic();
@@ -1118,6 +999,8 @@ pub async fn run_loop<C: Clock>(root: Root, clock: Arc<C>, ring: Arc<Mutex<RingB
     reason = "tests"
 )]
 mod tests {
+    use milkflint_sys::{FakeClock, FakeRunner};
+
     use super::*;
 
     #[derive(Debug, Default)]
@@ -1148,8 +1031,7 @@ mod tests {
 
     #[test]
     fn ring_buffer_o1_wraparound_and_binary_search_since() {
-        let mut ring = RingBuffer::new();
-        assert!(ring.is_empty());
+        let mut ring = RingBuffer::default();
         assert_eq!(ring.since(0), Vec::<MetricSample>::new());
 
         for i in 0_u64..100 {
@@ -1159,7 +1041,7 @@ mod tests {
                 ..MetricSample::default()
             });
         }
-        assert_eq!(ring.len(), CAPACITY);
+        assert_eq!(ring.samples.len(), CAPACITY);
         let all = ring.since(0);
         assert_eq!(all.len(), CAPACITY);
         assert_eq!(all.first().map(|s| s.t), Some(1000 + 36 * 2));
@@ -1191,8 +1073,10 @@ mod tests {
             devices: 3,
             ..MetricSample::default()
         });
-        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.samples.len(), 1);
         assert_eq!(ring.since(0).first().map(|s| s.t), Some(500));
+        // a page that has nothing yet
+        assert_eq!(ring.since(-1).len(), 1);
     }
 
     #[test]
@@ -1255,6 +1139,366 @@ mod tests {
         assert_eq!(gw, Some(Ipv4Addr::new(192, 168, 1, 1)));
 
         assert_eq!(parse_conntrack_count(b"412\n"), Some(412));
+    }
+
+    /// Bytes that aren't what the kernel writes: nothing is made of them.
+    #[test]
+    fn what_the_kernel_doesnt_write() {
+        for stat in [
+            "",
+            "cpu\n",
+            "cpu  1 2 3\n",
+            "cpu  1 2 x 4\n",
+            "intr 1 2 3 4\n",
+        ] {
+            assert_eq!(parse_proc_stat_cpu(stat.as_bytes()), None, "{stat:?}");
+        }
+        // more fields than are counted, tabs, and a core this router hasn't
+        assert_eq!(
+            parse_proc_stat_cpu(b"cpu\t1 1 1 1 1 1 1 1 9 9 9\n"),
+            Some(CpuCounters { total: 8, idle: 2 })
+        );
+        let cores = b"cpu 1 1 1 1\ncpu9 1 1 1 1\ncpux 1 1 1 1\ncpu1 2 0 0 2\nintr 1\n";
+        let one = Some(CpuCounters { total: 4, idle: 2 });
+        assert_eq!(parse_proc_stat_cores(cores), [None, one, None, None]);
+        let same = CpuCounters { total: 8, idle: 2 };
+        assert_eq!(compute_cpu_bp(same, same), None);
+
+        for mem in [
+            "",
+            "MemTotal: 0 kB\nMemAvailable: 0 kB\n",
+            "MemTotal: 100 kB\nMemFree: 10 kB\n",
+            "MemTotal: kB\nMemAvailable: 10 kB\n",
+        ] {
+            assert_eq!(parse_proc_meminfo(mem.as_bytes()), None, "{mem:?}");
+        }
+
+        let mut seen = 0;
+        let rows = "a\nb\nno counters\n: 1 2 3 4 5 6 7 8 9\n eth0: 1 2 3\n eth0: x 2 3 4 5 6 7 8 9\n eth1:1 0 0 0 0 0 0 0 9\n";
+        scan_proc_net_dev(rows.as_bytes(), |name, rx, tx| {
+            assert_eq!((name, rx, tx), (&b"eth1"[..], 1, 9));
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+        assert_eq!(compute_rate_bps(1, 2, 0), None);
+
+        for count in ["", "x", "-1", "4294967295"] {
+            assert_eq!(parse_conntrack_count(count.as_bytes()), None, "{count:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_route_is_the_one_up_with_the_lowest_metric() {
+        let route = |rows: &[&str]| {
+            let text = format!("Iface\tDestination\n{}", rows.join("\n"));
+            parse_default_route(text.as_bytes()).map(|(iface, gw)| (iface, gw.is_some()))
+        };
+        let eth1 = "eth1 00000000 0101A8C0 0003 0 0 10 00000000 0 0 0";
+        let wwan = "wwan0 00000000 00000000 0001 0 0 20 00000000 0 0 0";
+        assert_eq!(route(&[]), None);
+        assert_eq!(route(&[wwan, eth1]), Some(("eth1".into(), true)));
+        assert_eq!(route(&[wwan]), Some(("wwan0".into(), false)));
+        for not in [
+            "eth0 0001A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0",
+            // half of everything, as a VPN has it: not the default
+            "wg0 00000000 00000000 0001 0 0 0 00000080 0 0 0",
+            "eth0 00000000 0101A8C0 0002 0 0 0 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 0003",
+            "eth0 zzzzzzzz 0101A8C0 0003 0 0 0 00000000",
+        ] {
+            assert_eq!(route(&[not, eth1]), Some(("eth1".into(), true)), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_network_and_its_prefix() {
+        let ip = |last| Ipv4Addr::new(192, 168, 1, last);
+        assert!(ipv4_in_subnet(ip(20), ip(1), 24));
+        assert!(!ipv4_in_subnet(ip(20), ip(1), 28));
+        assert!(!ipv4_in_subnet(ip(20), ip(1), 32) && ipv4_in_subnet(ip(1), ip(1), 32));
+        assert!(ipv4_in_subnet(Ipv4Addr::new(10, 0, 0, 1), ip(1), 0));
+    }
+
+    /// A router as a tree of files, sampled by hand.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        ticks: u64,
+        ring: Arc<Mutex<RingBuffer>>,
+        sampler: Sampler<FakeKernel>,
+    }
+
+    impl Bench {
+        fn new(kernel: FakeKernel, files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ring = Arc::<Mutex<RingBuffer>>::default();
+            let bench = Self {
+                ticks: 0,
+                sampler: Sampler::new(Root::at(dir.path()), kernel, Arc::clone(&ring)),
+                ring,
+                _dir: dir,
+            };
+            for (path, text) in files {
+                bench.write(path, text);
+            }
+            bench
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.sampler.root.path(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// A device with these bytes received and sent.
+        fn counts(&self, rows: &[(&str, u64, u64)]) {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(dev, rx, tx)| format!("{dev}: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0"))
+                .collect();
+            self.write("/proc/net/dev", &format!("a\nb\n{}\n", rows.join("\n")));
+        }
+
+        fn tick(&mut self) -> HomeHistorySample {
+            self.ticks += 1;
+            self.sampler
+                .tick(1_700_000_000 + self.ticks * 2, self.ticks * 2000);
+            let ring = lock(&self.ring);
+            let radios = ring.radios().len();
+            ring.since(0).pop().unwrap().to_wire(radios)
+        }
+    }
+
+    const ROUTES: &str = "Iface\n";
+
+    #[test]
+    fn without_debugfs_the_firmware_is_asked_every_ten_seconds_unless_its_in_trouble() {
+        let station = [0x02, 0, 0, 0, 0, 0x99];
+        let mut kernel = fake_router_kernel();
+        kernel.neighbors.clear();
+        kernel.stations = vec![(9, vec![station])];
+        let mut b = Bench::new(kernel, &[]);
+        assert_eq!(b.tick().devices, 1);
+        // gone: seen at the next question, not before
+        b.sampler.kernel.stations.clear();
+        for _ in 0..NEIGHBOR_REFRESH_TICKS {
+            assert_eq!(b.tick().devices, 1);
+        }
+        assert_eq!(b.tick().devices, 0);
+        // back, while the firmware is in trouble: not asked until it's over
+        b.sampler.kernel.stations = vec![(9, vec![station])];
+        b.write(wifi_quiet::FILE, "1700000040\n");
+        while 1_700_000_000 + b.ticks * 2 < 1_700_000_038 {
+            assert_eq!(b.tick().devices, 0);
+        }
+        assert_eq!(b.tick().devices, 1);
+        // the radio named by its number, for want of a name
+        assert_eq!(lock(&b.ring).radios(), ["phy1"]);
+    }
+
+    #[test]
+    fn an_access_point_has_no_internet_line_and_the_router_before_it_is_no_device() {
+        let mut kernel = fake_router_kernel();
+        let router = Ipv4Addr::new(192, 168, 1, 254);
+        kernel.neighbors.push(Neighbor {
+            dst: Some(IpAddr::V4(router)),
+            lladdr: Some(vec![0x02, 0, 0, 0, 0, 0xfe]),
+            ..kernel.neighbors[0].clone()
+        });
+        // no address yet, an address that isn't a MAC, IPv6
+        for (dst, lladdr) in [
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30)), vec![0; 6]),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 31)), vec![2, 0, 0]),
+            (std::net::Ipv6Addr::LOCALHOST.into(), vec![2, 0, 0, 0, 0, 7]),
+        ] {
+            kernel.neighbors.push(Neighbor {
+                dst: Some(dst),
+                lladdr: Some(lladdr),
+                ..kernel.neighbors[0].clone()
+            });
+        }
+        let gateway = u32::from_ne_bytes(router.octets());
+        let route = format!("{ROUTES}br-lan 00000000 {gateway:08X} 0003 0 0 0 00000000\n");
+        let mut b = Bench::new(
+            kernel,
+            &[
+                ("/proc/net/route", &route),
+                ("/sys/class/net/br-lan/ifindex", "5\n"),
+            ],
+        );
+        b.counts(&[("br-lan", 0, 0)]);
+        let _ = b.tick();
+        b.counts(&[("br-lan", 1000, 1000)]);
+        let s = b.tick();
+        assert_eq!((s.wan_down, s.wan_up), (None, None));
+        assert_eq!(s.devices, 2, "the two wired ones");
+    }
+
+    #[test]
+    fn the_line_moves_to_another_device() {
+        let eth1 = format!("{ROUTES}eth1 00000000 0100000A 0003 0 0 0 00000000\n");
+        let wwan = format!("{ROUTES}wwan0 00000000 0100000A 0003 0 0 0 00000000\n");
+        let mut b = Bench::new(FakeKernel::default(), &[("/proc/net/route", &eth1)]);
+        b.counts(&[("eth1", 1000, 1000), ("wwan0", 0, 0)]);
+        assert_eq!(b.tick().wan_down, None, "nothing to compare with yet");
+        b.counts(&[("eth1", 2000, 1500), ("wwan0", 0, 0)]);
+        let s = b.tick();
+        assert_eq!((s.wan_down, s.wan_up), (Some(4000), Some(2000)));
+        // started again: its counters are from 0
+        b.counts(&[("eth1", 10, 10), ("wwan0", 0, 0)]);
+        assert_eq!(b.tick().wan_down, None);
+        // it's gone: the next look finds the one there is
+        b.counts(&[("wwan0", 500, 500)]);
+        b.write("/proc/net/route", &wwan);
+        assert_eq!(b.tick().wan_down, None);
+        assert_eq!(b.tick().wan_down, None, "its first count");
+        b.counts(&[("wwan0", 1500, 500)]);
+        assert_eq!(b.tick().wan_down, Some(4000));
+    }
+
+    #[test]
+    fn two_access_points_on_a_radio_add_up_and_another_radio_starts_afresh() {
+        let mut kernel = fake_router_kernel();
+        let ap = |ifindex, ifname: &str, wiphy| IfaceInfo {
+            ifindex: Some(ifindex),
+            ifname: Some(ifname.into()),
+            iftype: Some(nl80211::IFTYPE_AP),
+            wiphy,
+            ..IfaceInfo::default()
+        };
+        // the last has no radio yet
+        kernel.ifaces = vec![
+            ap(9, "a1", Some(1)),
+            ap(8, "a0", Some(0)),
+            ap(7, "guest", Some(1)),
+            ap(6, "new", None),
+        ];
+        let mut b = Bench::new(kernel, &[]);
+        let all = |n| {
+            [
+                ("a0", n, n),
+                ("a1", n, 2 * n),
+                ("guest", n, n),
+                ("new", n, n),
+            ]
+        };
+        b.counts(&all(0));
+        assert_eq!(b.tick().radios, [None, None]);
+        b.counts(&all(1000));
+        let s = b.tick();
+        assert_eq!((s.wifi_down, s.wifi_up), (Some(16_000), Some(12_000)));
+        assert_eq!(s.radios, [Some(8000), Some(20_000)]);
+        // a radio turned off: what's kept isn't shown as another's
+        let _ = b.sampler.kernel.ifaces.remove(1);
+        for _ in 0..TOPO_REFRESH_TICKS {
+            let _ = b.tick();
+        }
+        assert_eq!(b.tick().radios, [Some(0)]);
+        let old = lock(&b.ring).since(0)[1].to_wire(1);
+        assert_eq!((old.radios, old.wifi_down), (vec![None], Some(16_000)));
+    }
+
+    #[test]
+    fn without_a_default_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let dev = |uci: &str| select_wan_dev(&root, None, "br-lan", Some(uci.to_owned()), None).0;
+        assert_eq!(dev("eth1"), None, "it isn't there");
+        root.mkdir_all("/sys/class/net/eth1");
+        assert_eq!(dev("eth1").as_deref(), Some("eth1"));
+        root.mkdir_all("/sys/class/net/pppoe-wan");
+        assert_eq!(dev("eth1").as_deref(), Some("pppoe-wan"));
+    }
+
+    #[test]
+    fn mwan3_as_luci_sets_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        for state in ["wan", "wanb", "wan6"] {
+            root.mkdir_all("/var/run/mwan3/iface_state");
+            root.write_atomic(
+                format!("/var/run/mwan3/iface_state/{state}"),
+                b"online\n",
+                0o644,
+            )
+            .unwrap();
+        }
+        root.mkdir_all("/etc/config");
+        for dev in ["pppoe-wan", "eth2"] {
+            root.mkdir_all(format!("/sys/class/net/{dev}"));
+        }
+        let network = milkflint_sys::uci::Package::parse(
+            "network",
+            "config interface wanb\n option device eth2\nconfig interface lone\n option device ''\n",
+        )
+        .unwrap();
+        let active = |mwan3: &str| {
+            root.write_atomic("/etc/config/mwan3", mwan3.as_bytes(), 0o644)
+                .unwrap();
+            mwan3_active_wan_dev(&root, Some(&network), "br-lan")
+        };
+        let on = "config globals globals\n option mmx_mask '0x3F00'\n";
+        let line = |name: &str| format!("config interface {name}\n option enabled 1\n");
+        let member = |of: &str, metric: &str| {
+            format!("config member\n option interface {of}\n option metric '{metric}'\n")
+        };
+        let two = format!("{on}{}{}", line("wan"), line("wanb"));
+        assert_eq!(active(&two).as_deref(), Some("pppoe-wan"), "as listed");
+        // each at its best member; one without a metric is a 1, and one
+        // without a line is nobody's
+        let members = format!(
+            "{}{}{}config member\n option metric 1\n",
+            member("wan", "5"),
+            member("wan", "3"),
+            member("wanb", "0"),
+        );
+        assert_eq!(active(&format!("{two}{members}")).as_deref(), Some("eth2"));
+        // one line only, IPv6 aside: the kernel's route says it all
+        let one = format!("{on}{}{}", line("wan"), line("wan6"));
+        assert_eq!(active(&format!("{one} option family ipv6\n")), None);
+        assert_eq!(active(&format!("{}{}", line("wan"), line("wanb"))), None);
+        // a line with no device of its own yet
+        let without = format!("{on}{}{}", line("lone"), line("gone"));
+        assert_eq!(active(&without), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sample_every_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::<Mutex<RingBuffer>>::default();
+        let clock = FakeClock::new(1_700_000_000);
+        let host = Host::new(Root::at(dir.path()), FakeRunner::new(), clock.clone());
+        let run = run_loop(host, Arc::clone(&ring));
+        let time = async {
+            // between two samples
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for _ in 0..3 {
+                clock.advance(Duration::from_secs(INTERVAL_SECS));
+                tokio::time::sleep(Duration::from_secs(INTERVAL_SECS)).await;
+            }
+        };
+        tokio::select! {
+            () = run => {}
+            () = time => {}
+        }
+        let times: Vec<u64> = lock(&ring).since(-1).iter().map(|s| s.t).collect();
+        assert_eq!(
+            times,
+            [1_700_000_000, 1_700_000_002, 1_700_000_004, 1_700_000_006]
+        );
+    }
+
+    /// Asked of the kernel the tests run on: a Mac has none of it.
+    #[test]
+    fn what_the_running_kernel_says() {
+        let mut kernel = SystemKernel::default();
+        assert_eq!(kernel.wifi_station_macs(0), Vec::<[u8; 6]>::new());
+        let _: Vec<IfaceInfo> = kernel.wifi_interfaces();
+        let _: Vec<Neighbor> = kernel.ipv4_neighbors();
+        let loopback = kernel
+            .ipv4_addresses()
+            .iter()
+            .any(|a| a.local.as_deref() == Some(&[127, 0, 0, 1]));
+        assert_eq!(loopback, cfg!(target_os = "linux"));
     }
 
     fn fake_router_kernel() -> FakeKernel {
@@ -1320,7 +1564,7 @@ mod tests {
         }
         // what an nl80211 station dump (a firmware query) would answer: never asked
         kernel.stations = vec![(9, vec![[0x02, 0, 0, 0, 0, 0x99]])];
-        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let ring = Arc::new(Mutex::new(RingBuffer::default()));
         let mut runner = Sampler::new(root, kernel, Arc::clone(&ring));
         for i in 0..12_u64 {
             runner.tick(1_700_000_000 + i * 2, 10_000 + i * 2_000);
@@ -1387,7 +1631,7 @@ mod tests {
             ifaces: Vec::new(),
             stations: Vec::new(),
         };
-        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let ring = Arc::new(Mutex::new(RingBuffer::default()));
         let mut runner = Sampler::new(root, kernel, Arc::clone(&ring));
         for i in 0..12_u64 {
             runner.tick(1_700_000_000 + i * 2, 10_000 + i * 2_000);
@@ -1450,7 +1694,7 @@ mod tests {
         )
         .unwrap();
 
-        let ring = Arc::new(Mutex::new(RingBuffer::new()));
+        let ring = Arc::new(Mutex::new(RingBuffer::default()));
         let mut runner = Sampler::new(root.clone(), fake_router_kernel(), Arc::clone(&ring));
 
         // Tick 1: baseline counters
@@ -1505,5 +1749,192 @@ mod tests {
         assert_eq!(s2.radios, vec![Some(260_000)]);
         assert_eq!(s2.devices, 3);
         assert_eq!(s2.conntrack, Some(140));
+    }
+
+    #[test]
+    fn a_modems_line_is_its_network_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        let network = milkflint_sys::uci::Package::parse(
+            "network",
+            "config interface wwan
+                option device /dev/cdc-wdm0
+                option proto qmi",
+        )
+        .unwrap();
+        // the line's own, and the one its script adds for IPv4
+        for iface in ["wwan", "wwan_4"] {
+            let active = || resolve_mwan3_netdev(&root, Some(&network), iface, "br-lan");
+            let net = root.path("/sys/class/usbmisc/cdc-wdm0/device/net");
+            let _ = std::fs::remove_dir_all(&net);
+            assert_eq!(active(), None, "unplugged");
+            std::fs::create_dir_all(net.join("wwan0")).unwrap();
+            assert_eq!(active().as_deref(), Some("wwan0"));
+        }
+    }
+
+    #[test]
+    fn devices_behind_another_access_point_count_and_a_gone_station_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        let ports = ["phy0-ap0", "phy0-ap0.sta1", "phy0-mesh0", "lan1"];
+        let sys = |file: &str, bytes: &[u8]| {
+            let path = root.path(format!("/sys/class/net/{file}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let mut table = Vec::new();
+        let mut neighbors = Vec::new();
+        for (n, port) in (1_u8..).zip(ports) {
+            if port.starts_with("phy") {
+                sys(&format!("{port}/phy80211/index"), b"0\n");
+            }
+            sys(
+                &format!("br-lan/brif/{port}/port_no"),
+                format!("0x{n}\n").as_bytes(),
+            );
+            // one device heard there 2 s ago
+            table.extend([2, 0, 0, 0, 0, n, n, 0]);
+            table.extend(200_u32.to_ne_bytes());
+            table.extend([0; 4]);
+            neighbors.push(Neighbor {
+                family: netlink::AF_INET,
+                ifindex: 5,
+                state: 0x04,
+                dst: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20 + n))),
+                lladdr: Some(vec![2, 0, 0, 0, 0, n]),
+                confirmed: None,
+            });
+        }
+        sys("br-lan/ifindex", b"5\n");
+        sys("br-lan/brforward", &table);
+        let ap = |ifname: &str| WifiIface {
+            ifname: ifname.into(),
+            ifindex: 9,
+            phy: "phy0".into(),
+            radio_slot: 0,
+            prev: None,
+        };
+        let mut macs = Vec::new();
+        collect_inside_neighbor_macs(
+            &milkflint_sys::bridge::heard(&root),
+            &[ap("phy0-ap0"), ap("phy0-ap0.sta1")],
+            &neighbors,
+            &[(Ipv4Addr::new(192, 168, 1, 1), 24)],
+            None,
+            &mut macs,
+        );
+        let last: Vec<u8> = macs.iter().map(|m| m[5]).collect();
+        assert_eq!(last, [2, 3, 4]);
+    }
+
+    #[test]
+    fn a_named_pppoe_session_takes_precedence_over_the_vlan_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        let network = milkflint_sys::uci::Package::parse(
+            "network",
+            "config interface mfwan_lan4
+                option device lan4.40
+                option proto pppoe
+                option pppname pppoe-mf_lan4",
+        )
+        .unwrap();
+        let active = || resolve_mwan3_netdev(&root, Some(&network), "mfwan_lan4", "br-lan");
+        std::fs::create_dir_all(root.path("/sys/class/net/lan4.40")).unwrap();
+        assert_eq!(active().as_deref(), Some("lan4.40"));
+        std::fs::create_dir_all(root.path("/sys/class/net/pppoe-mf_lan4")).unwrap();
+        assert_eq!(active().as_deref(), Some("pppoe-mf_lan4"));
+    }
+
+    #[test]
+    fn mwan3_active_wan_dev_handles_soft_failover_and_custom_tiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc/config")).unwrap();
+        std::fs::create_dir_all(root.path("/var/run/mwan3/iface_state")).unwrap();
+        std::fs::create_dir_all(root.path("/sys/class/net/eth1")).unwrap();
+        std::fs::create_dir_all(root.path("/sys/class/net/lan1.35")).unwrap();
+        std::fs::create_dir_all(root.path("/sys/class/net/lan3.35")).unwrap();
+
+        std::fs::write(
+            root.path("/etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\
+             config interface 'wan'\n\toption device 'eth1'\n\toption proto 'dhcp'\n\
+             config interface 'mfwan_lan1'\n\toption device 'lan1.35'\n\toption proto 'dhcp'\n\
+             config interface 'mfwan_lan3'\n\toption device 'lan3.35'\n\toption proto 'dhcp'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config globals 'globals'\n\toption enabled '1'\n\
+             config interface 'mfwan_lan1'\n\toption enabled '1'\n\toption family 'ipv4'\n\
+             config interface 'wan'\n\toption enabled '1'\n\toption family 'ipv4'\n\
+             config member 'mf_m0'\n\toption interface 'mfwan_lan1'\n\toption metric '1'\n\
+             config member 'mf_m1'\n\toption interface 'wan'\n\toption metric '2'\n\
+             config policy 'mf_ipv4'\n\tlist use_member 'mf_m0'\n\tlist use_member 'mf_m1'\n",
+        )
+        .unwrap();
+
+        let net = Uci::new(root.clone()).load("network").unwrap();
+
+        // Both online: inverted dual-WAN primary (mfwan_lan1 on lan1.35) wins.
+        std::fs::write(
+            root.path("/var/run/mwan3/iface_state/mfwan_lan1"),
+            "online\n",
+        )
+        .unwrap();
+        std::fs::write(root.path("/var/run/mwan3/iface_state/wan"), "online\n").unwrap();
+        assert_eq!(
+            mwan3_active_wan_dev(&root, net.as_ref(), "br-lan").as_deref(),
+            Some("lan1.35")
+        );
+
+        // Soft failover: primary mfwan_lan1 is offline in mwan3 while wan is online.
+        std::fs::write(
+            root.path("/var/run/mwan3/iface_state/mfwan_lan1"),
+            "offline\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mwan3_active_wan_dev(&root, net.as_ref(), "br-lan").as_deref(),
+            Some("eth1")
+        );
+
+        // All offline: falls back to None (caller uses /proc/net/route).
+        std::fs::write(root.path("/var/run/mwan3/iface_state/wan"), "offline\n").unwrap();
+        assert_eq!(mwan3_active_wan_dev(&root, net.as_ref(), "br-lan"), None);
+
+        // Custom tier ordering: wan listed first with metric 3, mfwan_lan3 listed second with metric 1.
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config globals 'globals'\n\toption enabled '1'\n\
+             config interface 'wan'\n\toption enabled '1'\n\toption family 'ipv4'\n\
+             config interface 'mfwan_lan3'\n\toption enabled '1'\n\toption family 'ipv4'\n\
+             config member 'mf_m0'\n\toption interface 'wan'\n\toption metric '3'\n\
+             config member 'mf_m1'\n\toption interface 'mfwan_lan3'\n\toption metric '1'\n\
+             config policy 'mf_ipv4'\n\tlist use_member 'mf_m0'\n\tlist use_member 'mf_m1'\n",
+        )
+        .unwrap();
+        std::fs::write(root.path("/var/run/mwan3/iface_state/wan"), "online\n").unwrap();
+        std::fs::write(
+            root.path("/var/run/mwan3/iface_state/mfwan_lan3"),
+            "online\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mwan3_active_wan_dev(&root, net.as_ref(), "br-lan").as_deref(),
+            Some("lan3.35")
+        );
+
+        // mwan3 disabled: returns None.
+        std::fs::write(
+            root.path("/etc/config/mwan3"),
+            "config globals 'globals'\n\toption enabled '0'\n\
+             config interface 'wan'\n\toption enabled '1'\n\toption family 'ipv4'\n\
+             config interface 'mfwan_lan3'\n\toption enabled '1'\n\toption family 'ipv4'\n",
+        )
+        .unwrap();
+        assert_eq!(mwan3_active_wan_dev(&root, net.as_ref(), "br-lan"), None);
     }
 }

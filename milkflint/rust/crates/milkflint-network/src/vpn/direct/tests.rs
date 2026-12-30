@@ -5,11 +5,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use milkflint_sys::{FakeClock, FakeRunner, Output};
+use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root};
 use milkflint_ubus::testing::FakeUbusd;
 use milkflint_ubus::{ArgType, Call, HandlerError, Object, Policy};
 
 use super::*;
+use crate::tests::{Answers, write};
 
 fn v(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
@@ -137,7 +138,9 @@ fn procd(dns_runs: bool, signals: Arc<Mutex<Vec<String>>>) -> Vec<Object> {
             Ok::<_, HandlerError>(match name.as_str() {
                 "dnsmasq" if dns_runs => json!({ "dnsmasq": { "instances": { "main": { "running": true } } } }),
                 "milkflint-vpn" => {
-                    json!({ "milkflint-vpn": { "instances": { "dns": { "running": true, "pid": 123 } } } })
+                    json!({ "milkflint-vpn": { "instances": {
+                        "dns": { "running": true, "pid": 123 }, "dns_ovpn_out": { "running": false },
+                    } } })
                 }
                 _ => json!({}),
             })
@@ -215,11 +218,11 @@ async fn bench(
     procd_bus.connected(Duration::from_secs(5)).await.unwrap();
     let bus = Bus::start_at(fake.path(), Vec::new());
     bus.connected(Duration::from_secs(5)).await.unwrap();
-    let env = Env {
+    let env = Env(Host {
         root,
         runner: Arc::new(runner),
         clock: Arc::new(FakeClock::new(1_800_000_000)),
-    };
+    });
     let opts = Options {
         port: answering_dns().await,
         ..Options::default()
@@ -288,10 +291,13 @@ async fn a_name_taken_off_reloads_flushes_then_hups() {
         ]
     );
     assert_eq!(*b.signals.lock().unwrap(), ["hup-main", "hup-dns"]);
-    assert_eq!(b.env.read(LIST).unwrap(), "b.example\nc.example\n");
+    assert_eq!(
+        b.env.root.read_lossy(LIST).unwrap(),
+        "b.example\nc.example\n"
+    );
     // the forwarders' file: the list as it is now, a server a line
     assert_eq!(
-        b.env.read(DIRECT_SERVERS).unwrap(),
+        b.env.root.read_lossy(DIRECT_SERVERS).unwrap(),
         "server=/b.example/127.0.0.1#53\nserver=/c.example/127.0.0.1#53\n"
     );
 }
@@ -349,6 +355,49 @@ async fn the_same_list_with_empty_sets_hups_alone() {
     assert!(b.signals.lock().unwrap().is_empty());
 }
 
+/// The first site saved: this service is reloaded before the firewall, so
+/// the sets aren't there yet. They're made before the caches go: an address
+/// learnt with no set for it would stay in the cache alone. Not one that
+/// somebody changed, over which fw4 would refuse all its rules.
+#[tokio::test]
+async fn a_first_sites_sets_are_there_before_the_caches_go() {
+    let set = |v: &str, more: &str| {
+        format!(
+            "config ipset 'wg_out_direct{v}'\n\toption name 'wg_out_direct{v}'\n\
+             \toption family 'ipv{v}'\n{more}"
+        )
+    };
+    let ours = "\tlist match 'dest_ip'\n";
+    let four = "/usr/sbin/nft add set inet fw4 wg_out_direct4 { type ipv4_addr; }";
+    let six = "/usr/sbin/nft add set inet fw4 wg_out_direct6 { type ipv6_addr; }";
+    for (its, made) in [
+        (ours, vec![four, six]),
+        // as LuCI writes one match
+        ("\toption match 'dest_ip'\n", vec![four, six]),
+        ("\tlist match 'dest_net'\n", vec![six]),
+        ("\tlist match 'dest_ip'\n\toption timeout '60'\n", vec![six]),
+    ] {
+        let firewall = [MARK, &set("4", its), &set("6", ours)].concat();
+        let sites = list(&["a.example"]);
+        let b = bench(true, &sites, &firewall, Some(""), FakeRunner::new()).await;
+        let log = Arc::clone(&b.signals);
+        let programs = Answers::new(move |c| {
+            let line = c.display();
+            // neither is there yet
+            (!line.contains(" list set ")).then(|| {
+                log.lock().unwrap().push(line);
+                Output::ok("")
+            })
+        });
+        let root = b.env.root.clone();
+        let env = Env(Host::new(root, programs, FakeClock::new(1_800_000_000)));
+        let done = sync(&env, &b.bus, &b.opts).await;
+        assert!(done.plan.hup && !done.plan.reload, "{:?}", done.plan);
+        let all = [made, vec!["hup-main", "hup-dns"]].concat();
+        assert_eq!(*b.signals.lock().unwrap(), all, "{its}");
+    }
+}
+
 #[tokio::test]
 async fn no_copy_yet_hups_and_names_left_out_are_logged_once() {
     let runner = FakeRunner::new().answer("/usr/bin/logger", Output::ok(""));
@@ -377,16 +426,16 @@ async fn no_copy_yet_hups_and_names_left_out_are_logged_once() {
         ]
     );
     assert_eq!(
-        b.env.read(LIST).unwrap(),
+        b.env.root.read_lossy(LIST).unwrap(),
         "a.example\n#bad_name!\n#BAD_name!\n"
     );
     // again: the copy says the same, nothing logged
     let again = FakeRunner::new();
     let b2 = Bench {
-        env: Env {
+        env: Env(Host {
             runner: Arc::new(again.clone()),
-            ..b.env.clone()
-        },
+            ..b.env.0.clone()
+        }),
         ..b
     };
     let done = sync(&b2.env, &b2.bus, &b2.opts).await;
@@ -422,9 +471,9 @@ async fn a_dnsmasq_not_running_isnt_reloaded() {
         ["hup-dns"],
         "the forwarder still told"
     );
-    assert_eq!(b.env.read(LIST).unwrap(), "");
+    assert_eq!(b.env.root.read_lossy(LIST).unwrap(), "");
     assert_eq!(
-        b.env.read(DIRECT_SERVERS).unwrap(),
+        b.env.root.read_lossy(DIRECT_SERVERS).unwrap(),
         "",
         "the forwarders' file emptied with the list"
     );
@@ -438,7 +487,7 @@ async fn the_forwarders_file_holds_a_long_list_and_none_is_made_for_no_list() {
     let done = sync(&b.env, &b.bus, &b.opts).await;
     assert_eq!(done.plan, DirectPlan::default());
     assert_eq!(ran(&runner), Vec::<String>::new());
-    assert_eq!(b.env.read(DIRECT_SERVERS), None);
+    assert_eq!(b.env.root.read_lossy(DIRECT_SERVERS), None);
 
     // 500 names, the most the page takes: all in the file, the same list
     // again leaves it as it is
@@ -448,7 +497,7 @@ async fn the_forwarders_file_holds_a_long_list_and_none_is_made_for_no_list() {
     let b = bench(true, &list(&refs), "", Some(&copy), FakeRunner::new()).await;
     let done = sync(&b.env, &b.bus, &b.opts).await;
     assert_eq!(done.plan, DirectPlan::default());
-    let text = b.env.read(DIRECT_SERVERS).unwrap();
+    let text = b.env.root.read_lossy(DIRECT_SERVERS).unwrap();
     assert_eq!(text.lines().count(), 500);
     assert_eq!(
         text.lines().next(),
@@ -478,9 +527,9 @@ async fn a_failed_set_flush_is_retried_on_the_next_reload() {
         .answer("/usr/sbin/nft flush set", Output::ok(""));
     let b = bench(false, "", MARK, Some("a.example\n"), runner.clone()).await;
     assert!(sync(&b.env, &b.bus, &b.opts).await.plan.flush);
-    assert_eq!(b.env.read(LIST).unwrap(), "a.example\n");
+    assert_eq!(b.env.root.read_lossy(LIST).unwrap(), "a.example\n");
     assert!(sync(&b.env, &b.bus, &b.opts).await.plan.flush);
-    assert_eq!(b.env.read(LIST).unwrap(), "");
+    assert_eq!(b.env.root.read_lossy(LIST).unwrap(), "");
     assert_eq!(
         ran(&runner)
             .iter()
@@ -488,4 +537,77 @@ async fn a_failed_set_flush_is_retried_on_the_next_reload() {
             .count(),
         4
     );
+}
+
+#[tokio::test]
+async fn the_last_site_gone_is_done_with_when_the_sets_went_first() {
+    let gone = || {
+        Output::failed(
+            1,
+            "Error: No such file or directory\nflush set inet fw4 wg_out_direct4\n",
+        )
+    };
+    let runner = FakeRunner::new()
+        .answer("/usr/sbin/nft flush set", gone())
+        .answer("/usr/sbin/nft flush set", gone());
+    let b = bench(false, "", MARK, Some("a.example\n"), runner.clone()).await;
+    assert!(sync(&b.env, &b.bus, &b.opts).await.plan.flush);
+    assert_eq!(b.env.root.read_lossy(LIST).unwrap(), "");
+    let again = sync(&b.env, &b.bus, &b.opts).await;
+    assert_eq!(again.plan, DirectPlan::default());
+}
+
+#[tokio::test]
+async fn a_site_stays_on_the_list_until_the_dns_has_let_go_of_it() {
+    let deaf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (init, port) in [
+        (Output::failed(1, ""), None),
+        (Output::ok(""), Some(deaf.local_addr().unwrap().port())),
+    ] {
+        let runner = FakeRunner::new()
+            .answer("/etc/init.d/dnsmasq reload", init)
+            .answer("/usr/sbin/nft flush set", Output::ok(""))
+            .answer("/usr/sbin/nft flush set", Output::ok(""));
+        let b = bench(true, "", MARK, Some("a.example\n"), runner).await;
+        let opts = Options {
+            port: port.unwrap_or(b.opts.port),
+            ..b.opts.clone()
+        };
+        assert!(sync(&b.env, &b.bus, &opts).await.plan.reload);
+        let list = b.env.root.read_lossy(LIST).unwrap();
+        assert_eq!(list, "a.example\n", "{port:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forwarder_gets_a_hup_once_it_catches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path());
+    let start = tokio::time::Instant::now();
+    assert!(!catches_hup(&root, &json!("7")).await);
+    assert_eq!(start.elapsed(), Duration::ZERO, "no process to wait for");
+    // starting: without its handler yet, then with it
+    write(
+        &root,
+        "/proc/7/status",
+        "Name:\tdnsmasq\nSigCgt:\t0000000000000000\n",
+    );
+    let handler = async {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        write(&root, "/proc/7/status", "SigCgt:\t0000000000000a01\n");
+    };
+    let pid = json!(7);
+    let (caught, ()) = tokio::join!(catches_hup(&root, &pid), handler);
+    assert!(caught);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // never: two seconds are enough
+    assert!(!catches_hup(&root, &json!(8)).await);
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_dns_server_that_is_gone_does_not_answer() {
+    let gone = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = gone.local_addr().unwrap().port();
+    assert!(!answers(port, 1).await);
 }

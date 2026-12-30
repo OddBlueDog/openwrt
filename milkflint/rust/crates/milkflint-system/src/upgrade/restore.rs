@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_core::{fs::FileLock, lock};
-use milkflint_sys::{Cmd, Root, Runner, pkgdb::APK_INSTALLED};
+use milkflint_sys::{Cmd, Root, Runner};
 
 use super::Upgrade;
-use super::added::{Added, Installed, additions, installed, luci_list, service_scripts};
+use super::added::{Added, Installed, additions, installed, luci_list, owned_scripts};
 use super::install::{hold, install_one, last, record, release, running, save, waiting};
 use super::wire::{Ask, Code, Done, Outcome, PackageStatus, Reason, Record, Row, Stage, Started};
-use crate::pkg_update::{RUN, updater::LOCK};
+use crate::pkg_update::{LOCK, RUN};
 
 /// What the last upgrade left out, with why.
 fn left(record: &Record) -> BTreeMap<String, Option<Reason>> {
@@ -64,8 +64,7 @@ pub(super) fn still_off(root: &Root) -> BTreeSet<String> {
     if unmet(root, &here).is_empty() {
         return BTreeSet::new();
     }
-    let database = root.read_or_empty(APK_INSTALLED);
-    let owned = service_scripts(&database);
+    let owned = owned_scripts(root);
     let mut off = last(root).map_or_default(|r| r.off);
     off.retain(|name| !owned.contains(name.as_str()));
     off
@@ -177,14 +176,14 @@ impl<R: Runner + 'static> Upgrade<R> {
         let update = Cmd::new("/usr/bin/apk")
             .args(["update", "--timeout", "10"])
             .timeout(Duration::from_mins(1));
-        let refreshed = self.runner.run(update).await.is_ok_and(|o| o.success());
+        let refreshed = self.succeeds(update).await;
         let off = record(&self.root).map_or_default(|r| r.off);
         release(&self.root);
         hold(&self.root, &off);
         let mut failed = false;
         for name in names {
             lock(&self.restore).current = Some(name.clone());
-            let result = install_one(&self.root, &*self.runner, &name, false).await;
+            let result = install_one(&self.host, &name, false).await;
             if result.is_err() {
                 failed = true;
                 let _ = lock(&self.restore).failed.insert(name.clone());

@@ -315,7 +315,7 @@ fn whole(text: Option<&str>, usual: u64, limits: std::ops::RangeInclusive<u64>) 
     let Some(text) = text else {
         return Some(usual);
     };
-    if text.is_empty() || text.len() > 7 || !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.len() > 7 || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     text.parse().ok().filter(|n| limits.contains(n))

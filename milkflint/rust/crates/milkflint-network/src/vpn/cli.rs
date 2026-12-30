@@ -14,7 +14,8 @@
 //! vpn-watch probe [tunnel] [s] one probe through the tunnel (wg_out without
 //!                              one), as JSON
 //! vpn-watch wanted             the tunnels to watch, one a line (exit 1 for
-//!                              none)
+//!                              none, 3 when one of the settings can't be
+//!                              read: there may be more)
 //! vpn-watch tidy [all]         the down tables and state files of tunnels
 //!                              not watched go
 //! ```
@@ -25,11 +26,10 @@
 //! `VPN_DIRECT_FORWARDER` and `VPN_DIRECT_PORT`.
 
 use std::ffi::OsString;
-use std::future::Future;
 use std::io::Write;
 
-use milkflint_sys::Root;
-use milkflint_sys::vpn::{IFACE, Kind, Tunnel, is_tunnel_name};
+use milkflint_sys::vpn::{CONFIGS, IFACE, Kind, Tunnel, is_tunnel_name};
+use milkflint_sys::{Root, Runner, block_on, uci};
 use milkflint_ubus::Bus;
 
 use super::direct::{self, Options};
@@ -37,29 +37,12 @@ use super::dns;
 use super::model;
 use super::service::{self, Env};
 use super::watch::{self, TunnelProbe};
+use crate::with_bus;
 
 const USAGE_DNS: &str =
     "usage: vpn-dns tunnels | args [tunnel] | nft | hotplug | addresses [tunnel]\n";
 const USAGE_WATCH: &str =
     "usage: vpn-watch run <tunnel> | probe [tunnel] [server] | wanted | tidy [all]\n";
-
-/// Runs `work` on a small runtime with a ubus connection.
-fn with_bus<F, Fut>(work: F) -> Option<u8>
-where
-    F: FnOnce(Bus) -> Fut,
-    Fut: Future<Output = u8>,
-{
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    Some(rt.block_on(async move {
-        let bus = Bus::start(Vec::new());
-        let code = work(bus.clone()).await;
-        bus.stop();
-        code
-    }))
-}
 
 fn say(out: &mut impl Write, text: &str) {
     out.write_all(text.as_bytes()).unwrap_or(());
@@ -83,79 +66,74 @@ fn named_tunnel(cfg: &dns::Configs, name: Option<&str>) -> Option<Tunnel> {
 
 /// `vpn-dns`.
 pub fn vpn_dns_main(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let env = Env::system();
+    with_bus(async |bus| vpn_dns(&Env::system(), bus, args, out, err).await).unwrap_or(1)
+}
+
+async fn vpn_dns<R: Runner>(
+    env: &Env<R>,
+    bus: &Bus,
+    args: &[OsString],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let cfg = env.configs();
     match arg(args, 0).as_deref() {
         Some("tunnels") => {
-            let cfg = env.configs();
-            for (t, _) in service::forwarders(&env, &cfg) {
+            for (t, _) in service::forwarders(env, &cfg) {
                 say(out, &format!("{}\n", t.name));
             }
-            0
         }
         Some("args") => {
-            let cfg = env.configs();
-            let Some(t) = named_tunnel(&cfg, arg(args, 1).as_deref()) else {
-                return 0;
-            };
-            let mode = service::forwarder_mode(&env, &cfg, &t);
-            if let Some(a) = dns::dnsmasq_args(&cfg, &t, mode) {
+            let named = named_tunnel(&cfg, arg(args, 1).as_deref());
+            let started = named.and_then(|t| {
+                let mode = service::forwarder_mode(env, &cfg, &t);
+                dns::dnsmasq_args(&cfg, &t, mode)
+            });
+            if let Some(a) = started {
                 say(out, &format!("{}\n", a.join("\n")));
             }
-            0
         }
-        Some("nft") => with_bus(|bus| async move {
-            let cfg = env.configs();
-            let _ = service::apply_nft(&env, &bus, &cfg, true).await;
-            0
-        })
-        .unwrap_or(1),
+        Some("nft") => {
+            let _ = service::apply_nft(env, bus, &cfg, true).await;
+        }
         // the addresses whose connections a change cuts, one a line
         // (router-side test)
         Some("addresses") => {
-            let name = arg(args, 1);
-            with_bus(|bus| async move {
-                let cfg = env.configs();
-                let t = match name.as_deref() {
-                    Some(n) => match named_tunnel(&cfg, Some(n)) {
-                        Some(t) => Some(t),
-                        None => return 0,
-                    },
-                    None => None,
-                };
-                let a = service::vpn_device_addresses(&env, &bus, &cfg, t.as_ref()).await;
+            let named = arg(args, 1).map(|n| named_tunnel(&cfg, Some(&n)));
+            // a name that is no tunnel's has none; no name is every tunnel
+            if named != Some(None) {
+                let t = named.flatten();
+                let a = service::vpn_device_addresses(env, bus, &cfg, t.as_ref()).await;
                 say(out, &format!("{}\n", a.join("\n")));
-                0
-            })
-            .unwrap_or(1)
-        }
-        Some("hotplug") => with_bus(|bus| async move {
-            let cfg = env.configs();
-            if service::any_forwarder_running(&bus).await {
-                let _ = service::apply_nft(&env, &bus, &cfg, true).await;
             }
-            0
-        })
-        .unwrap_or(1),
+        }
+        Some("hotplug") => {
+            if service::any_forwarder_running(bus).await {
+                let _ = service::apply_nft(env, bus, &cfg, true).await;
+            }
+        }
         _ => {
             say(err, USAGE_DNS);
-            2
+            return 2;
         }
     }
+    0
 }
 
-/// `vpn-direct`'s settings: the router's, or a test's from the environment.
-fn direct_options() -> Options {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+/// `vpn-direct`'s settings: the router's, or a test's from the environment
+/// (`var`).
+fn direct_options(var: impl Fn(&str) -> Option<String>) -> Options {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
     let d = Options::default();
     Options {
-        conf: var("VPN_DIRECT_CONF").map(Root::at),
-        list: var("VPN_DIRECT_LIST").unwrap_or(d.list),
-        servers: var("VPN_DIRECT_SERVERS").unwrap_or(d.servers),
-        table: var("VPN_DIRECT_TABLE").unwrap_or(d.table),
-        dnsmasq: var("VPN_DIRECT_DNSMASQ").unwrap_or(d.dnsmasq),
-        init: var("VPN_DIRECT_INIT").unwrap_or(d.init),
-        forwarder: var("VPN_DIRECT_FORWARDER").unwrap_or(d.forwarder),
-        port: var("VPN_DIRECT_PORT")
+        conf: set("VPN_DIRECT_CONF").map(Root::at),
+        list: set("VPN_DIRECT_LIST").unwrap_or(d.list),
+        servers: set("VPN_DIRECT_SERVERS").unwrap_or(d.servers),
+        table: set("VPN_DIRECT_TABLE").unwrap_or(d.table),
+        dnsmasq: set("VPN_DIRECT_DNSMASQ").unwrap_or(d.dnsmasq),
+        init: set("VPN_DIRECT_INIT").unwrap_or(d.init),
+        forwarder: set("VPN_DIRECT_FORWARDER").unwrap_or(d.forwarder),
+        port: set("VPN_DIRECT_PORT")
             .and_then(|p| p.parse().ok())
             .unwrap_or(d.port),
     }
@@ -163,36 +141,40 @@ fn direct_options() -> Options {
 
 /// `vpn-direct`.
 pub fn vpn_direct_main() -> u8 {
-    let o = direct_options();
-    with_bus(|bus| async move {
-        let env = Env::system();
-        let _ = direct::sync(&env, &bus, &o).await;
-        0
-    })
-    .unwrap_or(1)
+    let o = direct_options(|k| std::env::var(k).ok());
+    let done = with_bus(async |bus| direct::sync(&Env::system(), bus, &o).await);
+    u8::from(done.is_none())
 }
 
 /// `vpn-watch probe [tunnel] [server]`, `vpn-watch wanted` and `vpn-watch
 /// tidy [all]` (the loop itself, `vpn-watch run <tunnel>`, is a daemon).
 pub fn vpn_watch_main(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let env = Env::system();
+    with_bus(async |bus| vpn_watch(&Env::system(), bus, args, out, err).await).unwrap_or(1)
+}
+
+async fn vpn_watch<R: Runner>(
+    env: &Env<R>,
+    bus: &Bus,
+    args: &[OsString],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     match arg(args, 0).as_deref() {
         Some("wanted") => {
+            let unreadable = uci::unreadable(&env.root, &CONFIGS).is_some();
             let wanted = env.configs().wanted_tunnels();
             for t in &wanted {
                 say(out, &format!("{}\n", t.name));
             }
-            u8::from(wanted.is_empty())
+            if unreadable {
+                3
+            } else {
+                u8::from(wanted.is_empty())
+            }
         }
         Some("tidy") => {
             let all = arg(args, 1).as_deref() == Some("all");
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return 1;
-            };
-            let _ = rt.block_on(watch::tidy(&env, all));
+            let _ = watch::tidy(env, all).await;
             0
         }
         Some("probe") => {
@@ -205,22 +187,10 @@ pub fn vpn_watch_main(args: &[OsString], out: &mut impl Write, err: &mut impl Wr
                 say(err, "vpn-watch: no such VPN client tunnel\n");
                 return 1;
             };
-            let Some(text) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .map(|rt| {
-                    rt.block_on(async move {
-                        let bus = Bus::start(Vec::new());
-                        let t = watch::probe_once(&env, &bus, TunnelProbe, tun, server).await;
-                        bus.stop();
-                        t
-                    })
-                })
-            else {
-                return 1;
-            };
-            say(out, &text);
+            say(
+                out,
+                &watch::probe_once(env, bus, TunnelProbe, tun, server).await,
+            );
             0
         }
         _ => {
@@ -305,11 +275,15 @@ pub fn dev_probe(server: &str, port: &str) -> u8 {
     let Ok(port) = port.parse::<u16>() else {
         return 2;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    u8::from(!rt.block_on(watch::plain_probe(server, port, 0x4d46)))
+    let answered = block_on(watch::plain_probe(server, port, 0x4d46));
+    u8::from(answered != Some(true))
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+mod tests;

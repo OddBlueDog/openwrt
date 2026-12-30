@@ -4,13 +4,13 @@
 //! Records progress and the last 2000 bytes of log in
 //! `/tmp/milkflint-banip/install.json`. Replaces `features/banip/bin/banip-install`.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
-use std::sync::Arc;
 use std::time::Duration;
 
-use milkflint_core::{uc, ucjson};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
-use serde_json::json;
+use milkflint_core::ucjson;
+use milkflint_sys::{Cmd, Host, Output, Runner, block_on};
+use serde_json::{Value, json};
 
 use super::{DIR, INSTALL};
 
@@ -20,89 +20,49 @@ const LOG_TAIL: usize = 2000;
 
 /// Runs `apk update && apk add <pkg>` for `msmtp` or `conntrack`, updating
 /// [`INSTALL`] atomically before and after.
-pub async fn run<R: Runner>(root: &Root, runner: &R, clock: &dyn Clock, pkg: &str) -> u8 {
+pub async fn run<R: Runner>(host: &Host<R>, pkg: &str) -> u8 {
     if !matches!(pkg, "msmtp" | "conntrack") {
         return 2;
     }
-    drop(std::fs::create_dir_all(root.path(DIR)));
-    let started = i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX);
-    let busy = format!(
-        "{}\n",
-        ucjson::to_string(&json!({
-            "busy": true,
-            "package": pkg,
-            "started": started,
-        }))
-    );
-    drop(root.write_atomic(INSTALL, busy.as_bytes(), 0o644));
-
-    let timeout = Duration::from_mins(10);
-    let mut log_bytes: Vec<u8> = Vec::new();
-    let ok = match runner
-        .run(Cmd::new(APK).arg("update").merge_stderr().timeout(timeout))
-        .await
-    {
-        Ok(up) => {
-            log_bytes.extend_from_slice(&up.stdout);
-            if up.code == Some(0) {
-                match runner
-                    .run(
-                        Cmd::new(APK)
-                            .args(["add", pkg])
-                            .merge_stderr()
-                            .timeout(timeout),
-                    )
-                    .await
-                {
-                    Ok(add) => {
-                        log_bytes.extend_from_slice(&add.stdout);
-                        add.code == Some(0)
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            }
-        }
-        Err(_) => false,
+    let root = &host.root;
+    root.mkdir_all(DIR);
+    let state = |state: &Value| {
+        let text = format!("{}\n", ucjson::to_string(state));
+        drop(root.write_atomic(INSTALL, text.as_bytes(), 0o644));
     };
+    state(&json!({ "busy": true, "package": pkg, "started": host.now() }));
 
-    drop(root.write_atomic(LOG, &log_bytes, 0o644));
-    let start = log_bytes.len().saturating_sub(LOG_TAIL);
-    let tail_raw = String::from_utf8_lossy(log_bytes.get(start..).unwrap_or_default());
-    // If tail sliced mid-UTF-8 codepoint, uc::substr / lossy keeps valid JSON text.
-    let tail = uc::substr(&tail_raw, -2000, None);
-    let finished = i64::try_from(clock.unix_secs()).unwrap_or(i64::MAX);
-    let done = format!(
-        "{}\n",
-        ucjson::to_string(&json!({
-            "busy": false,
-            "package": pkg,
-            "ok": ok,
-            "finished": finished,
-            "log": tail,
-        }))
-    );
-    drop(root.write_atomic(INSTALL, done.as_bytes(), 0o644));
+    let mut log: Vec<u8> = Vec::new();
+    let mut ok = true;
+    for args in [&["update"][..], &["add", pkg]] {
+        let cmd = Cmd::new(APK).args(args).merge_stderr();
+        let ran = host.run(cmd.timeout(Duration::from_mins(10))).await;
+        ok = ran.as_ref().is_some_and(Output::success);
+        log.extend(ran.into_iter().flat_map(|o| o.stdout));
+        if !ok {
+            break;
+        }
+    }
+
+    drop(root.write_atomic(LOG, &log, 0o644));
+    let start = log.len().saturating_sub(LOG_TAIL);
+    let tail = String::from_utf8_lossy(log.get(start..).unwrap_or_default());
+    state(&json!({
+        "busy": false,
+        "package": pkg,
+        "ok": ok,
+        "finished": host.now(),
+        "log": tail,
+    }));
     u8::from(!ok)
 }
 
-/// CLI entry point for `/usr/libexec/milkflint/banip-install`.
+/// `/usr/libexec/milkflint/banip-install <msmtp|conntrack>`.
 pub fn main(args: &[OsString]) -> u8 {
     let pkg = args
         .first()
-        .map_or_else(String::new, |a| a.to_string_lossy().into_owned());
-    if !matches!(pkg.as_str(), "msmtp" | "conntrack") {
-        return 2;
-    }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    rt.block_on(run(&Root::system(), &SystemRunner, &*clock, &pkg))
+        .map_or(Cow::Borrowed(""), |a| a.to_string_lossy());
+    block_on(run(&Host::system(), &pkg)).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -113,8 +73,7 @@ pub fn main(args: &[OsString]) -> u8 {
     reason = "tests"
 )]
 mod tests {
-    use milkflint_sys::{FakeClock, FakeRunner, Output};
-    use serde_json::Value;
+    use milkflint_sys::{FakeClock, FakeRunner, Root};
 
     use super::*;
 
@@ -122,15 +81,15 @@ mod tests {
     async fn installs_allowed_packages_and_records_status() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
-        let clock = FakeClock::new(500);
         let runner = FakeRunner::new()
             .answer("/usr/bin/apk update", Output::ok("fetch ok\n"))
             .answer("/usr/bin/apk add msmtp", Output::ok("installed msmtp\n"));
+        let host = Host::new(root.clone(), runner, FakeClock::new(500));
 
-        assert_eq!(run(&root, &runner, &clock, "badpkg").await, 2);
+        assert_eq!(run(&host, "badpkg").await, 2);
         assert!(!root.exists(INSTALL));
 
-        assert_eq!(run(&root, &runner, &clock, "msmtp").await, 0);
+        assert_eq!(run(&host, "msmtp").await, 0);
         let st: Value = serde_json::from_str(&root.read(INSTALL).unwrap().unwrap()).unwrap();
         assert_eq!(st["busy"], false);
         assert_eq!(st["package"], "msmtp");
@@ -143,7 +102,6 @@ mod tests {
     async fn records_failure_when_apk_fails() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path());
-        let clock = FakeClock::new(600);
         let runner = FakeRunner::new()
             .answer("/usr/bin/apk update", Output::ok("ok\n"))
             .answer(
@@ -154,9 +112,57 @@ mod tests {
                     ..Output::default()
                 },
             );
-        assert_eq!(run(&root, &runner, &clock, "conntrack").await, 1);
+        let host = Host::new(root.clone(), runner, FakeClock::new(600));
+        assert_eq!(run(&host, "conntrack").await, 1);
         let st: Value = serde_json::from_str(&root.read(INSTALL).unwrap().unwrap()).unwrap();
         assert_eq!(st["ok"], false);
         assert!(st["log"].as_str().unwrap().contains("unsatisfiable"));
+    }
+
+    #[tokio::test]
+    async fn without_the_package_lists_nothing_is_added() {
+        for (update, log) in [
+            (Some(Output::failed(4, "")), ""),
+            // apk couldn't even be started
+            (None, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = FakeRunner::new();
+            let runner = match update {
+                Some(out) => runner.answer("/usr/bin/apk update", out),
+                None => runner,
+            };
+            let host = Host::new(Root::at(dir.path()), runner, FakeClock::new(700));
+            assert_eq!(run(&host, "msmtp").await, 1);
+            assert_eq!(host.runner.seen().len(), 1, "no add after a failed update");
+            assert_eq!(
+                host.root.read_json(INSTALL).unwrap(),
+                json!({ "busy": false, "package": "msmtp", "ok": false, "finished": 700, "log": log })
+            );
+        }
+    }
+
+    /// The log's end is kept, cut between characters.
+    #[tokio::test]
+    async fn a_long_log_keeps_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "\u{e9}".repeat(3000) + "x";
+        let runner = FakeRunner::new().answer(
+            "/usr/bin/apk update",
+            Output {
+                code: Some(1),
+                stdout: text.into_bytes(),
+                ..Output::default()
+            },
+        );
+        let host = Host::new(Root::at(dir.path()), runner, FakeClock::new(700));
+        assert_eq!(run(&host, "msmtp").await, 1);
+        let state = host.root.read_json(INSTALL).unwrap();
+        let end = state["log"].as_str().unwrap();
+        assert!(
+            end.chars().count() <= 2000 && end.ends_with("\u{e9}x"),
+            "{}",
+            end.len()
+        );
     }
 }

@@ -1,10 +1,12 @@
 //! `milkflint.vpn` on a fixture root, its programs scripted, and the
 //! forwarder's table loaded through them.
 
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use milkflint_sys::{FakeClock, FakeRunner};
+use milkflint_sys::netlink::Address;
+use milkflint_sys::{FakeClock, FakeRunner, Host, Root};
 use milkflint_ubus::testing::FakeUbusd;
 
 use super::*;
@@ -35,11 +37,11 @@ async fn setup(runner: FakeRunner, wg: bool) -> Setup {
         write(&root, WG, "#!/bin/sh\n", 0o755);
     }
     write(&root, DNSMASQ, "#!/bin/sh\n", 0o755);
-    let env = Env {
+    let env = Env(Host {
         root: root.clone(),
         runner: Arc::new(runner),
         clock: Arc::new(FakeClock::new(1_800_000_000)),
-    };
+    });
     let fake = FakeUbusd::start().unwrap();
     let server = Bus::start_at(fake.path(), objects(env));
     server.connected(Duration::from_secs(5)).await.unwrap();
@@ -76,6 +78,51 @@ async fn status_without_wireguard() {
         call(&s, "pubkey", json!({ "private_key": K1 })).await,
         json!({ "public_key": null })
     );
+}
+
+#[tokio::test]
+async fn mixed_interfaces_keep_secrets_out_of_status_and_count_aged_handshakes() {
+    // Exact field order in amneziawg-tools 3.1. In particular its fifth
+    // column is Jc and the header-protection key is another private field.
+    let dump = format!(
+        "wg_out\t{K1}\t{P1}\t51822\t6\t8\t80\t65\t25\t0\t0\t125\t225\t325\t425\t(null)\t(null)\t(null)\t(null)\t(null)\tHEADER_SECRET\t0\t120\t5\t180\t10\t18\toff\toff\t0xa\n\
+        wg_out\tPEER\t{PSK}\t(none)\t0.0.0.0/0\t71\t150\t20\t25\n"
+    );
+    for d in [&dump, &dump.replace("wg_out\t", "")] {
+        let sample = model::sample("wg_out", Some(d), true, 82);
+        assert!(sample.up_if);
+        assert_eq!((sample.hs, sample.rx, sample.tx), (71, 150, 20));
+    }
+    let runner = FakeRunner::new()
+        .answer(
+            "/usr/bin/wg show all dump",
+            Output::ok("wg_in\tPRIV\tPUBLIC\t51820\toff\n"),
+        )
+        .answer("/usr/bin/awg show all dump", Output::ok(dump))
+        .answer("/usr/sbin/dnsmasq --version", Output::ok(VERSION));
+    let s = setup(runner, true).await;
+    for file in [AWG, AWG_PROTO] {
+        write(&s.root, file, "#!/bin/sh\n", 0o755);
+    }
+    write(
+        &s.root,
+        "/etc/config/network",
+        "config interface 'wg_out'\n option proto 'amneziawg'\n",
+        0o644,
+    );
+    let status = call(&s, "status", json!({})).await;
+    assert_eq!(status["amneziawg"], true);
+    assert_eq!(status["tunnels"]["wg_out"]["amneziawg"], true);
+    assert_eq!(status["tunnels"]["wg_out"]["kind"], "wireguard");
+    assert_eq!(status["interfaces"][0]["name"], "wg_in");
+    let iface = &status["interfaces"][1];
+    assert_eq!(iface["amneziawg"], true);
+    assert_eq!(iface["fwmark"], "0xa");
+    assert_eq!(iface["public_key"], P1);
+    assert_eq!(iface["peers"][0]["latest_handshake"], 71);
+    for secret in [K1, PSK, "HEADER_SECRET", "PRIV"] {
+        assert!(!status.to_string().contains(secret));
+    }
 }
 
 #[tokio::test]
@@ -119,7 +166,7 @@ async fn status_with_interfaces_and_the_tunnel() {
         0o644,
     );
     let want = json!({
-        "installed": true, "now": 1_800_000_000,
+        "installed": true, "amneziawg": false, "now": 1_800_000_000,
         "interfaces": [ { "name": "wg_out", "public_key": P1, "listen_port": null, "fwmark": null, "peers": [
             { "public_key": "PEER", "endpoint": "203.0.113.5:51820", "allowed_ips": ["0.0.0.0/0"],
               "latest_handshake": 1_799_999_990, "rx_bytes": 5, "tx_bytes": 6, "keepalive": 25 } ] } ],
@@ -146,6 +193,14 @@ async fn status_with_interfaces_and_the_tunnel() {
         .filter(|c| c.display().contains("--version"))
         .count();
     assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_tunnels_forwarder_by_its_instance() {
+    let there = json!({ "dns_wg_out": { "running": true }, "dns_ovpn_out": { "running": false } });
+    let running = |name: &str| forwarder_in(&there, name);
+    assert!(running("wg_out"));
+    assert!(!running("ovpn_out") && !running("wg_out2"));
 }
 
 #[tokio::test]
@@ -265,11 +320,11 @@ async fn the_forwarders_table_loaded_or_taken_away() {
             "/usr/sbin/nft delete table inet milkflint_vpn_dns",
             Output::ok(""),
         );
-    let env = Env {
+    let env = Env(Host {
         root: root.clone(),
         runner: Arc::new(runner.clone()),
         clock: Arc::new(FakeClock::new(1)),
-    };
+    });
     // no account for the forwarders: none runs, no table
     assert!(!apply_nft(&env, &bus, &env.configs(), false).await);
     write(
@@ -279,7 +334,7 @@ async fn the_forwarders_table_loaded_or_taken_away() {
         0o644,
     );
     assert!(apply_nft(&env, &bus, &env.configs(), false).await);
-    let text = env.read(dns::NFT_FILE).unwrap();
+    let text = env.root.read_lossy(dns::NFT_FILE).unwrap();
     assert!(text.contains("\tset home {\n\t\ttype ifname\n\t\telements = { \"br-lan\" }\n\t}\n"));
     assert!(text.contains(
         "meta mark & 0xf0000000 == 0x10000000 meta l4proto { tcp, udp } th dport 53 iifname @home"
@@ -308,11 +363,11 @@ async fn the_forwarders_table_loaded_or_taken_away() {
 async fn a_failed_diagnostic_write_never_installs_an_old_rules_file() {
     let dir = tempfile::tempdir().unwrap();
     let runner = FakeRunner::new().answer("/usr/sbin/nft -f -", Output::ok(""));
-    let env = Env {
+    let env = Env(Host {
         root: Root::at(dir.path()),
         runner: Arc::new(runner.clone()),
         clock: Arc::new(FakeClock::new(1)),
-    };
+    });
     std::fs::create_dir_all(env.root.path(dns::NFT_FILE)).unwrap();
     let new = "table inet milkflint_vpn_dns {}\n";
     assert!(
@@ -325,4 +380,121 @@ async fn a_failed_diagnostic_write_never_installs_an_old_rules_file() {
         runner.seen(),
         [Env::<FakeRunner>::nft(["-f", "-"]).stdin(new)]
     );
+}
+
+#[test]
+fn the_addresses_of_a_zone_but_for_the_devices_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path());
+    write(&root, "/sys/class/net/br-lan/ifindex", "7\n", 0o644);
+    let lease = "1800000000 02:00:00:00:00:03 192.168.1.33 tv *\n";
+    write(&root, "/tmp/dhcp.leases", lease, 0o644);
+    let seen = |ifindex, last: u8, address: &str| Neighbor {
+        family: if address.contains(':') { 10 } else { 2 },
+        ifindex,
+        state: 2,
+        dst: Some(address.parse().unwrap()),
+        lladdr: Some(vec![2, 0, 0, 0, 0, last]),
+        confirmed: None,
+    };
+    let unknown = Neighbor {
+        lladdr: None,
+        ..seen(7, 9, "192.168.1.39")
+    };
+    let neighbours = [
+        seen(7, 1, "192.168.1.31"),
+        seen(7, 1, "2001:db8:0:0::1"),
+        seen(7, 2, "192.168.1.32"),
+        seen(8, 4, "192.168.2.34"),
+        unknown,
+    ];
+    let mac = |last: u8| format!("02:00:00:00:00:0{last}");
+    let zone = dns::Marked {
+        macs: vec![vec![mac(3)]],
+        zones: vec![(
+            vec![
+                json!("br-lan"),
+                json!("br-gone"),
+                json!("../br-lan"),
+                json!(""),
+            ],
+            vec![mac(2)],
+        )],
+    };
+    let of = |marked: &dns::Marked| {
+        let own = |ifindex, prefixlen, address: &str| Address {
+            family: if address.contains(':') { 10 } else { 2 },
+            prefixlen,
+            ifindex,
+            address: None,
+            local: Some(match address.parse().unwrap() {
+                IpAddr::V4(a) => a.octets().to_vec(),
+                IpAddr::V6(a) => a.octets().to_vec(),
+            }),
+        };
+        let own = vec![
+            own(7, 24, "192.168.1.1"),
+            own(7, 64, "2001:db8::f"),
+            own(8, 24, "192.168.2.1"),
+        ];
+        let live = Live::with(&root, own, neighbours.to_vec());
+        addresses(&root, std::iter::once(marked.clone()), &live)
+    };
+    assert_eq!(of(&zone), ["192.168.1.31", "192.168.1.33", "2001:db8::1"]);
+
+    // An address only the connections have: one set on the device itself, one
+    // of its private IPv6 ones. Whose they are isn't known.
+    let to =
+        |from: &str, to: &str| format!("ipv4 2 tcp 6 src={from} dst={to} src={to} dst={from}\n");
+    let table = to("192.168.1.50", "198.51.100.1")
+        + &to("2001:db8::77", "2001:db8:ffff::1")
+        + &to("192.168.1.32", "198.51.100.1")
+        + &to("192.168.1.31", "192.168.1.1")
+        + &to("192.168.2.50", "198.51.100.1");
+    write(&root, "/proc/net/nf_conntrack", &table, 0o644);
+    let with_them = [
+        "192.168.1.31",
+        "192.168.1.33",
+        "192.168.1.50",
+        "2001:db8::1",
+        "2001:db8::77",
+    ];
+    let everyone_but_one = dns::Marked {
+        macs: Vec::new(),
+        ..zone.clone()
+    };
+    let but_the_lease: Vec<&str> = with_them
+        .into_iter()
+        .filter(|a| !a.ends_with(".33"))
+        .collect();
+    assert_eq!(of(&everyone_but_one), but_the_lease);
+    // the home's networks, for the devices chosen
+    let network = "config interface 'lan'\n\toption device 'br-lan'\n";
+    write(&root, "/etc/config/network", network, 0o644);
+    let firewall = "config zone\n\toption name 'lan'\n\tlist network 'lan'\n";
+    write(&root, "/etc/config/firewall", firewall, 0o644);
+    write(&root, "/sys/class/net/br-lan/type", "1\n", 0o644);
+    let only_one = dns::Marked {
+        zones: Vec::new(),
+        ..zone
+    };
+    assert_eq!(
+        of(&only_one),
+        ["192.168.1.33", "192.168.1.50", "2001:db8::77"]
+    );
+}
+
+#[tokio::test]
+async fn a_dnsmasq_is_asked_once_for_what_it_can_do() {
+    // cut short, its answer isn't kept
+    let runner = FakeRunner::new()
+        .answer("/usr/sbin/dnsmasq --version", Output::ok("Dnsmasq version"))
+        .answer("/usr/sbin/dnsmasq --version", Output::ok(VERSION));
+    let s = setup(runner.clone(), false).await;
+    for can in [false, true, true] {
+        assert_eq!(call(&s, "status", json!({})).await["nftset"], can);
+    }
+    assert_eq!(runner.seen().len(), 2);
+    std::fs::remove_file(s.root.path(DNSMASQ)).unwrap();
+    assert_eq!(call(&s, "status", json!({})).await["nftset"], false);
 }

@@ -2,6 +2,7 @@
 //! back and the special names, a row a case, and the rules against a model
 //! that reads them as they are written.
 
+use core::time::Duration;
 use std::borrow::ToOwned;
 use std::format;
 use std::string::String;
@@ -16,8 +17,9 @@ use mfdns_wire::{
 use proptest::prelude::*;
 
 use crate::{
-    Action, BlockedWith, Cause, Decision, Filtering, HEALTH_NAME, Match, Mode, Policy, Screen,
-    Settings, Special, Switch, TEST_NAME, Through, Verdict, refusal_for,
+    APPROACH, Action, AppDomain, Apps, BlockedWith, Cause, Client, Decision, Filtering,
+    HEALTH_NAME, Match, Mode, Policy, Profile, Profiles, Restrict, Rewrite, Screen, Settings,
+    Special, Subnet, Switch, TEST_NAME, Through, Verdict, refusal_for,
 };
 
 const A: u16 = 1;
@@ -134,12 +136,13 @@ fn response(name: &str, kind: u16, class: u16, aliases: &[&str]) -> Vec<u8> {
 
 fn decide(policy: &Policy<'_>, name: &str, kind: u16, class: u16) -> Decision {
     let packet = query(name, kind, class);
-    policy.decide(&Query::parse(&packet).unwrap())
+    policy.decide(&Query::parse(&packet).unwrap(), &Profile::EVERYONE)
 }
 
 /// A match, as "whose/labels", with "/alias" when it came through one.
 fn matched(found: Match) -> String {
     let cause = match found.cause {
+        Cause::Apps(apps) => format!("apps={apps:#b}"),
         Cause::OwnRule => "own".to_owned(),
         Cause::Lists(lists) => format!("lists={:#b}", lists.bits()),
     };
@@ -159,10 +162,13 @@ fn shown(decision: Decision) -> String {
         Verdict::Allowed(found) => format!("allowed {}", matched(found)),
         Verdict::Unlisted => "unlisted".to_owned(),
         Verdict::Paused => "paused".to_owned(),
+        Verdict::Rewritten(rewrite) => format!("rewritten {rewrite:?}"),
     };
     let action = match decision.action {
         Action::Forward(Screen::Aliases) => "forward and screen".to_owned(),
+        Action::Forward(Screen::Apps) => "forward and screen for apps".to_owned(),
         Action::Forward(Screen::Nothing) => "forward".to_owned(),
+        Action::Rewrite(_) => "rewrite".to_owned(),
         Action::Answer(reply) => {
             let code = match reply.rcode {
                 Rcode::NOERROR => "",
@@ -247,6 +253,8 @@ fn precedence() {
         settings: DEFAULTS,
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     check(
         &policy,
@@ -304,10 +312,12 @@ fn wire_label_contents_cannot_create_or_erase_a_matching_suffix() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let examine = |wire: &[u8]| {
         let (name, _) = Name::read(wire, 0).unwrap();
-        shown(policy.examine(&name, RecordType::A))
+        shown(policy.examine(&name, RecordType::A, &Profile::EVERYONE))
     };
     // odd octets in a label under a blocked name: blocked all the same
     assert_eq!(
@@ -357,6 +367,8 @@ fn special_names_and_protocol_rules() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let cases = [
         // discovery of designated resolvers: nothing under it leaves the router
@@ -450,6 +462,8 @@ fn special_names_follow_their_switches_and_the_class() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     // with the two switches off, those names are names like any other
     let settings = Settings {
@@ -493,11 +507,13 @@ fn what_a_blocked_name_gets_back() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let reply =
         |with: &Policy<'_>, kind: u16| match decide(with, "ads.example.com", kind, IN).action {
             Action::Answer(reply) => reply,
-            Action::Forward(_) => panic!("a blocked name is answered here"),
+            Action::Forward(_) | Action::Rewrite(_) => panic!("a blocked name is answered here"),
         };
     let empty = Reply {
         rcode: Rcode::NOERROR,
@@ -567,7 +583,7 @@ fn what_a_blocked_name_gets_back() {
     // a special name is not a block: it carries no reason, but the test name does
     let reason = |name: &str, kind: u16| match decide(&policy, name, kind, IN).action {
         Action::Answer(special) => special.extended_error,
-        Action::Forward(_) => panic!("{name} is answered here"),
+        Action::Forward(_) | Action::Rewrite(_) => panic!("{name} is answered here"),
     };
     assert_eq!(reason(TEST_NAME, A), Some(ExtendedError::BLOCKED));
     for (name, kind) in [
@@ -587,6 +603,8 @@ fn observing_and_pausing() {
         settings: DEFAULTS,
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     // observing: what would be blocked is passed on and noted, the rest unchanged
     let observing = Policy {
@@ -659,6 +677,8 @@ fn no_list_blocks_a_protected_name() {
         },
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     check(
         &policy,
@@ -693,7 +713,12 @@ fn no_list_blocks_a_protected_name() {
 
 fn screen(with: &Policy<'_>, kind: u16, class: u16, aliases: &[&str]) -> Option<String> {
     let packet = response("www.shop.example", kind, class, aliases);
-    with.screen(&Response::parse(&packet).unwrap()).map(shown)
+    with.screen(
+        &Response::parse(&packet).unwrap(),
+        &Profile::EVERYONE,
+        Screen::Aliases,
+    )
+    .map(shown)
 }
 
 #[test]
@@ -703,6 +728,8 @@ fn cname_targets_are_screened() {
         settings: DEFAULTS,
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let blocked = |text: &str| Some(text.to_owned());
 
@@ -794,10 +821,12 @@ fn an_answer_reviewed_without_its_query() {
         settings: DEFAULTS,
         own: Exact::validate(&own, 0).unwrap(),
         index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     let review = |with: &Policy<'_>, name: &str, class: u16, aliases: &[&str]| {
         let packet = response(name, A, class, aliases);
-        shown(with.review(&Response::parse(&packet).unwrap()))
+        shown(with.review(&Response::parse(&packet).unwrap(), &Profile::EVERYONE))
     };
     // what the question would get as a query, when that settles it
     assert_eq!(
@@ -892,6 +921,8 @@ enum Line {
     Exception,
     Important,
     ImportantException,
+    /// A passthrough, for the list it is in alone.
+    Exclusion(Reach),
 }
 
 /// The rules of a generated case.
@@ -906,6 +937,20 @@ struct World {
 fn covers(rule: &str, reach: Reach, asked: &str) -> bool {
     (asked == rule && reach != Reach::Descendants)
         || (reach != Reach::Host && asked.ends_with(&format!(".{rule}")))
+}
+
+/// Whether an exclusion among `lines` lifts their block on `rule`, a name
+/// that is `asked` or above it: one closer to `asked` does, and so does
+/// one on the same name if the block is `wide`, on that name and all under
+/// it, and the exclusion is only for the one or the other.
+fn lifted(lines: &[(String, Line)], rule: &str, wide: bool, asked: &str) -> bool {
+    lines.iter().any(|(name, line)| {
+        let Line::Exclusion(reach) = *line else {
+            return false;
+        };
+        covers(name, reach, asked)
+            && (name.len() > rule.len() || (name == rule && wide && reach != Reach::Subtree))
+    })
 }
 
 impl World {
@@ -928,6 +973,11 @@ impl World {
                         Line::Exception => format!("@@||{name}^\n"),
                         Line::Important => format!("||{name}^$important\n"),
                         Line::ImportantException => format!("@@||{name}^$important\n"),
+                        Line::Exclusion(Reach::Subtree) => format!("server=/{name}/#\n"),
+                        Line::Exclusion(Reach::Descendants) => {
+                            format!("*.{name} CNAME rpz-passthru.\n")
+                        }
+                        Line::Exclusion(Reach::Host) => format!("{name} CNAME rpz-passthru.\n"),
                     })
                     .collect();
                 lines.concat()
@@ -1002,13 +1052,32 @@ impl World {
                     wanted(*line).is_some_and(|reach| covers(name, reach, asked))
                 })
             };
-            let blocks = has(|line| match line {
+            let block = |line| match line {
                 Line::Block(reach) => Some(reach),
                 Line::Important => Some(Reach::Subtree),
-                Line::Exception | Line::ImportantException => None,
+                Line::Exception | Line::ImportantException | Line::Exclusion(_) => None,
+            };
+            // what all of the list's blocks on one name come to together
+            let wide = |rule: &str| {
+                let mut on_it = lines.iter().filter(|(name, _)| name == rule);
+                on_it
+                    .clone()
+                    .any(|(_, line)| block(*line) == Some(Reach::Subtree))
+                    || (on_it
+                        .clone()
+                        .any(|(_, line)| block(*line) == Some(Reach::Host))
+                        && on_it.any(|(_, line)| block(*line) == Some(Reach::Descendants)))
+            };
+            let blocks = lines.iter().any(|(name, line)| {
+                block(*line).is_some_and(|reach| covers(name, reach, asked))
+                    && !lifted(lines, name, wide(name), asked)
             });
             let excepted = has(|line| (line == Line::Exception).then_some(Reach::Subtree));
-            let important = has(|line| (line == Line::Important).then_some(Reach::Subtree));
+            let important = lines.iter().any(|(name, line)| {
+                *line == Line::Important
+                    && covers(name, Reach::Subtree, asked)
+                    && !lifted(lines, name, true, asked)
+            });
             let firmly_excepted =
                 has(|line| (line == Line::ImportantException).then_some(Reach::Subtree));
             if blocks {
@@ -1065,6 +1134,7 @@ fn any_world() -> impl Strategy<Value = World> {
         2 => Just(Line::Exception),
         2 => Just(Line::Important),
         1 => Just(Line::ImportantException),
+        3 => any_reach().prop_map(Line::Exclusion),
     ];
     let blocklist = proptest::collection::vec((any_name(), line), 0..10);
     (
@@ -1092,6 +1162,8 @@ proptest! {
             settings: DEFAULTS,
             own: Exact::validate(&own, 0).unwrap(),
             index: Some(Index::validate(&index).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
         };
         for name in &asked {
             let decision = decide(&policy, name, A, IN);
@@ -1118,7 +1190,9 @@ proptest! {
             let done = match decision.action {
                 Action::Answer(_) => "answer",
                 Action::Forward(Screen::Aliases) => "screen",
+                Action::Forward(Screen::Apps) => "screen for apps",
                 Action::Forward(Screen::Nothing) => "forward",
+                Action::Rewrite(_) => "rewrite",
             };
             prop_assert_eq!(done, action, "{}", name);
         }
@@ -1135,10 +1209,16 @@ proptest! {
             settings: DEFAULTS,
             own: Exact::validate(&own, 0).unwrap(),
             index: Some(Index::validate(&index).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
         };
         let targets: Vec<&str> = aliases.iter().map(String::as_str).collect();
         let packet = response("asked.example", A, IN, &targets);
-        let screened = policy.screen(&Response::parse(&packet).unwrap());
+        let screened = policy.screen(
+            &Response::parse(&packet).unwrap(),
+            &Profile::EVERYONE,
+            Screen::Aliases,
+        );
         let first_blocked = aliases.iter().find(|alias| world.by_hand(alias).0.starts_with("blocked"));
         prop_assert_eq!(screened.is_some(), first_blocked.is_some());
         if let (Some(decision), Some(alias)) = (screened, first_blocked) {
@@ -1210,7 +1290,7 @@ fn every_special_is_told_apart() {
     assert_eq!(shown.len(), all.len());
 }
 
-/// The two synthetic subscriptions used by qemu/dnsfilter-test. Generate
+/// Two synthetic subscriptions for a router test. Generate
 /// one line at a time so the test does not need downloads or saved lists.
 #[test]
 #[ignore = "2,949,264 DNS decisions, run in release mode by the deep checks"]
@@ -1251,6 +1331,8 @@ fn every_name_in_two_large_blocklists() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(index),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     for (i, (prefix, count)) in lists.into_iter().enumerate() {
         for n in 0..count {
@@ -1305,6 +1387,8 @@ fn adguard_home_rule_compatibility() {
             settings: DEFAULTS,
             own: Exact::EMPTY,
             index: Some(Index::validate(&bytes).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
         };
         assert_ne!(cases, "");
         for case in cases.lines() {
@@ -1350,6 +1434,8 @@ fn record_type_is_the_type_of_the_alias_when_screening_a_cname() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     assert!(matches!(
         decide(&policy, "alias.example", A, IN).verdict,
@@ -1393,6 +1479,8 @@ fn an_excluded_list_cannot_supply_the_reported_blocking_suffix() {
             settings: DEFAULTS,
             own: Exact::EMPTY,
             index: Some(Index::validate(&bytes).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
         };
         check(
             &policy,
@@ -1422,6 +1510,8 @@ fn own_and_allowlist_wildcards_are_strict_and_type_scoped() {
         settings: DEFAULTS,
         own: Exact::validate(&mine.table, 0).unwrap(),
         index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     for (name, kind, blocked) in [
         ("allow.example", AAAA, true),
@@ -1473,6 +1563,8 @@ fn a_tld_exclusion_is_not_an_explicit_exception_to_another_list() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     check(
         &policy,
@@ -1482,6 +1574,155 @@ fn a_tld_exclusion_is_not_an_explicit_exception_to_another_list() {
             ("bad.zip", "blocked lists=0b1/1 -> null A"),
         ],
     );
+}
+
+/// In a list of dnsmasq's lines the one closest to the name decides, as
+/// it does in dnsmasq, and another list's blocks stand.
+#[test]
+fn the_closest_line_of_a_dnsmasq_list_decides() {
+    let bytes = index_of(&[
+        (
+            "dnsmasq",
+            Role::Block,
+            "address=/shop.example/#\nserver=/www.shop.example/#\naddress=/ads.www.shop.example/#\n\
+             address=/both.example/#\nserver=/both.example/#\n",
+        ),
+        ("other", Role::Block, "||cdn.www.shop.example^\n"),
+    ]);
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
+    };
+    check(
+        &policy,
+        &[
+            ("shop.example", "blocked lists=0b1/2 -> null A"),
+            ("old.shop.example", "blocked lists=0b1/2 -> null A"),
+            ("www.shop.example", "unlisted -> forward and screen"),
+            ("img.www.shop.example", "unlisted -> forward and screen"),
+            ("ads.www.shop.example", "blocked lists=0b1/4 -> null A"),
+            ("x.ads.www.shop.example", "blocked lists=0b1/4 -> null A"),
+            ("cdn.www.shop.example", "blocked lists=0b10/4 -> null A"),
+            // on the same name dnsmasq takes the block
+            ("both.example", "blocked lists=0b1/2 -> null A"),
+        ],
+    );
+}
+
+#[test]
+fn dnsmasq_passthrough_does_not_promote_another_lists_exception() {
+    let bytes = index_of(&[
+        (
+            "important",
+            Role::Block,
+            "||parent.example^$important\n@@||child.parent.example^\n",
+        ),
+        (
+            "dnsmasq",
+            Role::Block,
+            "address=/parent.example/#\nserver=/child.parent.example/#\n",
+        ),
+    ]);
+    let policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
+    };
+    // The server line cancels the address line in its own list. The
+    // ordinary exception in the first list still loses to $important.
+    check(
+        &policy,
+        &[
+            ("child.parent.example", "blocked lists=0b1/2 -> null A"),
+            ("www.child.parent.example", "blocked lists=0b1/2 -> null A"),
+        ],
+    );
+    let dnsmasq = skipping(1);
+    assert_eq!(
+        asked_by(&policy, &dnsmasq, "parent.example", A),
+        "blocked lists=0b10/2 -> null A"
+    );
+    assert_eq!(
+        asked_by(&policy, &dnsmasq, "child.parent.example", A),
+        "unlisted -> forward and screen"
+    );
+}
+
+#[test]
+fn an_exclusion_leaves_the_blocks_under_it() {
+    for modifier in ["", "$important", "$dnstype=A"] {
+        let bytes = index_of(&[(
+            "list",
+            Role::Block,
+            &format!(
+                "||top.example^{modifier}\n*.mid.top.example CNAME rpz-passthru.\n\
+                 ||ads.mid.top.example^{modifier}\n"
+            ),
+        )]);
+        let policy = Policy {
+            settings: DEFAULTS,
+            own: Exact::EMPTY,
+            index: Some(Index::validate(&bytes).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
+        };
+        check(
+            &policy,
+            &[
+                ("mid.top.example", "blocked lists=0b1/2 -> null A"),
+                ("img.mid.top.example", "unlisted -> forward and screen"),
+                ("ads.mid.top.example", "blocked lists=0b1/4 -> null A"),
+            ],
+        );
+    }
+}
+
+/// A passthrough for one name alone, or for those under it alone, is
+/// closer than a block on the name with everything under it. A block that
+/// reaches no further than the passthrough stands.
+#[test]
+fn an_exclusion_lifts_a_wider_block_on_the_same_name() {
+    for modifier in ["", "$important", "$dnstype=A"] {
+        let bytes = index_of(&[
+            (
+                "list",
+                Role::Block,
+                &format!(
+                    "||under.example^{modifier}\n*.under.example CNAME rpz-passthru.\n\
+                     ||itself.example^{modifier}\nitself.example CNAME rpz-passthru.\n\
+                     *.wild.example^{modifier}\n*.wild.example CNAME rpz-passthru.\n\
+                     |host.example|{modifier}\nhost.example CNAME rpz-passthru.\n"
+                ),
+            ),
+            ("other", Role::Block, "||ads.under.example^\n"),
+        ]);
+        let policy = Policy {
+            settings: DEFAULTS,
+            own: Exact::EMPTY,
+            index: Some(Index::validate(&bytes).unwrap()),
+            profiles: Profiles::default(),
+            apps: Apps::default(),
+        };
+        check(
+            &policy,
+            &[
+                ("under.example", "blocked lists=0b1/2 -> null A"),
+                ("www.under.example", "unlisted -> forward and screen"),
+                ("a.b.under.example", "unlisted -> forward and screen"),
+                // another list's block is its own
+                ("ads.under.example", "blocked lists=0b10/3 -> null A"),
+                ("itself.example", "unlisted -> forward and screen"),
+                ("www.itself.example", "blocked lists=0b1/2 -> null A"),
+                ("www.wild.example", "blocked lists=0b1/2 -> null A"),
+                ("host.example", "blocked lists=0b1/2 -> null A"),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -1502,6 +1743,8 @@ fn an_exact_leaf_can_exclude_the_first_of_several_ordinary_hits() {
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(Index::validate(&bytes).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
     check(
         &policy,
@@ -1517,4 +1760,651 @@ fn an_exact_leaf_can_exclude_the_first_of_several_ordinary_hits() {
             ("ok.child.parent.example", "allowed lists=0b10/4 -> forward"),
         ],
     );
+}
+
+/// Everything but the lists in `skip`, under the tag 1.
+fn skipping(skip: u64) -> Profile {
+    Profile {
+        tag: 1,
+        skip: ListSet::from_bits(skip),
+        ..Profile::EVERYONE
+    }
+}
+
+/// What a device filtered by `profile` gets for `name`.
+fn asked_by(policy: &Policy<'_>, profile: &Profile, name: &str, kind: u16) -> String {
+    let packet = query(name, kind, IN);
+    shown(policy.decide(&Query::parse(&packet).unwrap(), profile))
+}
+
+/// Lists 0 (ads), 1 (security) and 2 (an allowlist).
+fn three_lists() -> Vec<u8> {
+    index_of(&[
+        (
+            "ads",
+            Role::Block,
+            "||ads.example^\n||both.example^\n||kept.example^\n@@||fine.bad.example^\n",
+        ),
+        (
+            "security",
+            Role::Block,
+            "||bad.example^\n||both.example^\n||allowed.example^\n",
+        ),
+        ("allow", Role::Allow, "||allowed.example^\n"),
+    ])
+}
+
+fn with_three<R>(body: impl FnOnce(&Policy<'_>) -> R) -> R {
+    let index = three_lists();
+    let own = own_rules(&[("mine.example", Kind::Block, Scope::Subtree)]);
+    body(&Policy {
+        settings: DEFAULTS,
+        own: Exact::validate(&own, 0).unwrap(),
+        index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
+    })
+}
+
+#[test]
+fn a_profile_is_filtered_by_its_lists_alone() {
+    with_three(|policy| {
+        let everyone = Profile::EVERYONE;
+        let security_only = skipping(0b001);
+        let cases = [
+            (
+                "ads.example",
+                "blocked lists=0b1/2 -> null A",
+                "unlisted -> forward and screen",
+            ),
+            (
+                "bad.example",
+                "blocked lists=0b10/2 -> null A",
+                "blocked lists=0b10/2 -> null A",
+            ),
+            (
+                "both.example",
+                "blocked lists=0b11/2 -> null A",
+                "blocked lists=0b10/2 -> null A",
+            ),
+            // the user's own rules apply to both
+            (
+                "mine.example",
+                "blocked own/2 -> null A",
+                "blocked own/2 -> null A",
+            ),
+        ];
+        for (name, all, some) in cases {
+            assert_eq!(asked_by(policy, &everyone, name, A), all, "{name}");
+            assert_eq!(asked_by(policy, &security_only, name, A), some, "{name}");
+        }
+    });
+}
+
+#[test]
+fn a_skipped_lists_exceptions_and_allows_do_not_count() {
+    with_three(|policy| {
+        // the exception of `ads` overrides `security` for who has both
+        assert_eq!(
+            asked_by(policy, &Profile::EVERYONE, "fine.bad.example", A),
+            "allowed lists=0b1/3 -> forward"
+        );
+        assert_eq!(
+            asked_by(policy, &skipping(0b001), "fine.bad.example", A),
+            "blocked lists=0b10/2 -> null A"
+        );
+        // and so with an allowlist
+        assert_eq!(
+            asked_by(policy, &Profile::EVERYONE, "allowed.example", A),
+            "allowed lists=0b100/2 -> forward"
+        );
+        assert_eq!(
+            asked_by(policy, &skipping(0b100), "allowed.example", A),
+            "blocked lists=0b10/2 -> null A"
+        );
+    });
+}
+
+#[test]
+fn a_profile_with_blocking_off_keeps_only_the_special_names() {
+    with_three(|policy| {
+        let unfiltered = Profile {
+            blocking: Switch::Off,
+            ..skipping(0)
+        };
+        for name in ["ads.example", "bad.example", "mine.example"] {
+            assert_eq!(
+                asked_by(policy, &unfiltered, name, A),
+                "unlisted -> forward and screen",
+                "{name}"
+            );
+            // nor is a CNAME for one of them blocked
+            let packet = response("www.shop.example", A, IN, &[name]);
+            let response = Response::parse(&packet).unwrap();
+            assert_eq!(
+                policy.screen(&response, &unfiltered, Screen::Aliases),
+                None,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            asked_by(policy, &unfiltered, TEST_NAME, A),
+            "special Test -> null A"
+        );
+    });
+}
+
+#[test]
+fn a_cname_is_screened_by_the_askers_lists() {
+    with_three(|policy| {
+        let packet = response("www.shop.example", A, IN, &["ads.example"]);
+        let response = Response::parse(&packet).unwrap();
+        assert!(
+            policy
+                .screen(&response, &Profile::EVERYONE, Screen::Aliases)
+                .is_some()
+        );
+        assert_eq!(
+            policy.screen(&response, &skipping(0b001), Screen::Aliases),
+            None
+        );
+        assert_eq!(
+            shown(policy.review(&response, &skipping(0b001))),
+            "unlisted -> forward and screen"
+        );
+    });
+}
+
+#[test]
+fn safe_results_are_asked_for_under_the_services_other_name() {
+    with_three(|policy| {
+        let safe = Profile {
+            safe_search: Switch::On,
+            youtube: Restrict::Strict,
+            ..skipping(0)
+        };
+        let cases = [
+            ("www.google.com", A, "rewritten Google -> rewrite"),
+            ("WWW.Google.com", AAAA, "rewritten Google -> rewrite"),
+            ("www.youtube.com", A, "rewritten YouTube -> rewrite"),
+            // nothing that would send a browser round the other name
+            (
+                "www.google.com",
+                HTTPS,
+                "rewritten Google -> empty with soa",
+            ),
+            ("www.google.com", SVCB, "rewritten Google -> empty with soa"),
+            // other types are the name's own
+            ("www.google.com", TXT, "unlisted -> forward and screen"),
+            ("example.org", A, "unlisted -> forward and screen"),
+        ];
+        for (name, kind, expected) in cases {
+            assert_eq!(
+                asked_by(policy, &safe, name, kind),
+                expected,
+                "{name} {kind}"
+            );
+        }
+        assert_eq!(
+            asked_by(policy, &Profile::EVERYONE, "www.google.com", A),
+            "unlisted -> forward and screen"
+        );
+    });
+}
+
+#[test]
+fn a_block_comes_before_safe_results_and_a_pause_before_both() {
+    let index = index_of(&[("ads", Role::Block, "||google.com^\n")]);
+    let mut policy = Policy {
+        settings: DEFAULTS,
+        own: Exact::EMPTY,
+        index: Some(Index::validate(&index).unwrap()),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
+    };
+    let safe = Profile {
+        safe_search: Switch::On,
+        ..Profile::EVERYONE
+    };
+    assert_eq!(
+        asked_by(&policy, &safe, "www.google.com", A),
+        "blocked lists=0b1/2 -> null A"
+    );
+    // observing, the name is not blocked, and safe results still apply
+    policy.settings.mode = Mode::Observe;
+    assert_eq!(
+        asked_by(&policy, &safe, "www.google.com", A),
+        "rewritten Google -> rewrite"
+    );
+    policy.settings.filtering = Filtering::Paused;
+    assert_eq!(
+        asked_by(&policy, &safe, "www.google.com", A),
+        "paused -> forward"
+    );
+}
+
+/// An IPv4 address as the front holds it.
+fn v4(last: u8) -> [u8; 16] {
+    core::net::Ipv4Addr::new(192, 168, 1, last)
+        .to_ipv6_mapped()
+        .octets()
+}
+
+fn v6(text: &str) -> [u8; 16] {
+    text.parse::<core::net::Ipv6Addr>().unwrap().octets()
+}
+
+#[test]
+fn a_device_is_found_by_its_address_then_its_subnet() {
+    let list = [0, 1, 2, 3].map(|tag| Profile {
+        tag,
+        ..Profile::EVERYONE
+    });
+    let clients = [
+        Client {
+            address: v4(10),
+            profile: 1,
+        },
+        Client {
+            address: v4(20),
+            profile: 2,
+        },
+    ];
+    let subnet = |address, bits, interface, profile| Subnet {
+        address,
+        bits,
+        interface,
+        profile,
+    };
+    // the longest prefix first
+    let subnets = [
+        subnet(v4(128), 96 + 25, 0, 3),
+        subnet(v4(0), 96 + 24, 0, 2),
+        subnet(v6("fd00:1::"), 64, 0, 3),
+        subnet(v6("fe80::"), 64, 7, 1),
+    ];
+    let profiles = Profiles {
+        list: &list,
+        clients: &clients,
+        subnets: &subnets,
+    };
+    let tag = |address: &[u8; 16], interface| profiles.of(address, interface).tag;
+    assert_eq!(tag(&v4(10), 0), 1, "its own binding over its subnet's");
+    assert_eq!(tag(&v4(20), 0), 2);
+    assert_eq!(tag(&v4(200), 0), 3);
+    assert_eq!(tag(&v4(30), 0), 2);
+    assert_eq!(tag(&v6("fd00:1::abcd"), 0), 3);
+    assert_eq!(tag(&v6("fd00:2::abcd"), 0), 0);
+    assert_eq!(tag(&v6("fe80::1"), 7), 1);
+    assert_eq!(tag(&v6("fe80::1"), 8), 0);
+    assert_eq!(profiles.tagged(2).tag, 2);
+    assert_eq!(profiles.tagged(9).tag, 0);
+    // with no profiles, everyone is everyone
+    assert_eq!(Profiles::default().of(&v4(10), 0), Profile::EVERYONE);
+    assert_eq!(Profiles::default().tagged(3), Profile::EVERYONE);
+}
+
+/// What a device bound to `own`, in a subnet bound to `subnet`, gets.
+fn both(own: Profile, subnet: Profile) -> Profile {
+    let list = [Profile::EVERYONE, own, subnet];
+    let clients = [Client {
+        address: v4(10),
+        profile: 1,
+    }];
+    let subnets = [Subnet {
+        address: v4(0),
+        bits: 96 + 24,
+        interface: 0,
+        profile: 2,
+    }];
+    Profiles {
+        list: &list,
+        clients: &clients,
+        subnets: &subnets,
+    }
+    .of(&v4(10), 0)
+}
+
+#[test]
+fn a_device_is_kept_from_its_own_apps_and_its_subnets() {
+    let at = Duration::from_secs;
+    let own = Profile {
+        tag: 1,
+        own_filtering: Switch::Off,
+        apps: 0b0001,
+        soon: 0b0010,
+        soon_at: at(900),
+        ..Profile::EVERYONE
+    };
+    let subnet = Profile {
+        tag: 2,
+        apps: 0b0110,
+        soon: 0b1001,
+        soon_at: at(700),
+        ..Profile::EVERYONE
+    };
+    let of = |p: Profile| (p.tag, p.apps, p.soon, p.soon_at);
+    // both's now; what is coming less what is blocked already, at the
+    // earlier time of those left
+    assert_eq!(of(both(own, subnet)), (1, 0b0111, 0b1000, at(700)));
+    let later = Profile {
+        apps: 0b0100,
+        ..subnet
+    };
+    assert_eq!(of(both(own, later)), (1, 0b0101, 0b1010, at(700)));
+    let none_coming = Profile { soon: 0, ..later };
+    assert_eq!(of(both(own, none_coming)), (1, 0b0101, 0b0010, at(900)));
+    // what it is let have is not its subnet's to take, now or soon
+    let let_have = Profile {
+        allowed: u64::MAX,
+        ..own
+    };
+    assert_eq!(of(both(let_have, subnet)), (1, 0b0001, 0b0010, at(900)));
+}
+
+#[test]
+fn overlapping_app_schedules_keep_the_block_and_the_next_deadline() {
+    let at = Duration::from_secs;
+    let device = Profile {
+        tag: 1,
+        own_filtering: Switch::Off,
+        apps: 0b0001,
+        allowed: 0b0010,
+        soon: 0b0100,
+        soon_at: at(50),
+        ..Profile::EVERYONE
+    };
+    let subnet = Profile {
+        tag: 2,
+        apps: 0b0011,
+        soon: 0b1100,
+        soon_at: at(80),
+        ..Profile::EVERYONE
+    };
+    let combined = both(device, subnet);
+    assert_eq!(combined.apps, 0b0001);
+    assert_eq!(combined.allowed, device.allowed);
+    assert_eq!(combined.soon, 0b1100);
+    assert_eq!(combined.lifetime(at(20)), Some(30));
+
+    // Once the device's change is in force, only the subnet's later
+    // deadline can shorten the remaining app's DNS answers.
+    let later = both(
+        Profile {
+            apps: 0b0101,
+            soon: 0,
+            ..device
+        },
+        subnet,
+    );
+    assert_eq!(later.apps, 0b0101);
+    assert_eq!(later.soon, 0b1000);
+    assert_eq!(later.lifetime(at(55)), Some(25));
+}
+
+#[test]
+fn a_devices_filtering_is_its_own_choice_or_its_subnets() {
+    let chosen = Profile {
+        tag: 1,
+        safe_search: Switch::On,
+        ..Profile::EVERYONE
+    };
+    let subnet = Profile {
+        tag: 2,
+        skip: ListSet::from_bits(0b10),
+        youtube: Restrict::Strict,
+        ..Profile::EVERYONE
+    };
+    let of = |p: Profile| (p.tag, p.skip.bits(), p.safe_search, p.youtube);
+    assert_eq!(of(both(chosen, subnet)), (1, 0, Switch::On, Restrict::Off));
+    // kept from an app and nothing else: filtered as its subnet is
+    let apps_alone = Profile {
+        own_filtering: Switch::Off,
+        apps: 1,
+        ..Profile {
+            tag: 1,
+            ..Profile::EVERYONE
+        }
+    };
+    let given = both(apps_alone, subnet);
+    assert_eq!(of(given), (1, 0b10, Switch::Off, Restrict::Strict));
+    assert_eq!(given.apps, 1);
+}
+
+#[test]
+fn a_subnet_of_no_bits_holds_every_address() {
+    let list = [Profile::EVERYONE, skipping(1)];
+    let subnets = [Subnet {
+        address: [0; 16],
+        bits: 0,
+        interface: 0,
+        profile: 1,
+    }];
+    let profiles = Profiles {
+        list: &list,
+        clients: &[],
+        subnets: &subnets,
+    };
+    assert_eq!(profiles.of(&v6("2001:db8::1"), 3).tag, 1);
+}
+
+#[test]
+fn every_rewrite_is_of_a_name_that_is_passed_on() {
+    // the other names must not be rewritten in turn
+    let safe = Profile {
+        safe_search: Switch::On,
+        youtube: Restrict::Strict,
+        ..Profile::EVERYONE
+    };
+    for rewrite in [
+        Rewrite::Google,
+        Rewrite::Bing,
+        Rewrite::DuckDuckGo,
+        Rewrite::Brave,
+        Rewrite::YouTube,
+        Rewrite::YouTubeModerate,
+    ] {
+        let (name, _) = Name::read(rewrite.target(), 0).unwrap();
+        with_three(|policy| {
+            assert_eq!(
+                policy.examine(&name, RecordType::A, &safe).verdict,
+                Verdict::Unlisted,
+                "{rewrite:?}"
+            );
+        });
+    }
+}
+
+/// Two apps, one domain of the second shared with the first.
+const APP_DOMAINS: [AppDomain<'static>; 4] = [
+    AppDomain {
+        domain: b"allowed.example",
+        apps: 0b01,
+    },
+    AppDomain {
+        domain: b"shared.example",
+        apps: 0b11,
+    },
+    AppDomain {
+        domain: b"video.example",
+        apps: 0b01,
+    },
+    AppDomain {
+        domain: b"www.google.com",
+        apps: 0b10,
+    },
+];
+
+/// Kept from the apps in `apps`.
+fn kept_from(apps: u64) -> Profile {
+    Profile {
+        apps,
+        ..Profile::EVERYONE
+    }
+}
+
+#[test]
+fn an_app_is_blocked_whatever_else_says() {
+    with_three(|three| {
+        let mut policy = *three;
+        policy.apps = Apps(&APP_DOMAINS);
+        let first = kept_from(0b01);
+        // the name, a name under it, and a shared domain
+        for (name, expected) in [
+            ("video.example", "blocked apps=0b1/2 -> null A"),
+            ("a.video.example", "blocked apps=0b1/2 -> null A"),
+            ("cdn.shared.example", "blocked apps=0b1/2 -> null A"),
+            // an allowlist allows the name, and the app is blocked still
+            ("allowed.example", "blocked apps=0b1/2 -> null A"),
+            ("notvideo.example", "unlisted -> forward and screen"),
+        ] {
+            assert_eq!(asked_by(&policy, &first, name, A), expected, "{name}");
+        }
+        // only the apps the profile is kept from
+        assert_eq!(
+            asked_by(&policy, &kept_from(0b10), "video.example", A),
+            "unlisted -> forward and screen"
+        );
+        assert_eq!(
+            asked_by(&policy, &Profile::EVERYONE, "video.example", A),
+            "unlisted -> forward and screen"
+        );
+        // safe results never bring a blocked app's name back
+        let safe = Profile {
+            safe_search: Switch::On,
+            ..kept_from(0b10)
+        };
+        assert_eq!(
+            asked_by(&policy, &safe, "www.google.com", A),
+            "blocked apps=0b10/3 -> null A"
+        );
+        // nor does a profile with nothing blocked by lists
+        let unfiltered = Profile {
+            blocking: Switch::Off,
+            ..first
+        };
+        assert_eq!(
+            asked_by(&policy, &unfiltered, "video.example", A),
+            "blocked apps=0b1/2 -> null A"
+        );
+        // observing and pausing are about lists
+        policy.settings.mode = Mode::Observe;
+        assert_eq!(
+            asked_by(&policy, &first, "video.example", A),
+            "blocked apps=0b1/2 -> null A"
+        );
+        policy.settings.filtering = Filtering::Paused;
+        assert_eq!(
+            asked_by(&policy, &first, "video.example", A),
+            "blocked apps=0b1/2 -> null A"
+        );
+        assert_eq!(
+            asked_by(&policy, &first, "bad.example", A),
+            "paused -> forward and screen for apps"
+        );
+    });
+}
+
+#[test]
+fn a_cname_to_an_app_is_blocked_whatever_the_name_itself_is() {
+    with_three(|three| {
+        let mut policy = *three;
+        policy.apps = Apps(&APP_DOMAINS);
+        let first = kept_from(0b01);
+        let answer = |name: &str, aliases: &[&str], under: &Policy<'_>, profile: &Profile| {
+            let packet = response(name, A, IN, aliases);
+            shown(under.review(&Response::parse(&packet).unwrap(), profile))
+        };
+        let through = "blocked apps=0b1/2/alias -> null A";
+        // a name no list has, one a list allows, and with observing
+        // on, one a list would block
+        let observing = Policy {
+            settings: Settings {
+                mode: Mode::Observe,
+                ..policy.settings
+            },
+            ..policy
+        };
+        let paused = Policy {
+            settings: Settings {
+                filtering: Filtering::Paused,
+                ..policy.settings
+            },
+            ..policy
+        };
+        for (name, under) in [
+            ("front.example", &policy),
+            ("fine.bad.example", &policy),
+            ("bad.example", &observing),
+            ("front.example", &paused),
+        ] {
+            assert_eq!(
+                answer(name, &["edge.video.example"], under, &first),
+                through,
+                "{name}"
+            );
+        }
+        // one a list only observes does not hide the app behind it
+        assert_eq!(
+            answer(
+                "front.example",
+                &["bad.example", "edge.video.example"],
+                &observing,
+                &first
+            ),
+            through
+        );
+        // a list still doesn't decide a target of an allowed name, or while
+        // paused, and nobody's app is looked for where none is blocked
+        assert!(
+            answer("fine.bad.example", &["bad.example"], &policy, &first).starts_with("allowed")
+        );
+        assert!(answer("front.example", &["bad.example"], &paused, &first).starts_with("paused"));
+        assert!(
+            answer(
+                "fine.bad.example",
+                &["edge.video.example"],
+                &policy,
+                &Profile::EVERYONE
+            )
+            .starts_with("allowed")
+        );
+    });
+}
+
+#[test]
+fn a_block_that_is_near_cuts_how_long_answers_are_kept() {
+    let at = Duration::from_secs(10_000);
+    let soon = Profile {
+        soon: 0b01,
+        soon_at: at,
+        ..Profile::EVERYONE
+    };
+    for (before, lifetime) in [
+        (APPROACH.as_secs() + 1, None),
+        (APPROACH.as_secs(), Some(600)),
+        (45, Some(45)),
+        (3, Some(10)),
+        (0, Some(10)),
+    ] {
+        assert_eq!(
+            soon.lifetime(at.saturating_sub(Duration::from_secs(before))),
+            lifetime
+        );
+    }
+    assert_eq!(Profile::EVERYONE.lifetime(at), None);
+    with_three(|three| {
+        let mut policy = *three;
+        policy.apps = Apps(&APP_DOMAINS);
+        for (name, aliases, theirs) in [
+            ("video.example", &[][..], true),
+            ("front.example", &["edge.video.example"][..], true),
+            ("front.example", &["other.example"][..], false),
+        ] {
+            let packet = response(name, A, IN, aliases);
+            let parsed = Response::parse(&packet).unwrap();
+            assert_eq!(policy.any_of_apps(&parsed, 0b01), theirs, "{name}");
+            assert!(!policy.any_of_apps(&parsed, 0b100));
+        }
+    });
 }

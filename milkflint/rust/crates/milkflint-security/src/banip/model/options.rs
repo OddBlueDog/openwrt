@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use milkflint_core::inet;
+use milkflint_core::{inet, names};
 use milkflint_sys::uci::Package;
 use serde_json::{Map, Value};
 
@@ -80,16 +80,13 @@ fn type_is(o: &Value, t: &str) -> bool {
 /// `x`, `0` and `1`, so the file's patterns hold such characters as
 /// themselves).
 fn compile(p: &Value) -> Result<Regex, ere::Refused> {
-    match p {
-        Value::String(s) => Regex::new(s),
-        other => Regex::new(&super::uc::template(Some(other))),
-    }
+    Regex::new(&super::uc::template(Some(p)))
 }
 
 /// `int_ok`: `-?[0-9]{1,9}` within the rule's min and max.
 fn int_ok(v: &str, o: &Value) -> bool {
     let digits = v.strip_prefix('-').unwrap_or(v);
-    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+    if digits.len() > 9 || !names::digits(digits) {
         return false;
     }
     let n = v.parse::<i64>().unwrap_or(0);
@@ -110,8 +107,7 @@ fn ports_ok(v: &str) -> bool {
             Some((a, b)) => (a, Some(b)),
             None => (t, None),
         };
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-        if !digits(a) || !b.is_none_or(digits) {
+        if !names::digits(a) || !b.is_none_or(names::digits) {
             continue;
         }
         let num = |s: &str| s.parse::<u64>().unwrap_or(u64::MAX);
@@ -124,14 +120,18 @@ fn ports_ok(v: &str) -> bool {
     true
 }
 
-/// `regex_ok`: a log term musl's `regcomp` takes, after a `first:` or
-/// `last:`.
+/// banIP combines log terms, so skips back-references and patterns
+/// which match an empty line.
 pub fn regex_ok(term: &str) -> bool {
     let t = term
         .strip_prefix("first:")
         .or_else(|| term.strip_prefix("last:"))
         .unwrap_or(term);
-    !t.is_empty() && ere::valid(t)
+    !t.replace(r"\\", "")
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'\\', b'1'..=b'9']))
+        && Regex::new(t).is_ok_and(|re| !re.is_match(""))
 }
 
 fn index_of(values: Option<&Value>, v: &str) -> bool {
@@ -157,10 +157,10 @@ pub fn check_value(spec: &Spec, name: &str, value: &Value, ctx: Option<&Ctx>) ->
             return Ok(Some("too_many"));
         }
         let pattern = spec.item_pattern(o.get("item"));
-        let re = match pattern.filter(|p| super::uc::truthy(*p)) {
-            Some(p) => Some(compile(p)?),
-            None => None,
-        };
+        let re = pattern
+            .filter(|p| super::uc::truthy(*p))
+            .map(compile)
+            .transpose()?;
         let item = str_of(o.get("item"));
         let mut seen = HashSet::new();
         for v in items {
@@ -204,16 +204,6 @@ pub fn check_value(spec: &Spec, name: &str, value: &Value, ctx: Option<&Ctx>) ->
     let Some(s) = value.as_str() else {
         return Ok(Some("type"));
     };
-    if s.contains('\0') {
-        return Ok(Some(match str_of(o.get("type")) {
-            Some("bool") => "bool",
-            Some("int") => "range",
-            Some("enum") => "value",
-            Some("path") => "path",
-            Some("string") => "format",
-            _ => "type",
-        }));
-    }
     Ok(match str_of(o.get("type")) {
         Some("bool") => (s != "0" && s != "1").then_some("bool"),
         Some("int") => (!int_ok(s, o)).then_some("range"),
@@ -229,7 +219,7 @@ pub fn check_value(spec: &Spec, name: &str, value: &Value, ctx: Option<&Ctx>) ->
         }
         Some("string") => {
             let re = compile(o.get("pattern").unwrap_or(&Value::Null))?;
-            if !re.is_match(s) {
+            if s.contains('\0') || !re.is_match(s) {
                 Some("format")
             } else if str_of(o.get("check")) == Some("ports") && !ports_ok(s) {
                 Some("range")
@@ -255,15 +245,6 @@ pub fn check_milkflint(spec: &Spec, name: &str, value: &Value) -> Check {
     let Some(s) = value.as_str() else {
         return Ok(Some("type"));
     };
-    if s.contains('\0') {
-        return Ok(Some(if type_is(o, "enum") {
-            "value"
-        } else if type_is(o, "int") {
-            "range"
-        } else {
-            "format"
-        }));
-    }
     if type_is(o, "enum") {
         return Ok((!index_of(o.get("values"), s)).then_some("value"));
     }
@@ -271,7 +252,7 @@ pub fn check_milkflint(spec: &Spec, name: &str, value: &Value) -> Check {
         return Ok((!int_ok(s, o)).then_some("range"));
     }
     let re = compile(o.get("pattern").unwrap_or(&Value::Null))?;
-    Ok((!re.is_match(s)).then_some("format"))
+    Ok((s.contains('\0') || !re.is_match(s)).then_some("format"))
 }
 
 /// `current(c)`: `banip.global` as it is, every option the rules know, a
@@ -391,6 +372,8 @@ mod tests {
         assert_eq!(check("ban_region", &json!(["RIPE"])), None);
         assert_eq!(check("ban_dev", &json!(["eth1", "br-lan.10"])), None);
         assert_eq!(check("ban_dev", &json!(["eth1 x"])), Some("item"));
+        assert_eq!(check("ban_dev", &json!(["-wan"])), Some("item"));
+        assert_eq!(check("ban_dev", &json!(["wan:1"])), Some("item"));
         assert_eq!(check("ban_allowurl", &json!(["https://a.b/c.txt"])), None);
         assert_eq!(
             check("ban_allowurl", &json!(["https://a.b/$(x)"])),
@@ -416,6 +399,12 @@ mod tests {
             None
         );
         assert_eq!(check("ban_logterm", &json!(["first:"])), Some("regex"));
+        assert_eq!(check("ban_logterm", &json!(["first:.*"])), Some("regex"));
+        assert_eq!(
+            check("ban_logterm", &json!([r"last:(user)\1"])),
+            Some("regex")
+        );
+        assert_eq!(check("ban_logterm", &json!([r"user\\1"])), None);
         assert_eq!(check("ban_logterm", &json!(["last:a|b"])), None);
         assert_eq!(check("ban_logterm", &json!(["a|b"])), None);
         assert_eq!(check("ban_feed", &json!([])), None);
@@ -468,6 +457,47 @@ mod tests {
         assert_eq!(c["ban_dev"], json!(["eth1"]));
         assert_eq!(c["ban_cores"], json!(null));
         assert_eq!(c.keys().next().map(String::as_str), Some("ban_enabled"));
+    }
+
+    /// A NUL ends the text for musl's `regexec`: what comes after it would
+    /// get past the rules.
+    #[test]
+    fn a_nul_is_never_taken() {
+        for (name, value, why) in [
+            ("ban_debug", "1\0", "bool"),
+            ("ban_triggerdelay", "30\0", "range"),
+            ("ban_fetchcmd", "curl\0", "value"),
+            ("ban_basedir", "/tmp/x\0", "path"),
+            ("ban_mailreceiver", "me@example.com\0x", "format"),
+        ] {
+            assert_eq!(check(name, &json!(value)), Some(why), "{name}");
+        }
+        assert_eq!(check("ban_feed", &json!(["debl\0"])), Some("item"));
+        let s = spec();
+        let ours = |name: &str, v: &str| check_milkflint(&s, name, &json!(v)).unwrap();
+        assert_eq!(ours("schedule", "weekly\0"), Some("value"));
+        assert_eq!(ours("day", "6\0"), Some("range"));
+        assert_eq!(ours("time", "23:59\0x"), Some("format"));
+    }
+
+    #[test]
+    fn rules_of_a_kind_that_is_not_known() {
+        let odd = Spec::from_text(Some(
+            r#"{ "options": {
+                "x": { "type": "colour" }, "n": { "type": "string", "pattern": 5 },
+                "l": { "type": "list", "item": "nothing" }
+            } }"#,
+        ));
+        let of = |name: &str, v: Value| check_value(&odd, name, &v, None).unwrap();
+        assert_eq!(of("x", json!("red")), Some("type"));
+        assert_eq!(
+            (of("n", json!("15")), of("n", json!("1"))),
+            (None, Some("format"))
+        );
+        assert_eq!(
+            (of("l", json!(["a"])), of("l", json!([]))),
+            (Some("item"), None)
+        );
     }
 
     proptest! {

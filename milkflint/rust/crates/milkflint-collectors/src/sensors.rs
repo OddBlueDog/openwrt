@@ -12,4 +12,10 @@
 pub mod model;
 pub mod service;
 
-pub use service::run;
+use milkflint_sys::Host;
+use milkflint_ubus::Bus;
+
+/// The recorder, until the process is stopped.
+pub async fn run(bus: &Bus) {
+    service::run(&Host::system(), bus).await;
+}

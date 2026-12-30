@@ -197,6 +197,11 @@ mod tests {
             beacon(b"hostapd: phy1-ap0: BEACON-RESP-RX 02:00:00:00:02:0 1 00"),
             None
         );
+        // no interface before it
+        assert_eq!(
+            beacon(b"hostapd: : BEACON-RESP-RX 02:00:00:00:02:00 1 00"),
+            None
+        );
         assert!(is_beacon_line(line.as_bytes()));
     }
 

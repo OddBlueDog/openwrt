@@ -93,12 +93,6 @@ impl Tm {
     }
 }
 
-impl Default for Tz {
-    fn default() -> Self {
-        Self::utc()
-    }
-}
-
 /// musl's `getint`: decimal digits.
 fn getint(s: &[u8], at: &mut usize) -> i64 {
     let mut x: i64 = 0;
@@ -503,6 +497,32 @@ mod tests {
         // Julian and zero-based days
         assert_eq!(Tz::parse("A0B,J60,J300").offset(1_782_000_000), 3600);
         assert_eq!(Tz::parse("A0B,59,299").offset(1_782_000_000), 3600);
+    }
+
+    #[test]
+    fn offsets_and_rules_to_the_letter() {
+        assert_eq!(at("A+1:02:03", 0), "Wed Dec 31 22:57:57 1969");
+        // the last Sunday of February, in a leap year and in another
+        let feb = "AAA0BBB,M2.5.0,M10.5.0";
+        assert_eq!(at(feb, 1_708_826_400), "Sun Feb 25 03:00:00 2024");
+        assert_eq!(at(feb, 1_708_820_000), "Sun Feb 25 00:13:20 2024");
+        assert_eq!(at(feb, 1_771_725_600), "Sun Feb 22 03:00:00 2026");
+        assert_eq!(at(feb, 1_771_722_000), "Sun Feb 22 01:00:00 2026");
+    }
+
+    #[test]
+    fn the_routers_own_zone() {
+        // `$TZ`, where the tests are run with it, would be the zone
+        if std::env::var_os("TZ").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let noon = |root: &Root| Tz::load(root).local(43_200).hour;
+        assert_eq!(noon(&root), 12);
+        std::fs::create_dir(root.path("/etc")).unwrap();
+        std::fs::write(root.path(ETC_TZ), "IST-5\nUTC0\n").unwrap();
+        assert_eq!(noon(&root), 17);
     }
 
     #[test]

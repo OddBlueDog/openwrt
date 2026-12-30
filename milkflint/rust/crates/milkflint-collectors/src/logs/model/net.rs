@@ -50,16 +50,25 @@ impl Net {
 
     /// The rounds in `nq` (the probe's file) newer than the last seen.
     pub fn rounds(&mut self, nq: &Value) -> Option<Rounds> {
-        let rounds: Vec<&Value> =
-            nq.get("samples")
-                .and_then(Value::as_array)
-                .map_or_else(Vec::new, |s| {
-                    s.iter()
-                        .filter(|r| number(r.get("t")) > self.seen)
-                        .collect()
-                });
-        let newest = rounds.last()?;
-        self.seen = number(newest.get("t"));
+        let samples = nq.get("samples").and_then(Value::as_array)?;
+        let at = |r: &Value| number(r.get("t"));
+        let newest = at(samples.last()?);
+        // the clock was set back: only the last round is surely new
+        let seen = if newest < self.seen {
+            newest - 1.0
+        } else {
+            self.seen
+        };
+        // from the end, so a round from before that isn't new again
+        let new = samples.iter().rev();
+        let mut rounds: Vec<&Value> = new
+            .take_while(|r| at(r) > seen && at(r) <= newest)
+            .collect();
+        rounds.reverse();
+        if rounds.is_empty() {
+            return None;
+        }
+        self.seen = newest;
         if rounds
             .iter()
             .any(|r| r.get("gateway").is_some_and(|g| !g.is_null()))
@@ -185,6 +194,29 @@ mod tests {
         let r = n.rounds(&g).unwrap();
         assert_eq!(r.text, "net: gateway 1.0 ms, internet lost 1/1, dns 2.0 ms");
         assert!(r.lost);
+    }
+
+    #[test]
+    fn rounds_after_the_clock_was_set_back() {
+        let round = |t: i64, ms: i64| json!({ "t": t, "gateway": 1, "internet": ms, "dns": 2 });
+        let mut n = Net::new(5000);
+        let before = [round(5005, 50), round(5010, 51)];
+        assert!(n.rounds(&nq(&json!(before))).is_some());
+        let [a, b] = before;
+        let text = |r: Option<Rounds>| r.map(|r| r.text);
+        // the rounds from before it aren't new again
+        assert_eq!(
+            text(n.rounds(&nq(&json!([a, b, round(1400, 8)])))).as_deref(),
+            Some("net: gateway 1.0 ms, internet 8.0 ms, dns 2.0 ms")
+        );
+        assert_eq!(
+            text(n.rounds(&nq(&json!([a, b, round(1400, 8), round(1405, 9)])))).as_deref(),
+            Some("net: gateway 1.0 ms, internet 9.0 ms, dns 2.0 ms")
+        );
+        assert_eq!(
+            n.rounds(&nq(&json!([a, b, round(1400, 8), round(1405, 9)]))),
+            None
+        );
     }
 
     #[test]

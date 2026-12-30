@@ -126,14 +126,18 @@ impl Block {
     /// Root's crontab `old` with this block holding `line` (none: the
     /// block taken out), everything else as it was.
     pub fn crontab(&self, old: &str, line: Option<&str>) -> String {
+        let lines: Vec<&str> = old.split('\n').collect();
         let mut kept: Vec<&str> = Vec::new();
-        let mut skip = false;
-        for l in old.split('\n') {
-            if l == self.begin {
-                skip = true;
-            } else if l == self.end {
-                skip = false;
-            } else if !skip {
+        let mut rest = lines.as_slice();
+        while let Some((l, after)) = rest.split_first() {
+            rest = after;
+            if *l == self.begin {
+                // the end taken out by hand: the block is the one line it
+                // holds, and what follows is the user's
+                let end = after.iter().position(|next| *next == self.end);
+                let block = end.map_or(1, |at| at.saturating_add(1));
+                rest = after.get(block..).unwrap_or_default();
+            } else if *l != self.end {
                 kept.push(l);
             }
         }
@@ -263,6 +267,21 @@ mod tests {
             BLOCK.crontab(&both, None),
             "# milkflint-y begin\n2 * * * * y\n# milkflint-y end\n"
         );
+    }
+
+    #[test]
+    fn a_block_without_its_end_takes_no_other_line() {
+        let old = "# milkflint-x begin (managed by the web interface)\nold\n0 5 * * * backup\n# milkflint-y begin\ny\n# milkflint-y end\n";
+        let others = "0 5 * * * backup\n# milkflint-y begin\ny\n# milkflint-y end\n";
+        assert_eq!(BLOCK.crontab(old, None), others);
+        assert_eq!(
+            BLOCK.crontab(old, Some("new")),
+            format!("{others}{}\nnew\n{}\n", BLOCK.begin, BLOCK.end)
+        );
+        // nothing at all after its begin, and an end alone
+        assert_eq!(BLOCK.crontab(BLOCK.begin, None), "");
+        let end = format!("a\n{}\nb\n", BLOCK.end);
+        assert_eq!(BLOCK.crontab(&end, None), "a\nb\n");
     }
 
     proptest! {

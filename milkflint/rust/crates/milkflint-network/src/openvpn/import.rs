@@ -33,11 +33,21 @@
 //! because OpenWrt's init drops its own `--askpass` when a username is set
 //! too (its `openvpn_get_credentials` overwrites one with the other).
 
+mod read;
+mod rules;
+
 use std::collections::BTreeMap;
 
 use milkflint_core::SecretString;
 use serde::Serialize;
 use zeroize::Zeroizing;
+
+pub use read::words;
+use read::{Item, init_would_read, is_space, parse, trim_blank};
+use rules::{
+    Kind, Rule, bad_chars, base64_lines, fingerprint_lines, is_aead, is_client_proto, is_host,
+    pem_lines, port_of, rule, two_lines,
+};
 
 /// The largest file taken, and the largest stored.
 pub const MAX_CONFIG: usize = 64 * 1024;
@@ -49,21 +59,6 @@ pub const MAX_FILES: usize = 16;
 /// inline files' too, so a longer line would be read as two, and the
 /// second could start a new option or end a block.
 pub const MAX_LINE: usize = 254;
-/// The options OpenWrt's openvpn init also looks for in a config file,
-/// line by line. No line written starts with one, inline files' lines
-/// included, so the init and OpenVPN read the same file the same way.
-const INIT_READS: &[&str] = &[
-    "script-security",
-    "up",
-    "down",
-    "route-up",
-    "route-pre-down",
-    "ipchange",
-    "dev",
-    "dev-type",
-];
-/// OpenVPN's `MAX_PARMS`: the most words on a line.
-const MAX_WORDS: usize = 16;
 /// The most servers a file may name (OpenVPN's connection list).
 const MAX_REMOTES: usize = 64;
 /// The most names listed in `dropped`.
@@ -158,468 +153,6 @@ pub struct Imported {
     pub dco: bool,
 }
 
-// ---- reading, as OpenVPN reads ---------------------------------------------
-
-/// Whether a line starts with one of [`INIT_READS`] as OpenWrt's init
-/// matches it (`^[ \t]*<option>[ \t]+`).
-fn init_would_read(line: &str) -> bool {
-    let l = line.trim_start_matches([' ', '\t']);
-    INIT_READS.iter().any(|o| {
-        l.strip_prefix(o)
-            .is_some_and(|rest| rest.starts_with([' ', '\t']))
-    })
-}
-
-/// `isspace` in the C locale, and the line's end.
-const fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0')
-}
-
-/// A line's words as OpenVPN's `parse_line` takes them apart.
-///
-/// Blanks between words, `"…"` (with `\\`, `\"` and `\ ` escapes) and `'…'`
-/// (nothing escaped) quoting, a backslash outside quotes escaping the next
-/// character, and `#` or `;` at the start of a word ending the line.
-///
-/// # Errors
-/// A quote left open, a backslash OpenVPN refuses, more than 16 words.
-pub fn words(line: &str) -> Result<Vec<String>, &'static str> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Start,
-        Bare,
-        Double,
-        Single,
-    }
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut state = State::Start;
-    let mut backslash = false;
-    for c in line.chars().chain(std::iter::once('\0')) {
-        if !backslash && c == '\\' && state != State::Single {
-            backslash = true;
-            continue;
-        }
-        let mut take = None;
-        let mut done = false;
-        match state {
-            State::Start => {
-                if !is_space(c) {
-                    if c == ';' || c == '#' {
-                        break;
-                    }
-                    if !backslash && c == '"' {
-                        state = State::Double;
-                    } else if !backslash && c == '\'' {
-                        state = State::Single;
-                    } else {
-                        take = Some(c);
-                        state = State::Bare;
-                    }
-                }
-            }
-            State::Bare => {
-                if !backslash && is_space(c) {
-                    done = true;
-                } else {
-                    take = Some(c);
-                }
-            }
-            State::Double => {
-                if !backslash && c == '"' {
-                    done = true;
-                } else {
-                    take = Some(c);
-                }
-            }
-            State::Single => {
-                if c == '\'' {
-                    done = true;
-                } else {
-                    take = Some(c);
-                }
-            }
-        }
-        if done {
-            out.push(std::mem::take(&mut word));
-            state = State::Start;
-            if out.len() > MAX_WORDS {
-                return Err("too-many-args");
-            }
-        }
-        if backslash
-            && let Some(t) = take
-            && t != '\0'
-            && !(t == '\\' || t == '"' || is_space(t))
-        {
-            return Err("backslash");
-        }
-        backslash = false;
-        if let Some(t) = take.filter(|t| *t != '\0') {
-            word.push(t);
-        }
-    }
-    if matches!(state, State::Double | State::Single) {
-        return Err("quote");
-    }
-    // a backslash before the line's end: OpenVPN's "residual parse state"
-    if state == State::Bare {
-        return Err("backslash");
-    }
-    Ok(out)
-}
-
-/// A line with OpenVPN's leading blanks taken off.
-fn trim_blank(line: &str) -> &str {
-    line.trim_start_matches(|c: char| is_space(c) && c != '\0')
-}
-
-/// One option or inline file of a config.
-#[derive(Debug)]
-enum Item {
-    /// An option: its name (any `--` taken off) and arguments.
-    Opt { line: usize, words: Vec<String> },
-    /// An inline file: `<tag>`, its lines, `</tag>`.
-    Block {
-        line: usize,
-        tag: String,
-        body: Zeroizing<Vec<String>>,
-    },
-}
-
-/// A config's options and inline files, as OpenVPN's `read_config_file`
-/// and `check_inline_file` find them; `first` is the first line's number.
-fn parse(text: &str, first: usize) -> Result<Vec<Item>, Refused> {
-    let lines: Vec<&str> = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    let mut items = Vec::new();
-    let mut at = 0_usize;
-    while let Some(line) = lines.get(at) {
-        let n = first.saturating_add(at);
-        at = at.saturating_add(1);
-        let mut w = words(line).map_err(|c| Refused::at(c, n))?;
-        let Some(name) = w.first_mut() else {
-            continue;
-        };
-        if let Some(rest) = name.strip_prefix("--") {
-            *name = rest.to_owned();
-        }
-        let tag = match w.as_slice() {
-            [one] => one
-                .strip_prefix('<')
-                .and_then(|t| t.strip_suffix('>'))
-                .map(str::to_owned),
-            _ => None,
-        };
-        let Some(tag) = tag else {
-            items.push(Item::Opt { line: n, words: w });
-            continue;
-        };
-        let close = format!("</{tag}>");
-        let mut body = Zeroizing::new(Vec::new());
-        loop {
-            let Some(l) = lines.get(at) else {
-                return Err(Refused::at("bad-block", n));
-            };
-            at = at.saturating_add(1);
-            if trim_blank(l).starts_with(&close) {
-                break;
-            }
-            body.push((*l).to_owned());
-        }
-        items.push(Item::Block { line: n, tag, body });
-    }
-    Ok(items)
-}
-
-// ---- what's kept ---------------------------------------------------------------
-
-/// What happens to an option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rule {
-    /// Kept as written with `min..=max` arguments; `conn`: inside a
-    /// `<connection>` block too.
-    Keep { min: usize, max: usize, conn: bool },
-    /// A server: `remote host [port] [proto]`.
-    Remote,
-    /// `proto`.
-    Proto,
-    /// `port`, `rport`.
-    Port,
-    /// A file, inline or named.
-    File(Kind),
-    /// `auth-user-pass`.
-    Credentials,
-    /// What OpenWrt's init or MilkFlint's own lines give instead: left
-    /// out without a word.
-    Ours,
-    /// `dev`, `dev-type`: OpenWrt's init gives the tunnel's own (`tun`);
-    /// a `tap` file can't work.
-    Dev,
-    /// `ns-cert-type server`, gone from OpenVPN 2.6: `remote-cert-tls`.
-    NsCertType,
-    /// `auth-retry`: `interact` would wait for a console.
-    AuthRetry,
-    /// `http-proxy`.
-    HttpProxy,
-    /// `peer-fingerprint`: a fingerprint, or a file of them.
-    PeerFingerprint,
-    /// The file can't be used at all.
-    Refuse(&'static str),
-    /// Left out, and listed.
-    Drop,
-}
-
-/// A file an option names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Certificates, keys, CRLs and OpenVPN's own keys: PEM blocks.
-    Pem,
-    /// The private key (PEM; maybe encrypted).
-    Key,
-    /// A PKCS#12 bundle (base64 inline).
-    Pkcs12,
-    /// `tls-auth`: a static key, and maybe a direction after it.
-    TlsAuth,
-    /// `crl-verify` (never `dir`).
-    Crl,
-    /// `http-proxy-user-pass`: kept inline only.
-    ProxyCredentials,
-}
-
-const fn keep(min: usize, max: usize) -> Rule {
-    Rule::Keep {
-        min,
-        max,
-        conn: false,
-    }
-}
-
-const fn conn(min: usize, max: usize) -> Rule {
-    Rule::Keep {
-        min,
-        max,
-        conn: true,
-    }
-}
-
-/// The allow-list: what each option becomes. Anything not named here
-/// (`up`, `down`, `script-security`, `plugin`, `config`, `route`,
-/// `redirect-gateway`, `user`, `log`, `status`, `management`, `mark`,
-/// `setenv`, `engine`, `tls-export-cert`, `push-peer-info`, which would
-/// send the provider the router's MAC address …) is dropped.
-fn rule(name: &str) -> Rule {
-    match name {
-        "client"
-        | "tls-client"
-        | "pull"
-        | "remote-random"
-        | "remote-random-hostname"
-        | "persist-remote-ip"
-        | "persist-local-ip"
-        | "ping-timer-rem"
-        | "tls-exit"
-        | "single-session"
-        | "auth-nocache"
-        | "comp-noadapt"
-        | "mute-replay-warnings"
-        | "allow-pull-fqdn"
-        | "disable-dco"
-        | "disable-occ" => keep(0, 0),
-        "resolv-retry"
-        | "ping"
-        | "ping-restart"
-        | "ping-exit"
-        | "hand-window"
-        | "tran-window"
-        | "tls-timeout"
-        | "reneg-bytes"
-        | "reneg-pkts"
-        | "sndbuf"
-        | "rcvbuf"
-        | "txqueuelen"
-        | "mtu-disc"
-        | "tun-mtu-max"
-        | "mute"
-        | "topology"
-        | "key-direction"
-        | "remote-cert-tls"
-        | "remote-cert-eku"
-        | "tls-version-max"
-        | "tls-cipher"
-        | "tls-ciphersuites"
-        | "tls-groups"
-        | "tls-cert-profile"
-        | "ecdh-curve"
-        | "cipher"
-        | "data-ciphers"
-        | "ncp-ciphers"
-        | "data-ciphers-fallback"
-        | "auth"
-        | "allow-compression" => keep(1, 1),
-        "inactive" | "reneg-sec" | "verify-x509-name" | "verify-hash" | "tls-version-min"
-        | "replay-window" | "dhcp-option" => keep(1, 2),
-        "comp-lzo" | "compress" => keep(0, 1),
-        "keepalive" | "pull-filter" => keep(2, 2),
-        "remote-cert-ku" => keep(1, 8),
-        "dns" => keep(1, 15),
-        "float" => conn(0, 0),
-        "connect-retry-max"
-        | "connect-timeout"
-        | "server-poll-timeout"
-        | "tun-mtu-extra"
-        | "link-mtu" => conn(1, 1),
-        "explicit-exit-notify" => conn(0, 1),
-        "connect-retry" | "tun-mtu" | "fragment" | "socks-proxy" => conn(1, 2),
-        "mssfix" => conn(0, 2),
-        "http-proxy-option" => conn(1, 3),
-        "remote" => Rule::Remote,
-        "proto" => Rule::Proto,
-        "port" | "rport" => Rule::Port,
-        "ca" | "cert" | "extra-certs" | "tls-crypt" | "tls-crypt-v2" => Rule::File(Kind::Pem),
-        "key" => Rule::File(Kind::Key),
-        "pkcs12" => Rule::File(Kind::Pkcs12),
-        "tls-auth" => Rule::File(Kind::TlsAuth),
-        "crl-verify" => Rule::File(Kind::Crl),
-        "http-proxy-user-pass" => Rule::File(Kind::ProxyCredentials),
-        "auth-user-pass" => Rule::Credentials,
-        "nobind" | "persist-key" | "persist-tun" | "route-noexec" | "dns-updown" | "verb"
-        | "askpass" => Rule::Ours,
-        "dev" | "dev-type" => Rule::Dev,
-        "ns-cert-type" => Rule::NsCertType,
-        "auth-retry" => Rule::AuthRetry,
-        "http-proxy" => Rule::HttpProxy,
-        "peer-fingerprint" => Rule::PeerFingerprint,
-        "secret" => Rule::Refuse("static-key"),
-        _ => Rule::Drop,
-    }
-}
-
-/// `udp`, `tcp-client` and their one-family forms: a client's.
-fn is_client_proto(p: &str) -> bool {
-    matches!(
-        p,
-        "udp"
-            | "udp4"
-            | "udp6"
-            | "tcp"
-            | "tcp4"
-            | "tcp6"
-            | "tcp-client"
-            | "tcp4-client"
-            | "tcp6-client"
-    )
-}
-
-/// A port number (1-65535).
-fn port_of(p: &str) -> Option<u16> {
-    (!p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| p.parse::<u16>().ok())
-        .flatten()
-        .filter(|n| *n > 0)
-}
-
-/// A server's name or address: `[A-Za-z0-9._:-]`, not starting with `-`.
-fn is_host(h: &str) -> bool {
-    !h.is_empty()
-        && h.len() <= 253
-        && !h.starts_with(['-', '.'])
-        && h.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
-}
-
-/// A data cipher kernel offload carries (AEAD).
-fn is_aead(cipher: &str) -> bool {
-    let c = cipher.to_ascii_uppercase();
-    c.contains("GCM") || c.contains("CHACHA20-POLY1305")
-}
-
-/// Whether a line has a character that can't be in a kept file:
-/// controls, and anything past ASCII.
-fn bad_chars(line: &str) -> bool {
-    line.chars()
-        .any(|c| c != '\t' && (c.is_control() || !c.is_ascii()))
-}
-
-/// The PEM blocks of a file (`-----BEGIN …` to `-----END …`), trimmed,
-/// without what's around them (Bag Attributes, comments). `None` when
-/// there are none, a block isn't closed, or a line inside has anything
-/// but PEM's characters.
-fn pem_lines(body: &[String]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut inside = false;
-    for l in body {
-        let l = l.trim_matches(|c: char| c == ' ' || c == '\t');
-        if !inside && l.starts_with("-----BEGIN ") {
-            inside = true;
-        }
-        if !inside {
-            continue;
-        }
-        let pem = l.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'+' | b'/' | b'=' | b':' | b',' | b'.' | b' ' | b'-')
-        });
-        if !pem || l.len() > MAX_LINE {
-            return None;
-        }
-        out.push(l.to_owned());
-        if l.starts_with("-----END ") {
-            inside = false;
-        }
-    }
-    (!out.is_empty() && !inside).then_some(out)
-}
-
-/// A PKCS#12 bundle's base64, written again 64 to a line.
-fn base64_lines(body: &[String]) -> Option<Vec<String>> {
-    let all: String = body
-        .iter()
-        .flat_map(|l| l.chars())
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if all.is_empty()
-        || !all
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-    {
-        return None;
-    }
-    Some(
-        all.as_bytes()
-            .chunks(64)
-            .map(|c| String::from_utf8_lossy(c).into_owned())
-            .collect(),
-    )
-}
-
-/// A file of fingerprints: its `AB:CD:…` lines.
-fn fingerprint_lines(body: &[String]) -> Option<Vec<String>> {
-    let out: Vec<String> = body
-        .iter()
-        .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    (!out.is_empty()
-        && out
-            .iter()
-            .all(|l| l.len() <= MAX_LINE && l.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')))
-    .then_some(out)
-}
-
-/// A file's first two lines: a username and a password.
-fn two_lines(body: &[String]) -> (Option<SecretString>, Option<SecretString>) {
-    let mut it = body.iter().map(|l| l.strip_suffix('\r').unwrap_or(l));
-    let user = it
-        .next()
-        .filter(|u| !u.is_empty())
-        .map(|u| SecretString::new(u.to_owned()));
-    let pass = it.next().map(|p| SecretString::new(p.to_owned()));
-    (user, pass)
-}
-
 /// A name as `dropped` lists it: unknown characters made safe for a page.
 fn listed(name: &str) -> String {
     let ok = !name.is_empty()
@@ -668,6 +201,8 @@ struct RawRemote {
 struct Work<'a> {
     tunnel: &'a str,
     files: BTreeMap<&'a str, &'a SecretString>,
+    /// The names of its inline files.
+    blocks: Vec<&'a str>,
     out: Zeroizing<String>,
     remotes: Vec<RawRemote>,
     port: Option<u16>,
@@ -722,13 +257,10 @@ impl Work<'_> {
 
     /// An option written out; read back, it must be the same words.
     fn emit(&mut self, w: &[String], n: usize) -> Result<(), Refused> {
-        if w.iter()
-            .any(|x| x.chars().any(|c| c.is_control() && c != '\t'))
-        {
-            return Err(Refused::at("not-text", n));
-        }
         let text = w.iter().map(|x| quote(x)).collect::<Vec<_>>().join(" ");
-        if words(&text).ok().as_deref() != Some(w) {
+        if text.chars().any(|c| c.is_control() && c != '\t')
+            || words(&text).ok().as_deref() != Some(w)
+        {
             return Err(Refused::at("not-text", n));
         }
         self.line(&text, n)
@@ -841,9 +373,8 @@ impl Work<'_> {
         reason = "one arm per kind of option, each with its own short names"
     )]
     fn option(&mut self, w: &[String], n: usize, block: Option<&mut Block>) -> Result<(), Refused> {
-        let Some((name, args)) = w.split_first() else {
-            return Ok(());
-        };
+        let name = w.first().map_or("", String::as_str);
+        let args = w.get(1..).unwrap_or_default();
         let in_block = block.is_some();
         let r = rule(name);
         match r {
@@ -1022,10 +553,13 @@ impl Work<'_> {
                 return Ok(());
             }
         };
-        let body = self.named(file, n)?;
-        let base = file.rsplit(['/', '\\']).next().unwrap_or(file).to_owned();
-        self.keep_file(name, kind, &body, n)
-            .map_err(|e| Refused::file(e.code, n, &base))?;
+        // older configs have `ca [inline]` beside the block, which is kept
+        if file != "[inline]" || !self.blocks.contains(&name) {
+            let body = self.named(file, n)?;
+            let base = file.rsplit(['/', '\\']).next().unwrap_or(file).to_owned();
+            self.keep_file(name, kind, &body, n)
+                .map_err(|e| Refused::file(e.code, n, &base))?;
+        }
         if let Some(d) = rest {
             self.emit(&["key-direction".to_owned(), d.clone()], n)?;
         }
@@ -1142,6 +676,13 @@ pub fn sanitise(
         files: files
             .iter()
             .map(|(k, v)| (k.rsplit(['/', '\\']).next().unwrap_or(k), v))
+            .collect(),
+        blocks: items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Block { tag, .. } => Some(tag.as_str()),
+                Item::Opt { .. } => None,
+            })
             .collect(),
         out: Zeroizing::new(String::new()),
         remotes: Vec::new(),

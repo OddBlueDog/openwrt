@@ -1,283 +1,30 @@
-//! What the DNS filter's tools and monitor do to the system: its files,
-//! the front's settings, the schedule in root's crontab, and the control
-//! socket.
+//! The DNS filter page's methods (`milkflint.dnsfilter`).
 
-use std::collections::BTreeMap;
-use std::future::Future;
+mod lookups;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mfdns_ctl::{Request, Response};
-use milkflint_sys::uci::{Batch, Package, Uci};
-use milkflint_sys::vpn::{Configs, forwarders};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner, netlink};
+use mfdns_ctl::{Request, Response, Whom};
+use milkflint_core::names::parse_mac;
+use milkflint_sys::uci::{Batch, Package, values};
+use milkflint_sys::{Cmd, Runner, SystemRunner, netlink};
 use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::UnixStream;
 
-use super::devices::{self, Devices};
-use super::model::{
-    self, BUILD_DIR, BUILD_USER, CRON, FRONT_DIR, FRONT_USER, JOB_DIR, SETTINGS, SETTINGS_DIR,
-    TunnelPort,
-};
+use super::env::{Env, FRONT_COMM};
+use super::model::{self, BUILD_USER, FRONT_DIR};
+use super::policies;
 use super::wire::{
     ALLOW_POLICY, AllowArgs, CHECK_POLICY, CheckArgs, IMPORT_POLICY, ImportArgs, ON_POLICY, OnArgs,
     PAUSE_POLICY, PauseArgs, RECENT_POLICY, REMOVE_POLICY, RULES_POLICY, RecentArgs, RemoveArgs,
     RulesArgs, TOP_POLICY, TopArgs,
 };
+use crate::apps::Catalog;
 
 /// How long a slow method (a restart, a list fetched and built) may take.
 const SLOW: Duration = Duration::from_secs(120);
-
-/// The front's program name, as `/proc/<pid>/comm` has it.
-const FRONT_COMM: &str = "milkflint-dns";
-
-/// Root's crontab.
-const CRONTAB: &str = "/etc/crontabs/root";
-const CRON_INIT: &str = "/etc/init.d/cron";
-
-/// Where the filter's tools and monitor reach the system.
-#[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    pub root: Root,
-    pub runner: Arc<R>,
-    pub clock: Arc<dyn Clock>,
-}
-
-impl<R: Runner> Clone for Env<R> {
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            runner: Arc::clone(&self.runner),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
-
-impl Env<SystemRunner> {
-    /// The router's.
-    pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemClock),
-        }
-    }
-}
-
-impl<R: Runner> Env<R> {
-    /// Seconds since 1970.
-    pub fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
-    }
-
-    /// A UCI package.
-    pub fn uci(&self, package: &str) -> Option<Package> {
-        Uci::new(self.root.clone()).load(package).ok().flatten()
-    }
-
-    /// Runs `cmd`: its exit code, `None` if it could not run or a signal
-    /// ended it.
-    pub async fn run(&self, cmd: Cmd) -> Option<i32> {
-        self.runner.run(cmd).await.ok().and_then(|out| out.code)
-    }
-
-    /// A line in the system log, as `logger -t dnsfilter` writes it:
-    /// counts and states, never a name, an address or a list's address.
-    pub async fn log(&self, line: &str) {
-        let cmd = Cmd::new("/usr/bin/logger")
-            .args(["-t", "dnsfilter", line])
-            .timeout(Duration::from_secs(10));
-        drop(self.runner.run(cmd).await);
-    }
-
-    /// Makes `dir` (and those above it).
-    pub fn mkdir(&self, dir: &str) {
-        drop(std::fs::create_dir_all(self.root.path(dir)));
-    }
-
-    /// Gives `path` to `owner` (`user:group`): a link itself, never what
-    /// it points to.
-    pub async fn chown(&self, owner: &str, path: &str) -> bool {
-        let path = self.root.path(path);
-        let cmd = Cmd::new("/bin/chown")
-            .arg("-h")
-            .arg(owner)
-            .arg(path)
-            .timeout(Duration::from_secs(10));
-        self.run(cmd).await == Some(0)
-    }
-
-    /// Sets `path`'s mode.
-    pub fn chmod(&self, path: &str, mode: u32) {
-        use std::os::unix::fs::PermissionsExt as _;
-        drop(std::fs::set_permissions(
-            self.root.path(path),
-            std::fs::Permissions::from_mode(mode),
-        ));
-    }
-
-    /// The directories the roles work in, each its own user's alone, and
-    /// the ones the front reads, root's.
-    pub async fn prepare(&self) {
-        for (dir, user, mode) in [
-            (FRONT_DIR, FRONT_USER, 0o750),
-            (BUILD_DIR, BUILD_USER, 0o700),
-        ] {
-            self.mkdir(dir);
-            let _: bool = self.chown(&format!("{user}:{user}"), dir).await;
-            self.chmod(dir, mode);
-        }
-        self.mkdir("/var/run/milkflint");
-        self.mkdir(SETTINGS_DIR);
-        self.chmod(SETTINGS_DIR, 0o755);
-        // the job: root's, read by the builder's group alone
-        self.mkdir(JOB_DIR);
-        let _: bool = self.chown(&format!("root:{BUILD_USER}"), JOB_DIR).await;
-        self.chmod(JOB_DIR, 0o750);
-        self.mkdir("/etc/milkflint/dnsfilter");
-    }
-
-    /// The VPN tunnels whose DNS forwarder runs, as the VPN service
-    /// chooses them (its settings and its watchers' state files), with
-    /// their front ports.
-    pub fn tunnels(&self) -> Vec<TunnelPort> {
-        let cfg = Configs::load(&self.root);
-        let running = forwarders(&cfg, |t| self.root.read(t.state_file()).ok().flatten());
-        let tunnels: Vec<_> = running.into_iter().map(|(t, _)| t).collect();
-        model::tunnel_ports(&tunnels)
-    }
-
-    /// Writes the front's settings from UCI, and gives their ports in a
-    /// word: the monitor starts the front again when it changes, as the
-    /// front opens its ports only at its start.
-    pub fn write_settings(&self, tunnels: &[TunnelPort]) -> String {
-        let config = model::front_config(
-            self.uci("milkflint").as_ref(),
-            self.uci("dhcp").as_ref(),
-            self.uci("system").as_ref(),
-            tunnels,
-        );
-        self.mkdir(SETTINGS_DIR);
-        drop(self.root.write_atomic(SETTINGS, &config.encode(), 0o644));
-        model::ports_word(&config)
-    }
-
-    /// The schedule's block in root's crontab, as the settings want it:
-    /// none while the filter is off (`on` false: not wanted, as in an
-    /// access point) or the schedule is `never`.
-    pub async fn sync_schedule(&self, on: bool) {
-        let milkflint = self.uci("milkflint");
-        let m = milkflint.as_ref();
-        let spec = (on && model::enabled(m))
-            .then(|| {
-                let get = |o: &str| m.and_then(|p| p.get_str("dnsfilter", o));
-                let schedule = get("schedule").unwrap_or("daily");
-                milkflint_sys::schedule::cron_spec(Some(schedule), get("time"), get("day"))
-            })
-            .flatten();
-        let line = spec.map(|s| format!("{s} /usr/libexec/milkflint/dnsfilter update scheduled"));
-        let old = self.root.read_or_empty(CRONTAB);
-        let text = CRON.crontab(&old, line.as_deref());
-        if text == old {
-            return;
-        }
-        self.mkdir("/etc/crontabs");
-        drop(self.root.write_atomic(CRONTAB, text.as_bytes(), 0o600));
-        let _: Option<i32> = self.run(Cmd::new(CRON_INIT).arg("enable")).await;
-        let _: Option<i32> = self.run(Cmd::new(CRON_INIT).arg("restart")).await;
-    }
-
-    /// The front's process, from its procd instance's pid: the jail's
-    /// child when it runs in one, else the instance itself.
-    pub fn front_process(&self, instance: u32) -> Option<u32> {
-        let comm = |pid: u32| self.root.read_line(format!("/proc/{pid}/comm"));
-        if comm(instance).as_deref() == Some(FRONT_COMM) {
-            return Some(instance);
-        }
-        self.root.list("/proc").into_iter().find_map(|entry| {
-            let pid: u32 = entry.parse().ok()?;
-            let stat = self.root.read_line(format!("/proc/{pid}/stat"))?;
-            (model::stat_parent(&stat) == Some(instance)
-                && comm(pid).as_deref() == Some(FRONT_COMM))
-            .then_some(pid)
-        })
-    }
-
-    /// Asks the front `request` over its control socket, within
-    /// `within`: `None` if it is not there or does not answer in time.
-    pub async fn ask(&self, request: &Request, within: Duration) -> Option<Response> {
-        let path = self.root.path(model::CONTROL);
-        let exchange = async {
-            let mut stream = UnixStream::connect(path).await.ok()?;
-            stream.write_all(&request.encode()).await.ok()?;
-            let mut prefix = [0_u8; mfdns_ctl::PREFIX_LEN];
-            let _: usize = stream.read_exact(&mut prefix).await.ok()?;
-            let len = mfdns_ctl::frame_len(prefix).ok()?;
-            let mut body = vec![0_u8; len];
-            let _: usize = stream.read_exact(&mut body).await.ok()?;
-            Response::decode(&body).ok()
-        };
-        tokio::time::timeout(within, exchange).await.ok().flatten()
-    }
-}
-
-/// The newest `n` of the last lookups, newest first, and how many the front
-/// keeps, from `page`: the front's `Recent`, rows oldest first from a skip, a
-/// page at a time, and whether more follow.
-///
-/// The front doesn't say how many it keeps. The end is looked for where it
-/// is with all `full` kept, going back twice as far each time nothing is
-/// there: a busy router's front keeps them all, and one page answers. Then
-/// only the pages that hold the newest `n` are asked for.
-async fn newest<T, F, Fut>(n: usize, full: usize, mut page: F) -> Option<(Vec<T>, usize)>
-where
-    F: FnMut(usize) -> Fut,
-    Fut: Future<Output = Option<(Vec<T>, bool)>>,
-{
-    let mut from = full.saturating_sub(n);
-    let mut back = n.max(1);
-    // the rows from `from` to the end
-    let mut tail = loop {
-        let (mut rows, mut more) = page(from).await?;
-        if rows.is_empty() && from > 0 {
-            from = from.saturating_sub(back);
-            back = back.saturating_mul(2);
-            continue;
-        }
-        // more kept past this page: read on to the end
-        while more {
-            let (next, then) = page(from.saturating_add(rows.len())).await?;
-            if next.is_empty() {
-                break;
-            }
-            rows.extend(next);
-            more = then;
-        }
-        break rows;
-    };
-    let end = from.saturating_add(tail.len());
-    let start = end.saturating_sub(n);
-    if start >= from {
-        drop(tail.drain(..start.saturating_sub(from)));
-    } else {
-        // the newest `n` begin before `from`: the pages from `start` up to it
-        let mut head: Vec<T> = Vec::new();
-        while start.saturating_add(head.len()) < from {
-            let (rows, _) = page(start.saturating_add(head.len())).await?;
-            if rows.is_empty() {
-                break;
-            }
-            let want = from.saturating_sub(start).saturating_sub(head.len());
-            head.extend(rows.into_iter().take(want));
-        }
-        head.append(&mut tail);
-        tail = head;
-    }
-    tail.reverse();
-    Some((tail, end))
-}
 
 // ---- the page's methods (`milkflint.dnsfilter`) ----------------------------------------
 
@@ -308,6 +55,9 @@ fn refused(why: &str) -> Value {
 pub struct Plugin<R: Runner = SystemRunner> {
     env: Env<R>,
     changing: tokio::sync::Mutex<()>,
+    /// One list tried at a time: it takes minutes and changes nothing, so
+    /// no change waits for it.
+    trying: tokio::sync::Mutex<()>,
     /// Firmware data, scoped to this instance and its filesystem root.
     catalog: std::sync::OnceLock<(Value, Vec<model::Entry>)>,
     /// The front's process as last found, with its procd instance's pid:
@@ -318,22 +68,16 @@ pub struct Plugin<R: Runner = SystemRunner> {
     neighbours: fn() -> Vec<netlink::Neighbor>,
 }
 
-/// The kernel's neighbour table, IPv4's and IPv6's.
-fn neighbours() -> Vec<netlink::Neighbor> {
-    let mut all = netlink::neighbors(netlink::AF_INET).unwrap_or_default();
-    all.extend(netlink::neighbors(netlink::AF_INET6).unwrap_or_default());
-    all
-}
-
 impl<R: Runner + 'static> Plugin<R> {
     /// The methods on `env`.
     pub fn new(env: Env<R>) -> Self {
         Self {
             env,
             changing: tokio::sync::Mutex::new(()),
+            trying: tokio::sync::Mutex::new(()),
             catalog: std::sync::OnceLock::new(),
             front: std::sync::Mutex::new(None),
-            neighbours,
+            neighbours: netlink::all_neighbors,
         }
     }
 
@@ -463,7 +207,11 @@ impl<R: Runner + 'static> Plugin<R> {
             .unwrap_or(Value::Null);
         let history: model::History = update
             .as_object_mut()
-            .and_then(|u| u.remove("history"))
+            .and_then(|u| {
+                // the monitor's
+                let _: Option<Value> = u.remove("sources");
+                u.remove("history")
+            })
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         let needed_kb = model::needed_kb(&lists, &history);
@@ -498,6 +246,8 @@ impl<R: Runner + 'static> Plugin<R> {
             "updating": self.updating(),
             "adguardhome": crate::adguardhome::model::enabled(env.uci("adguardhome").as_ref()),
             "access_point": m.and_then(|p| p.get_str("mode", "mode")) == Some("ap"),
+            // choices there is no room for: the page names them
+            "unapplied": policies::unapplied(&env.groups()),
             "memory": {
                 "lists": lists.len(), "unknown": unknown, "needed_kb": needed_kb,
                 "available_kb": admission.available_kb, "reserve_kb": admission.reserve_kb,
@@ -507,12 +257,37 @@ impl<R: Runner + 'static> Plugin<R> {
         })
     }
 
+    /// The sections of the lists turned on, when they are the ones a first
+    /// boot turns on and no others: nobody chose them. None, else.
+    fn lists_nobody_chose(&self, milkflint: Option<&Package>) -> Vec<String> {
+        let on: Vec<(&str, String)> = milkflint
+            .into_iter()
+            .flat_map(|p| p.of_type("dnsfilter_list"))
+            .filter(|(_, s)| s.get_str("enabled") == Some("1"))
+            .map(|(_, s)| (s.get_str("id").unwrap_or(&s.name), s.name.clone()))
+            .collect();
+        let first_boot = self.catalog_data().0.get("first_boot");
+        let theirs: BTreeSet<&str> = first_boot
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if on.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>() == theirs {
+            on.into_iter().map(|(_, section)| section).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// `enable`: on or off; on is refused while AdGuard Home is on, in an
-    /// access point, or without the filter's program.
+    /// access point, or without the filter's program. Turned on from off for
+    /// `rules_only`, the lists nobody chose are turned off.
     pub async fn enable(&self, args: OnArgs) -> Value {
         let _change = self.changing.lock().await;
         let env = &self.env;
         let on = args.on == Some(true);
+        let milkflint = env.uci("milkflint");
         if on {
             if !env.root.exists(model::PROGRAM) {
                 return refused("not_installed");
@@ -520,40 +295,34 @@ impl<R: Runner + 'static> Plugin<R> {
             if crate::adguardhome::model::enabled(env.uci("adguardhome").as_ref()) {
                 return refused("adguardhome_on");
             }
-            if env
-                .uci("milkflint")
-                .as_ref()
-                .and_then(|p| p.get_str("mode", "mode"))
-                == Some("ap")
-            {
+            if milkflint.as_ref().and_then(|p| p.get_str("mode", "mode")) == Some("ap") {
                 return refused("access_point");
             }
         }
         let mut b = Batch::new();
-        let _ = b
-            .section("milkflint", "dnsfilter", "dnsfilter")
-            .set(
-                "milkflint",
-                "dnsfilter",
-                "enabled",
-                if on { "1" } else { "0" },
-            )
-            .commit("milkflint");
-        drop(b.apply(self.env.runner.as_ref()).await);
+        let _ = b.section("milkflint", "dnsfilter", "dnsfilter").set(
+            "milkflint",
+            "dnsfilter",
+            "enabled",
+            if on { "1" } else { "0" },
+        );
+        if on && args.rules_only == Some(true) && !model::enabled(milkflint.as_ref()) {
+            for list in self.lists_nobody_chose(milkflint.as_ref()) {
+                let _ = b.set("milkflint", &list, "enabled", "0");
+            }
+        }
+        let _ = b.commit("milkflint");
+        if b.apply(self.env.runner.as_ref()).await.is_err() {
+            return refused("not_saved");
+        }
         if on {
-            let _: Option<i32> = env.run(Cmd::new(INIT).arg("enable")).await;
-            let _: Option<i32> = env
-                .run(
-                    Cmd::new(INIT)
-                        .arg("restart")
-                        .timeout(Duration::from_secs(60)),
-                )
-                .await;
+            drop(env.run(Cmd::new(INIT).arg("enable")).await);
+            let restart = Cmd::new(INIT).arg("restart");
+            drop(env.run(restart.timeout(Duration::from_secs(60))).await);
         } else {
-            let _: Option<i32> = env
-                .run(Cmd::new(INIT).arg("stop").timeout(Duration::from_secs(60)))
-                .await;
-            let _: Option<i32> = env.run(Cmd::new(INIT).arg("disable")).await;
+            let stop = Cmd::new(INIT).arg("stop");
+            drop(env.run(stop.timeout(Duration::from_secs(60))).await);
+            drop(env.run(Cmd::new(INIT).arg("disable")).await);
             env.sync_schedule(false).await;
         }
         json!({ "ok": true })
@@ -622,7 +391,7 @@ impl<R: Runner + 'static> Plugin<R> {
                 // nothing (`wanted` passes it over)
                 let source = s.get("url").is_some() || s.get_str("file").is_some();
                 (source && !entries.iter().any(|e| e.id == id)).then(|| {
-                    let urls: Vec<String> = milkflint_sys::uci::values(s.get("url"))
+                    let urls: Vec<String> = values(s.get("url"))
                         .iter()
                         .map(|u| model::masked(u))
                         .collect();
@@ -679,10 +448,14 @@ impl<R: Runner + 'static> Plugin<R> {
         let Some(kind) = model::record_type(args.kind.as_deref()) else {
             return refused("type");
         };
+        let Some(whom) = self.whom(args.who.as_deref()) else {
+            return refused("who");
+        };
         match self
             .ask(&Request::Explain {
                 name: name.clone().into_bytes(),
                 kind,
+                whom,
             })
             .await
         {
@@ -693,181 +466,42 @@ impl<R: Runner + 'static> Plugin<R> {
                 "lists": e.lists.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>(),
                 "labels": e.labels,
                 "action": format!("{:?}", e.action).to_lowercase(),
+                "instead": String::from_utf8_lossy(&e.instead),
+                "apps": Catalog::load(&self.env.root).ids(e.apps),
             }),
             _ => refused("not_running"),
         }
     }
 
-    /// `hours`: the last day's counters, an hour each, and its counts of
-    /// each five minutes (`five_minutes`: now, how long each lasts, and
-    /// every one since the front started; absent if the front gives none).
-    pub async fn hours(&self) -> Value {
-        let names = self.index_lists();
-        let Some(Response::Hours { now_secs, hours }) = self.ask(&Request::Hours).await else {
-            return refused("not_running");
+    /// Whom a check is for: everyone else when `who` is absent or empty, a
+    /// person (the first of its devices seen) or a network, by its section,
+    /// or a device, by its MAC. `None` for anything else.
+    fn whom(&self, who: Option<&str>) -> Option<Whom> {
+        let Some(who) = who.filter(|w| !w.is_empty()) else {
+            return Some(Whom::Everyone);
         };
-        let hours: Vec<Value> = hours
+        if policies::is_network(who) {
+            return Some(Whom::Profile(policies::tag(who)));
+        }
+        let (macs, alone) = if policies::is_person(who) {
+            let milkflint = self.env.uci("milkflint");
+            let section = milkflint.as_ref().and_then(|p| p.section(who));
+            let devices = values(section.and_then(|s| s.get("device")));
+            (devices, Whom::Profile(policies::tag(who)))
+        } else {
+            let mac = parse_mac(who)?;
+            let groups = self.env.groups();
+            let theirs = groups.iter().find(|g| g.macs.contains(&mac));
+            let alone = theirs.map_or(Whom::Everyone, |g| Whom::Profile(policies::tag(&g.id)));
+            (vec![who.to_owned()], alone)
+        };
+        // as a lookup from there is: its network's rules count too. A device
+        // not seen is on no network the router knows of
+        let neighbours = (self.neighbours)();
+        let address = macs
             .iter()
-            .map(|h| {
-                let by_list: Vec<Value> = h
-                    .by_list
-                    .iter()
-                    .map(|(n, count)| json!({ "list": names.get(usize::from(*n)), "count": count }))
-                    .collect();
-                json!({
-                    "number": h.number, "asked": h.asked, "blocked": h.blocked,
-                    "forwarded": h.forwarded, "failed": h.failed, "took": h.took,
-                    "by_list": by_list,
-                })
-            })
-            .collect();
-        let five_minutes = match self.ask(&Request::FiveMinutes).await {
-            Some(Response::FiveMinutes {
-                now_secs: at,
-                secs,
-                first,
-                counts,
-            }) => {
-                let slots: Vec<Value> = counts
-                    .iter()
-                    .enumerate()
-                    .map(|(n, counted)| {
-                        let number = first.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                        json!({ "number": number, "asked": counted.asked, "blocked": counted.blocked })
-                    })
-                    .collect();
-                Some(json!({ "now": at, "secs": secs, "slots": slots }))
-            }
-            _ => None,
-        };
-        let mut answer = json!({
-            "now": now_secs, "hours": hours,
-            "bounds_us": mfdns_stats::TOOK_BOUNDS_MICROS,
-        });
-        if let (Some(five), Some(fields)) = (five_minutes, answer.as_object_mut()) {
-            drop(fields.insert("five_minutes".to_owned(), five));
-        }
-        answer
-    }
-
-    /// The devices behind the addresses that ask, as the router knows them
-    /// now: the neighbour table, the DHCP leases (dnsmasq's, odhcpd's) and
-    /// the names given on All devices. One read of each, however many rows.
-    fn devices(&self) -> Devices {
-        let dhcp = self.env.uci("dhcp");
-        let odhcpd = dhcp
-            .as_ref()
-            .and_then(|p| p.of_type("odhcpd").next())
-            .and_then(|(_, s)| s.get_str("leasefile"))
-            .filter(|f| f.starts_with('/'))
-            .unwrap_or(ODHCPD_LEASES)
-            .to_owned();
-        Devices::new(
-            &(self.neighbours)(),
-            &self.env.root.read_or_empty(LEASES),
-            &self.env.root.read_or_empty(odhcpd),
-            dhcp.as_ref(),
-        )
-    }
-
-    /// `top`: the busiest blocked or allowed names, or devices: a device's
-    /// addresses (IPv4 and IPv6) added up as one row, under its name, its
-    /// key the address it goes by (`devices`), with its MAC and the
-    /// addresses it asked from.
-    pub async fn top(&self, args: TopArgs) -> Value {
-        let Some(list) = model::top_list(args.list.as_deref()) else {
-            return refused("list");
-        };
-        let Some(Response::Top(entries)) = self.ask(&Request::Top(list)).await else {
-            return refused("not_running");
-        };
-        if list == mfdns_ctl::TopList::Devices {
-            let counted = entries.iter().filter_map(|e| {
-                let octets: [u8; 16] = e.key.as_slice().try_into().ok()?;
-                Some((devices::address(octets), e.count, e.over, e.extra))
-            });
-            return json!({ "rows": self.devices().busiest(counted) });
-        }
-        // a name comes once for each half of the day: added up
-        let mut sums: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
-        for e in &entries {
-            let sum = sums
-                .entry(String::from_utf8_lossy(&e.key).into_owned())
-                .or_default();
-            *sum = (
-                sum.0.saturating_add(e.count),
-                sum.1.saturating_add(e.over),
-                sum.2.saturating_add(e.extra),
-            );
-        }
-        let mut rows: Vec<Value> = sums
-            .into_iter()
-            .map(|(key, (count, over, extra))| {
-                json!({ "key": key, "name": null, "count": count, "over": over, "blocked": extra })
-            })
-            .collect();
-        rows.sort_by_key(|r| core::cmp::Reverse(r["count"].as_u64().unwrap_or(0)));
-        json!({ "rows": rows })
-    }
-
-    /// `recent`: the `newest` of the last lookups (1 to all the front
-    /// keeps), newest first, each device by its name (else the address it
-    /// goes by: `devices`); how many it keeps, and whether there are more
-    /// than these.
-    pub async fn recent(&self, args: RecentArgs) -> Value {
-        let Some(wanted) = args
-            .newest
-            .and_then(|w| usize::try_from(w).ok())
-            .filter(|w| (1..=mfdns_stats::RECENT).contains(w))
-        else {
-            return refused("newest");
-        };
-        let page = |skip: usize| async move {
-            let skip = u32::try_from(skip).unwrap_or(u32::MAX);
-            match self.ask(&Request::Recent { skip }).await {
-                Some(Response::Recent { rows, more }) => Some((rows, more == mfdns_ctl::Flag::On)),
-                _ => None,
-            }
-        };
-        let Some((rows, kept)) = newest(wanted, mfdns_stats::RECENT, page).await else {
-            return refused("not_running");
-        };
-        // the front's clock, which the rows' times count on: the page needs
-        // it to place them, and asking for it here spares it a read of the
-        // hours
-        let now = match self.ask(&Request::Ping).await {
-            Some(Response::Status(status)) => Some(status.uptime_secs),
-            _ => None,
-        };
-        let who = self.devices();
-        let lists = self.index_lists();
-        let more = kept > rows.len();
-        let rows: Vec<Value> = rows
-            .iter()
-            .map(|r| {
-                let mut by = Vec::new();
-                let mut bits = r.lists;
-                while bits != 0 {
-                    if let Some(name) =
-                        lists.get(usize::try_from(bits.trailing_zeros()).unwrap_or(64))
-                    {
-                        by.push(name);
-                    }
-                    bits &= bits.wrapping_sub(1);
-                }
-                json!({
-                    "at": r.at_secs, "device": who.label(devices::address(r.device)),
-                    "name": String::from_utf8_lossy(&r.name), "type": r.kind,
-                    "outcome": format!("{:?}", r.outcome).to_lowercase(),
-                    "lists": by, "took_us": r.took_micros,
-                })
-            })
-            .collect();
-        let mut answer = json!({ "rows": rows, "kept": kept, "more": more });
-        if let (Some(now), Some(fields)) = (now, answer.as_object_mut()) {
-            drop(fields.insert("now".to_owned(), json!(now)));
-        }
-        answer
+            .find_map(|mac| policies::address_of(mac, &neighbours));
+        Some(address.map_or(alone, Whom::Address))
     }
 
     /// `clear`: the statistics forgotten.
@@ -890,7 +524,7 @@ impl<R: Runner + 'static> Plugin<R> {
             Ok(check) => check,
             Err(reason) => return refused(reason),
         };
-        self.env.mkdir("/etc/milkflint/dnsfilter");
+        self.env.root.mkdir_all("/etc/milkflint/dnsfilter");
         if self
             .env
             .root
@@ -939,7 +573,9 @@ impl<R: Runner + 'static> Plugin<R> {
     /// tried alone (what it holds, what would not be taken), and with
     /// `save` kept and turned on.
     pub async fn import(&self, args: ImportArgs) -> Value {
-        let _change = self.changing.lock().await;
+        let save = args.save == Some(true);
+        let one = if save { &self.changing } else { &self.trying };
+        let _one = one.lock().await;
         let env = &self.env;
         let Some(id) = model::own_id(args.id.as_deref(), &self.catalog_data().1) else {
             return refused("id");
@@ -980,7 +616,7 @@ impl<R: Runner + 'static> Plugin<R> {
             Some(_) => return refused("plain"),
         };
         let tlds = args.tlds == Some(true);
-        if args.save == Some(true) {
+        if save {
             return self
                 .keep(&id, url.as_deref(), text.as_deref(), (allow, subtree, tlds))
                 .await;
@@ -1042,6 +678,11 @@ impl<R: Runner + 'static> Plugin<R> {
     ) -> Value {
         let env = &self.env;
         let file = format!("{OWN_LISTS}/{id}");
+        // the text's name until the settings are saved: the list there was
+        // keeps its own if they aren't
+        let new = format!("{file}.new");
+        let saved = env.uci("milkflint");
+        let has = |o| saved.as_ref().is_some_and(|p| p.get(id, o).is_some());
         let mut b = Batch::new();
         let _ = b
             .section("milkflint", id, "dnsfilter_list")
@@ -1060,22 +701,28 @@ impl<R: Runner + 'static> Plugin<R> {
                 if subtree { "subtree" } else { "host" },
             )
             .set("milkflint", id, "tlds", if tlds { "1" } else { "0" })
-            .delete("milkflint", id, Some("url"))
-            .delete("milkflint", id, Some("file"));
+            .delete("milkflint", id, Some("url"), has("url"))
+            .delete("milkflint", id, Some("file"), has("file"));
         if let Some(u) = url {
             let _ = b.add_list("milkflint", id, "url", u);
-            drop(std::fs::remove_file(env.root.path(&file)));
         }
         if let Some(t) = text {
-            env.mkdir(OWN_LISTS);
-            if env.root.write_atomic(&file, t.as_bytes(), 0o644).is_err() {
+            env.root.mkdir_all(OWN_LISTS);
+            if env.root.write_atomic(&new, t.as_bytes(), 0o644).is_err() {
                 return refused("not_saved");
             }
             let _ = b.set("milkflint", id, "file", &file);
         }
         let _ = b.commit("milkflint");
-        drop(b.apply(env.runner.as_ref()).await);
-        let _: Option<i32> = env.run(Cmd::new(INIT).arg("reload")).await;
+        let named = || std::fs::rename(env.root.path(&new), env.root.path(&file)).is_ok();
+        if b.apply(env.runner.as_ref()).await.is_err() || (text.is_some() && !named()) {
+            env.root.remove(&new);
+            return refused("not_saved");
+        }
+        if url.is_some() {
+            env.root.remove(&file);
+        }
+        drop(env.run(Cmd::new(INIT).arg("reload")).await);
         json!({ "ok": true, "id": id })
     }
 
@@ -1090,12 +737,12 @@ impl<R: Runner + 'static> Plugin<R> {
             return refused("id");
         }
         let mut b = Batch::new();
-        let _ = b.delete("milkflint", &id, None).commit("milkflint");
-        drop(b.apply(env.runner.as_ref()).await);
-        drop(std::fs::remove_file(
-            env.root.path(format!("{OWN_LISTS}/{id}")),
-        ));
-        let _: Option<i32> = env.run(Cmd::new(INIT).arg("reload")).await;
+        let _ = b.delete("milkflint", &id, None, true).commit("milkflint");
+        if b.apply(env.runner.as_ref()).await.is_err() {
+            return refused("not_saved");
+        }
+        env.root.remove(format!("{OWN_LISTS}/{id}"));
+        drop(env.run(Cmd::new(INIT).arg("reload")).await);
         json!({ "ok": true })
     }
 }
@@ -1165,14 +812,28 @@ pub fn objects_with<R: Runner + 'static>(env: Env<R>) -> Vec<Object> {
     clippy::shadow_unrelated,
     reason = "tests"
 )]
-mod tests {
-    use milkflint_sys::FakeRunner;
+pub(super) mod tests {
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root, SystemClock};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
 
+    use super::lookups::newest;
     use super::*;
+    use crate::apps::KEPT_PATH;
+    use crate::tests::{Doing, full_flash, served};
 
     /// The methods on a pretend router: the filter's program there, the
     /// configs given.
     fn plugin(dir: &tempfile::TempDir, configs: &[(&str, &str)]) -> Plugin<FakeRunner> {
+        plugin_with(dir, configs, FakeRunner::new())
+    }
+
+    /// The same, its programs answering as `runner` has them.
+    fn plugin_with(
+        dir: &tempfile::TempDir,
+        configs: &[(&str, &str)],
+        runner: FakeRunner,
+    ) -> Plugin<FakeRunner> {
         let root = Root::at(dir.path());
         std::fs::create_dir_all(root.path("/etc/config")).unwrap();
         std::fs::create_dir_all(root.path("/usr/bin")).unwrap();
@@ -1180,11 +841,86 @@ mod tests {
         for (name, text) in configs {
             std::fs::write(root.path(format!("/etc/config/{name}")), text).unwrap();
         }
-        Plugin::new(Env {
-            root,
-            runner: Arc::new(FakeRunner::new()),
-            clock: Arc::new(SystemClock),
-        })
+        Plugin::new(Env(Host::new(root, runner, SystemClock)))
+    }
+
+    /// The commands run so far.
+    fn ran(p: &Plugin<FakeRunner>) -> Vec<String> {
+        p.env.runner.seen().iter().map(Cmd::display).collect()
+    }
+
+    /// `text` put where the fake router keeps `path`.
+    fn put(p: &Plugin<FakeRunner>, path: &str, text: impl AsRef<[u8]>) {
+        write(&p.env.root, path, text);
+    }
+
+    fn write(root: &Root, path: &str, text: impl AsRef<[u8]>) {
+        let at = root.path(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+
+    const ON: &str = "config dnsfilter 'dnsfilter'\n\toption enabled '1'\n";
+
+    #[tokio::test]
+    async fn the_schedule_is_a_block_of_roots_crontab_while_the_filter_is_on() {
+        use crate::crontab::CRONTAB;
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[("milkflint", ON)]);
+        let own = b"# d\xe9marrage\n0 5 * * * /root/backup\n";
+        put(&p, CRONTAB, own);
+        p.env.sync_schedule(true).await;
+        let now = std::fs::read(p.env.root.path(CRONTAB)).unwrap();
+        assert_eq!(now.get(..own.len()), Some(&own[..]));
+        assert!(now.ends_with(b"dnsfilter update scheduled\n# milkflint-dnsfilter end\n"));
+        p.env.sync_schedule(false).await;
+        assert_eq!(std::fs::read(p.env.root.path(CRONTAB)).unwrap(), own);
+    }
+
+    /// A settings change that isn't saved: the page says so, and nothing is
+    /// started, stopped or deleted as if it were.
+    #[tokio::test]
+    async fn a_change_that_is_not_saved_changes_nothing() {
+        let own = "config dnsfilter_list 'mine'\n\toption id 'mine'\n\toption enabled '1'\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[("milkflint", &format!("{ON}{own}"))]);
+        put(
+            &p,
+            "/etc/milkflint/dnsfilter/lists/mine",
+            "ads.example.com\n",
+        );
+        for on in [true, false] {
+            let args = OnArgs {
+                on: Some(on),
+                rules_only: None,
+            };
+            assert_eq!(p.enable(args).await, refused("not_saved"));
+        }
+        let list = |url: Option<&str>, text: Option<&str>| ImportArgs {
+            id: Some("mine".to_owned()),
+            url: url.map(str::to_owned),
+            text: text.map(str::to_owned),
+            role: None,
+            plain: None,
+            tlds: None,
+            save: Some(true),
+        };
+        let args = list(Some("https://example.com/l.txt"), None);
+        assert_eq!(p.import(args).await, refused("not_saved"));
+        let args = list(None, Some("other.example.com\n"));
+        assert_eq!(p.import(args).await, refused("not_saved"));
+        let id = Some("mine".to_owned());
+        assert_eq!(p.remove(RemoveArgs { id }).await, refused("not_saved"));
+        assert_eq!(
+            p.env
+                .root
+                .read_or_empty("/etc/milkflint/dnsfilter/lists/mine"),
+            "ads.example.com\n",
+            "its text is still what the settings name"
+        );
+        assert_eq!(p.env.root.list(OWN_LISTS), ["mine"], "and nothing else");
+        let tries = ["/sbin/uci batch", "/sbin/uci revert milkflint"];
+        assert_eq!(ran(&p), tries.repeat(5));
     }
 
     #[tokio::test]
@@ -1197,7 +933,10 @@ mod tests {
                 "config adguardhome 'config'\n\toption enabled '1'\n",
             )],
         );
-        let on = || OnArgs { on: Some(true) };
+        let on = || OnArgs {
+            on: Some(true),
+            rules_only: Some(true),
+        };
         assert_eq!(p.enable(on()).await, json!({ "error": "adguardhome_on" }));
         let p = plugin(
             &dir,
@@ -1214,6 +953,104 @@ mod tests {
         assert_eq!(p.enable(on()).await, json!({ "error": "not_installed" }));
     }
 
+    #[test]
+    fn only_a_block_to_come_has_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_800_000_000);
+        clock.advance(Duration::from_secs(50));
+        let env = Env(Host::new(Root::at(dir.path()), FakeRunner::new(), clock));
+        env.root.mkdir_all("/var/run/milkflint");
+        let file = format!(
+            r#"{{"devctl_kid1":{{"apps":1,"allowed":2,"soon":0,"soon_at":0}},
+                "net_lan":{{"apps":0,"allowed":0,"soon":1,"soon_at":{}}}}}"#,
+            env.now() + 300
+        );
+        env.root
+            .write_atomic(KEPT_PATH, file.as_bytes(), 0o644)
+            .unwrap();
+        let kept = env.kept();
+        let kid = kept["devctl_kid1"];
+        assert_eq!((kid.apps, kid.allowed, kid.soon_at), (1, 2, 0));
+        // on the clock the front reads
+        assert_eq!(kept["net_lan"].soon_at, 350);
+    }
+
+    /// Turns the filter on, from `before`, with these lists on or off, and
+    /// returns which of them that turned off in the same batch.
+    async fn turned_off(
+        before: &str,
+        lists: &[(&'static str, &str)],
+        rules_only: Option<bool>,
+    ) -> Vec<&'static str> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sections = vec![format!(
+            "config dnsfilter 'dnsfilter'\n\toption enabled '{before}'\n"
+        )];
+        sections.extend(lists.iter().map(|(id, enabled)| {
+            format!(
+                "config dnsfilter_list 'list_{id}'\n\toption id '{id}'\n\
+                 \toption enabled '{enabled}'\n"
+            )
+        }));
+        let saves = FakeRunner::new().answer("/sbin/uci batch", Output::ok(""));
+        let p = plugin_with(&dir, &[("milkflint", &sections.concat())], saves);
+        let catalog = r#"{ "first_boot": ["pro", "threats"], "lists": [] }"#;
+        put(&p, model::CATALOG, catalog);
+        let args = OnArgs {
+            on: Some(true),
+            rules_only,
+        };
+        assert_eq!(p.enable(args).await, json!({ "ok": true }));
+
+        let ran = p.env.runner.seen();
+        let mut found = None;
+        for off in [&[][..], &["pro", "threats"]] {
+            let mut b = Batch::new();
+            let _ = b.section("milkflint", "dnsfilter", "dnsfilter").set(
+                "milkflint",
+                "dnsfilter",
+                "enabled",
+                "1",
+            );
+            for id in off {
+                let _ = b.set("milkflint", &format!("list_{id}"), "enabled", "0");
+            }
+            let _ = b.commit("milkflint");
+            let runner = FakeRunner::new();
+            drop(b.apply(&runner).await);
+            if ran.first() == runner.seen().first() {
+                found = Some(off.to_vec());
+            }
+        }
+        found.unwrap()
+    }
+
+    #[tokio::test]
+    async fn on_for_your_own_rules_turns_off_the_lists_nobody_chose() {
+        let first_boot = [("pro", "1"), ("threats", "1"), ("extra", "0")];
+        assert_eq!(
+            turned_off("0", &first_boot, Some(true)).await,
+            ["pro", "threats"]
+        );
+        // a list added to them, or one of them turned off, is a choice; so
+        // is turning the filter on for its lists, and having it on already
+        let added = [("pro", "1"), ("threats", "1"), ("extra", "1")];
+        let fewer = [("pro", "1"), ("threats", "0")];
+        for (before, lists, rules_only) in [
+            ("0", &added[..], Some(true)),
+            ("0", &fewer, Some(true)),
+            ("0", &[], Some(true)),
+            ("0", &first_boot, Some(false)),
+            ("0", &first_boot, None),
+            ("1", &first_boot, Some(true)),
+        ] {
+            assert!(
+                turned_off(before, lists, rules_only).await.is_empty(),
+                "from {before}: {lists:?}, {rules_only:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn arguments_out_of_their_range_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1224,12 +1061,19 @@ mod tests {
         let check = |n: &str, t: Option<&str>| CheckArgs {
             name: Some(n.to_owned()),
             kind: t.map(str::to_owned),
+            who: None,
         };
         assert_eq!(p.check(check("a b", None)).await, refused("name"));
         assert_eq!(
             p.check(check("ads.example.com", Some("x"))).await,
             refused("type")
         );
+        // whom for, but neither a person nor a device
+        let whom = CheckArgs {
+            who: Some("someone".to_owned()),
+            ..check("ads.example.com", None)
+        };
+        assert_eq!(p.check(whom).await, refused("who"));
         // a front that isn't there
         assert_eq!(
             p.check(check("ads.example.com", None)).await,
@@ -1338,14 +1182,28 @@ mod tests {
             );
             assert_eq!(p.env.root.read_or_empty(model::RULES), before);
         }
-        assert_eq!(
-            p.rules_set(RulesArgs {
-                text: Some("x\0".to_owned())
-            })
-            .await,
-            refused("text")
-        );
+        for text in [None, Some("x\0".to_owned())] {
+            assert_eq!(p.rules_set(RulesArgs { text }).await, refused("text"));
+        }
         assert_eq!(p.rules()["check"]["rules"], 2);
+    }
+
+    #[tokio::test]
+    async fn rules_that_cannot_be_written_are_not_said_to_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        put(&p, model::RULES, "||old.example^\n");
+        full_flash(&p.env.root, model::RULES);
+        p.env.root.mkdir_all(FRONT_DIR);
+        let front = std::os::unix::net::UnixListener::bind(p.env.root.path(model::CONTROL));
+        let front = front.unwrap();
+        front.set_nonblocking(true).unwrap();
+        let text = Some("||new.example^\n".to_owned());
+        assert_eq!(p.rules_set(RulesArgs { text }).await, refused("not_saved"));
+        let name = Some("shop.example".to_owned());
+        assert_eq!(p.allow(AllowArgs { name }).await, refused("not_saved"));
+        assert_eq!(p.rules()["text"], "||old.example^\n");
+        assert!(front.accept().is_err(), "the front has nothing to read");
     }
 
     #[tokio::test]
@@ -1382,7 +1240,7 @@ mod tests {
     async fn appending_an_exception_cannot_replace_unreadable_rules() {
         let dir = tempfile::tempdir().unwrap();
         let p = plugin(&dir, &[]);
-        p.env.mkdir("/etc/milkflint/dnsfilter");
+        p.env.root.mkdir_all("/etc/milkflint/dnsfilter");
         let bytes = b"existing.example\n\xff";
         p.env.root.write_atomic(model::RULES, bytes, 0o644).unwrap();
         let result = p
@@ -1528,26 +1386,15 @@ mod tests {
             outcome: mfdns_ctl::Outcome::Blocked,
             lists: 0,
             took_micros: 0,
+            profile: 0,
         };
-        let status = Response::Status(mfdns_ctl::Status {
-            uptime_secs: 652,
-            index: None,
-            entries: 0,
-            lists: 0,
-            asked: 1,
-            blocked: 1,
-            paused_secs: 0,
-            in_flight: 0,
-            quarantined: None,
-            dropped: mfdns_ctl::Dropped::default(),
-        });
         let recent = |rows: Vec<mfdns_ctl::Row>| Response::Recent {
             rows,
             more: mfdns_ctl::Flag::Off,
         };
         // the newest 50 of what all 2,000 would be: one row, kept at 0
         let task = front(
-            &p,
+            &p.env.root,
             vec![
                 (Request::Recent { skip: 1950 }, Some(recent(vec![]))),
                 (Request::Recent { skip: 1900 }, Some(recent(vec![]))),
@@ -1556,7 +1403,7 @@ mod tests {
                 (Request::Recent { skip: 1200 }, Some(recent(vec![]))),
                 (Request::Recent { skip: 400 }, Some(recent(vec![]))),
                 (Request::Recent { skip: 0 }, Some(recent(vec![row]))),
-                (Request::Ping, Some(status)),
+                (Request::Ping, Some(status(0xab))),
             ],
         );
         let answer = p.recent(RecentArgs { newest: Some(50) }).await;
@@ -1647,6 +1494,7 @@ mod tests {
             outcome: mfdns_ctl::Outcome::Forwarded,
             lists: 0,
             took_micros: 0,
+            profile: 0,
         };
         let recent = Response::Recent {
             rows: vec![
@@ -1657,7 +1505,7 @@ mod tests {
             more: mfdns_ctl::Flag::Off,
         };
         let task = front(
-            &p,
+            &p.env.root,
             vec![
                 (Request::Top(mfdns_ctl::TopList::Devices), Some(top)),
                 (Request::Recent { skip: 0 }, Some(recent)),
@@ -1704,24 +1552,171 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_check_is_made_as_the_person_or_device_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = plugin(
+            &dir,
+            &[(
+                "milkflint",
+                "config person 'devctl_kid1'\n\toption safesearch '1'\n\
+                 \tlist device '02:00:00:00:00:08'\n\tlist device '02:00:00:00:00:02'\n\
+                 config person 'devctl_kid2'\n\tlist device '02:00:00:00:00:07'\n\
+                 \toption safesearch '1'\n",
+            )],
+        );
+        p.neighbours = household;
+        let explained = Response::Explained(mfdns_ctl::Explained {
+            apps: 0,
+            verdict: mfdns_ctl::Verdict::Rewritten,
+            cause: mfdns_ctl::Cause::None,
+            lists: vec![],
+            labels: 0,
+            action: mfdns_ctl::Action::Forward,
+            instead: b"forcesafesearch.google.com".to_vec(),
+        });
+        let cases = [
+            (None, Whom::Everyone),
+            (Some(""), Whom::Everyone),
+            // a person by the address of the first of their devices seen, for
+            // what its network has as well
+            (Some("devctl_kid1"), Whom::Address(octets("192.168.1.21"))),
+            (Some("net_guest"), Whom::Profile(policies::tag("net_guest"))),
+            (
+                Some("02:00:00:00:00:02"),
+                Whom::Address(octets("192.168.1.21")),
+            ),
+            // none seen: by their choice alone
+            (
+                Some("devctl_kid2"),
+                Whom::Profile(policies::tag("devctl_kid2")),
+            ),
+            (
+                Some("02:00:00:00:00:07"),
+                Whom::Profile(policies::tag("devctl_kid2")),
+            ),
+            // one in no group
+            (
+                Some("00:00:5E:00:53:01"),
+                Whom::Address(octets("192.168.1.20")),
+            ),
+            // and one not seen, as everyone else
+            (Some("02:00:00:00:00:09"), Whom::Everyone),
+        ];
+        let asked = |whom| Request::Explain {
+            name: b"www.google.com".to_vec(),
+            kind: 1,
+            whom,
+        };
+        let task = front(
+            &p.env.root,
+            cases
+                .iter()
+                .map(|(_, whom)| (asked(*whom), Some(explained.clone())))
+                .collect(),
+        );
+        for (who, _) in cases {
+            let answer = p
+                .check(CheckArgs {
+                    name: Some("www.google.com".to_owned()),
+                    kind: None,
+                    who: who.map(str::to_owned),
+                })
+                .await;
+            assert_eq!(answer["verdict"], "rewritten", "{who:?}");
+            assert_eq!(answer["instead"], "forcesafesearch.google.com");
+        }
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lookup_decided_by_a_persons_choice_says_whose() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(
+            &dir,
+            &[(
+                "milkflint",
+                "config person 'devctl_kid1'\n\toption safesearch '1'\n\
+                 \tlist device '02:00:00:00:00:02'\n",
+            )],
+        );
+        let row = |profile| mfdns_ctl::Row {
+            at_secs: 600,
+            device: [0; 16],
+            name: b"www.google.com".to_vec(),
+            kind: 1,
+            outcome: mfdns_ctl::Outcome::Rewritten,
+            lists: 0,
+            took_micros: 0,
+            profile,
+        };
+        // oldest first: one of no one's, one of a person since removed
+        let rows = vec![row(0), row(7), row(policies::tag("devctl_kid1"))];
+        let recent = Response::Recent {
+            rows,
+            more: mfdns_ctl::Flag::Off,
+        };
+        let task = front(
+            &p.env.root,
+            vec![
+                (Request::Recent { skip: 0 }, Some(recent)),
+                (Request::Ping, None),
+            ],
+        );
+        let answer = p
+            .recent(RecentArgs {
+                newest: Some(i64::try_from(mfdns_stats::RECENT).unwrap()),
+            })
+            .await;
+        task.abort();
+        let groups: Vec<Option<&str>> = answer["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.get("group").and_then(Value::as_str))
+            .collect();
+        assert_eq!(groups, [Some("devctl_kid1"), None, None]);
+        assert_eq!(answer["rows"][0]["outcome"], "rewritten");
+    }
+
+    /// The next request on a connection to a pretend front.
+    pub(in crate::dnsfilter) async fn request(stream: &mut UnixStream) -> Request {
+        let mut prefix = [0_u8; mfdns_ctl::PREFIX_LEN];
+        let _: usize = stream.read_exact(&mut prefix).await.unwrap();
+        let mut body = vec![0_u8; mfdns_ctl::frame_len(prefix).unwrap()];
+        let _: usize = stream.read_exact(&mut body).await.unwrap();
+        Request::decode(&body).unwrap()
+    }
+
+    /// What a front with this index in use answers a ping.
+    pub(in crate::dnsfilter) fn status(index: u64) -> Response {
+        Response::Status(mfdns_ctl::Status {
+            uptime_secs: 652,
+            index: Some(index),
+            entries: 1000,
+            lists: 1,
+            asked: 20,
+            blocked: 5,
+            paused_secs: 7,
+            in_flight: 0,
+            quarantined: Some(0xcd),
+            dropped: mfdns_ctl::Dropped::default(),
+        })
+    }
+
     /// A front at the plugin's control socket that answers each of
     /// `answers` in turn: the request it must be, and its answer, or none
     /// (the connection closed, as a front that doesn't read it does).
     fn front(
-        p: &Plugin<FakeRunner>,
+        root: &Root,
         answers: Vec<(Request, Option<Response>)>,
     ) -> tokio::task::JoinHandle<()> {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        std::fs::create_dir_all(p.env.root.path(FRONT_DIR)).unwrap();
-        let listener = tokio::net::UnixListener::bind(p.env.root.path(model::CONTROL)).unwrap();
+        std::fs::create_dir_all(root.path(FRONT_DIR)).unwrap();
+        let listener = tokio::net::UnixListener::bind(root.path(model::CONTROL)).unwrap();
         tokio::spawn(async move {
             for (asked, answer) in answers {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut prefix = [0_u8; mfdns_ctl::PREFIX_LEN];
-                let _: usize = stream.read_exact(&mut prefix).await.unwrap();
-                let mut body = vec![0_u8; mfdns_ctl::frame_len(prefix).unwrap()];
-                let _: usize = stream.read_exact(&mut body).await.unwrap();
-                assert_eq!(Request::decode(&body).unwrap(), asked);
+                assert_eq!(request(&mut stream).await, asked);
                 if let Some(answer) = answer {
                     stream.write_all(&answer.encode()).await.unwrap();
                 }
@@ -1753,7 +1748,7 @@ mod tests {
             counts: vec![counted(2, 1), counted(1, 0), counted(0, 0)],
         };
         let task = front(
-            &p,
+            &p.env.root,
             vec![
                 (Request::Hours, Some(hours.clone())),
                 (Request::FiveMinutes, Some(five)),
@@ -1778,7 +1773,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = plugin(&dir, &[]);
         let task = front(
-            &p,
+            &p.env.root,
             vec![(Request::Hours, Some(hours)), (Request::FiveMinutes, None)],
         );
         let answer = p.hours().await;
@@ -1787,15 +1782,94 @@ mod tests {
         assert!(answer.get("five_minutes").is_none(), "{answer}");
     }
 
+    /// A front knows a list and an app by its place only: the page gets
+    /// their names, and a place that has none leaves the rest as it is.
+    #[tokio::test]
+    async fn what_was_blocked_comes_with_the_names_of_the_lists_and_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        put(
+            &p,
+            model::UPDATE_STATE,
+            r#"{"index_lists":["ads","trackers"]}"#,
+        );
+        put(
+            &p,
+            crate::apps::CATALOG_PATH,
+            r#"{"apps":[
+                {"id":"clips","name":"Clips","category":"video","domains":["clips.example"]},
+                {"id":"chat","name":"Chat","category":"social","domains":["chat.example"]}
+            ]}"#,
+        );
+        let hours = Response::Hours {
+            now_secs: 650,
+            hours: vec![mfdns_ctl::Hour {
+                number: 0,
+                asked: 9,
+                blocked: 6,
+                forwarded: 3,
+                failed: 0,
+                took: [0; mfdns_ctl::TOOK_BUCKETS],
+                by_list: vec![(1, 4), (0, 1), (7, 1)],
+            }],
+        };
+        let row = |outcome, lists| mfdns_ctl::Row {
+            at_secs: 600,
+            device: [0; 16],
+            name: b"www.example.com".to_vec(),
+            kind: 1,
+            outcome,
+            lists,
+            took_micros: 0,
+            profile: 0,
+        };
+        // oldest first: both lists and a place without one, then an app
+        let recent = Response::Recent {
+            rows: vec![
+                row(mfdns_ctl::Outcome::Blocked, 0b1000_0011),
+                row(mfdns_ctl::Outcome::App, 0b10),
+            ],
+            more: mfdns_ctl::Flag::Off,
+        };
+        let task = front(
+            &p.env.root,
+            vec![
+                (Request::Hours, Some(hours)),
+                (Request::FiveMinutes, None),
+                (Request::Recent { skip: 0 }, Some(recent)),
+                (Request::Ping, Some(status(0xab))),
+            ],
+        );
+        let day = p.hours().await;
+        let last = p
+            .recent(RecentArgs {
+                newest: Some(i64::try_from(mfdns_stats::RECENT).unwrap()),
+            })
+            .await;
+        task.await.unwrap();
+        assert_eq!(
+            day["hours"][0]["by_list"],
+            json!([
+                { "list": "trackers", "count": 4 },
+                { "list": "ads", "count": 1 },
+                { "list": null, "count": 1 },
+            ])
+        );
+        let (app, blocked) = (&last["rows"][0], &last["rows"][1]);
+        assert_eq!(app["outcome"], "app");
+        assert_eq!(
+            (&app["lists"], &app["apps"]),
+            (&json!([]), &json!(["chat"]))
+        );
+        assert_eq!(blocked["lists"], json!(["ads", "trackers"]));
+        assert!(blocked.get("apps").is_none(), "{blocked}");
+    }
+
     #[test]
     fn a_round_under_way_is_reported_while_its_pid_is_the_update_tool() {
         let dir = tempfile::tempdir().unwrap();
         let p = plugin(&dir, &[]);
-        let write = |path: &str, text: &str| {
-            let at = p.env.root.path(path);
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, text).unwrap();
-        };
+        let write = |path: &str, text: &str| put(&p, path, text);
         // no round
         assert_eq!(p.updating(), Value::Null);
         write(
@@ -1826,11 +1900,7 @@ mod tests {
     fn the_memory_in_use_the_index_counted_once() {
         let dir = tempfile::tempdir().unwrap();
         let p = plugin(&dir, &[]);
-        let write = |path: &str, text: &str| {
-            let at = p.env.root.path(path);
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, text).unwrap();
-        };
+        let write = |path: &str, text: &str| put(&p, path, text);
         let status = |anon: u32, file: u32| {
             format!(
                 "Name:\tx\nVmRSS:\t9184 kB\nRssAnon:\t{anon} kB\nRssFile:\t{file} kB\nRssShmem:\t8192 kB\n"
@@ -1872,5 +1942,536 @@ mod tests {
         // the front not running, or procd not answering: nothing to say
         assert_eq!(p.using(Some(&procd(false))), Value::Null);
         assert_eq!(p.using(None), Value::Null);
+    }
+
+    /// The front as its jail runs it, and the monitor, as procd lists them.
+    fn procd_with_the_front(root: &Root) -> Object {
+        for (path, text) in [
+            ("/proc/812/comm", "milkflint-dns\n"),
+            ("/proc/812/status", "RssAnon:\t400 kB\nRssFile:\t600 kB\n"),
+            ("/proc/900/status", "RssAnon:\t20 kB\nRssFile:\t4 kB\n"),
+        ] {
+            write(root, path, text);
+        }
+        Object::new("service").method("list", ANY, |_: Call, _: Value| async move {
+            Ok::<_, HandlerError>(json!({ "milkflint-dnsfilter": { "instances": {
+                "front": { "running": true, "pid": 812 },
+                "monitor": { "running": true, "pid": 900 },
+            } } }))
+        })
+    }
+
+    const ANY: &milkflint_ubus::Policy = &[("name", milkflint_ubus::ArgType::String)];
+
+    #[tokio::test]
+    async fn the_status_of_a_filter_never_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        std::fs::remove_file(p.env.root.path(model::PROGRAM)).unwrap();
+        let (_u, _s, bus) = served(Vec::new()).await;
+        assert_eq!(
+            p.status(&bus).await,
+            json!({
+                "installed": false, "enabled": false, "mode": "block", "fallback": "open",
+                "state": null, "front": null, "update": null, "updating": null,
+                "adguardhome": false, "access_point": false, "unapplied": [],
+                "memory": {
+                    "lists": 0, "unknown": 0, "needed_kb": 4096,
+                    "available_kb": 0, "reserve_kb": 24_576, "ok": false,
+                },
+                "using": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_filter_at_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = "config dnsfilter_list 'came'\n\toption enabled '1'\n\tlist url 'https://a.example/l'\n\
+                     config dnsfilter_list 'new'\n\toption enabled '1'\n\tlist url 'https://b.example/l'\n\
+                     config mode 'mode'\n\toption mode 'ap'\n";
+        let on = "config dnsfilter 'dnsfilter'\n\toption enabled '1'\n\toption mode 'log'\n\toption fallback 'closed'\n";
+        let p = plugin(
+            &dir,
+            &[
+                ("milkflint", &format!("{on}{lists}")),
+                (
+                    "adguardhome",
+                    "config adguardhome 'config'\n\toption enabled '1'\n",
+                ),
+            ],
+        );
+        put(&p, model::STATE, r#"{"redirect":true}"#);
+        let mut history = model::History::default();
+        history
+            .lists
+            .entry("came".to_owned())
+            .or_default()
+            .last_good = Some(1000);
+        let update = json!({ "result": "swapped", "history": history, "sources": { "a": "1" } });
+        put(&p, model::UPDATE_STATE, update.to_string());
+        put(
+            &p,
+            "/proc/meminfo",
+            "MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n",
+        );
+        put(&p, model::INDEX, "x".repeat(2048));
+        let (_u, _s, bus) = served(vec![procd_with_the_front(&p.env.root)]).await;
+        let task = front(&p.env.root, vec![(Request::Ping, Some(status(0xab)))]);
+        let answer = p.status(&bus).await;
+        task.await.unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "installed": true, "enabled": true, "mode": "log", "fallback": "closed",
+                "state": { "redirect": true },
+                "front": {
+                    "uptime": 652, "index": "00000000000000ab", "entries": 1000, "lists": 1,
+                    "asked": 20, "blocked": 5, "paused": 7, "quarantined": "00000000000000cd",
+                },
+                // the page has no use for each list's history
+                "update": { "result": "swapped" },
+                "updating": null, "adguardhome": true, "access_point": true, "unapplied": [],
+                // 4 MB, 1,000 rules and a guess of 100,000, 17 octets each
+                "memory": {
+                    "lists": 2, "unknown": 1, "needed_kb": 5773,
+                    "available_kb": 900_000, "reserve_kb": 100_000, "ok": true,
+                },
+                "using": { "index_kb": 2, "kept_kb": 0, "programs_kb": 1024 },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn turned_off_it_stops_and_its_schedule_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().answer("/sbin/uci batch", Output::ok(""));
+        let p = plugin_with(&dir, &[("milkflint", ON)], runner);
+        p.env.sync_schedule(true).await;
+        assert!(
+            p.env
+                .root
+                .read_or_empty(crate::crontab::CRONTAB)
+                .contains("update")
+        );
+        let before = ran(&p).len();
+        let off = OnArgs::default();
+        assert_eq!(p.enable(off).await, json!({ "ok": true }));
+        assert_eq!(p.env.root.read_or_empty(crate::crontab::CRONTAB), "");
+        let ran = ran(&p);
+        assert_eq!(
+            ran.get(before..before + 3).unwrap(),
+            [
+                "/sbin/uci batch",
+                "/etc/init.d/milkflint-dnsfilter stop",
+                "/etc/init.d/milkflint-dnsfilter disable",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_asked_for_runs_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[("milkflint", ON)]);
+        assert_eq!(p.update(), json!({ "ok": true }));
+        assert_eq!(ran(&p), ["/usr/libexec/milkflint/dnsfilter update now"]);
+        let none = FakeRunner::new().fail_start(std::io::ErrorKind::NotFound);
+        let p = plugin_with(&dir, &[("milkflint", ON)], none);
+        assert_eq!(p.update(), refused("not_started"));
+    }
+
+    #[tokio::test]
+    async fn a_pause_and_forgetting_are_the_fronts_to_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        let pause = || PauseArgs { seconds: Some(600) };
+        // no front there
+        assert_eq!(p.pause(pause()).await, refused("not_running"));
+        assert_eq!(p.clear().await, refused("not_running"));
+        let task = front(
+            &p.env.root,
+            vec![
+                (Request::Pause { seconds: 600 }, Some(Response::Done)),
+                (Request::Clear, Some(Response::Done)),
+                (
+                    Request::Clear,
+                    Some(Response::Refused(mfdns_ctl::Refusal::NotAnIndex)),
+                ),
+            ],
+        );
+        assert_eq!(p.pause(pause()).await, json!({ "ok": true }));
+        assert_eq!(p.clear().await, json!({ "ok": true }));
+        assert_eq!(p.clear().await, refused("not_running"));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_name_counted_in_both_halves_of_the_day_is_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        let entry = |key: &str, count, over| mfdns_ctl::TopEntry {
+            key: key.as_bytes().to_vec(),
+            count,
+            over,
+            extra: 0,
+        };
+        let top = vec![
+            entry("a.example", 3, 1),
+            entry("b.example", 5, 0),
+            entry("a.example", 4, 1),
+        ];
+        let asked = |list: &str| TopArgs {
+            list: Some(list.to_owned()),
+        };
+        assert_eq!(p.top(asked("blocked")).await, refused("not_running"));
+        let task = front(
+            &p.env.root,
+            vec![
+                (
+                    Request::Top(mfdns_ctl::TopList::BlockedNames),
+                    Some(Response::Top(top)),
+                ),
+                (
+                    Request::Top(mfdns_ctl::TopList::AllowedNames),
+                    Some(Response::Top(vec![])),
+                ),
+            ],
+        );
+        assert_eq!(
+            p.top(asked("blocked")).await,
+            json!({ "rows": [
+                { "key": "a.example", "name": null, "count": 7, "over": 2, "blocked": 0 },
+                { "key": "b.example", "name": null, "count": 5, "over": 0, "blocked": 0 },
+            ] })
+        );
+        assert_eq!(p.top(asked("allowed")).await, json!({ "rows": [] }));
+        task.await.unwrap();
+    }
+
+    /// The front forgets its lookups while they are read: what was read
+    /// already is the answer.
+    #[tokio::test]
+    async fn lookups_forgotten_while_they_are_read_end_the_reading() {
+        let pages = std::sync::Mutex::new(Vec::new());
+        let read = |answers: Vec<Vec<u32>>| {
+            *pages.lock().unwrap() = answers;
+            newest(2, 4, |_| {
+                let next = pages.lock().unwrap().pop().unwrap_or_default();
+                async move { Some((next, true)) }
+            })
+        };
+        // at the end, looking for more; then for the rows before it
+        assert_eq!(read(vec![vec![], vec![7, 8]]).await, Some((vec![8, 7], 4)));
+        assert_eq!(
+            read(vec![vec![], vec![], vec![7]]).await,
+            Some((vec![7], 3))
+        );
+    }
+
+    /// The builder's report on the one list it was given to try.
+    const TRIED: [&str; 3] = [
+        "list name=mine source=1 lines=4 rules=2 exceptions=1 disabled=0 protected=0 over-limit=0 not-taken=1",
+        "skipped name=mine reason=regex count=1",
+        "index file=--dry-run bytes=0 lists=1 rules=2 entries=3 peak=100 checksum=none",
+    ];
+
+    fn mine() -> ImportArgs {
+        ImportArgs {
+            id: Some("mine".to_owned()),
+            ..ImportArgs::default()
+        }
+    }
+
+    /// Tries `args` with a builder that prints `report`: the answer, the
+    /// job it was given, and the pasted text as it could read it then.
+    async fn tried(args: ImportArgs, report: &[&str]) -> (Value, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        write(
+            &root,
+            "/proc/meminfo",
+            "MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n",
+        );
+        let given = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let (at, held) = (root.clone(), Arc::clone(&given));
+        let runner = Doing::new(FakeRunner::new().stream("/bin/sh", report)).on(
+            "/bin/sh",
+            move |_: &Cmd| {
+                *held.lock().unwrap() = (
+                    at.read_or_empty("/var/run/mfdns-job/trial"),
+                    at.read_or_empty(TRIAL_TEXT),
+                );
+            },
+        );
+        let p = Plugin::new(Env(Host::new(root, runner, SystemClock)));
+        let answer = p.import(args).await;
+        assert!(!p.env.root.exists(TRIAL_TEXT), "nothing of it is left");
+        let (job, text) = given.lock().unwrap().clone();
+        (answer, job, text)
+    }
+
+    #[tokio::test]
+    async fn a_list_is_tried_before_it_is_kept() {
+        // by its address, as an allowlist
+        let by_url = ImportArgs {
+            url: Some("https://x.example/l.txt".to_owned()),
+            role: Some("allow".to_owned()),
+            plain: Some("subtree".to_owned()),
+            tlds: Some(true),
+            ..mine()
+        };
+        let (answer, job, text) = tried(by_url, &TRIED).await;
+        assert_eq!(
+            (&answer["ok"], &answer["result"], &answer["failed"]),
+            (
+                &json!(true),
+                // its exceptions are rules of it too
+                &json!({ "lines": 4, "rules": 3, "not_understood": 1 }),
+                &Value::Null
+            )
+        );
+        assert_eq!(
+            answer["skipped"],
+            json!([{ "reason": "regex", "count": 1 }])
+        );
+        assert!(answer["memory_kb"].as_i64().unwrap() > 4096);
+        assert!(job.contains("https://x.example/l.txt"), "{job}");
+        assert_eq!(text, "");
+        // pasted: the builder reads it from a file, which goes again
+        let pasted = || ImportArgs {
+            text: Some("ads.example.com\n".to_owned()),
+            ..mine()
+        };
+        let (answer, job, text) = tried(pasted(), &TRIED).await;
+        assert_eq!(answer["ok"], true);
+        assert!(job.contains(TRIAL_TEXT), "{job}");
+        assert_eq!(text, "ads.example.com\n");
+        // it didn't come: why
+        let failed = [
+            "list name=mine failed=network",
+            "index file=--dry-run bytes=0 lists=0 rules=0 entries=0 peak=100 checksum=none",
+        ];
+        let (answer, _, _) = tried(pasted(), &failed).await;
+        assert_eq!(
+            (&answer["result"], &answer["failed"]),
+            (&Value::Null, &json!("network"))
+        );
+        // the builder was stopped halfway
+        let (answer, _, _) = tried(pasted(), &TRIED[..1]).await;
+        assert_eq!(answer, refused("failed"));
+    }
+
+    /// A trial takes as long as its list does to come, up to minutes. It
+    /// changes nothing, so what does isn't held up by it.
+    #[tokio::test]
+    async fn the_filter_is_turned_off_while_a_list_is_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let meminfo = "MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n";
+        write(&root, "/proc/meminfo", meminfo);
+        write(
+            &root,
+            "/etc/config/milkflint",
+            "config dnsfilter 'dnsfilter'\n\toption enabled '1'\n",
+        );
+        let runner = Doing::new(FakeRunner::new()).saving(&root).quiet("/bin/sh");
+        let p = Plugin::new(Env(Host::new(root, runner, SystemClock)));
+        let trial = || ImportArgs {
+            text: Some("ads.example.com\n".to_owned()),
+            ..mine()
+        };
+        let off = async {
+            crate::tests::until(|| p.env.root.exists("/var/run/mfdns-job/trial")).await;
+            let off = p.enable(OnArgs::default());
+            let within = tokio::time::timeout(Duration::from_secs(5), off);
+            assert_eq!(within.await.unwrap(), json!({ "ok": true }));
+        };
+        tokio::select! {
+            answer = p.import(trial()) => panic!("{answer}"),
+            () = off => {}
+        }
+        assert!(!model::enabled(p.env.uci("milkflint").as_ref()));
+    }
+
+    #[tokio::test]
+    async fn a_pasted_list_that_cannot_be_written_or_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        let pasted = |text: String| ImportArgs {
+            text: Some(text),
+            ..mine()
+        };
+        assert_eq!(p.import(pasted("a\0b".to_owned())).await, refused("text"));
+        assert_eq!(
+            p.import(pasted("a".repeat(model::IMPORT_TEXT_MAX + 1)))
+                .await,
+            refused("text")
+        );
+        let mut plain = pasted("a.example\n".to_owned());
+        plain.plain = Some("regex".to_owned());
+        assert_eq!(p.import(plain).await, refused("plain"));
+        // a full flash, tried and kept
+        full_flash(&p.env.root, TRIAL_TEXT);
+        full_flash(&p.env.root, "/etc/milkflint/dnsfilter/lists/mine.new");
+        let text = || pasted("a.example\n".to_owned());
+        assert_eq!(p.import(text()).await, refused("not_saved"));
+        let kept = ImportArgs {
+            save: Some(true),
+            ..text()
+        };
+        assert_eq!(p.import(kept).await, refused("not_saved"));
+        assert!(!ran(&p).iter().any(|c| c.contains("uci")), "{:?}", ran(&p));
+    }
+
+    /// A new list has no address or text to take away first: `uci` calls
+    /// that an error, but the list is saved. Nor has one that was a text an
+    /// address, or the other way round.
+    #[tokio::test]
+    async fn a_new_list_is_kept_as_uci_saves_it() {
+        const TEXT: &str = "/etc/milkflint/dnsfilter/lists/mine";
+        let address = "https://x.example/l.txt";
+        for text_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = Root::at(dir.path());
+            write(&root, "/etc/config/milkflint", ON);
+            let programs = Doing::new(FakeRunner::new()).saving(&root);
+            let p = Plugin::new(Env(Host::new(root.clone(), programs, SystemClock)));
+            for text in [text_first, !text_first, !text_first, text_first] {
+                let args = ImportArgs {
+                    url: (!text).then(|| address.to_owned()),
+                    text: text.then(|| "a.example\n".to_owned()),
+                    save: Some(true),
+                    ..mine()
+                };
+                assert_eq!(p.import(args).await, json!({ "ok": true, "id": "mine" }));
+                let saved = kept_list(&root);
+                let its = |o: &str| values(saved.get(o));
+                let (addresses, file) = if text { ("", TEXT) } else { (address, "") };
+                assert_eq!(its("url").concat(), addresses);
+                assert_eq!(its("file").concat(), file);
+                assert_eq!(root.exists(TEXT), text, "its text");
+            }
+            let id = Some("mine".to_owned());
+            assert_eq!(p.remove(RemoveArgs { id }).await, json!({ "ok": true }));
+        }
+    }
+
+    /// The list `mine` as the settings have it.
+    fn kept_list(root: &Root) -> milkflint_sys::uci::Section {
+        let saved = milkflint_sys::uci::load(root, "milkflint").unwrap();
+        saved.section("mine").unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_list_kept_and_removed_with_its_text() {
+        const TEXT: &str = "/etc/milkflint/dnsfilter/lists/mine";
+        let batches = || {
+            let saves = FakeRunner::new();
+            (0..3).fold(saves, |r, _| r.answer("/sbin/uci batch", Output::ok("")))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let own = "config dnsfilter_list 'mine'\n\toption id 'mine'\n\toption enabled '1'\n";
+        let p = plugin_with(&dir, &[("milkflint", own)], batches());
+        let keep = |url: Option<&str>, text: Option<&str>| ImportArgs {
+            url: url.map(str::to_owned),
+            text: text.map(str::to_owned),
+            role: Some("allow".to_owned()),
+            plain: Some("subtree".to_owned()),
+            tlds: Some(true),
+            save: Some(true),
+            ..mine()
+        };
+        let saved = json!({ "ok": true, "id": "mine" });
+        assert_eq!(p.import(keep(None, Some("a.example\n"))).await, saved);
+        assert_eq!(p.env.root.read_or_empty(TEXT), "a.example\n");
+        // by its address now: the text it was is no longer its
+        let url = Some("https://x.example/l.txt");
+        assert_eq!(p.import(keep(url, None)).await, saved);
+        assert!(!p.env.root.exists(TEXT));
+        write(&p.env.root, TEXT, "a.example\n");
+        let id = Some("mine".to_owned());
+        assert_eq!(p.remove(RemoveArgs { id }).await, json!({ "ok": true }));
+        assert!(!p.env.root.exists(TEXT));
+        let ran: Vec<Cmd> = p.env.runner.seen();
+        let lines: Vec<String> = ran.iter().map(Cmd::display).collect();
+        let reload = "/etc/init.d/milkflint-dnsfilter reload";
+        assert_eq!(
+            lines,
+            [
+                "/sbin/uci batch",
+                reload,
+                "/sbin/uci batch",
+                reload,
+                "/sbin/uci batch",
+                reload
+            ]
+        );
+        let batch = |n: usize| ran[n].stdin_text();
+        for line in [
+            "set milkflint.mine=dnsfilter_list",
+            "set milkflint.mine.role='allow'",
+            "set milkflint.mine.plain='subtree'",
+            "set milkflint.mine.tlds='1'",
+            "set milkflint.mine.file='/etc/milkflint/dnsfilter/lists/mine'",
+        ] {
+            assert!(batch(0).contains(line), "{line} in {}", batch(0));
+        }
+        assert!(batch(2).contains("add_list milkflint.mine.url='https://x.example/l.txt'"));
+        assert!(!batch(2).contains("set milkflint.mine.file"));
+        assert_eq!(batch(4), "delete milkflint.mine\ncommit milkflint\n");
+        let bad = RemoveArgs {
+            id: Some("../mine".to_owned()),
+        };
+        assert_eq!(p.remove(bad).await, refused("id"));
+    }
+
+    /// Every method of the page's, as it calls them.
+    #[tokio::test]
+    async fn the_methods_on_the_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin(&dir, &[]);
+        let (_u, _s, client) = served(objects_with(Env(p.env.0.clone()))).await;
+        for (method, args, answer) in [
+            ("enable", json!({ "on": true }), refused("not_saved")),
+            ("update", json!({}), refused("off")),
+            ("pause", json!({ "seconds": 60 }), refused("not_running")),
+            ("check", json!({ "name": "a b" }), refused("name")),
+            ("hours", json!({}), refused("not_running")),
+            ("top", json!({ "list": "x" }), refused("list")),
+            ("recent", json!({ "newest": 0 }), refused("newest")),
+            ("clear", json!({}), refused("not_running")),
+            ("catalog", json!({}), json!({ "lists": [], "own": [] })),
+            (
+                "rules_set",
+                json!({ "text": "||ads.example^\n" }),
+                json!({ "ok": true, "check": { "rules": 1, "lines": 1, "problems": [] } }),
+            ),
+            (
+                "allow",
+                json!({ "name": "shop.example" }),
+                json!({ "ok": true, "check": { "rules": 2, "lines": 2, "problems": [] } }),
+            ),
+            (
+                "rules",
+                json!({}),
+                json!({
+                    "text": "||ads.example^\n@@||shop.example^\n",
+                    "check": { "rules": 2, "lines": 2, "problems": [] },
+                }),
+            ),
+            ("import", json!({ "id": "mine" }), refused("source")),
+            ("remove", json!({ "id": "mine" }), refused("id")),
+        ] {
+            let got: Value = client
+                .call("milkflint.dnsfilter", method, &args)
+                .await
+                .unwrap();
+            assert_eq!(got, answer, "{method}");
+        }
+        let answer: Value = client
+            .call("milkflint.dnsfilter", "status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(answer["installed"], true);
     }
 }

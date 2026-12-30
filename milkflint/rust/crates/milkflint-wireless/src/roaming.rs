@@ -3,15 +3,13 @@
 //!
 //! It also lists the access points usteer knows of (`remote_info`), and
 //! syncs usteer after uci edits (stopped and disabled whenever it is off).
-//! Replaces `features/wifi-roaming/rpcd.uc`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use milkflint_core::uc::truthy;
-use milkflint_sys::uci::{Uci, UciValue};
-use milkflint_sys::{Cmd, Root, Runner, SystemRunner};
-use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
+use milkflint_sys::uci::{self, UciValue};
+use milkflint_sys::{Cmd, Host, Root, Runner};
+use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object, procd};
 use serde_json::{Value, json};
 
 use crate::pkgdb;
@@ -20,22 +18,6 @@ const USTEER_BIN: &str = "/sbin/usteerd";
 const USTEER_INIT: &str = "/etc/init.d/usteer";
 /// At most this many nodes are listed.
 pub const MAX_NODES: usize = 32;
-
-/// Whether a procd service has a running instance.
-pub async fn service_running(bus: &Bus, name: &str) -> bool {
-    let svc: Option<Value> = bus
-        .call("service", "list", &json!({ "name": name }))
-        .await
-        .ok();
-    svc.as_ref()
-        .and_then(|s| s.get(name))
-        .and_then(|s| s.get("instances"))
-        .and_then(Value::as_object)
-        .is_some_and(|i| {
-            i.values()
-                .any(|inst| inst.get("running").is_some_and(truthy))
-        })
-}
 
 /// `'1'` or `'true'`.
 pub fn on(v: Option<&str>) -> bool {
@@ -73,7 +55,7 @@ pub fn nodes(data: Option<&Value>) -> Vec<Value> {
 }
 
 /// The access-point interfaces with fast transition (802.11r) on.
-pub fn ft_ifaces(wireless: Option<&milkflint_sys::uci::Package>) -> Vec<String> {
+pub fn ft_ifaces(wireless: Option<&uci::Package>) -> Vec<String> {
     wireless
         .into_iter()
         .flat_map(|w| w.of_type("wifi-iface"))
@@ -90,86 +72,77 @@ pub fn ft_ifaces(wireless: Option<&milkflint_sys::uci::Package>) -> Vec<String> 
         .collect()
 }
 
-#[derive(Debug)]
-struct Roaming<R> {
-    root: Root,
-    runner: R,
+fn installed(root: &Root) -> bool {
+    root.is_executable(USTEER_BIN) && root.is_executable(USTEER_INIT)
 }
 
-impl<R: Runner> Roaming<R> {
-    fn installed(&self) -> bool {
-        self.root.is_executable(USTEER_BIN) && self.root.is_executable(USTEER_INIT)
-    }
-
-    /// The last usteer section's `enabled`.
-    fn enabled(&self) -> bool {
-        let usteer = Uci::new(self.root.clone()).load("usteer").ok().flatten();
-        usteer
-            .as_ref()
-            .and_then(|p| p.of_type("usteer").last())
-            .is_some_and(|(_, s)| on(s.get_str("enabled")))
-    }
-
-    async fn status(&self, bus: &Bus) -> Value {
-        let installed = self.installed();
-        let running = installed && service_running(bus, "usteer").await;
-        let ask = |method: &'static str| async move {
-            let data: Option<Value> = bus.call("usteer", method, &json!({})).await.ok();
-            nodes(data.as_ref())
-        };
-        let (local, neighbors) = if running {
-            (ask("local_info").await.len(), ask("remote_info").await)
-        } else {
-            (0, Vec::new())
-        };
-        let wireless = Uci::new(self.root.clone()).load("wireless").ok().flatten();
-        json!({
-            "wpad_full": pkgdb::full_wpad(&self.root, true),
-            "usteer_installed": installed,
-            "usteer_running": running,
-            "ft_ifaces": ft_ifaces(wireless.as_ref()),
-            "local_nodes": local,
-            "neighbors": neighbors,
-        })
-    }
-
-    /// Keeps usteer enabled and running only when it is turned on.
-    async fn sync(&self) -> Value {
-        let on = self.enabled();
-        if self.installed() {
-            let actions: &[&str] = if on {
-                &["enable", "restart"]
-            } else {
-                &["stop", "disable"]
-            };
-            for a in actions {
-                let cmd = Cmd::new(USTEER_INIT)
-                    .arg(*a)
-                    .timeout(Duration::from_secs(50));
-                let _: Option<_> = self.runner.run(cmd).await.ok();
-            }
+async fn status(host: &Host<impl Runner>, bus: &Bus) -> Value {
+    let installed = installed(&host.root);
+    let running = installed && procd::running(bus, "usteer").await;
+    let ask = async |method: &str| {
+        if !running {
+            return Vec::new();
         }
-        json!({ "synced": true, "usteer_enabled": on })
+        let data: Option<Value> = bus.call("usteer", method, &json!({})).await.ok();
+        nodes(data.as_ref())
+    };
+    json!({
+        "wpad_full": pkgdb::full_wpad(&host.root, true),
+        "usteer_installed": installed,
+        "usteer_running": running,
+        "ft_ifaces": ft_ifaces(host.uci("wireless").as_ref()),
+        "local_nodes": ask("local_info").await.len(),
+        "neighbors": ask("remote_info").await,
+    })
+}
+
+/// Keeps usteer enabled and running only when it is turned on (its last
+/// section says so). One that can't be read says neither: left as it is.
+async fn sync(host: &Host<impl Runner>) -> Result<Value, HandlerError> {
+    if let Some(e) = uci::unreadable(&host.root, &["usteer"]) {
+        return Err(HandlerError::unknown(e.to_string()));
     }
+    let usteer = host.uci("usteer");
+    let on = usteer
+        .as_ref()
+        .and_then(|p| p.of_type("usteer").last())
+        .is_some_and(|(_, s)| on(s.get_str("enabled")));
+    if installed(&host.root) {
+        for action in if on {
+            ["enable", "restart"]
+        } else {
+            ["stop", "disable"]
+        } {
+            let cmd = Cmd::new(USTEER_INIT)
+                .arg(action)
+                .timeout(Duration::from_secs(50));
+            drop(host.run(cmd).await);
+        }
+    }
+    Ok(json!({ "synced": true, "usteer_enabled": on }))
 }
 
 /// `milkflint.roaming`.
-pub fn objects_with<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
-    let roaming = Arc::new(Roaming { root, runner });
+pub fn objects_with(host: Host<impl Runner + 'static>) -> Vec<Object> {
+    let host = Arc::new(host);
     vec![
         Object::new("milkflint.roaming")
-            .method_on(&roaming, "status", NO_ARGS, |r, call: Call, ()| async move {
-                Ok::<_, HandlerError>(r.status(call.bus()).await)
+            .method_on(&host, "status", NO_ARGS, |h, call: Call, ()| async move {
+                Ok::<_, HandlerError>(status(&h, call.bus()).await)
             })
-            .method_on_with_timeout(&roaming, "sync", NO_ARGS, Duration::from_secs(120), |r, _, ()| async move {
-                Ok::<_, HandlerError>(r.sync().await)
-            }),
+            .method_on_with_timeout(
+                &host,
+                "sync",
+                NO_ARGS,
+                Duration::from_secs(120),
+                |h, _, ()| async move { sync(&h).await },
+            ),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner)
+    objects_with(Host::system())
 }
 
 #[cfg(test)]
@@ -181,8 +154,12 @@ pub fn objects() -> Vec<Object> {
     reason = "tests"
 )]
 mod tests {
-    use super::*;
     use milkflint_sys::uci::Package;
+    use milkflint_sys::{FakeClock, FakeRunner, Output};
+    use milkflint_ubus::testing::Served;
+
+    use super::*;
+    use crate::testing::{executable, says, write};
 
     #[test]
     fn usteer_nodes() {
@@ -211,9 +188,79 @@ mod tests {
             "config wifi-iface 'a'\n\toption ieee80211r '1'\n\
              config wifi-iface 'b'\n\toption mode 'ap'\n\toption ieee80211r 'true'\n\
              config wifi-iface 'c'\n\toption mode 'sta'\n\toption ieee80211r '1'\n\
-             config wifi-iface 'd'\n\toption mode 'ap'\n",
+             config wifi-iface 'd'\n\toption mode 'ap'\n\
+             config wifi-iface 'e'\n\tlist mode 'ap'\n\toption ieee80211r '1'\n",
         )
         .unwrap();
         assert_eq!(ft_ifaces(Some(&w)), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn usteer_as_the_page_sees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let init = |action: &str| format!("{USTEER_INIT} {action}");
+        let runner = FakeRunner::new()
+            .answer(&init("enable"), Output::ok(""))
+            .answer(&init("restart"), Output::ok(""))
+            .answer(&init("stop"), Output::failed(1, ""))
+            .answer(&init("disable"), Output::ok(""));
+        let host = Host::new(root.clone(), runner.clone(), FakeClock::new(0));
+        let mut objects = objects_with(host);
+        objects.push(says(
+            "service",
+            "list",
+            || json!({ "usteer": { "instances": { "instance1": { "running": true } } } }),
+        ));
+        objects.push(
+            says("usteer", "local_info", || json!({ "a#b": {}, "a#c": {} })).method(
+                "remote_info",
+                NO_ARGS,
+                |_, _: Value| async { Ok::<_, HandlerError>(json!({ "ap2": { "freq": 2412 } })) },
+            ),
+        );
+        let bus = Served::new(objects).await.unwrap();
+        let call = async |method: &str| {
+            let reply = bus.call("milkflint.roaming", method, json!({})).await;
+            reply.unwrap()
+        };
+        // not installed: nothing to run or ask
+        assert_eq!(
+            call("sync").await,
+            json!({ "synced": true, "usteer_enabled": false })
+        );
+        assert_eq!(
+            call("status").await,
+            json!({ "wpad_full": null, "usteer_installed": false, "usteer_running": false, "ft_ifaces": [],
+                    "local_nodes": 0, "neighbors": [] })
+        );
+        assert_eq!(runner.seen().len(), 0);
+
+        executable(&root, USTEER_BIN);
+        executable(&root, USTEER_INIT);
+        write(
+            &root,
+            "/etc/config/wireless",
+            "config wifi-iface 'a'\n\toption ieee80211r '1'\n",
+        );
+        let status = call("status").await;
+        assert_eq!(status["usteer_running"], true);
+        assert_eq!(status["local_nodes"], 2);
+        assert_eq!(status["neighbors"][0]["freq"], 2412);
+        assert_eq!(status["ft_ifaces"], json!(["a"]));
+
+        let usteer = |on: u8| {
+            format!("config usteer\n\toption enabled '1'\nconfig usteer\n\toption enabled '{on}'\n")
+        };
+        write(&root, "/etc/config/usteer", usteer(1));
+        assert_eq!(call("sync").await["usteer_enabled"], true);
+        write(&root, "/etc/config/usteer", usteer(0));
+        assert_eq!(call("sync").await["usteer_enabled"], false);
+        let unfinished = format!("{}config usteer 'odd\n", usteer(1));
+        write(&root, "/etc/config/usteer", unfinished);
+        let said = bus.call("milkflint.roaming", "sync", json!({})).await;
+        assert!(said.is_err(), "{said:?}");
+        let ran: Vec<String> = runner.seen().iter().map(Cmd::display).collect();
+        assert_eq!(ran, ["enable", "restart", "stop", "disable"].map(init));
     }
 }

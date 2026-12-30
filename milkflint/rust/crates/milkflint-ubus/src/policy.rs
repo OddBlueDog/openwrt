@@ -207,6 +207,57 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_that_says_it_has_no_name_is_none() {
+        let sent = json!({"ubus_rpc_session": "abc"});
+        let mut args = data(&sent);
+        assert_eq!(session(&args).as_deref(), Some("abc"));
+        let read = |args: &[u8]| crate::from_table_bytes::<serde_json::Value>(args).ok();
+        assert_eq!(read(&args), Some(json!({})));
+        // the header's first bit: a name comes first
+        args[0] &= 0x7f;
+        assert_eq!(check(POLICY, &args), Err(Status::InvalidArgument));
+        assert_eq!(session(&args), None);
+        assert_eq!(read(&args), None);
+    }
+
+    #[test]
+    fn an_argument_takes_its_own_type_and_numbers_of_any_width() {
+        let types = [
+            (ArgType::Any, "any"),
+            (ArgType::Array, "array"),
+            (ArgType::Table, "table"),
+            (ArgType::String, "string"),
+            (ArgType::Int64, "int64"),
+            (ArgType::Int32, "int32"),
+            (ArgType::Int16, "int16"),
+            (ArgType::Bool, "bool"),
+            (ArgType::Double, "double"),
+        ];
+        let int = ["int64", "int32", "int16"];
+        for (declared, name) in types {
+            assert_eq!(declared.as_str(), name);
+            for (given, given_name) in types {
+                let taken = name == "any"
+                    || name == given_name
+                    || (int.contains(&given_name) && (int.contains(&name) || name == "double"));
+                assert_eq!(
+                    declared.accepts(given.wire()),
+                    taken,
+                    "{given_name} for {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_argument_without_a_name_is_refused() {
+        let mut bare = BlobBuf::new();
+        bare.put_u32(msg_type::INT32, 1).unwrap();
+        assert_eq!(check(POLICY, bare.as_bytes()), Err(Status::InvalidArgument));
+        assert_eq!(check(POLICY, &[0, 0, 0, 9]), Err(Status::InvalidArgument));
+    }
+
+    #[test]
     fn finds_the_session() {
         assert_eq!(
             session(&data(&json!({"a": 1, "ubus_rpc_session": "s1"}))).as_deref(),

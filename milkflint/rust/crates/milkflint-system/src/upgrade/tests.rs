@@ -1,15 +1,24 @@
+#[allow(
+    clippy::too_many_lines,
+    clippy::single_match_else,
+    reason = "a small apk of its own"
+)]
+pub(super) mod pretend;
+mod refusals;
+
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 
 use super::added::fixtures::put;
 use super::install::{RECORD, release};
-use super::pretend::{Pretend, VALID, cache_file, image};
-use super::wire::{Outcome, Record};
+use super::wire::{Later, Outcome, Plan, Record};
 use super::*;
+use pretend::{Pretend, VALID, cache_file, image};
 
 type Up = Arc<Upgrade<Pretend>>;
 
 fn feature(router: &Pretend) -> Up {
-    Upgrade::new(router.root().clone(), router.clone(), Duration::ZERO)
+    Upgrade::new(router.host(), Duration::ZERO)
 }
 
 /// Waits until the feature rests.
@@ -181,7 +190,7 @@ async fn the_report_says_where_each_package_stands() {
 async fn packages_go_along_and_install_with_no_network() {
     let (_dir, router) = upgraded(&["app", "stopped"]).await;
     // the user's own settings came with the upgrade; nothing else did
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     let record = last(&router);
     assert_eq!(
         outcomes(&record),
@@ -230,7 +239,7 @@ async fn packages_go_along_and_install_with_no_network() {
     // nothing is left for a later start, backup or upgrade
     assert!(router.root().list(carry::CARRIED).is_empty());
     let before = router.seen("").len();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert_eq!(router.seen("").len(), before);
     // and it's shown until it has been seen
     let up = feature(&router);
@@ -320,7 +329,7 @@ async fn a_package_that_failed_can_be_left_out() {
     assert_eq!(settled(&up).await.stage, Stage::Downloaded);
     assert_eq!(up.start(take(true)).await, Started::YES);
     router.flashed();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert_eq!(
         router.installed(),
         ["app", "applib", "base", "kernel", "nowincluded"]
@@ -517,7 +526,7 @@ async fn erasing_or_forcing_takes_no_packages() {
                 .exists(format!("{}/{}", carry::CARRY, carry::MANIFEST))
         );
         router.flashed();
-        install::run(router.root(), &router).await.unwrap();
+        install::run(&router.host()).await.unwrap();
         assert!(!router.root().exists(RECORD));
     }
 }
@@ -528,7 +537,7 @@ async fn what_couldnt_come_is_offered_again_although_nothing_was_downloaded() {
     assert_eq!(up.start(StartArgs::default()).await, Started::YES);
     begun(&router, 1).await;
     router.flashed();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     let record = last(&router);
     assert!(record.finished && record.packages.is_empty());
     let up = feature(&router);
@@ -700,11 +709,31 @@ async fn an_upgrade_that_stops_early_says_so_and_can_be_tried_again() {
     let problem = status.problem.unwrap();
     assert_eq!(problem.code, Code::Flash);
     assert!(problem.detail.unwrap().contains("No space left"));
-    // the parcel isn't left where a backup would find it, nor the archive
-    // in memory
+    // The parcel isn't left where a backup would find it.
     assert_eq!(router.root().read_or_empty("/proc/mounts"), "");
-    assert!(!router.root().exists(ARCHIVE));
     assert_eq!(up.start(take(true)).await, Started::YES);
+}
+
+#[tokio::test]
+async fn losing_the_sysupgrade_reply_does_not_erase_settings_during_the_flash() {
+    let (_dir, router, up) = downloaded(&["app"]).await;
+    // The archive is ready. The ubus client may exit before OpenWrt has
+    // stopped milkflintd, while the writer still needs the settings.
+    put(router.root(), ARCHIVE, "settings and packages").unwrap();
+    router.upgrade_ends(milkflint_sys::Output::failed(246, "Connection failed"));
+    tokio::time::pause();
+    assert_eq!(up.start(take(true)).await, Started::YES);
+    begun(&router, 1).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(
+        router.root().read_or_empty(ARCHIVE),
+        "settings and packages"
+    );
+    assert_eq!(up.status().stage, Stage::Starting);
+    // If the router is still running much later the upgrade was refused.
+    tokio::time::advance(GONE_BY).await;
+    assert_eq!(settled(&up).await.problem.unwrap().code, Code::Flash);
+    assert!(!router.root().exists(ARCHIVE));
 }
 
 #[tokio::test]
@@ -714,12 +743,9 @@ async fn power_cuts_during_the_first_start() {
     let cut = |router: &Pretend| {
         let router = router.clone();
         async move {
-            tokio::time::timeout(
-                Duration::from_millis(150),
-                install::run(router.root(), &router),
-            )
-            .await
-            .unwrap_err()
+            tokio::time::timeout(Duration::from_millis(150), install::run(&router.host()))
+                .await
+                .unwrap_err()
         }
     };
     let _ = cut(&router).await;
@@ -739,7 +765,7 @@ async fn power_cuts_during_the_first_start() {
     );
     // the one after gives it up: a package that stops the router can't loop
     let adds = router.seen("/usr/bin/apk").len();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     let record = last(&router);
     assert_eq!(
         outcomes(&record)[0],
@@ -752,8 +778,11 @@ async fn power_cuts_during_the_first_start() {
             .all(|c| !c.contains(" add "))
     );
     assert!(router.root().list(carry::CARRIED).is_empty());
-    // its request is gone too, and no stand-in is left
-    assert!(!world(&router).contains("\napp\n"), "{}", world(&router));
+    // its request is gone too, the others' aren't, and no stand-in is left
+    let asked = world(&router);
+    let asked: Vec<&str> = asked.lines().collect();
+    assert!(!asked.contains(&"app"), "{asked:?}");
+    assert!(asked.contains(&"stopped") && asked.contains(&"tagged"));
     assert!(!router.root().exists("/started/off"));
 }
 
@@ -761,13 +790,11 @@ async fn power_cuts_during_the_first_start() {
 async fn an_install_cut_once_is_finished_at_the_next_start() {
     let (_dir, router) = upgraded(&["app"]).await;
     router.hang("app", true);
-    let cut = tokio::time::timeout(
-        Duration::from_millis(150),
-        install::run(router.root(), &router),
-    );
+    let host = router.host();
+    let cut = tokio::time::timeout(Duration::from_millis(150), install::run(&host));
     assert!(cut.await.is_err());
     router.hang("app", false);
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert_eq!(
         outcomes(&last(&router)),
         [("app", Outcome::Installed, None)]
@@ -777,16 +804,31 @@ async fn an_install_cut_once_is_finished_at_the_next_start() {
 
 #[tokio::test]
 async fn starts_that_never_get_anywhere_end() {
-    let (_dir, router) = upgraded(&["app"]).await;
-    let mut record = install::last(router.root()).unwrap();
-    record.runs = 6;
-    install::save(router.root(), &record).unwrap();
-    install::run(router.root(), &router).await.unwrap();
-    assert_eq!(
-        outcomes(&last(&router)),
-        [("app", Outcome::Failed, Some(Reason::Interrupted))]
-    );
-    assert!(router.root().list(carry::CARRIED).is_empty());
+    let gone = (Outcome::Failed, Some(Reason::Interrupted));
+    // the sixth start still installs; one after it doesn't, even a package
+    // that was only tried once
+    for (runs, state, end) in [
+        (5, Outcome::Waiting, (Outcome::Installed, None)),
+        (5, Outcome::Installing, (Outcome::Installed, None)),
+        (6, Outcome::Waiting, gone),
+        (6, Outcome::Installing, gone),
+        // what an earlier one installed stays so
+        (6, Outcome::Installed, (Outcome::Installed, None)),
+    ] {
+        let (_dir, router) = upgraded(&["app"]).await;
+        let mut record = install::last(router.root()).unwrap();
+        record.runs = runs;
+        record.packages[0].state = state;
+        record.packages[0].tries = u32::from(state == Outcome::Installing);
+        install::save(router.root(), &record).unwrap();
+        install::run(&router.host()).await.unwrap();
+        assert_eq!(
+            outcomes(&last(&router)),
+            [("app", end.0, end.1)],
+            "{runs} {state:?}"
+        );
+        assert!(router.root().list(carry::CARRIED).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -794,7 +836,7 @@ async fn a_damaged_package_fails_alone_and_can_be_had_from_the_feeds() {
     let (_dir, router) = upgraded(&["app", "tagged"]).await;
     let file = cache_file(router.root(), "app-2").unwrap();
     fs::write(file, "not it").unwrap();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert_eq!(
         outcomes(&last(&router)),
         [
@@ -847,7 +889,9 @@ async fn only_names_on_a_list_are_reinstalled() {
     // it isn't in the feeds: said so, and not left in apk's world
     assert_eq!(up.restore_packages(&names(&["lucis"])), Started::YES);
     restored(&up).await;
-    assert_eq!(up.package_status().progress.failed, names(&["lucis"]));
+    let progress = up.package_status().progress;
+    assert_eq!(progress.failed, names(&["lucis"]));
+    assert_eq!(progress.error, None, "the feeds could be read");
     assert!(!world(&router).contains("lucis"));
 }
 
@@ -871,7 +915,7 @@ async fn a_parcel_with_a_list_of_something_else_is_thrown_away() {
         )
         .unwrap();
         put(router.root(), "/usr/lib/milkflint/carried/cache/x.apk", "x").unwrap();
-        install::run(router.root(), &router).await.unwrap();
+        install::run(&router.host()).await.unwrap();
         assert!(router.seen("").is_empty(), "{list}");
         assert!(router.root().list(carry::CARRIED).is_empty(), "{list}");
         assert!(!router.root().exists(RECORD));
@@ -899,6 +943,33 @@ async fn a_script_of_the_users_own_is_never_lost() {
         "START=80\n# edited\n"
     );
     assert_eq!(root.list("/etc/init.d"), ["off", "shipped"]);
+}
+
+#[tokio::test]
+async fn a_users_script_comes_back_when_its_stand_in_never_got_there() {
+    // a full storage or a power cut, between the script put aside and the
+    // stand-in made; the package's own script may have come in the meantime
+    for package_script in [None, Some("START=80\n# shipped\n")] {
+        let (_dir, router) = Pretend::new();
+        let root = router.root();
+        put(
+            root,
+            "/etc/init.d/off.milkflint-aside",
+            "START=80\n# edited\n",
+        )
+        .unwrap();
+        fs::remove_file(root.path("/etc/init.d/off")).unwrap();
+        if let Some(text) = package_script {
+            put(root, "/etc/init.d/off", text).unwrap();
+        }
+        release(root);
+        assert_eq!(
+            root.read_or_empty("/etc/init.d/off"),
+            "START=80\n# edited\n",
+            "{package_script:?}"
+        );
+        assert_eq!(root.list("/etc/init.d"), ["off"]);
+    }
 }
 
 const FILE: &str = "milkflint-1.0.0b10-r33600-feedbeef00-mediatek-filogic-glinet_gl-mt6000-squashfs-sysupgrade.bin";
@@ -1076,7 +1147,7 @@ async fn finish(router: &Pretend, up: &Up, chosen: &[&str]) {
     }
     begun(router, before + 1).await;
     router.flashed();
-    install::run(router.root(), router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
 }
 
 fn missing(router: &Pretend) -> Vec<String> {
@@ -1259,8 +1330,32 @@ async fn a_failed_package_that_was_left_out_can_be_forgotten() {
     assert_eq!(up.start(take(true)).await, Started::YES);
     begun(&router, before + 1).await;
     router.flashed();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert_eq!(missing(&router), ["gone"]);
+}
+
+/// One that's installed now, and that the feed has but couldn't deliver.
+#[tokio::test]
+async fn an_installed_package_that_failed_to_download_can_be_forgotten() {
+    for then in ["left out", "only failed", "chosen again"] {
+        let (_dir, router, up) = checked().await;
+        router.break_download("stopped", true);
+        assert_eq!(up.download(&names(&["app", "stopped"])), Started::YES);
+        assert_eq!(settled(&up).await.stage, Stage::Ready);
+        let along: &[&str] = if then == "only failed" { &[] } else { &["app"] };
+        if then == "left out" {
+            assert_eq!(up.download(&names(along)), Started::YES);
+            let _ = settled(&up).await;
+        }
+        assert!(up.forget(&names(&["stopped"])).done);
+        if then == "chosen again" {
+            assert_eq!(up.download(&names(&["app", "stopped"])), Started::YES);
+            assert_eq!(settled(&up).await.stage, Stage::Ready);
+        }
+        finish(&router, &up, along).await;
+        let back = missing(&router).contains(&"stopped".to_owned());
+        assert_eq!(back, then == "chosen again", "{then}");
+    }
 }
 
 #[tokio::test]
@@ -1333,7 +1428,7 @@ async fn one_installed_again_from_the_packages_page_keeps_its_service_off() {
     // the next start puts the service's place right
     let script = router.root().path("/etc/init.d/off");
     assert!(install::held(&script));
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
     assert!(!install::held(&script));
 
     router.hang("stopped", false);
@@ -1506,6 +1601,9 @@ async fn the_first_starts_install_is_turned_on() {
     assert!(router.seen(on).is_empty(), "it is already");
     let (_dir, router, up) = downloaded(&["app"]).await;
     fs::remove_file(router.root().path("/etc/rc.d/S99milkflint-upgrade")).unwrap();
+    for other in ["S50other", "K10milkflint-upgrade"] {
+        put(router.root(), &format!("/etc/rc.d/{other}"), "").unwrap();
+    }
     assert_eq!(up.start(take(true)).await, Started::YES);
     assert_eq!(router.seen(on), [format!("{on} enable")]);
 }
@@ -1515,7 +1613,7 @@ async fn a_record_that_cant_be_written_ends_it() {
     let (_dir, router) = upgraded(&["app"]).await;
     // a folder in its place: no file can be written there
     fs::create_dir_all(router.root().path(RECORD).join("x")).unwrap();
-    assert!(install::run(router.root(), &router).await.is_err());
+    assert!(install::run(&router.host()).await.is_err());
     assert!(router.root().list(carry::CARRIED).is_empty());
     assert!(!router.installed().contains(&"app".to_owned()));
 
@@ -1524,7 +1622,25 @@ async fn a_record_that_cant_be_written_ends_it() {
     let mut record = install::last(router.root()).unwrap();
     record.finished = true;
     install::save(router.root(), &record).unwrap();
-    install::run(router.root(), &router).await.unwrap();
+    install::run(&router.host()).await.unwrap();
+    assert!(router.root().list(carry::CARRIED).is_empty());
+}
+
+#[tokio::test]
+async fn the_parcels_list_goes_last() {
+    let (_dir, router) = upgraded(&["app"]).await;
+    let cache = router.root().path(carry::CARRIED).join("cache");
+    let allow = |mode| fs::set_permissions(&cache, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    // no permission stops root, which the tests are in a container
+    if install::run(&router.host()).await.is_err() {
+        assert!(
+            install::waiting(router.root()),
+            "the next start does the rest"
+        );
+        allow(0o700);
+        install::run(&router.host()).await.unwrap();
+    }
     assert!(router.root().list(carry::CARRIED).is_empty());
 }
 
@@ -1558,6 +1674,29 @@ async fn a_release_can_be_had_whatever_was_left_mounted() {
     assert_eq!(settled(&up).await.stage, Stage::Ready);
     let seen = router.seen("/bin");
     assert_eq!(seen[1], format!("/bin/umount {}", image::MOUNT), "{seen:?}");
+}
+
+#[tokio::test]
+async fn only_what_was_chosen_last_goes_along() {
+    let (_dir, router, up) = downloaded(&["app", "tagged"]).await;
+    assert_eq!(up.download(&names(&["app"])), Started::YES);
+    assert_eq!(settled(&up).await.stage, Stage::Downloaded);
+    assert_eq!(up.start(take(true)).await, Started::YES);
+    let parcel = router.root().list(plan::CACHE);
+    let starts: Vec<_> = parcel.iter().filter_map(|n| n.split('.').next()).collect();
+    assert_eq!(starts, ["APKINDEX", "app-2", "applib-2"]);
+}
+
+#[tokio::test]
+async fn a_pinned_package_comes_in_the_version_it_is_pinned_at() {
+    let (_dir, router, up) = checked().await;
+    router.pin("tagged");
+    assert_eq!(up.download(&names(&["tagged"])), Started::YES);
+    assert_eq!(settled(&up).await.stage, Stage::Downloaded);
+    assert_eq!(up.start(take(true)).await, Started::YES);
+    assert!(cache_file(router.root(), "tagged-9.").is_some());
+    // the newest, which came first, isn't brought
+    assert!(cache_file(router.root(), "tagged-99.").is_none());
 }
 
 #[tokio::test]

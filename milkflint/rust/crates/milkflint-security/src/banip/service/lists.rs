@@ -4,16 +4,19 @@
 //! (this browser, the router's networks, its gateway, DNS and time servers,
 //! its package feeds) are refused.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use milkflint_core::inet::{self, Ip};
+use milkflint_core::names;
 use milkflint_sys::dns_path::bootstrap_servers;
 use milkflint_sys::uci::UciValue;
 use milkflint_sys::{Cmd, Runner};
 use milkflint_ubus::{Bus, Call};
 use serde_json::{Value, json};
 
-use super::{ALLOWLIST, BLOCKLIST, Banip, Conf, DIR, PROTECTED, REPLY, fail, ok, str_max};
+use super::{ALLOWLIST, BLOCKLIST, Banip, Conf, DIR, PROTECTED, REPLY, fail, ok, str_max, with};
 use crate::banip::model::lists::{self, Entry, Kind};
 use crate::banip::model::uc;
 use crate::banip::wire;
@@ -27,7 +30,7 @@ fn mac_matches(spec: &str, target: &str) -> bool {
         None => (spec, 48),
     };
     let to_u64 = |m: &str| {
-        milkflint_core::names::parse_mac(m).map(|b| {
+        names::parse_mac(m).map(|b| {
             b.into_iter()
                 .fold(0_u64, |acc, byte| (acc << 8) | u64::from(byte))
         })
@@ -80,9 +83,6 @@ pub(super) fn host_of(u: &str) -> Option<String> {
 fn tcp_line(l: &str) -> Option<(&str, &str)> {
     let l = uc::c_str(l).trim_start_matches(' ');
     let (n, rest) = l.split_once(": ")?;
-    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
     let hexu = |s: &str| {
         !s.is_empty()
             && s.bytes()
@@ -93,7 +93,8 @@ fn tcp_line(l: &str) -> Option<(&str, &str)> {
     let (remote, rest) = rest.split_once(' ')?;
     let (raddr, rport) = remote.split_once(':')?;
     let state = rest.strip_prefix("01 ");
-    (hexu(laddr)
+    (names::digits(n)
+        && hexu(laddr)
         && hexu(lport)
         && lport.len() == 4
         && hexu(raddr)
@@ -109,29 +110,20 @@ fn hex2(h: &str, at: usize) -> Option<u8> {
 
 /// A remote address from `/proc/net/tcp{,6}` (an IPv4-mapped one as IPv4).
 fn hex_addr(h: &str) -> Option<String> {
+    // each 32-bit word's bytes the other way around
+    let bytes = |words: usize| -> Option<Vec<u8>> {
+        (0..words)
+            .flat_map(|w| [6, 4, 2, 0].map(|at| w.saturating_mul(8).saturating_add(at)))
+            .map(|at| hex2(h, at))
+            .collect()
+    };
     if h.len() == 8 {
-        return Some(format!(
-            "{}.{}.{}.{}",
-            hex2(h, 6)?,
-            hex2(h, 4)?,
-            hex2(h, 2)?,
-            hex2(h, 0)?
-        ));
+        let b = <[u8; 4]>::try_from(bytes(1)?).ok()?;
+        return Some(inet::ntop(&Ip::V4(b)));
     }
-    let mut b = [0_u8; 16];
-    let mut k = 0;
-    for w in 0..4_usize {
-        for i in (0..4_usize).rev() {
-            let byte = hex2(h, w.saturating_mul(8).saturating_add(i.saturating_mul(2)))?;
-            if let Some(slot) = b.get_mut(k) {
-                *slot = byte;
-            }
-            k = k.saturating_add(1);
-        }
-    }
-    if let ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], [w, x, y, z]) = (b.get(..12)?, b.get(12..)?)
-    {
-        return Some(format!("{w}.{x}.{y}.{z}"));
+    let b = <[u8; 16]>::try_from(bytes(4)?).ok()?;
+    if let [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, w, x, y, z] = b {
+        return Some(inet::ntop(&Ip::V4([w, x, y, z])));
     }
     Some(inet::ntop(&Ip::V6(b)))
 }
@@ -145,7 +137,7 @@ impl<R: Runner + 'static> Banip<R> {
                 let Some(p) = l
                     .rsplit_once(':')
                     .map(|(_, p)| p)
-                    .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+                    .filter(|p| names::digits(p))
                 else {
                     continue;
                 };
@@ -158,7 +150,7 @@ impl<R: Runner + 'static> Banip<R> {
         }
         let mut out = Vec::new();
         for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            for l in self.read(f).unwrap_or_default().split('\n') {
+            for l in self.root.read_lossy(f).unwrap_or_default().split('\n') {
                 let Some((port, raddr)) = tcp_line(l) else {
                     continue;
                 };
@@ -174,60 +166,29 @@ impl<R: Runner + 'static> Banip<R> {
     }
 
     /// `macs_of(addrs)`: their MACs, from the neighbour tables.
-    async fn macs_of(&self, addrs: &[String]) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        let mut set = |a: &str, m: &str| match out.iter_mut().find(|(x, _)| x == a) {
-            Some(slot) => m.clone_into(&mut slot.1),
-            None => out.push((a.to_owned(), m.to_owned())),
-        };
-        for l in self.read("/proc/net/arp").unwrap_or_default().split('\n') {
-            let f = uc::split_blank(l);
-            let (ip, mac) = (
-                f.first().copied().unwrap_or_default(),
-                f.get(3).copied().unwrap_or_default(),
-            );
-            let mac_ok = mac.len() == 17
-                && mac
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c) || c == b':');
-            if addrs.iter().any(|a| a == ip) && mac_ok && mac != "00:00:00:00:00:00" {
-                set(ip, mac);
-            }
-        }
+    async fn macs_of(&self, addrs: &[String]) -> HashMap<String, String> {
+        let arp = self.root.read_lossy("/proc/net/arp").unwrap_or_default();
         let neigh = self
             .cmd(Cmd::new("/sbin/ip").args(["-6", "neigh", "show"]))
             .await;
-        for l in neigh.split('\n') {
-            let l = uc::c_str(l);
-            let n = l
-                .bytes()
-                .take_while(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c) || *c == b':')
-                .count();
-            if n == 0 || l.as_bytes().get(n) != Some(&b' ') {
-                continue;
-            }
-            let addr = l.get(..n).unwrap_or_default();
-            // the last " lladdr <17 characters>" after the address
-            let rest = l.get(n..).unwrap_or_default();
-            let mut found = None;
-            // ` .* lladdr `: after the address's space, at least
-            let mut from = 1;
-            while let Some(i) = rest.get(from..).and_then(|r| r.find(" lladdr ")) {
-                let at = from.saturating_add(i).saturating_add(8);
-                let m = rest.get(at..at.saturating_add(17)).unwrap_or_default();
-                if m.len() == 17
-                    && m.bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c) || c == b':')
-                {
-                    found = Some(m);
-                }
-                from = from.saturating_add(i).saturating_add(1);
-            }
-            if let Some(m) = found.filter(|_| addrs.iter().any(|a| a == addr)) {
-                set(addr, m);
-            }
-        }
-        out
+        let v4 = arp.lines().filter_map(|l| {
+            let f = uc::split_blank(l);
+            Some((*f.first()?, *f.get(3)?))
+        });
+        let v6 = neigh.lines().filter_map(|l| {
+            let mut words = l.split_ascii_whitespace();
+            let addr = words.next()?;
+            let _: &str = words.find(|w| *w == "lladdr")?;
+            Some((addr, words.next()?))
+        });
+        v4.chain(v6)
+            .filter(|(ip, mac)| {
+                addrs.iter().any(|a| a == ip)
+                    && lists::mac_shape(mac) == Some(mac)
+                    && *mac != "00:00:00:00:00:00"
+            })
+            .map(|(ip, mac)| (ip.to_owned(), mac.to_owned()))
+            .collect()
     }
 
     /// `protected_addresses(c)`: what blocking mustn't reach.
@@ -247,26 +208,21 @@ impl<R: Runner + 'static> Banip<R> {
         let macs = self.macs_of(&clients).await;
         let mut out: Vec<Value> = clients
             .iter()
-            .map(|a| {
-                let mac = macs
-                    .iter()
-                    .find(|(x, _)| x == a)
-                    .map_or(Value::Null, |(_, m)| json!(m));
-                json!({ "address": a, "what": "browser", "mac": mac })
-            })
+            .map(|a| json!({ "address": a, "what": "browser", "mac": macs.get(a) }))
             .collect();
-        if let Some(cached) = self.read_json(PROTECTED) {
+        let cached = self.read_json(PROTECTED).filter(|c| {
             #[allow(clippy::cast_precision_loss, reason = "seconds since 1970")]
-            let fresh = uc::plus(cached.get("until")).as_f64() > self.now() as f64;
-            if let (true, Some(Value::Array(list))) = (fresh, cached.get("list")) {
-                out.extend(list.iter().cloned());
-                return out;
-            }
+            let now = self.now() as f64;
+            uc::plus(c.get("until")).as_f64() > now
+        });
+        if let Some(Value::Array(list)) = cached.as_ref().and_then(|c| c.get("list")) {
+            out.extend(list.iter().cloned());
+            return out;
         }
-        let dump = Self::dump(bus).await;
-        let mut list = Self::networks_around(&conf, &dump);
+        let dump = crate::redirect::interfaces(bus).await;
+        let mut list = Self::networks_around(&conf, dump.as_deref().unwrap_or_default());
         let names = self.servers(&conf, &mut list);
-        let wanted: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
+        let wanted: Vec<String> = names.keys().cloned().collect();
         // the DNS servers where dnsproxy finds them too: an upstream that
         // filters may refuse the router's own DNS their names
         let dns: Vec<String> = names
@@ -285,22 +241,23 @@ impl<R: Runner + 'static> Banip<R> {
         for (n, more) in bootstrapped {
             resolved.entry(n).or_default().extend(more);
         }
+        // without netifd's answer the networks aren't in it, nor a server
+        // whose name got none: asked again
+        let mut whole = dump.is_some();
         for (n, whats) in &names {
-            let mut kinds: Vec<&str> = Vec::new();
-            for w in whats {
-                if !kinds.contains(w) {
-                    kinds.push(w);
-                }
-            }
-            for a in uc::uniq(resolved.remove(n).unwrap_or_default()) {
-                for w in &kinds {
+            let addresses = uc::uniq(resolved.remove(n).unwrap_or_default());
+            whole &= !addresses.is_empty();
+            for a in addresses {
+                for w in whats {
                     list.push(json!({ "address": a, "what": w, "name": n }));
                 }
             }
         }
-        self.mkdir(DIR);
-        let cache = json!({ "until": self.now().saturating_add(600), "list": list });
-        let _: bool = self.write(PROTECTED, &milkflint_core::ucjson::to_string(&cache), 0o600);
+        if whole {
+            self.mkdir(DIR);
+            let cache = json!({ "until": self.now().saturating_add(600), "list": list });
+            let _: bool = self.write(PROTECTED, &milkflint_core::ucjson::to_string(&cache), 0o600);
+        }
         out.extend(list);
         out
     }
@@ -363,8 +320,8 @@ impl<R: Runner + 'static> Banip<R> {
     /// The DNS and time servers and the package feeds: those given as
     /// addresses into `list`, the names (to look up) returned with what
     /// they are.
-    fn servers(&self, conf: &Conf, list: &mut Vec<Value>) -> Vec<(String, Vec<&'static str>)> {
-        let mut names: Vec<(String, Vec<&'static str>)> = Vec::new();
+    fn servers(&self, conf: &Conf, list: &mut Vec<Value>) -> IndexMap<String, Vec<&'static str>> {
+        let mut names: IndexMap<String, Vec<&'static str>> = IndexMap::new();
         let mut add = |v: &str, what: &'static str| {
             let Some(host) = host_of(v).filter(|h| !h.is_empty()) else {
                 return;
@@ -379,9 +336,9 @@ impl<R: Runner + 'static> Banip<R> {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
                 && host.find('.').is_some_and(|at| at > 0)
             {
-                match names.iter_mut().find(|(n, _)| *n == host) {
-                    Some(slot) => slot.1.push(what),
-                    None => names.push((host, vec![what])),
+                let whats = names.entry(host).or_default();
+                if !whats.contains(&what) {
+                    whats.push(what);
                 }
             }
         };
@@ -430,7 +387,7 @@ impl<R: Runner + 'static> Banip<R> {
             .collect();
         repos.push("/etc/apk/repositories".into());
         for f in repos {
-            for l in self.read(&f).unwrap_or_default().split('\n') {
+            for l in self.root.read_lossy(&f).unwrap_or_default().split('\n') {
                 if let Some(base) = feed_base(l) {
                     add(base, "feed");
                 }
@@ -491,14 +448,7 @@ impl<R: Runner + 'static> Banip<R> {
                             }));
                         }
                     }
-                    let mut ips = Vec::new();
-                    if let Some(ip4) = &e.ip4 {
-                        ips.push(ip4.clone());
-                    }
-                    if let Some(ip6) = &e.ip6 {
-                        ips.push(ip6.clone());
-                    }
-                    ips
+                    e.ip4.iter().chain(&e.ip6).cloned().collect()
                 }
                 _ => Vec::new(),
             };
@@ -585,7 +535,7 @@ impl<R: Runner + 'static> Banip<R> {
             let reason = e.reason.unwrap_or_else(|| e.kind.name());
             return fail("value", json!({ "reason": reason }));
         }
-        let before = lists::parse_list(&self.read(path).unwrap_or_default());
+        let before = lists::parse_list(&self.root.read_lossy(path).unwrap_or_default());
         let present = |x: &Entry| x.kind == e.kind && x.value == e.value;
         if op == Some("add") {
             if before.iter().any(present) {
@@ -621,9 +571,10 @@ impl<R: Runner + 'static> Banip<R> {
 
     /// `unblock_addr(addr)`: an address out of the blocklist: its lines and
     /// the loaded element that holds it; the feeds that still have it.
-    async fn unblock_addr(&self, addr: &str) -> Value {
+    /// `None`, and nothing done, when its lines can't be taken out.
+    async fn unblock_addr(&self, addr: &str) -> Option<Value> {
         let n = lists::cidr(addr);
-        let before = lists::parse_list(&self.read(BLOCKLIST).unwrap_or_default());
+        let before = lists::parse_list(&self.root.read_lossy(BLOCKLIST).unwrap_or_default());
         let gone: Vec<usize> = before
             .iter()
             .enumerate()
@@ -636,18 +587,17 @@ impl<R: Runner + 'static> Banip<R> {
             })
             .map(|(i, _)| i)
             .collect();
-        let mut r = json!({ "applied": false });
-        if !gone.is_empty() {
+        let r = if gone.is_empty() {
+            json!({ "applied": false })
+        } else {
             let lines: Vec<String> = before
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !gone.contains(i))
                 .map(|(_, e)| e.text.clone())
                 .collect();
-            if let Some(x) = self.write_list("blocklist", &before, &lines).await {
-                r = x;
-            }
-        }
+            self.write_list("blocklist", &before, &lines).await?
+        };
         let fam = if n.as_ref().is_some_and(|x| x.fam == 4) {
             "v4"
         } else {
@@ -660,22 +610,19 @@ impl<R: Runner + 'static> Banip<R> {
             .find(|h| h.get("set").and_then(Value::as_str) == Some(own.as_str()));
         let element = el.map(|h| uc::field(Some(h), "element"));
         if let Some(e) = &element {
-            let _: bool = self.remove_element(&own, &uc::template(Some(e))).await;
+            self.remove_element(&own, &uc::template(Some(e))).await;
         }
         let still = uc::uniq(
             hits.iter()
                 .map(|h| uc::template(h.get("set")))
                 .filter(|s| !s.starts_with("allowlist.") && !s.starts_with("blocklist.")),
         );
-        let mut out = json!({
+        let done = json!({
             "removed_lines": gone.iter().filter_map(|i| before.get(*i)).map(|e| e.value.clone()).collect::<Vec<_>>(),
             "removed_element": element.unwrap_or(Value::Null),
             "still": still,
         });
-        if let (Some(o), Value::Object(extra)) = (out.as_object_mut(), r) {
-            o.extend(extra);
-        }
-        out
+        Some(with(done, r))
     }
 }
 
@@ -730,7 +677,7 @@ pub(super) async fn list_set<R: Runner + 'static>(
     let Some(text) = str_max(a.text.as_deref(), 4 * 1024 * 1024) else {
         return fail("text", json!({}));
     };
-    let before = lists::parse_list(&s.read(p).unwrap_or_default());
+    let before = lists::parse_list(&s.root.read_lossy(p).unwrap_or_default());
     let after = lists::parse_list(text);
     let problems: Vec<Value> = after
         .iter()
@@ -796,7 +743,9 @@ pub(super) async fn unblock<R: Runner + 'static>(
     let Some(addr) = address_text(a.address.as_deref()) else {
         return fail("address", json!({}));
     };
-    ok(s.unblock_addr(addr).await)
+    s.unblock_addr(addr)
+        .await
+        .map_or_else(|| fail("write", json!({})), ok)
 }
 
 /// `cmd_date()`: `YYYY-MM-DD HH:MM`, the router's time.
@@ -817,7 +766,6 @@ pub(super) async fn allow<R: Runner + 'static>(
     let Some(addr) = address_text(a.address.as_deref()) else {
         return fail("address", json!({}));
     };
-    let out = s.unblock_addr(addr).await;
     let given = a
         .comment
         .as_deref()
@@ -826,20 +774,23 @@ pub(super) async fn allow<R: Runner + 'static>(
         || format!("allowed on the banIP page {}", cmd_date(&s)),
         str::to_owned,
     );
-    let r = s
-        .entry_of(
-            call.bus(),
-            &wire::EntryArgs {
-                list: Some("allowlist".into()),
-                op: Some("add".into()),
-                value: Some(addr.to_owned()),
-                comment: Some(comment),
-            },
-        )
-        .await;
+    let mut line = wire::EntryArgs {
+        list: Some("allowlist".into()),
+        op: Some("add".into()),
+        value: Some(addr.to_owned()),
+        comment: Some(comment),
+    };
+    let r = s.entry_of(call.bus(), &line).await;
     if r.get("error").is_some() {
         return r;
     }
+    let Some(out) = s.unblock_addr(addr).await else {
+        if r.get("already").is_none() {
+            line.op = Some("remove".into());
+            drop(s.entry_of(call.bus(), &line).await);
+        }
+        return fail("write", json!({}));
+    };
     let mut m = out.as_object().cloned().unwrap_or_default();
     drop(m.insert("allowed".into(), json!(true)));
     ok(Value::Object(m))
@@ -852,10 +803,524 @@ pub(super) async fn allow<R: Runner + 'static>(
     clippy::arithmetic_side_effects,
     clippy::shadow_unrelated,
     clippy::indexing_slicing,
+    clippy::unwrap_used,
     reason = "tests"
 )]
 mod tests {
+    use std::time::Duration;
+
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root};
+    use milkflint_ubus::testing::FakeUbusd;
+    use milkflint_ubus::{HandlerError, NO_ARGS, Object};
+
+    use super::super::RUNTIME;
+    use super::super::tests::{NOW, call, dns_server, put, read, router, seen, served};
     use super::*;
+    use crate::tests::full_flash;
+
+    const TABLE: &str = "/usr/sbin/nft -t list chain inet banIP _reject";
+    const SETS: &str = "/usr/sbin/nft -tj list sets table inet banIP";
+
+    fn sets(names: &[&str]) -> Output {
+        let sets: Value = names
+            .iter()
+            .map(|n| json!({ "set": { "name": n, "table": "banIP" } }))
+            .collect();
+        Output::ok(json!({ "nftables": sets }).to_string())
+    }
+
+    /// The home, an internet connection and one that is down.
+    fn networks() -> Object {
+        Object::new("network.interface").method("dump", NO_ARGS, |_: Call, (): ()| async move {
+            Ok::<Value, HandlerError>(json!({ "interface": [
+                { "interface": "lan", "up": true,
+                  "ipv4-address": [ { "address": "192.168.1.1", "mask": 24 } ],
+                  "dns-server": [ "192.168.1.1" ] },
+                { "interface": "wan", "up": true,
+                  "ipv4-address": [ { "address": "203.0.113.9", "mask": 24 } ],
+                  "ipv6-address": [ { "address": "2001:db8:9::1", "mask": 64 } ],
+                  "route": [
+                    { "target": "0.0.0.0", "mask": 0, "nexthop": "203.0.113.1" },
+                    { "target": "::", "mask": false, "nexthop": "fe80::1" },
+                    { "target": "0.0.0.0", "mask": 0, "nexthop": "0.0.0.0" },
+                    { "target": "10.0.0.0", "mask": 8, "nexthop": "203.0.113.2" },
+                    { "target": "10.1.0.0", "nexthop": "203.0.113.3" },
+                  ],
+                  "dns-server": [ "203.0.113.53" ] },
+                { "interface": "wan2", "up": false, "dns-server": [ "198.51.100.53" ] },
+            ] }))
+        })
+    }
+
+    /// A household as it is while its settings are open in two browsers.
+    fn household(d: &std::path::Path) {
+        put(
+            d,
+            "/etc/config/firewall",
+            "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\
+             config zone\n\toption name 'wan'\n\toption masq '1'\n\tlist network 'wan'\n",
+        );
+        put(
+            d,
+            "/etc/config/uhttpd",
+            "config uhttpd 'main'\n\tlist listen_http '0.0.0.0:8080'\n\tlist listen_http 'bad:port'\n\
+             \tlist listen_https '[::]:443'\n",
+        );
+        let connection = |local: &str, remote: &str, state: &str| {
+            format!(
+                "   3: {local} {remote} {state} 00000000:00000000 00:00000000 00000000     0        0 1\n"
+            )
+        };
+        put(
+            d,
+            "/proc/net/tcp",
+            &(connection("0101A8C0:1F90", "1401A8C0:D0C1", "01")
+                + &connection("0101A8C0:1F90", "1401A8C0:D0C2", "01")
+                // another service, one that is closing, the router itself
+                + &connection("0101A8C0:0016", "1501A8C0:D0C1", "01")
+                + &connection("0101A8C0:1F90", "1601A8C0:D0C1", "06")
+                + &connection("0100007F:1F90", "0100007F:D0C1", "01")),
+        );
+        put(
+            d,
+            "/proc/net/tcp6",
+            &connection(
+                "B80D0120000000000000000001000000:01BB",
+                "B80D0120000000000000000020000000:D0C1",
+                "01",
+            ),
+        );
+        put(
+            d,
+            "/proc/net/arp",
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.1.20     0x1         0x2         aa:bb:cc:00:00:20     *        br-lan\n\
+             192.168.1.21     0x1         0x0         00:00:00:00:00:00     *        br-lan\n",
+        );
+    }
+
+    const NEIGH: &str = "/sbin/ip -6 neigh show";
+
+    fn neigh() -> Output {
+        Output::ok(
+            "2001:db8::21 dev br-lan  FAILED\n\
+             2001:db8::20 dev br-lan lladdr aa:bb:cc:00:00:21 router REACHABLE\n",
+        )
+    }
+
+    async fn protected(banip: &Banip<FakeRunner>) -> Vec<String> {
+        let fake = FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(fake.path(), vec![networks()]);
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        banip
+            .protected_addresses(&bus)
+            .await
+            .iter()
+            .map(|p| {
+                let of = |k: &str| uc::template(p.get(k).or_else(|| p.get("mac")));
+                format!("{} {} {}", of("what"), of("address"), of("name"))
+            })
+            .collect()
+    }
+
+    /// Everything a blocklist entry must not reach, found in the router's
+    /// own settings and connections.
+    #[tokio::test]
+    async fn what_blocking_must_not_reach() {
+        let dir = router();
+        let d = dir.path();
+        household(d);
+        put(
+            d,
+            "/etc/config/dhcp",
+            "config dnsmasq\n\tlist server '/lan.example/10.0.0.53#53'\n\tlist server '127.0.0.1#5353'\n\
+             \tlist server '/local/'\n",
+        );
+        put(
+            d,
+            "/etc/config/milkflint",
+            "config dns 'dns'\n\tlist managed '9.9.9.9'\n\tlist managed 'ns.example#53'\n",
+        );
+        put(
+            d,
+            "/etc/config/dnsproxy",
+            "config dnsproxy 'servers'\n\tlist upstream 'https://ns.example/dns-query'\n\
+             \tlist upstream 'sdns://AgcAAAA'\n\tlist fallback 'tls://[2620:fe::fe]'\n",
+        );
+        put(
+            d,
+            "/etc/config/system",
+            "config timeserver 'ntp'\n\tlist server 'ns.example'\n\tlist server 'not_a_name'\n",
+        );
+        put(
+            d,
+            "/etc/apk/repositories.d/distfeeds.list",
+            "https://feed.example/x/packages.adb\n",
+        );
+        put(
+            d,
+            "/etc/apk/repositories.d/.old.list",
+            "https://old.example/\n",
+        );
+        put(
+            d,
+            "/etc/apk/repositories.d/notes.txt",
+            "https://txt.example/\n",
+        );
+        let runner = FakeRunner::new().answer(NEIGH, neigh());
+        let host = Host::new(Root::at(d), runner, FakeClock::new(NOW));
+        let mut banip = Banip::new(host);
+        banip.dns = Some(vec![dns_server(Some([192, 0, 2, 53])).await]);
+        assert_eq!(
+            protected(&banip).await,
+            [
+                "browser 192.168.1.20 aa:bb:cc:00:00:20",
+                "browser 2001:db8::20 aa:bb:cc:00:00:21",
+                "inside 192.168.1.0/24 lan",
+                "wan 203.0.113.9 wan",
+                "wan 2001:db8:9::1 wan",
+                "gateway 203.0.113.1 wan",
+                "gateway fe80::1 wan",
+                "dns 203.0.113.53 wan",
+                "dns 10.0.0.53 10.0.0.53",
+                "dns 9.9.9.9 9.9.9.9",
+                "dns 2620:fe::fe 2620:fe::fe",
+                // one name that is two things
+                "dns 192.0.2.53 ns.example",
+                "ntp 192.0.2.53 ns.example",
+                "feed 192.0.2.53 feed.example",
+            ]
+        );
+        // kept ten minutes, but the browsers are looked at each time
+        std::fs::remove_file(d.join("proc/net/tcp6")).unwrap();
+        let again = protected(&banip).await;
+        assert_eq!(again.len(), 13);
+        assert_eq!(again[0], "browser 192.168.1.20 aa:bb:cc:00:00:20");
+        assert_eq!(again[1], "inside 192.168.1.0/24 lan");
+    }
+
+    /// A device's MAC address blocks it whatever its address: this browser's,
+    /// or a range it is in, is refused, and so is the address given with one.
+    #[tokio::test]
+    async fn the_browsers_own_mac_address_is_a_lockout() {
+        let dir = router();
+        household(dir.path());
+        let mut runner = FakeRunner::new();
+        for _ in 0..7 {
+            runner = runner.answer(NEIGH, neigh());
+        }
+        let (_u, _s, client) = served(dir.path(), runner).await;
+        let block = |value: &str| {
+            let args = json!({ "list": "blocklist", "op": "add", "value": value });
+            call(&client, "entry", args)
+        };
+        let browser = json!({ "line": null, "what": "browser", "name": "192.168.1.20",
+                              "address": "aa:bb:cc:00:00:20" });
+        for mac in ["aa:bb:cc:00:00:20", "AA:BB:CC:00:00:2F/44"] {
+            let mut hit = browser.clone();
+            hit["entry"] = json!(mac.to_ascii_lowercase());
+            let r = block(mac).await;
+            assert_eq!(r["error"], "lockout", "{r}");
+            assert_eq!(r["lockouts"][0], hit);
+        }
+        let r = block("aa:bb:cc:00:00:99 192.168.1.20").await;
+        assert_eq!(
+            r["lockouts"],
+            json!([{ "entry": "aa:bb:cc:00:00:99 192.168.1.20", "line": null, "what": "browser",
+                     "name": "192.168.1.20", "address": "192.168.1.20" }])
+        );
+        for other in ["aa:bb:cc:00:00:99", "aa:bb:cc:00:00:3f/44"] {
+            assert_eq!(block(other).await["ok"], true, "{other}");
+        }
+        // a whole list checks its new lines
+        let list = |text: &str| {
+            let args = json!({ "list": "blocklist", "text": text });
+            call(&client, "list_set", args)
+        };
+        let r = list("aa:bb:cc:00:00:99\n192.168.0.0/16\n").await;
+        assert_eq!(
+            (&r["error"], &r["lockouts"][0]["line"]),
+            (&json!("lockout"), &json!(2))
+        );
+        let before = read(dir.path(), BLOCKLIST);
+        assert_eq!(before.lines().count(), 2, "{before}");
+        assert_eq!(list("aa:bb:cc:00:00:99\n").await["ok"], true);
+        assert_eq!(read(dir.path(), BLOCKLIST), "aa:bb:cc:00:00:99\n");
+    }
+
+    #[test]
+    fn mac_addresses_and_ranges() {
+        for (spec, target, covered) in [
+            ("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff", true),
+            ("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:fe", false),
+            ("aa:bb:cc:00:00:00/24", "aa:bb:cc:dd:ee:ff", true),
+            ("aa:bb:cc:00:00:00/25", "aa:bb:cc:dd:ee:ff", false),
+            ("aa:bb:cc:00:00:00/0", "11:22:33:44:55:66", true),
+            ("aa:bb:cc:dd:ee:ff/99", "aa:bb:cc:dd:ee:ff", true),
+            ("odd", "odd", true),
+            ("odd", "aa:bb:cc:dd:ee:ff", false),
+        ] {
+            assert_eq!(mac_matches(spec, target), covered, "{spec} {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_and_entries_that_are_refused() {
+        let dir = router();
+        let d = dir.path();
+        let (_u, _s, client) = served(d, FakeRunner::new()).await;
+        let error = |why: &str| json!({ "error": why });
+        let long = "1".repeat(201);
+        for (method, args, why) in [
+            ("list_get", json!({ "list": "other" }), error("list")),
+            (
+                "list_set",
+                json!({ "list": "other", "text": "" }),
+                error("list"),
+            ),
+            ("list_set", json!({ "list": "allowlist" }), error("text")),
+            (
+                "entry",
+                json!({ "op": "add", "value": "192.0.2.1" }),
+                error("list"),
+            ),
+            (
+                "entry",
+                json!({ "list": "allowlist", "op": "put", "value": "192.0.2.1" }),
+                error("op"),
+            ),
+            (
+                "entry",
+                json!({ "list": "allowlist", "op": "add", "value": long }),
+                error("value"),
+            ),
+            (
+                "entry",
+                json!({ "list": "allowlist", "op": "add", "value": "127.0.0.1" }),
+                json!({ "error": "value", "reason": "address" }),
+            ),
+            (
+                "entry",
+                json!({ "list": "allowlist", "op": "add", "value": "# a comment" }),
+                json!({ "error": "value", "reason": "comment" }),
+            ),
+            (
+                "unblock",
+                json!({ "address": "x.example" }),
+                error("address"),
+            ),
+            ("allow", json!({}), error("address")),
+        ] {
+            assert_eq!(
+                call(&client, method, args.clone()).await,
+                why,
+                "{method} {args}"
+            );
+        }
+        assert_eq!(read(d, ALLOWLIST), "");
+        assert_eq!(
+            call(
+                &client,
+                "entry",
+                json!({ "list": "allowlist", "op": "remove", "value": "192.0.2.1" })
+            )
+            .await,
+            json!({ "ok": true, "applied": false, "missing": true })
+        );
+        // not saved
+        for op in ["add", "remove"] {
+            put(d, ALLOWLIST, "192.0.2.1\n");
+            full_flash(&Root::at(d), ALLOWLIST);
+            let value = if op == "add" {
+                "192.0.2.2"
+            } else {
+                "192.0.2.1"
+            };
+            assert_eq!(
+                call(
+                    &client,
+                    "entry",
+                    json!({ "list": "allowlist", "op": op, "value": value })
+                )
+                .await,
+                error("write"),
+                "{op}"
+            );
+        }
+        let text = json!({ "list": "allowlist", "text": "192.0.2.3" });
+        assert_eq!(call(&client, "list_set", text).await, error("write"));
+        assert_eq!(read(d, ALLOWLIST), "192.0.2.1\n");
+    }
+
+    #[tokio::test]
+    async fn a_list_read() {
+        let dir = router();
+        let d = dir.path();
+        let (_u, _s, client) = served(d, FakeRunner::new()).await;
+        let get = || call(&client, "list_get", json!({ "list": "blocklist" }));
+        assert_eq!(
+            get().await,
+            json!({ "ok": true, "text": "", "size": 0, "too_big": false })
+        );
+        std::fs::write(d.join(&BLOCKLIST[1..]), b"192.0.2.1 # caf\xe9\n").unwrap();
+        assert_eq!(
+            get().await,
+            json!({ "ok": true, "text": "192.0.2.1 # caf\u{fffd}\n", "size": 17, "too_big": false })
+        );
+        put(d, BLOCKLIST, &"#".repeat(REPLY + 1));
+        assert_eq!(
+            get().await,
+            json!({ "ok": true, "text": "", "size": REPLY + 1, "too_big": true })
+        );
+    }
+
+    /// Unblocked: out of the file and out of the loaded set, with the feeds
+    /// that still have it named; allowed: on the allowlist too.
+    #[tokio::test]
+    async fn an_address_unblocked_and_always_allowed() {
+        let dir = router();
+        let d = dir.path();
+        put(d, RUNTIME, r#"{ "status": "active", "last_run": "one" }"#);
+        put(d, "/tmp/milkflint-banip/sets/.stamp", r#"{ "run": "one" }"#);
+        put(
+            d,
+            "/tmp/milkflint-banip/sets/debl.v4.tsv",
+            "192.0.2.0/24\t0\t\n",
+        );
+        let was = "192.0.2.7  # bad\n192.0.2.0/28\n198.51.100.1\n";
+        put(d, BLOCKLIST, was);
+        let set = "/usr/sbin/nft list set inet banIP blocklist.v4";
+        let listing = [
+            "table inet banIP {",
+            "\tset blocklist.v4 {",
+            "\t\telements = { 192.0.2.0/28 }",
+            "\t}",
+            "}",
+        ];
+        let batch = "/usr/sbin/nft -f -";
+        let mut runner = FakeRunner::new();
+        for _ in 0..2 {
+            runner = runner
+                .answer(TABLE, Output::ok(""))
+                .answer(SETS, sets(&["blocklist.v4", "allowlist.v4"]))
+                .answer(batch, Output::ok(""))
+                .answer(batch, Output::ok(""))
+                .stream("/usr/sbin/nft list set inet banIP allowlist.v4", &[])
+                .stream(set, &listing)
+                .answer(TABLE, Output::ok(""))
+                .answer(SETS, sets(&["blocklist.v4", "allowlist.v4"]));
+        }
+        let (_u, _s, client) = served(d, runner.clone()).await;
+        let unblocked = json!({
+            "ok": true, "applied": true, "added": 0, "removed": 2, "failed": 0,
+            "removed_lines": ["192.0.2.7", "192.0.2.0/28"], "removed_element": "192.0.2.0/28",
+            "still": ["debl.v4"],
+        });
+        let address = json!({ "address": "192.0.2.7" });
+        assert_eq!(call(&client, "unblock", address.clone()).await, unblocked);
+        assert_eq!(read(d, BLOCKLIST), "198.51.100.1\n");
+        let batches = |r: &FakeRunner| -> Vec<String> {
+            r.seen()
+                .iter()
+                .map(Cmd::stdin_text)
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        assert_eq!(
+            batches(&runner),
+            [
+                "destroy element inet banIP blocklist.v4 { 192.0.2.7 }\n\
+                 destroy element inet banIP blocklist.v4 { 192.0.2.0/28 }\n",
+                "destroy element inet banIP blocklist.v4 { 192.0.2.0/28 }\n",
+            ]
+        );
+        // one that is in no list
+        let r = call(&client, "unblock", json!({ "address": "2001:db8::7" })).await;
+        assert_eq!(
+            r,
+            json!({ "ok": true, "removed_lines": [], "removed_element": null, "still": [],
+                    "applied": false })
+        );
+
+        put(d, BLOCKLIST, was);
+        let mut allowed = unblocked;
+        allowed["allowed"] = json!(true);
+        assert_eq!(call(&client, "allow", address.clone()).await, allowed);
+        let line = format!(
+            "192.0.2.7{}# allowed on the banIP page 2026-11-29 ",
+            " ".repeat(36)
+        );
+        assert!(
+            read(d, ALLOWLIST).starts_with(&line),
+            "{}",
+            read(d, ALLOWLIST)
+        );
+        assert!(
+            batches(&runner)
+                .contains(&"add element inet banIP allowlist.v4 { 192.0.2.7 }\n".to_owned()),
+            "{:?}",
+            seen(&runner)
+        );
+
+        // with a comment of your own; and when it can't be put on the list
+        std::fs::remove_file(d.join(&ALLOWLIST[1..])).unwrap();
+        let args = json!({ "address": "192.0.2.7", "comment": "my server" });
+        assert_eq!(call(&client, "allow", args).await["allowed"], true);
+        assert!(read(d, ALLOWLIST).ends_with("# my server\n"));
+        std::fs::remove_file(d.join(&ALLOWLIST[1..])).unwrap();
+        full_flash(&Root::at(d), ALLOWLIST);
+        assert_eq!(
+            call(&client, "allow", address).await,
+            json!({ "error": "write" })
+        );
+    }
+
+    /// Refused, it is as if it hadn't been asked: neither unblocked and not
+    /// allowed, nor allowed and still blocked.
+    #[tokio::test]
+    async fn an_address_that_cannot_be_allowed_stays_blocked() {
+        let dir = router();
+        let d = dir.path();
+        put(d, BLOCKLIST, "192.0.2.7\n");
+        full_flash(&Root::at(d), ALLOWLIST);
+        let runner = FakeRunner::new();
+        let (_u, _s, client) = served(d, runner.clone()).await;
+        let r = call(&client, "allow", json!({ "address": "192.0.2.7" })).await;
+        assert_eq!(r, json!({ "error": "write" }));
+        assert_eq!(read(d, BLOCKLIST), "192.0.2.7\n");
+        assert_eq!(seen(&runner), Vec::<String>::new());
+
+        // in the list from before: it stays there
+        let dir = router();
+        let d = dir.path();
+        put(d, BLOCKLIST, "192.0.2.7\n");
+        put(d, ALLOWLIST, "192.0.2.7 # mine\n");
+        full_flash(&Root::at(d), BLOCKLIST);
+        let (_u, _s, client) = served(d, FakeRunner::new()).await;
+        let r = call(&client, "allow", json!({ "address": "192.0.2.7" })).await;
+        assert_eq!(r, json!({ "error": "write" }));
+        assert_eq!(read(d, ALLOWLIST), "192.0.2.7 # mine\n");
+    }
+
+    /// Unblocked in the firewall but not in the file, an address is blocked
+    /// again at the next start: said now, instead of "unblocked".
+    #[tokio::test]
+    async fn an_address_that_stays_in_the_file_is_not_said_to_be_unblocked() {
+        let dir = router();
+        put(dir.path(), BLOCKLIST, "192.0.2.7\n");
+        full_flash(&Root::at(dir.path()), BLOCKLIST);
+        let (_u, _s, client) = served(dir.path(), FakeRunner::new()).await;
+        for method in ["unblock", "allow"] {
+            let r = call(&client, method, json!({ "address": "192.0.2.7" })).await;
+            assert_eq!(r, json!({ "error": "write" }), "{method}");
+        }
+        assert_eq!(read(dir.path(), BLOCKLIST), "192.0.2.7\n");
+        assert_eq!(
+            read(dir.path(), ALLOWLIST),
+            "",
+            "allowed only once unblocked"
+        );
+    }
 
     #[test]
     fn hosts_of_servers() {
@@ -902,5 +1367,56 @@ mod tests {
             Some("2001:db8::1")
         );
         assert_eq!(hex_addr("zz"), None);
+    }
+
+    /// What was found counts for ten minutes, then it's looked for again; a
+    /// file that isn't ours to read counts for nothing.
+    #[tokio::test]
+    async fn protected_addresses_kept_for_a_while() {
+        let kept = |until: u64| {
+            json!({ "until": until, "list": [
+                { "address": "10.9.9.9", "what": "dns", "name": "dns.example" },
+            ] })
+            .to_string()
+        };
+        for (cached, first) in [
+            (kept(NOW + 1), "dns 10.9.9.9 dns.example"),
+            (kept(NOW), "inside 192.168.1.0/24 lan"),
+            ("[]".to_owned(), "inside 192.168.1.0/24 lan"),
+        ] {
+            let dir = router();
+            household(dir.path());
+            std::fs::remove_file(dir.path().join("proc/net/tcp")).unwrap();
+            std::fs::remove_file(dir.path().join("proc/net/tcp6")).unwrap();
+            put(dir.path(), PROTECTED, &cached);
+            let banip = Banip::new(Host::new(
+                Root::at(dir.path()),
+                FakeRunner::new(),
+                FakeClock::new(NOW),
+            ));
+            assert_eq!(protected(&banip).await[0], first, "{cached}");
+        }
+    }
+
+    /// A line out of a list leaves the others as they were written, notes
+    /// and all; the list saved whole checks only addresses.
+    #[tokio::test]
+    async fn a_line_taken_out() {
+        let dir = router();
+        let d = dir.path();
+        put(
+            d,
+            BLOCKLIST,
+            "# mine\n192.0.2.7   # bad\n\n198.51.100.1 # keep\n",
+        );
+        let (_u, _s, client) = served(d, FakeRunner::new()).await;
+        let out = json!({ "list": "blocklist", "op": "remove", "value": "192.0.2.7" });
+        let r = call(&client, "entry", out.clone()).await;
+        assert_eq!(r, json!({ "ok": true, "applied": false }));
+        assert_eq!(read(d, BLOCKLIST), "# mine\n\n198.51.100.1 # keep\n");
+        let r = call(&client, "entry", out).await;
+        assert_eq!(r, json!({ "ok": true, "applied": false, "missing": true }));
+        let text = json!({ "list": "blocklist", "text": "# yours\n\n192.0.2.9\n" });
+        assert_eq!(call(&client, "list_set", text).await["ok"], true);
     }
 }

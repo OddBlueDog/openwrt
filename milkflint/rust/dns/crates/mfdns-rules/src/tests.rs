@@ -288,6 +288,8 @@ fn adblock_lines_that_are_refused() {
             ("example.com#?#div:has(.ad)", &["skip cosmetic"]),
             ("example.com#$#body", &["skip cosmetic"]),
             ("@@example.com##.ad", &["skip cosmetic"]),
+            // A lone hash doesn't make a cosmetic rule.
+            ("||example.com^$unknown#fragment", &["skip option"]),
         ],
     );
 }
@@ -447,6 +449,15 @@ fn whole_top_level_names_only_in_a_list_of_them() {
                 ],
             ),
             ("||zip^$denyallow=", &["skip option"]),
+            // Never broaden a conditional rule or silently keep just
+            // the last exception list on a malformed line.
+            ("@@||zip^$denyallow=ok.zip", &["skip option"]),
+            (
+                "||zip^$denyallow=ok.zip,denyallow=more.zip",
+                &["skip option"],
+            ),
+            ("||zip^$dnstype=A,denyallow=ok.zip", &["skip option"]),
+            ("||zip^$denyallow=ok.zip,dnstype=A", &["skip option"]),
             // a rule switched off takes its exceptions with it
             (
                 "||zip^$badfilter,denyallow=fine.zip",
@@ -482,6 +493,20 @@ fn dnsmasq_lines() {
             (
                 "address=/a.example//b.example/#",
                 &["block subtree a.example", "block subtree b.example"],
+            ),
+            // to the usual servers: this list lets the name through
+            (
+                "server=/www.example.com/#",
+                &["exclude subtree www.example.com"],
+            ),
+            (
+                "local=/a.example/b.example/#",
+                &["exclude subtree a.example", "exclude subtree b.example"],
+            ),
+            ("server=/com/#", &["skip top-level"]),
+            (
+                "server=/example.com/0.0.0.0",
+                &["block subtree example.com"],
             ),
             ("address=/example.com/192.0.2.1", &["skip rewrite"]),
             ("server=/example.com/9.9.9.9", &["skip rewrite"]),
@@ -775,6 +800,7 @@ proptest! {
         prop_assert_eq!(read(&format!("||{name}^$dnsrewrite=ad-block.dns.adguard.com")), &subtree);
         prop_assert_eq!(read(&format!("*.{name}")), &descendants);
         prop_assert_eq!(read(&format!("address=/{name}/#")), &subtree);
+        prop_assert_eq!(read(&format!("server=/{name}/#")), [format!("exclude subtree {lower}")]);
         prop_assert_eq!(read(&format!("local-zone: \"{name}.\" always_null")), &subtree);
         prop_assert_eq!(read(&format!("*.{name} CNAME .")), &descendants);
         prop_assert_eq!(read_as(&name, COVERING), &subtree);

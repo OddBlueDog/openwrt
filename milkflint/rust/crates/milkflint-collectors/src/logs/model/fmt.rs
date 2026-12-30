@@ -178,6 +178,8 @@ mod tests {
         assert_eq!(fixed(2.5, 0), "2");
         assert_eq!(fixed(0.05, 1), "0.1");
         assert_eq!(fixed(f64::NAN, 0), "nan");
+        assert_eq!(fixed(f64::INFINITY, 0), "inf");
+        assert_eq!(fixed(f64::NEG_INFINITY, 0), "-inf");
         assert_eq!(format!("{}k", fixed(12345.0 / 1000.0, 1)), "12.3k");
         assert_eq!(int(3.99), 3);
         assert_eq!(int(-2.9), -2);

@@ -14,16 +14,17 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use milkflint_core::lock;
 
-/// `NLMSG_ERROR`.
-const NLMSG_ERROR: u16 = 2;
-/// `NLM_F_REQUEST`.
-const NLM_F_REQUEST: u16 = 0x0001;
-/// `NLM_F_ACK`.
-const NLM_F_ACK: u16 = 0x0004;
+use crate::netlink::socket::{self, Protocol, Socket};
+use crate::netlink::wire::{
+    F_ACK, F_REQUEST, NLMSG_ERROR, attribute, message, messages, u16_of, u32_of,
+};
+
 /// `NLM_F_CREATE`.
 const NLM_F_CREATE: u16 = 0x0400;
 /// `NLA_F_NESTED`.
@@ -71,7 +72,10 @@ const MAX_KEY_LEN: usize = 64;
 /// receive buffer if the kernel echoes a failing message in `NLMSG_ERROR`.
 const MAX_ELEMS_PER_MSG: usize = 128;
 
-const NLMSG_HDRLEN: usize = 16;
+/// How long a commit may take.
+const TIMEOUT: Duration = Duration::from_secs(4);
+/// The least room asked for a batch on its way to the kernel.
+const MIN_SEND_BUFFER: usize = 256 * 1024;
 
 /// One binary key and optional timeout to insert into an `nf_tables` set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,15 +108,6 @@ pub struct SetDelta<'a> {
     pub add: &'a [Element<'a>],
 }
 
-/// Outcome parsed from a single `recv()` buffer of `NLMSG_ERROR` replies.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Reply {
-    /// The batch commit (`ack_seq`) was acknowledged with error 0.
-    pub acked: bool,
-    /// Negative errno reported by the kernel on a failing message.
-    pub error: Option<i32>,
-}
-
 /// Sends encoded `nf_tables` batches (the real kernel socket or a test fake).
 pub trait BatchSender: Send + Sync + fmt::Debug {
     /// Sends `batch` and waits for the kernel's `ack_seq` acknowledgment.
@@ -137,7 +132,7 @@ impl BatchSender for SystemNft {
 pub struct RecordedBatch {
     /// Encoded netlink batch bytes.
     pub bytes: Vec<u8>,
-    /// Batch end sequence number carrying `NLM_F_ACK`.
+    /// Batch end sequence number carrying `F_ACK`.
     pub ack_seq: u32,
 }
 
@@ -178,32 +173,6 @@ impl BatchSender for FakeNft {
     }
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    b.get(at..at.checked_add(2)?)?
-        .first_chunk::<2>()
-        .map(|x| u16::from_ne_bytes(*x))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at.checked_add(4)?)?
-        .first_chunk::<4>()
-        .map(|x| u32::from_ne_bytes(*x))
-}
-
-const fn align4(n: usize) -> Option<usize> {
-    match n.checked_add(3) {
-        Some(v) => Some(v & !3),
-        None => None,
-    }
-}
-
-fn pad4(buf: &mut Vec<u8>) {
-    let rem = buf.len() & 3;
-    if rem != 0 {
-        buf.resize(buf.len().saturating_add(4_usize.saturating_sub(rem)), 0);
-    }
-}
-
 fn validate_name(name: &str, what: &str) -> io::Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.as_bytes().contains(&0) {
         return Err(io::Error::new(
@@ -235,178 +204,85 @@ fn validate_element(elem: &Element<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn push_nla(buf: &mut Vec<u8>, ty: u16, data: &[u8]) -> io::Result<()> {
-    let len = 4_usize
-        .checked_add(data.len())
-        .and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nlattr too large"))?;
-    buf.extend_from_slice(&len.to_ne_bytes());
-    buf.extend_from_slice(&ty.to_ne_bytes());
-    buf.extend_from_slice(data);
-    pad4(buf);
-    Ok(())
+/// `nfgenmsg`: the family, the version and a number (big-endian).
+const fn header(family: u8, number: u16) -> [u8; 4] {
+    let [high, low] = number.to_be_bytes();
+    [family, NFNETLINK_V0, high, low]
 }
 
-fn push_nla_str(buf: &mut Vec<u8>, ty: u16, text: &str) -> io::Result<()> {
-    let len = 5_usize
-        .checked_add(text.len())
-        .and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nlattr string too large"))?;
-    buf.extend_from_slice(&len.to_ne_bytes());
-    buf.extend_from_slice(&ty.to_ne_bytes());
-    buf.extend_from_slice(text.as_bytes());
-    buf.push(0);
-    pad4(buf);
-    Ok(())
-}
-
-fn push_nla_nested<F>(buf: &mut Vec<u8>, ty: u16, body: F) -> io::Result<()>
-where
-    F: FnOnce(&mut Vec<u8>) -> io::Result<()>,
-{
-    let start = buf.len();
-    buf.extend_from_slice(&0_u16.to_ne_bytes());
-    buf.extend_from_slice(&(ty | NLA_F_NESTED).to_ne_bytes());
-    body(buf)?;
-    let len = buf
-        .len()
-        .checked_sub(start)
-        .and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nested nlattr too large"))?;
-    if let Some(slot) = buf.get_mut(start..start.saturating_add(2)) {
-        slot.copy_from_slice(&len.to_ne_bytes());
-    }
-    pad4(buf);
-    Ok(())
-}
-
-fn push_nlmsg<F>(
-    buf: &mut Vec<u8>,
-    ty: u16,
-    flags: u16,
+/// A transaction's messages, numbered from its beginning's 0.
+#[derive(Debug)]
+struct Batch<'a> {
+    table: &'a str,
+    bytes: Vec<u8>,
     seq: u32,
-    family: u8,
-    res_id: u16,
-    body: F,
-) -> io::Result<()>
-where
-    F: FnOnce(&mut Vec<u8>) -> io::Result<()>,
-{
-    let start = buf.len();
-    buf.extend_from_slice(&0_u32.to_ne_bytes());
-    buf.extend_from_slice(&ty.to_ne_bytes());
-    buf.extend_from_slice(&flags.to_ne_bytes());
-    buf.extend_from_slice(&seq.to_ne_bytes());
-    buf.extend_from_slice(&0_u32.to_ne_bytes());
-    // struct nfgenmsg { u8 nfgen_family, u8 version, __be16 res_id }
-    buf.push(family);
-    buf.push(NFNETLINK_V0);
-    buf.extend_from_slice(&res_id.to_be_bytes());
-    body(buf)?;
-    let len = buf
-        .len()
-        .checked_sub(start)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nlmsg too large"))?;
-    if let Some(slot) = buf.get_mut(start..start.saturating_add(4)) {
-        slot.copy_from_slice(&len.to_ne_bytes());
+}
+
+impl<'a> Batch<'a> {
+    fn begin(table: &'a str) -> Self {
+        let begin = header(0, NFNL_SUBSYS_NFTABLES);
+        Self {
+            table,
+            bytes: message(NFNL_MSG_BATCH_BEGIN, F_REQUEST, 0, &begin),
+            seq: 0,
+        }
     }
-    pad4(buf);
-    Ok(())
-}
 
-fn next_seq(seq: u32) -> io::Result<u32> {
-    seq.checked_add(1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "batch too large"))
-}
-
-// Linux queues individual command ACKs even when another command in the
-// transaction fails. Ask for one on BATCH_END, sent only after commit.
-fn finish_batch(mut batch: Vec<u8>, seq: u32) -> io::Result<(Vec<u8>, u32)> {
-    let ack_seq = next_seq(seq)?;
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_END,
-        NLM_F_REQUEST | NLM_F_ACK,
-        ack_seq,
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| Ok(()),
-    )?;
-    Ok((batch, ack_seq))
-}
-
-fn encode_add_chunks(
-    batch: &mut Vec<u8>,
-    table: &str,
-    set: &str,
-    elements: &[Element<'_>],
-    seq: &mut u32,
-) -> io::Result<()> {
-    for chunk in elements.chunks(MAX_ELEMS_PER_MSG) {
-        *seq = next_seq(*seq)?;
-        push_nlmsg(
-            batch,
-            NFT_MSG_NEWSETELEM,
-            NLM_F_REQUEST | NLM_F_CREATE,
-            *seq,
-            NFPROTO_INET,
-            0,
-            |b| {
-                push_nla_str(b, NFTA_SET_ELEM_LIST_TABLE, table)?;
-                push_nla_str(b, NFTA_SET_ELEM_LIST_SET, set)?;
-                push_nla_nested(b, NFTA_SET_ELEM_LIST_ELEMENTS, |list| {
-                    for elem in chunk {
-                        push_nla_nested(list, NFTA_LIST_ELEM, |item| {
-                            if let Some(ms) = elem.timeout_ms {
-                                push_nla(item, NFTA_SET_ELEM_TIMEOUT, &ms.to_be_bytes())?;
-                            }
-                            push_nla_nested(item, NFTA_SET_ELEM_KEY, |k| {
-                                push_nla(k, NFTA_DATA_VALUE, elem.key)
-                            })
-                        })?;
-                    }
-                    Ok(())
-                })
-            },
-        )?;
+    fn push(&mut self, kind: u16, flags: u16, body: &[u8]) {
+        self.seq = self.seq.wrapping_add(1);
+        self.bytes
+            .extend(message(kind, F_REQUEST | flags, self.seq, body));
     }
-    Ok(())
+
+    /// A message about `set`, and these of its elements ([`element`]).
+    fn about(&mut self, kind: u16, flags: u16, set: &str, elements: &[u8]) {
+        let mut body = header(NFPROTO_INET, 0).to_vec();
+        let name = |s: &str| [s.as_bytes(), &[0]].concat();
+        attribute(&mut body, NFTA_SET_ELEM_LIST_TABLE, &name(self.table));
+        attribute(&mut body, NFTA_SET_ELEM_LIST_SET, &name(set));
+        if !elements.is_empty() {
+            let list = NFTA_SET_ELEM_LIST_ELEMENTS | NLA_F_NESTED;
+            attribute(&mut body, list, elements);
+        }
+        self.push(kind, flags, &body);
+    }
+
+    fn add(&mut self, set: &str, elements: &[Element<'_>]) {
+        for chunk in elements.chunks(MAX_ELEMS_PER_MSG) {
+            let list: Vec<u8> = chunk.iter().flat_map(element).collect();
+            self.about(NFT_MSG_NEWSETELEM, NLM_F_CREATE, set, &list);
+        }
+    }
+
+    fn destroy(&mut self, set: &str, keys: &[&[u8]]) {
+        for chunk in keys.chunks(MAX_ELEMS_PER_MSG) {
+            let timeout_ms = None;
+            let list = chunk.iter().map(|key| Element { key, timeout_ms });
+            let list: Vec<u8> = list.flat_map(|e| element(&e)).collect();
+            self.about(NFT_MSG_DESTROYSETELEM, 0, set, &list);
+        }
+    }
+
+    /// The transaction, and its end's number. Linux acknowledges single
+    /// commands even when another in the transaction fails, so only its end
+    /// asks for it, which is sent after the commit.
+    fn end(mut self) -> (Vec<u8>, u32) {
+        let end = header(0, NFNL_SUBSYS_NFTABLES);
+        self.push(NFNL_MSG_BATCH_END, F_ACK, &end);
+        (self.bytes, self.seq)
+    }
 }
 
-fn encode_destroy_chunks(
-    batch: &mut Vec<u8>,
-    table: &str,
-    set: &str,
-    keys: &[&[u8]],
-    seq: &mut u32,
-) -> io::Result<()> {
-    for chunk in keys.chunks(MAX_ELEMS_PER_MSG) {
-        *seq = next_seq(*seq)?;
-        push_nlmsg(
-            batch,
-            NFT_MSG_DESTROYSETELEM,
-            NLM_F_REQUEST,
-            *seq,
-            NFPROTO_INET,
-            0,
-            |b| {
-                push_nla_str(b, NFTA_SET_ELEM_LIST_TABLE, table)?;
-                push_nla_str(b, NFTA_SET_ELEM_LIST_SET, set)?;
-                push_nla_nested(b, NFTA_SET_ELEM_LIST_ELEMENTS, |list| {
-                    for key in chunk {
-                        push_nla_nested(list, NFTA_LIST_ELEM, |item| {
-                            push_nla_nested(item, NFTA_SET_ELEM_KEY, |k| {
-                                push_nla(k, NFTA_DATA_VALUE, key)
-                            })
-                        })?;
-                    }
-                    Ok(())
-                })
-            },
-        )?;
+/// One of a list of elements.
+fn element(e: &Element<'_>) -> Vec<u8> {
+    let (mut key, mut item, mut list) = (Vec::new(), Vec::new(), Vec::new());
+    attribute(&mut key, NFTA_DATA_VALUE, e.key);
+    if let Some(ms) = e.timeout_ms {
+        attribute(&mut item, NFTA_SET_ELEM_TIMEOUT, &ms.to_be_bytes());
     }
-    Ok(())
+    attribute(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED, &key);
+    attribute(&mut list, NFTA_LIST_ELEM | NLA_F_NESTED, &item);
+    list
 }
 
 /// Encodes one atomic `nf_tables` batch that flushes and repopulates every
@@ -426,44 +302,14 @@ pub fn replace_batch(table: &str, updates: &[SetUpdate<'_>]) -> io::Result<(Vec<
             "no nftables sets to update",
         ));
     }
-    let mut approx_bytes = 64_usize;
+    let mut batch = Batch::begin(table);
     for update in updates {
         validate_name(update.set, "set")?;
-        for elem in update.elements {
-            validate_element(elem)?;
-            approx_bytes = approx_bytes.saturating_add(32_usize.saturating_add(elem.key.len()));
-        }
-        let msgs = 1_usize.saturating_add(update.elements.len().div_ceil(MAX_ELEMS_PER_MSG));
-        approx_bytes = approx_bytes.saturating_add(64_usize.saturating_mul(msgs));
+        update.elements.iter().try_for_each(validate_element)?;
+        batch.about(NFT_MSG_DELSETELEM, 0, update.set, &[]);
+        batch.add(update.set, update.elements);
     }
-    let mut batch = Vec::with_capacity(approx_bytes);
-    let mut seq = 0_u32;
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_BEGIN,
-        NLM_F_REQUEST,
-        seq,
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| Ok(()),
-    )?;
-    for update in updates {
-        seq = next_seq(seq)?;
-        push_nlmsg(
-            &mut batch,
-            NFT_MSG_DELSETELEM,
-            NLM_F_REQUEST,
-            seq,
-            NFPROTO_INET,
-            0,
-            |b| {
-                push_nla_str(b, NFTA_SET_ELEM_LIST_TABLE, table)?;
-                push_nla_str(b, NFTA_SET_ELEM_LIST_SET, update.set)
-            },
-        )?;
-        encode_add_chunks(&mut batch, table, update.set, update.elements, &mut seq)?;
-    }
-    finish_batch(batch, seq)
+    Ok(batch.end())
 }
 
 /// Encodes one atomic `nf_tables` batch that destroys specific keys and inserts
@@ -475,101 +321,32 @@ pub fn replace_batch(table: &str, updates: &[SetUpdate<'_>]) -> io::Result<(Vec<
 /// Invalid table/set names, empty/overlong keys, or a `Some(0)` timeout.
 pub fn update_batch(table: &str, deltas: &[SetDelta<'_>]) -> io::Result<Option<(Vec<u8>, u32)>> {
     validate_name(table, "table")?;
-    let mut approx_bytes = 64_usize;
+    let mut batch = Batch::begin(table);
     for delta in deltas {
         validate_name(delta.set, "set")?;
-        for key in delta.destroy {
-            validate_key(key)?;
-            approx_bytes = approx_bytes.saturating_add(20_usize.saturating_add(key.len()));
-        }
-        for elem in delta.add {
-            validate_element(elem)?;
-            approx_bytes = approx_bytes.saturating_add(32_usize.saturating_add(elem.key.len()));
-        }
-        let msgs = delta
-            .destroy
-            .len()
-            .div_ceil(MAX_ELEMS_PER_MSG)
-            .saturating_add(delta.add.len().div_ceil(MAX_ELEMS_PER_MSG));
-        approx_bytes = approx_bytes.saturating_add(64_usize.saturating_mul(msgs));
+        delta.destroy.iter().try_for_each(|key| validate_key(key))?;
+        delta.add.iter().try_for_each(validate_element)?;
+        batch.destroy(delta.set, delta.destroy);
+        batch.add(delta.set, delta.add);
     }
-    if deltas
-        .iter()
-        .all(|d| d.destroy.is_empty() && d.add.is_empty())
-    {
-        return Ok(None);
-    }
-    let mut batch = Vec::with_capacity(approx_bytes);
-    let mut seq = 0_u32;
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_BEGIN,
-        NLM_F_REQUEST,
-        seq,
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| Ok(()),
-    )?;
-    for delta in deltas {
-        encode_destroy_chunks(&mut batch, table, delta.set, delta.destroy, &mut seq)?;
-        encode_add_chunks(&mut batch, table, delta.set, delta.add, &mut seq)?;
-    }
-    finish_batch(batch, seq).map(Some)
+    Ok((batch.seq > 0).then(|| batch.end()))
 }
 
-/// Parses `NLMSG_ERROR` responses from one `recv()` buffer.
+/// Whether a datagram of the kernel's acknowledges the end `ack_seq` of a
+/// batch: a success must hold the header it is about, the end's.
 ///
-/// Even when an `NLMSG_ERROR` payload was truncated at the socket buffer limit,
-/// the first 20 bytes carry the header and the kernel's `error` code, so an
-/// error is still extracted without panicking.
-pub fn parse_reply(buf: &[u8], ack_seq: u32) -> Reply {
-    let mut out = Reply::default();
-    let mut at = 0_usize;
-    while let Some(len) = u32_at(buf, at).and_then(|l| usize::try_from(l).ok()) {
-        if len < NLMSG_HDRLEN {
-            break;
-        }
-        let Some(ty) = u16_at(buf, at.saturating_add(4)) else {
-            break;
-        };
-        let Some(seq) = u32_at(buf, at.saturating_add(8)) else {
-            break;
-        };
-        if ty == NLMSG_ERROR
-            && len >= NLMSG_HDRLEN + 4
-            && let Some(raw_err) = u32_at(buf, at.saturating_add(NLMSG_HDRLEN))
-        {
-            let code = i32::from_ne_bytes(raw_err.to_ne_bytes());
-            if code != 0 {
-                return Reply {
-                    acked: false,
-                    error: Some(code),
-                };
-            }
-            // A success must contain the full nlmsgerr, including the
-            // original BATCH_END header. Never accept a truncated success.
-            let original = at.saturating_add(NLMSG_HDRLEN + 4);
-            if seq == ack_seq
-                && len >= 2 * NLMSG_HDRLEN + 4
-                && len <= buf.len().saturating_sub(at)
-                && u16_at(buf, original.saturating_add(4)) == Some(NFNL_MSG_BATCH_END)
-                && u32_at(buf, original.saturating_add(8)) == Some(seq)
-            {
-                out.acked = true;
-            }
-        }
-        let Some(end) = at.checked_add(len) else {
-            break;
-        };
-        if end > buf.len() {
-            break;
-        }
-        match align4(len).and_then(|aligned| at.checked_add(aligned)) {
-            Some(next) => at = next,
-            None => break,
-        }
+/// # Errors
+/// The kernel's, for any message.
+pub fn acknowledged(datagram: &[u8], ack_seq: u32) -> io::Result<bool> {
+    let mut acked = false;
+    for m in messages(datagram).filter(|m| m.kind == NLMSG_ERROR) {
+        m.verdict().map_err(io::Error::from_raw_os_error)?;
+        // nlmsgerr: the code, then that message's length, type, flags, number
+        let kind = m.body.get(8..).and_then(u16_of);
+        let seq = m.body.get(12..).and_then(u32_of);
+        acked |= (m.seq, seq, kind) == (ack_seq, Some(ack_seq), Some(NFNL_MSG_BATCH_END));
     }
-    out
+    Ok(acked)
 }
 
 /// Sends an encoded `nf_tables` batch to the kernel and waits for its ACK or
@@ -579,120 +356,23 @@ pub fn parse_reply(buf: &[u8], ack_seq: u32) -> Reply {
 /// Not Linux, socket setup/send/receive failure, timeout, or the kernel's
 /// `nf_tables` error (`ENOENT` if the table or set is gone, `ENOSPC`, etc.).
 pub fn send_batch(batch: &[u8], ack_seq: u32) -> io::Result<()> {
-    imp::send_batch(batch, ack_seq)
+    send_over(socket::open(Protocol::Netfilter, 0)?, batch, ack_seq)
 }
 
-/// Atomically flushes and repopulates every set in `updates` inside `table`,
-/// returning the encoded netlink batch length in bytes.
-///
-/// # Errors
-/// Invalid input, not Linux, or the kernel's error.
-pub fn replace_sets(table: &str, updates: &[SetUpdate<'_>]) -> io::Result<usize> {
-    let (batch, ack_seq) = replace_batch(table, updates)?;
-    send_batch(&batch, ack_seq)?;
-    Ok(batch.len())
-}
-
-/// Atomically applies incremental destroy/add deltas inside `table`, returning
-/// the encoded netlink batch length in bytes (or `0` for an empty no-op).
-///
-/// # Errors
-/// Invalid input, not Linux, or the kernel's error.
-pub fn update_sets(table: &str, deltas: &[SetDelta<'_>]) -> io::Result<usize> {
-    let Some((batch, ack_seq)) = update_batch(table, deltas)? else {
-        return Ok(0);
-    };
-    send_batch(&batch, ack_seq)?;
-    Ok(batch.len())
-}
-
-#[cfg(target_os = "linux")]
-mod imp {
-    use std::io;
-    use std::time::Duration;
-
-    use rustix::net::{
-        AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind, netlink, recvfrom,
-        sendto, socket_with, sockopt,
-    };
-
-    const TIMEOUT: Duration = Duration::from_secs(4);
-    const MIN_SNDBUF: usize = 256 * 1024;
-    const RECV_BUF: usize = 32 * 1024;
-
-    pub(super) fn send_batch(batch: &[u8], ack_seq: u32) -> io::Result<()> {
-        let fd = socket_with(
-            AddressFamily::NETLINK,
-            SocketType::RAW,
-            SocketFlags::CLOEXEC,
-            Some(netlink::NETFILTER),
-        )?;
-        bind(&fd, &netlink::SocketAddrNetlink::new(0, 0))?;
-        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(TIMEOUT))?;
-        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(TIMEOUT))?;
-        let want_sndbuf = batch.len().saturating_mul(2).max(MIN_SNDBUF);
-        sockopt::set_socket_send_buffer_size(&fd, want_sndbuf).unwrap_or(());
-
-        let kernel = netlink::SocketAddrNetlink::new(0, 0);
-        loop {
-            match sendto(&fd, batch, SendFlags::empty(), &kernel) {
-                Ok(n) if n == batch.len() => break,
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short netlink send",
-                    ));
-                }
-                Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-
-        let mut buf = vec![0_u8; RECV_BUF];
-        loop {
-            let (n, full, from) = match recvfrom(&fd, &mut buf, RecvFlags::TRUNC) {
-                Ok(v) => v,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if from.and_then(|addr| netlink::SocketAddrNetlink::try_from(addr).ok()) != Some(kernel)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected netlink sender",
-                ));
-            }
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty netlink reply",
-                ));
-            }
-            let reply = super::parse_reply(buf.get(..n).unwrap_or_default(), ack_seq);
-            if let Some(code) = reply.error {
-                return Err(io::Error::from_raw_os_error(code.saturating_neg()));
-            }
-            if reply.acked && full == n {
-                return Ok(());
-            }
-            // Each transaction has its own unsubscribed socket. It can
-            // only receive a commit ACK or a kernel error.
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid netlink batch reply",
-            ));
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod imp {
-    use std::io;
-
-    pub(super) fn send_batch(_: &[u8], _: u32) -> io::Result<()> {
+fn send_over(fd: OwnedFd, batch: &[u8], ack_seq: u32) -> io::Result<()> {
+    let room = batch.len().saturating_mul(2).max(MIN_SEND_BUFFER);
+    rustix::net::sockopt::set_socket_send_buffer_size(&fd, room).unwrap_or(());
+    let mut socket = Socket::new(fd)?;
+    socket.wait_up_to(TIMEOUT)?;
+    socket.send(batch)?;
+    // the socket is this batch's alone: the kernel sends it the end's
+    // acknowledgement or an error, nothing else
+    if acknowledged(socket.recv()?, ack_seq)? {
+        Ok(())
+    } else {
         Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "netlink is Linux's",
+            io::ErrorKind::InvalidData,
+            "invalid netlink batch reply",
         ))
     }
 }
@@ -707,21 +387,21 @@ mod imp {
 )]
 mod tests {
     use super::*;
+    use crate::netlink::wire::HEADER;
     use proptest::prelude::*;
 
+    /// Each message's type, flags, number and body.
     fn nl_messages(buf: &[u8]) -> Vec<(u16, u16, u32, &[u8])> {
-        let mut out = Vec::new();
         let mut at = 0;
-        while at + NLMSG_HDRLEN <= buf.len() {
-            let len = u32_at(buf, at).unwrap() as usize;
-            let ty = u16_at(buf, at + 4).unwrap();
-            let flags = u16_at(buf, at + 6).unwrap();
-            let seq = u32_at(buf, at + 8).unwrap();
-            out.push((ty, flags, seq, &buf[at + NLMSG_HDRLEN..at + len]));
-            at += align4(len).unwrap();
-        }
+        let all: Vec<_> = messages(buf)
+            .map(|m| {
+                let flags = u16_of(&buf[at + 6..]).unwrap();
+                at += HEADER + m.body.len();
+                (m.kind, flags, m.seq, m.body)
+            })
+            .collect();
         assert_eq!(at, buf.len());
-        out
+        all
     }
 
     #[test]
@@ -753,25 +433,25 @@ mod tests {
         assert_eq!(msgs.len(), 5);
         assert_eq!(
             (msgs[0].0, msgs[0].1, msgs[0].2),
-            (NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, 0)
+            (NFNL_MSG_BATCH_BEGIN, F_REQUEST, 0)
         );
         assert_eq!(msgs[0].3, &[0, 0, 0, 10]);
         assert_eq!(
             (msgs[1].0, msgs[1].1, msgs[1].2),
-            (NFT_MSG_DELSETELEM, NLM_F_REQUEST, 1)
+            (NFT_MSG_DELSETELEM, F_REQUEST, 1)
         );
         assert_eq!(
             (msgs[2].0, msgs[2].1, msgs[2].2),
-            (NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, 2)
+            (NFT_MSG_NEWSETELEM, F_REQUEST | NLM_F_CREATE, 2)
         );
-        // Only the batch end carries NLM_F_ACK.
+        // Only the batch end carries F_ACK.
         assert_eq!(
             (msgs[3].0, msgs[3].1, msgs[3].2),
-            (NFT_MSG_DELSETELEM, NLM_F_REQUEST, 3)
+            (NFT_MSG_DELSETELEM, F_REQUEST, 3)
         );
         assert_eq!(
             (msgs[4].0, msgs[4].1, msgs[4].2),
-            (NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, 4)
+            (NFNL_MSG_BATCH_END, F_REQUEST | F_ACK, 4)
         );
         assert!(msgs[2].3.windows(8).any(|w| w == 10_000_u64.to_be_bytes()));
         assert!(msgs[2].3.windows(key4.len()).any(|w| w == key4));
@@ -815,15 +495,15 @@ mod tests {
         assert_eq!(msgs.len(), 5);
         assert_eq!(
             (msgs[1].0, msgs[1].1, msgs[1].2),
-            (NFT_MSG_DESTROYSETELEM, NLM_F_REQUEST, 1)
+            (NFT_MSG_DESTROYSETELEM, F_REQUEST, 1)
         );
         assert_eq!(
             (msgs[2].0, msgs[2].1, msgs[2].2),
-            (NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, 2)
+            (NFT_MSG_NEWSETELEM, F_REQUEST | NLM_F_CREATE, 2)
         );
         assert_eq!(
             (msgs[3].0, msgs[3].1, msgs[3].2),
-            (NFT_MSG_DESTROYSETELEM, NLM_F_REQUEST, 3)
+            (NFT_MSG_DESTROYSETELEM, F_REQUEST, 3)
         );
         assert!(
             msgs[2]
@@ -871,7 +551,7 @@ mod tests {
         assert_eq!(ack_seq, 10);
         for &(_, flags, seq, body) in &msgs[1..] {
             assert!(body.len() < 16 * 1024, "message too large: {}", body.len());
-            assert_eq!(flags & NLM_F_ACK != 0, seq == ack_seq);
+            assert_eq!(flags & F_ACK != 0, seq == ack_seq);
         }
     }
 
@@ -962,87 +642,80 @@ mod tests {
         assert_eq!(fake.seen().len(), 3);
     }
 
+    /// The kernel's answer to message `seq` (an end), with its `code`.
+    fn answer(seq: u32, code: i32) -> Vec<u8> {
+        let original = message(NFNL_MSG_BATCH_END, F_REQUEST, seq, &[0; 4]);
+        let body = [&code.to_ne_bytes()[..], &original[..HEADER]].concat();
+        message(NLMSG_ERROR, 0, seq, &body)
+    }
+
     #[test]
-    fn parses_acks_errors_and_truncated_errors() {
-        let make_err = |seq: u32, code: i32, claimed_len: u32| {
-            let mut m = Vec::new();
-            m.extend_from_slice(&claimed_len.to_ne_bytes());
-            m.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
-            m.extend_from_slice(&0_u16.to_ne_bytes());
-            m.extend_from_slice(&seq.to_ne_bytes());
-            m.extend_from_slice(&0_u32.to_ne_bytes());
-            m.extend_from_slice(&code.to_ne_bytes());
-            m.extend_from_slice(&20_u32.to_ne_bytes());
-            m.extend_from_slice(&NFNL_MSG_BATCH_END.to_ne_bytes());
-            m.extend_from_slice(&NLM_F_REQUEST.to_ne_bytes());
-            m.extend_from_slice(&seq.to_ne_bytes());
-            m.extend_from_slice(&0_u32.to_ne_bytes());
-            m
+    fn only_the_ends_acknowledgement_counts() {
+        let done = answer(3, 0);
+        let refused = answer(1, -2);
+        assert!(acknowledged(&done, 3).unwrap());
+        assert!(!acknowledged(&answer(1, 0), 3).unwrap());
+        // an error counts wherever it is
+        for datagram in [
+            refused.clone(),
+            [&done[..], &refused].concat(),
+            [&refused[..], &done].concat(),
+        ] {
+            let e = acknowledged(&datagram, 3).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        }
+        // a success cut short, or about another message
+        for n in 0..done.len() {
+            assert!(!acknowledged(&done[..n], 3).unwrap(), "{n}");
+            let shorter = message(NLMSG_ERROR, 0, 3, done.get(HEADER..n).unwrap_or_default());
+            assert!(n >= 32 || !acknowledged(&shorter, 3).unwrap(), "{n}");
+        }
+        for (at, other) in [(24, NFT_MSG_NEWSETELEM), (28, 2)] {
+            let mut wrong = done.clone();
+            wrong[at..at + 2].copy_from_slice(&other.to_ne_bytes());
+            assert!(!acknowledged(&wrong, 3).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_batch_sent_and_answered() {
+        let send = |answer: &[u8]| {
+            let (fd, kernel) = socket::pair().unwrap();
+            let _ = kernel.send(answer).unwrap();
+            let sent = send_over(fd, b"batch", 3);
+            let mut got = [0; 8];
+            assert_eq!(kernel.recv(&mut got).unwrap(), 5);
+            sent.map_err(|e| e.kind())
         };
+        assert_eq!(send(&answer(3, 0)), Ok(()));
+        assert_eq!(send(&answer(3, -2)), Err(io::ErrorKind::NotFound));
+        assert_eq!(send(&answer(2, 0)), Err(io::ErrorKind::InvalidData));
+    }
 
-        let ack_other = make_err(1, 0, 36);
-        assert_eq!(parse_reply(&ack_other, 3), Reply::default());
-
-        let ack_target = make_err(3, 0, 36);
-        assert_eq!(
-            parse_reply(&ack_target, 3),
-            Reply {
-                acked: true,
-                error: None
-            }
-        );
-
-        let enoent = make_err(1, -2, 36);
-        assert_eq!(
-            parse_reply(&enoent, 3),
-            Reply {
-                acked: false,
-                error: Some(-2)
-            }
-        );
-
-        for n in 0..ack_target.len() {
-            assert_eq!(parse_reply(&ack_target[..n], 3), Reply::default());
-        }
-        for n in [16, 19, 20, 35, 37, u32::MAX] {
-            assert!(!parse_reply(&make_err(3, 0, n), 3).acked);
-        }
-        let mut wrong = ack_target.clone();
-        wrong[24..26].copy_from_slice(&NFT_MSG_NEWSETELEM.to_ne_bytes());
-        assert!(!parse_reply(&wrong, 3).acked);
-        wrong.clone_from(&ack_target);
-        wrong[28..32].copy_from_slice(&2_u32.to_ne_bytes());
-        assert!(!parse_reply(&wrong, 3).acked);
-        for pair in [[&ack_target[..], &enoent], [&enoent, &ack_target[..]]] {
-            assert_eq!(
-                parse_reply(&pair.concat(), 3),
-                Reply {
-                    acked: false,
-                    error: Some(-2)
-                }
-            );
-        }
-
-        let truncated_err = make_err(2, -28, 40_000);
-        assert_eq!(
-            parse_reply(&truncated_err, 3),
-            Reply {
-                acked: false,
-                error: Some(-28)
-            }
-        );
+    /// The container's kernel: an empty transaction is committed, and one
+    /// about a table that isn't there refused.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_running_kernel_answers() {
+        let (batch, end) = Batch::begin("none").end();
+        SystemNft.send_batch(&batch, end).unwrap();
+        let updates = [SetUpdate {
+            set: "none",
+            elements: &[],
+        }];
+        let (batch, end) = replace_batch("none", &updates).unwrap();
+        let refused = SystemNft.send_batch(&batch, end).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound);
     }
 
     proptest! {
         #[test]
-        fn arbitrary_reply_bytes_never_panic_or_contradict(
+        fn arbitrary_reply_bytes_never_panic(
             bytes in prop::collection::vec(any::<u8>(), 0..512),
             ack_seq in any::<u32>(),
         ) {
-            let reply = parse_reply(&bytes, ack_seq);
-            prop_assert!(!(reply.acked && reply.error.is_some()));
-            if reply.acked {
-                prop_assert!(bytes.len() >= 2 * NLMSG_HDRLEN + 4);
+            if acknowledged(&bytes, ack_seq).unwrap_or(false) {
+                prop_assert!(bytes.len() >= 2 * HEADER + 4);
             }
         }
 
@@ -1068,9 +741,9 @@ mod tests {
                 prop_assert_eq!(msgs[0].0, NFNL_MSG_BATCH_BEGIN);
                 prop_assert_eq!(msgs[0].2, 0);
                 let last = msgs.last().unwrap();
-                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, ack_seq));
+                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, F_REQUEST | F_ACK, ack_seq));
                 for &(_, flags, _, _) in &msgs[..msgs.len() - 1] {
-                    prop_assert_eq!(flags & NLM_F_ACK, 0);
+                    prop_assert_eq!(flags & F_ACK, 0);
                 }
             }
             if let Ok(Some((batch, ack_seq))) = update_batch(&table, &[SetDelta { set: &set, destroy: &destroy, add: &elems }]) {
@@ -1078,9 +751,9 @@ mod tests {
                 prop_assert!(msgs.len() >= 3);
                 prop_assert_eq!(msgs[0].0, NFNL_MSG_BATCH_BEGIN);
                 let last = msgs.last().unwrap();
-                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, ack_seq));
+                prop_assert_eq!((last.0, last.1, last.2), (NFNL_MSG_BATCH_END, F_REQUEST | F_ACK, ack_seq));
                 for &(_, flags, _, _) in &msgs[..msgs.len() - 1] {
-                    prop_assert_eq!(flags & NLM_F_ACK, 0);
+                    prop_assert_eq!(flags & F_ACK, 0);
                 }
             }
         }

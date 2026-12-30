@@ -1,6 +1,8 @@
 //! `milkflint.logs`' rules: which lines a read gives, how many fit in one
 //! ubus reply, the crash reports and the memory errors KFENCE caught.
 
+use std::collections::VecDeque;
+
 use super::lines::has;
 
 /// The bytes of lines a reply holds at most.
@@ -99,40 +101,60 @@ pub fn crash_heading(file: &str, recorded: &str) -> String {
     format!("---- {file}: {what}, recorded {recorded} ----")
 }
 
-/// How many lines of a kernel log name a KFENCE report (`grep -c`).
-pub fn kfence_count(log: &[u8]) -> usize {
-    log.split(|b| *b == b'\n')
-        .filter(|l| has(l, KFENCE))
-        .count()
+/// KFENCE's reports in a kernel log, taken from its lines as they go by:
+/// a kept log can be 100 MB, and is never in memory whole.
+#[derive(Debug, Default)]
+pub struct Reports {
+    count: usize,
+    /// The last `keep` lines of them, each report under `heading`.
+    lines: VecDeque<Vec<u8>>,
+    keep: usize,
+    heading: String,
+    /// The most lines the report that's being read still has.
+    left: u32,
 }
 
-/// Each KFENCE report whole, under a heading.
-///
-/// The lines the ucode plugin's awk printed (`/BUG: KFENCE: / { print "@@"; p = 200 } p > 0 { print;
-/// p-- } p > 0 && /====================$/ { p = 0 }`), the `@@` marks
-/// replaced by `heading`, empty lines left out.
-pub fn kfence_reports<'a>(
-    lines: impl IntoIterator<Item = &'a [u8]>,
-    heading: &str,
-) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut p = 0_u32;
-    for line in lines {
-        if has(line, KFENCE) {
-            out.push(heading.as_bytes().to_vec());
-            p = 200;
-        }
-        if p > 0 {
-            if !line.is_empty() {
-                out.push(line.to_vec());
-            }
-            p = p.saturating_sub(1);
-        }
-        if p > 0 && line.ends_with(b"====================") {
-            p = 0;
+impl Reports {
+    /// None yet; their last `keep` lines are kept.
+    pub fn new(heading: String, keep: usize) -> Self {
+        Self {
+            keep,
+            heading,
+            ..Self::default()
         }
     }
-    out
+
+    /// The log's next line. A report goes from the line that names it to
+    /// the next row of `=`s, 200 lines at most (as the ucode plugin's awk
+    /// had it).
+    pub fn line(&mut self, line: &[u8]) {
+        if has(line, KFENCE) {
+            self.count = self.count.saturating_add(1);
+            self.left = 200;
+            self.lines.push_back(self.heading.clone().into_bytes());
+        }
+        if self.left > 0 {
+            self.left = if line.ends_with(b"====================") {
+                0
+            } else {
+                self.left.saturating_sub(1)
+            };
+            self.lines.push_back(line.to_vec());
+        }
+        while self.lines.len() > self.keep {
+            drop(self.lines.pop_front());
+        }
+    }
+
+    /// How many reports there were.
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The lines kept.
+    pub fn into_lines(self) -> VecDeque<Vec<u8>> {
+        self.lines
+    }
 }
 
 /// Whether KFENCE is watching allocations now (its debugfs stats'
@@ -212,13 +234,18 @@ mod tests {
             ["console-ramoops-0", "dmesg-ramoops-0", "dmesg-ramoops-1"]
         );
         let log = b"x\n[ 1.0] ==================================================================\n[ 1.0] BUG: KFENCE: use-after-free read in f+0x10/0x20\n[ 1.0] Use-after-free read at 0x0 (in kfence-#7):\n\n[ 1.0] f+0x10/0x20\n[ 1.0] ==================================================================\n[ 2.0] after\n";
-        assert_eq!(kfence_count(log), 1);
-        let body = log.strip_suffix(b"\n").unwrap_or(log);
-        let got = kfence_reports(body.split(|b| *b == b'\n'), "@@");
-        let got: Vec<String> = got
-            .iter()
-            .map(|l| String::from_utf8_lossy(l).into_owned())
-            .collect();
+        let reports = |log: &[u8], keep: usize| {
+            let mut r = Reports::new("@@".into(), keep);
+            nonempty(log).for_each(|l| r.line(l));
+            let lines: Vec<String> = r
+                .lines
+                .iter()
+                .map(|l| String::from_utf8_lossy(l).into_owned())
+                .collect();
+            (r.count(), lines)
+        };
+        let (count, got) = reports(log, 100);
+        assert_eq!(count, 1);
         assert_eq!(
             got,
             [
@@ -229,12 +256,28 @@ mod tests {
                 "[ 1.0] =================================================================="
             ]
         );
+        // only the last lines are kept, or none; every report counts
+        assert_eq!(reports(log, 2).1, got[3..]);
+        let twice = [log.as_slice(), log].concat();
+        assert_eq!(reports(&twice, 0), (2, Vec::new()));
+        // one whose end was cut off: 200 lines of it
+        let cut = [b"BUG: KFENCE: x\n".as_slice(), &b"y\n".repeat(500)].concat();
+        assert_eq!(reports(&cut, 1000).1.len(), 201);
         assert_eq!(
             kfence_enabled(b"enabled: 1\ncurrently allocated: 3\n"),
             Some(true)
         );
         assert_eq!(kfence_enabled(b"x: 1\nenabled: 0\n"), Some(false));
         assert_eq!(kfence_enabled(b"xenabled: 1\n"), None);
+        assert_eq!(kfence_enabled(b"enabled: ?\nenabled: 1\n"), Some(true));
+        assert_eq!(
+            crash_heading("dmesg-ramoops-0", "Monday"),
+            "---- dmesg-ramoops-0: the kernel log of a crash, recorded Monday ----"
+        );
+        assert_eq!(
+            crash_heading("console-ramoops-0", "Monday"),
+            "---- console-ramoops-0: the console up to the last restart, recorded Monday ----"
+        );
         assert_eq!(kfence_enabled(b""), None);
     }
 
@@ -242,8 +285,6 @@ mod tests {
         #[test]
         fn never_panic(bytes in prop::collection::vec(any::<u8>(), 0..400), n in 0_usize..20) {
             let _ = tail(&bytes, n);
-            let _ = kfence_reports(bytes.split(|b| *b == b'\n'), "h");
-            let _ = kfence_count(&bytes);
             let _ = kfence_enabled(&bytes);
         }
     }

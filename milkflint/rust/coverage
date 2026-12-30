@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Line coverage of the code that ships: built for the router's target, the
+tests run in a throwaway Linux container (Docker, the image alpine:3, no
+network), so what only Linux has is run and counted and the stand-ins for a Mac
+aren't. Test files and #[cfg(test)] items (all(test, ...) too) are left out, as
+counting them makes a crate look better covered than it is.
+
+  rust/coverage                     each crate of this workspace
+  rust/coverage -p milkflint-sys    one crate, by its own tests, with the lines
+                                    no test runs (several -p: each of them)
+  rust/coverage --dns               the DNS filter's workspace (with -p too)
+  rust/coverage --min 98            fails when a crate is under 98%
+  rust/coverage --lcov FILE         reads a report instead of running the tests
+  rust/coverage --run               only runs the tests there, without counting
+
+A test sees MILKFLINT_LINUX set in the container: one that would change the
+system it runs on asks for that first. It is root there, with a loopback of its
+own that has 127.0.0.0/8, fd53::1, fd53::2, fe80::1 and fe80::2, and with a
+link whose two ends are the devices near (192.0.2.1) and far (192.0.2.2).
+"""
+import argparse, collections, os, pathlib, re, subprocess, sys, tempfile
+
+# what can hold a brace that isn't one, then the brackets and semicolons
+TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|' r"'(?:\\.|[^'\\])'|[][(){};]", re.S)
+DEPTH = dict.fromkeys("([{", 1) | dict.fromkeys(")]}", -1)
+# test by itself, or among what all(...) asks for: any(test, ...) may ship
+TEST_ONLY = re.compile(r"^[ \t]*#\[cfg\((?:test|all\((?:(?:[^()]|\([^()]*\))*,)?\s*test\s*(?:,[^]]*)?\))\)\]", re.M)
+TARGET = "aarch64-unknown-linux-musl"
+TEST_FILE = re.compile(r"/(tests|examples|benches)/|/(\w+_)?tests\.rs$")
+
+
+def test_lines(text):
+    """The lines of the items under #[cfg(test)], or an all(...) that has it."""
+    lines = set()
+    for start in TEST_ONLY.finditer(text):
+        depth = 0
+        for token in TOKEN.finditer(text, start.end()):
+            depth += DEPTH.get(token[0], 0)
+            # below 0 it was a field or an arm: what holds it ends here
+            if depth < 0 or (depth == 0 and token[0] in "};"):
+                first, last = (text.count("\n", 0, at) + 1 for at in (start.start(), token.end()))
+                lines.update(range(first, last + 1))
+                break
+    return lines
+
+
+def read(report):
+    """{file: {line: times run}}, without the test code."""
+    files, path, skip = {}, None, None
+    for record in pathlib.Path(report).read_text().splitlines():
+        if record.startswith("SF:"):
+            if path is not None:
+                sys.exit(f"error: incomplete coverage record for {path}")
+            # A checkout or a temporary directory can be reached through a symlink.
+            path = str(pathlib.Path(record[3:]).resolve())
+            skip = None if TEST_FILE.search(path) else test_lines(pathlib.Path(path).read_text())
+            hits = files.setdefault(path, {}) if skip is not None else {}
+        elif record == "end_of_record":
+            path = skip = None
+        elif record.startswith("DA:") and skip is not None:
+            line, times = map(int, record[3:].split(",")[:2])
+            if line not in skip:
+                hits[line] = max(times, hits.get(line, 0))
+    if path is not None:
+        sys.exit(f"error: incomplete coverage record for {path}")
+    return files
+
+
+def ranges(lines):
+    out = []
+    for n in sorted(lines):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return " ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in out)
+
+
+def run_tests(here, workspace, which, report, jobs):
+    """Runs the tests in a container, each by dev/in-linux; writes the report."""
+    name = f"milkflint-tests-{os.getpid()}"
+    env = os.environ | {
+        "MILKFLINT_LINUX": name,
+        f"CARGO_TARGET_{TARGET.upper().replace('-', '_')}_RUNNER": f"{here}/dev/in-linux",
+    }
+    network = [f"ip -6 address add {a} dev lo" for a in ("fd53::1/128", "fd53::2/128", "fe80::1/64", "fe80::2/64")]
+    # (busybox's ip names the other end veth0)
+    network += ["ip link add near type veth", "ip link set veth0 name far"]
+    for end, address in ("near", "192.0.2.1/24"), ("far", "192.0.2.2/24"):
+        network += [f"ip address add {address} dev {end}", f"ip link set {end} up"]
+    sysctl = {
+        "net.ipv6.conf.all.disable_ipv6": 0, "net.ipv6.conf.lo.disable_ipv6": 0,
+        # an end's addresses are used at once, and heard at the other end
+        "net.ipv6.conf.default.accept_dad": 0, "net.ipv4.conf.all.accept_local": 1,
+    }
+    nextest = ["nextest", *(["run"] if not report else []), "--target", TARGET, *which, "--all-features",
+               "-j", jobs, "--no-fail-fast", "--status-level", "fail"]
+    subprocess.run(
+        ["docker", "run", "--detach", "--rm", "--init", "--pull", "never", "--name", name, "--network", "none",
+         "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "--cap-add", "SYS_NICE",
+         *(a for k, v in sysctl.items() for a in ("--sysctl", f"{k}={v}")),
+         "--volume", f"{here.parent}:{here.parent}", "alpine:3", "sleep", "3600"],
+        check=True, stdout=subprocess.DEVNULL)
+    try:
+        # done before the first test starts, or not at all
+        subprocess.run(["docker", "exec", name, "sh", "-c", " && ".join(network)], check=True)
+        if report:
+            # a test binary of an earlier build would count, every line of it unrun
+            subprocess.run(["cargo", "llvm-cov", "clean", "--workspace"], cwd=workspace, check=True)
+            nextest = ["llvm-cov", *nextest, "--lcov", "--output-path", report]
+        return subprocess.run(["cargo", *nextest], cwd=workspace, env=env).returncode
+    finally:
+        subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ask.add_argument("-p", dest="packages", action="append", default=[])
+    ask.add_argument("--dns", action="store_true")
+    ask.add_argument("--min", type=float, default=0)
+    ask.add_argument("--lcov")
+    ask.add_argument("--run", action="store_true")
+    ask.add_argument("-j", default="4", help="tests at once")
+    args = ask.parse_args()
+    if not 0 <= args.min <= 100:
+        ask.error("--min must be a percentage from 0 to 100")
+    if args.run and (args.lcov or args.min):
+        ask.error("--run does not measure coverage, so it cannot be combined with --lcov or --min")
+    here = pathlib.Path(__file__).resolve().parent
+    workspace = here / "dns" if args.dns else here
+    with tempfile.TemporaryDirectory() as tmp:
+        report = args.lcov or f"{tmp}/lcov"
+        if not args.lcov:
+            which = [a for p in args.packages for a in ("-p", p)] or ["--workspace"]
+            failed = run_tests(here, workspace, which, None if args.run else report, args.j)
+            if failed or args.run:
+                sys.exit(failed)
+        files = read(report)
+    crates = collections.defaultdict(list)
+    for path, hits in files.items():
+        inside = path.removeprefix(f"{workspace}/crates/")
+        name = inside.split("/")[0]
+        if hits and inside != path and (not args.packages or name in args.packages):
+            crates[name].append((inside, hits))
+    # Both workspaces use crates/* for the code that ships. A partial
+    # report must not pass the floor by dropping a crate altogether.
+    expected = set(args.packages)
+    if args.min and not expected:
+        expected = {manifest.parent.name for manifest in workspace.glob("crates/*/Cargo.toml")}
+    missing = expected.difference(crates)
+    if missing:
+        sys.exit(f"error: no coverage for {', '.join(sorted(missing))}")
+    low = False
+    total = [0, 0]
+    for name, of in sorted(crates.items()):
+        count = sum(len(h) for _, h in of)
+        ran = sum(1 for _, h in of for t in h.values() if t)
+        total = [total[0] + ran, total[1] + count]
+        low |= 100 * ran < args.min * count
+        print(f"{100 * ran / count:6.2f}%  {count - ran:5} of {count:5} lines unrun  {name}")
+        if args.packages:
+            for path, hits in sorted(of, key=lambda f: -sum(1 for t in f[1].values() if not t)):
+                unrun = [n for n, t in hits.items() if not t]
+                if unrun:
+                    print(f"  {100 - 100 * len(unrun) / len(hits):6.2f}%  {path}: {ranges(unrun)}")
+    if not total[1]:
+        sys.exit("error: no code of that crate in the report")
+    print(f"{100 * total[0] / total[1]:6.2f}%  {total[1] - total[0]:5} of {total[1]:5} lines unrun  all of them")
+    if low:
+        sys.exit(f"error: a crate is under {args.min:g}%")
+
+
+main()

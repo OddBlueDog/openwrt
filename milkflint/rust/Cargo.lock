@@ -304,6 +304,10 @@ name = "mfdns-types"
 version = "0.1.0"
 
 [[package]]
+name = "mfdns-wire"
+version = "0.1.0"
+
+[[package]]
 name = "milkflint-bench"
 version = "0.1.0"
 dependencies = [
@@ -351,6 +355,7 @@ dependencies = [
 name = "milkflint-network"
 version = "0.1.0"
 dependencies = [
+ "mfdns-wire",
  "milkflint-core",
  "milkflint-sys",
  "milkflint-ubus",
@@ -361,6 +366,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -472,6 +478,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

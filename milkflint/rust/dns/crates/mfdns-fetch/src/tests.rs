@@ -7,7 +7,7 @@ use miniz_oxide::deflate::compress_to_vec;
 use proptest::prelude::*;
 
 use crate::gzip::crc32;
-use crate::{Body, Failure, GzipError, Limits};
+use crate::{Body, Failure, GzipError, Limits, Uclient, read_all};
 
 /// `data` as gzip, with `header`'s flags and fields in place of the
 /// plain header's.
@@ -270,4 +270,50 @@ proptest! {
             prop_assert!(list.len() <= 4096);
         }
     }
+}
+
+/// A pipe that gives what it has a turn at a time.
+struct Turns(Vec<std::io::Result<&'static [u8]>>);
+
+impl std::io::Read for Turns {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let Some(turn) = self.0.pop() else {
+            return Ok(0);
+        };
+        let piece = turn?;
+        buffer[..piece.len()].copy_from_slice(piece);
+        Ok(piece.len())
+    }
+}
+
+#[test]
+fn a_read_that_is_interrupted_goes_on_and_one_that_fails_ends() {
+    use std::io::ErrorKind::{BrokenPipe, Interrupted};
+    let now = || Duration::ZERO;
+    let read = |turns| {
+        let mut body = Body::new(Limits::DEFAULT, &now);
+        let mut list = Vec::new();
+        let ended = read_all(Turns(turns), &mut body, &mut |piece| {
+            list.extend_from_slice(piece);
+        });
+        (ended.is_ok(), list)
+    };
+    // (the last is the first turn)
+    let whole = vec![Ok(&b"net"[..]), Err(Interrupted.into()), Ok(&b"ads."[..])];
+    assert_eq!(read(whole), (true, b"ads.net".to_vec()));
+    let broken = vec![Ok(&b"net"[..]), Err(BrokenPipe.into()), Ok(&b"ads."[..])];
+    assert_eq!(read(broken), (false, b"ads.".to_vec()));
+}
+
+/// Debug output ends up in logs: counts, never what was fetched.
+#[test]
+fn debug_output_shows_no_list() {
+    let now = || Duration::ZERO;
+    let mut body = Body::new(Limits::DEFAULT, &now);
+    body.feed(b"", &mut |_| {}).unwrap();
+    body.feed(LIST, &mut |_| {}).unwrap();
+    let shown = format!("{body:?}");
+    assert_eq!(shown, "Body { bytes_in: 50, bytes_out: 50, .. }");
+    let fetcher = Uclient::new("/bin/uclient-fetch".into(), Limits::DEFAULT, &now);
+    assert!(format!("{fetcher:?}").contains("uclient-fetch"));
 }

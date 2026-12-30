@@ -8,8 +8,8 @@ use mfdns_build::{BuildError, Builder, Limits, ListReport, Skip};
 use mfdns_fetch::{Failure as FetchFailure, Fetcher, Uclient};
 use mfdns_index::{Exact, Index, IndexError, ListSet, SipKey};
 use mfdns_policy::{
-    Action, BlockedWith, Cause, Decision, Filtering, Match, Mode, PROTECTED, Policy, Screen,
-    Settings, Switch, Through, Verdict,
+    Action, Apps, BlockedWith, Cause, Decision, Filtering, Match, Mode, PROTECTED, Policy, Profile,
+    Profiles, Screen, Settings, Switch, Through, Verdict,
 };
 use mfdns_sys::clock::Clock;
 use mfdns_wire::{Answer, Authority, Name, NameError, Rcode, RecordType, Reply, Ttl};
@@ -181,8 +181,13 @@ fn build(
         match &list.source {
             Source::File(file) => {
                 let mut reader = builder.read(number)?;
-                let _: u64 = mfdns_sys::file::read_in_pieces(file, |piece| reader.feed(piece))?;
-                print_list(name, "file", reader.finish_complete().as_ref(), out)?;
+                if mfdns_sys::file::read_in_pieces(file, |piece| reader.feed(piece)).is_ok() {
+                    print_list(name, "file", reader.finish_complete().as_ref(), out)?;
+                } else {
+                    // left out as one whose addresses all failed: the
+                    // others filter
+                    writeln!(out, "list name={name} failed=unreadable")?;
+                }
             }
             Source::Urls(urls) => {
                 if let Some(failure) = fetch(&mut builder, number, urls, &mut uclient, out, name)? {
@@ -281,8 +286,10 @@ fn explain(
         settings: DEFAULTS,
         own: Exact::EMPTY,
         index: Some(lists),
+        profiles: Profiles::default(),
+        apps: Apps::default(),
     };
-    let decision = policy.examine(&name, kind);
+    let decision = policy.examine(&name, kind, &Profile::EVERYONE);
     let explained = Explained {
         decision,
         name: &name,
@@ -306,6 +313,8 @@ impl Explained<'_> {
         match found.cause {
             Cause::OwnRule => f.write_str("by your own rule")?,
             Cause::Lists(lists) => self.lists(lists, f)?,
+            // the command has no apps: they are a device's, set while serving
+            Cause::Apps(_) => f.write_str("by an app block")?,
         }
         f.write_str(" on ")?;
         // the rule's suffix: the last `labels` labels of the name asked
@@ -364,6 +373,8 @@ impl fmt::Display for Explained<'_> {
             }
             Verdict::Unlisted => f.write_str("not listed")?,
             Verdict::Paused => f.write_str("not looked at: the filter is paused")?,
+            // `explain` asks for no profile, so for no safe results
+            Verdict::Rewritten(_) => f.write_str("asked for under another name")?,
         }
         f.write_str("; ")?;
         f.write_str(match self.decision.action {
@@ -371,7 +382,106 @@ impl fmt::Display for Explained<'_> {
             Action::Forward(Screen::Aliases) => {
                 "passed to the resolver, and the CNAME targets of its answer checked"
             }
-            Action::Forward(Screen::Nothing) => "passed to the resolver",
+            // no profile, no apps
+            Action::Forward(Screen::Apps | Screen::Nothing) | Action::Rewrite(_) => {
+                "passed to the resolver"
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mfdns_sys::file::{remove, write_atomically};
+
+    use super::*;
+
+    /// An output that takes `0` writes, then no more.
+    struct Full(usize);
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(1)
+                .ok_or(std::io::ErrorKind::StorageFull)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Wherever the output stops taking what is said, the command fails.
+    #[test]
+    fn an_output_that_is_full_is_a_failure() {
+        let own = |name: &str| {
+            std::env::temp_dir().join(format!("milkflint-dns-{}-{name}", std::process::id()))
+        };
+        let (list, index) = (own("list"), own("index"));
+        write_atomically(&list, b"||ads.example^\n||bad*.example^\n").unwrap();
+        let build = |to: Option<&PathBuf>| Command::Build {
+            index: to.cloned(),
+            protect: Vec::new(),
+            lists: vec![crate::args::list(&format!("block:ads={}", list.display())).unwrap()],
+            lists_file: None,
+            fetcher: None,
+        };
+        let explain = || Command::Explain {
+            index: index.clone(),
+            name: "ads.example".to_owned(),
+            kind: RecordType(1),
+        };
+        // (explain comes last: it reads the index the one before it made)
+        let commands: [&dyn Fn() -> Command; 3] =
+            [&|| build(None), &|| build(Some(&index)), &explain];
+        for command in commands {
+            let mut writes = 0;
+            while let Err(failure) = run(command(), &mut Full(writes)) {
+                let said = failure.to_string();
+                assert!(said.starts_with("writing the output: "), "{said}");
+                writes += 1;
+            }
+            assert!(writes > 3, "{writes}");
+        }
+        remove(&list).unwrap();
+        remove(&index).unwrap();
+    }
+
+    /// What `explain` never meets on its own settings, in words all the
+    /// same.
+    #[test]
+    fn every_verdict_has_its_words() {
+        let builder = Builder::new(SipKey::new(1, 2), Vec::new(), &[], Limits::DEFAULT).unwrap();
+        assert!(builder.report(0).is_none());
+        let built = builder.finish().unwrap();
+        let name = Name::from_text(b"www.example").unwrap();
+        let said = |verdict, screen| {
+            Explained {
+                decision: Decision {
+                    verdict,
+                    action: Action::Forward(screen),
+                },
+                name: &name,
+                index: Index::validate(&built.file).unwrap(),
+            }
+            .to_string()
+        };
+        let found = |cause, through| Match {
+            cause,
+            labels: 1,
+            through,
+        };
+        let on = "passed to the resolver";
+        let own = found(Cause::OwnRule, Through::Alias);
+        assert_eq!(
+            said(Verdict::Observed(own), Screen::Nothing),
+            format!("would be blocked by your own rule on example (a CNAME target); {on}")
+        );
+        assert_eq!(
+            said(Verdict::Paused, Screen::Apps),
+            format!("not looked at: the filter is paused; {on}")
+        );
     }
 }

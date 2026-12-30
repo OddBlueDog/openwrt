@@ -1,6 +1,6 @@
 //! `Response::parse` and the CNAME targets it yields.
 
-use mfdns_wire::{Class, NameError, Rcode, RecordType, Response, ResponseError};
+use mfdns_wire::{Class, NameError, Rcode, RecordType, Response, ResponseError, cap_ttls};
 
 use crate::common::{A, CNAME, IN, QR, RA, RD, header, name, pointer, query, question, record};
 
@@ -234,4 +234,42 @@ fn errors_say_what_is_wrong() {
     }
     let inner = ResponseError::Name(NameError::TooLong);
     assert!(inner.to_string().ends_with(&NameError::TooLong.to_string()));
+}
+
+#[test]
+fn answers_are_kept_no_longer_than_said() {
+    let mut packet = header(1, QR | RD | RA, [1, 3, 0, 0]);
+    packet.extend(question("video.example", A, IN));
+    for (kind, ttl, data) in [
+        (CNAME, 3600, name("edge.example")),
+        (A, 7, vec![192, 0, 2, 1]),
+        (A, 601, vec![192, 0, 2, 2]),
+    ] {
+        packet.extend(record(&pointer(12), kind, IN, ttl, &data));
+    }
+    let ttls = |packet: &[u8]| -> Vec<u32> {
+        let mut at = packet.len();
+        let mut found = Vec::new();
+        for data in [4, 4, name("edge.example").len()] {
+            at -= data + 12;
+            found.push(u32::from_be_bytes(
+                packet[at + 6..at + 10].try_into().unwrap(),
+            ));
+        }
+        found.reverse();
+        found
+    };
+    assert_eq!(ttls(&packet), [3600, 7, 601]);
+    cap_ttls(&mut packet, 600);
+    assert_eq!(ttls(&packet), [600, 7, 600]);
+    assert!(Response::parse(&packet).is_ok());
+    // a query, and a cut packet, are left as they are
+    let mut query = query(1, "video.example", A);
+    let before = query.clone();
+    cap_ttls(&mut query, 1);
+    assert_eq!(query, before);
+    let mut cut = packet[..packet.len() - 3].to_vec();
+    let before = cut.clone();
+    cap_ttls(&mut cut, 1);
+    assert_eq!(cut, before);
 }

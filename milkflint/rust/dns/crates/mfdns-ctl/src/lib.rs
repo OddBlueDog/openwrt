@@ -7,8 +7,9 @@
 //!
 //! A message is a frame: a length, a version, a kind, and that kind's
 //! fields ([`Request`] one way, [`Response`] the other). The front's
-//! settings are a message too ([`Config`]), kept in a file, so that what
-//! is read at a start and what is sent on a change are the same bytes.
+//! settings ([`Config`]) and who is filtered how ([`Policies`]) are
+//! messages too, each kept in a file, so that what is read at a start and
+//! what is read again on a change are the same bytes.
 //!
 //! ```text
 //! 4 B  the length of all that follows, little-endian
@@ -30,8 +31,6 @@ extern crate alloc;
 extern crate std;
 
 mod codec;
-#[cfg(test)]
-mod tests;
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -43,7 +42,12 @@ use codec::{In, Out};
 /// 2: the status says what was dropped, and which index was set aside.
 /// 3: the counts of each five minutes of the last day, a request of their
 /// own.
-pub const VERSION: u8 = 3;
+/// 4: policies, and a request to read them again; a name can be checked as
+/// a device or a profile; lookups say whom they were decided for, and may
+/// have been asked for under another name.
+/// 5: the apps a profile is kept from, their domains, and lookups blocked
+/// for being an app's.
+pub const VERSION: u8 = 5;
 
 /// The octets of a frame's length.
 pub const PREFIX_LEN: usize = 4;
@@ -113,6 +117,13 @@ macro_rules! octet_enum {
     };
 }
 
+mod policies;
+
+pub use policies::{
+    APP_DOMAINS_MAX, AppDomain, CLIENTS_MAX, Client, PROFILE_LISTS_MAX, PROFILES_MAX, Policies,
+    Profile, Restrict, SUBNETS_MAX, Subnet,
+};
+
 octet_enum! {
     /// A setting that is on or off.
     Flag {
@@ -170,6 +181,8 @@ octet_enum! {
         BadConfig = 4,
         /// What was asked about is not a domain name.
         BadName = 5,
+        /// The policy file is not one.
+        BadPolicies = 6,
     }
 }
 
@@ -190,6 +203,10 @@ octet_enum! {
         Paused = 5,
         /// Passed on, and no answer came back.
         Failed = 6,
+        /// Asked for under another name, for safe results.
+        Rewritten = 7,
+        /// Answered as blocked for being an app's.
+        App = 8,
     }
 }
 
@@ -208,6 +225,8 @@ octet_enum! {
         Unlisted = 4,
         /// The filter is paused.
         Paused = 5,
+        /// Asked for under another name, for safe results.
+        Rewritten = 6,
     }
 }
 
@@ -220,6 +239,8 @@ octet_enum! {
         OwnRule = 1,
         /// Lists.
         Lists = 2,
+        /// The name is an app's that is being kept from the device.
+        App = 3,
     }
 }
 
@@ -272,6 +293,18 @@ pub struct Config {
     pub listeners: Vec<Listener>,
 }
 
+/// Whom a name is checked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whom {
+    /// A device bound to no profile.
+    Everyone,
+    /// The profile with this tag.
+    Profile(u32),
+    /// Whatever the device at this address, IPv4 mapped into IPv6, is
+    /// bound to.
+    Address([u8; 16]),
+}
+
 /// What the front is asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -284,6 +317,8 @@ pub enum Request {
     },
     /// Read the settings and the user's rules again.
     Reload,
+    /// Read the policy file again.
+    ReloadPolicies,
     /// Pass everything on for this many seconds; 0 ends a pause.
     Pause {
         /// How long.
@@ -308,6 +343,8 @@ pub enum Request {
         name: Vec<u8>,
         /// The record type.
         kind: u16,
+        /// Who would be asking.
+        whom: Whom,
     },
 }
 
@@ -411,10 +448,13 @@ pub struct Row {
     pub kind: u16,
     /// What became of it.
     pub outcome: Outcome,
-    /// The lists that blocked it or would have: a bit a list.
+    /// The lists that blocked it or would have: a bit a list. For
+    /// [`Outcome::App`], the apps it is one of, a bit each.
     pub lists: u64,
     /// How long the answer took, in microseconds.
     pub took_micros: u32,
+    /// The tag of the profile it was decided under; 0 for everyone else.
+    pub profile: u32,
 }
 
 /// What would be done with a lookup, and why.
@@ -430,6 +470,10 @@ pub struct Explained {
     pub labels: u8,
     /// What is done.
     pub action: Action,
+    /// The name asked for instead, as text; empty when the name itself is.
+    pub instead: Vec<u8>,
+    /// The apps that decided, a bit each, if apps did.
+    pub apps: u64,
 }
 
 /// What the front answers.
@@ -552,7 +596,9 @@ const KIND_RECENT: u8 = 7;
 const KIND_CLEAR: u8 = 8;
 const KIND_EXPLAIN: u8 = 9;
 const KIND_FIVE_MINUTES: u8 = 10;
+const KIND_RELOAD_POLICIES: u8 = 11;
 const KIND_CONFIG: u8 = 64;
+const KIND_POLICIES: u8 = 65;
 const KIND_STATUS: u8 = 129;
 const KIND_DONE: u8 = 130;
 const KIND_REFUSED: u8 = 131;
@@ -573,6 +619,7 @@ impl Request {
                 out
             }
             Self::Reload => start(KIND_RELOAD),
+            Self::ReloadPolicies => start(KIND_RELOAD_POLICIES),
             Self::Pause { seconds } => {
                 let mut out = start(KIND_PAUSE);
                 out.u32(*seconds);
@@ -591,10 +638,11 @@ impl Request {
                 out
             }
             Self::Clear => start(KIND_CLEAR),
-            Self::Explain { name, kind } => {
+            Self::Explain { name, kind, whom } => {
                 let mut out = start(KIND_EXPLAIN);
                 out.bytes(name);
                 out.u16(*kind);
+                whom.encode(&mut out);
                 out
             }
         };
@@ -614,6 +662,7 @@ impl Request {
                 checksum: input.u64()?,
             },
             KIND_RELOAD => Self::Reload,
+            KIND_RELOAD_POLICIES => Self::ReloadPolicies,
             KIND_PAUSE => Self::Pause {
                 seconds: input.u32()?,
             },
@@ -625,11 +674,37 @@ impl Request {
             KIND_EXPLAIN => Self::Explain {
                 name: input.bytes()?.to_vec(),
                 kind: input.u16()?,
+                whom: Whom::decode(&mut input)?,
             },
             other => return Err(CtlError::Kind(other)),
         };
         input.end()?;
         Ok(request)
+    }
+}
+
+impl Whom {
+    fn encode(self, out: &mut Out) {
+        match self {
+            Self::Everyone => out.u8(0),
+            Self::Profile(tag) => {
+                out.u8(1);
+                out.u32(tag);
+            }
+            Self::Address(address) => {
+                out.u8(2);
+                out.0.extend_from_slice(&address);
+            }
+        }
+    }
+
+    fn decode(input: &mut In<'_>) -> Result<Self, CtlError> {
+        match input.u8()? {
+            0 => Ok(Self::Everyone),
+            1 => Ok(Self::Profile(input.u32()?)),
+            2 => Ok(Self::Address(input.take()?)),
+            _ => Err(CtlError::Value),
+        }
     }
 }
 
@@ -679,6 +754,7 @@ impl Row {
         out.u8(self.outcome.code());
         out.u64(self.lists);
         out.u32(self.took_micros);
+        out.u32(self.profile);
     }
 
     fn decode(input: &mut In<'_>) -> Result<Self, CtlError> {
@@ -690,6 +766,7 @@ impl Row {
             outcome: Outcome::from_code(input.u8()?)?,
             lists: input.u64()?,
             took_micros: input.u32()?,
+            profile: input.u32()?,
         })
     }
 }
@@ -783,6 +860,8 @@ impl Response {
                 }
                 out.u8(explained.labels);
                 out.u8(explained.action.code());
+                out.bytes(&explained.instead);
+                out.u64(explained.apps);
                 out
             }
         };
@@ -853,6 +932,8 @@ impl Response {
                 lists: input.list(|item| Ok(item.bytes()?.to_vec()))?,
                 labels: input.u8()?,
                 action: Action::from_code(input.u8()?)?,
+                instead: input.bytes()?.to_vec(),
+                apps: input.u64()?,
             }),
             other => return Err(CtlError::Kind(other)),
         };
@@ -921,6 +1002,9 @@ impl Config {
         Ok(config)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 // used by the unit tests
 #[cfg(test)]

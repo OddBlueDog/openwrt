@@ -17,11 +17,12 @@
 //! ([`super::names`]); keys travel through pipes and files of mode 0600,
 //! never a command line, and are never logged.
 
+use std::ops::Deref;
 use std::sync::Arc;
 
 use milkflint_core::uc;
 use milkflint_sys::uci::{Package, Uci};
-use milkflint_sys::{Clock, Cmd, Root, Runner, SystemClock, SystemRunner};
+use milkflint_sys::{Cmd, Host, Runner, SystemRunner};
 use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -35,51 +36,30 @@ use super::wire::{self, DeviceArgs, ImportArgs, ServerArgs};
 
 /// Where the feature's files, programs and time are.
 #[derive(Debug)]
-pub struct Env<R: Runner = SystemRunner> {
-    /// Files.
-    pub root: Root,
-    /// Programs.
-    pub runner: Arc<R>,
-    /// The time.
-    pub clock: Arc<dyn Clock>,
-}
-
-impl<R: Runner> Clone for Env<R> {
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            runner: Arc::clone(&self.runner),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-}
+pub struct Env<R = SystemRunner>(pub Host<R>);
 
 impl Env<SystemRunner> {
     /// The router's.
     pub fn system() -> Self {
-        Self {
-            root: Root::system(),
-            runner: Arc::new(SystemRunner),
-            clock: Arc::new(SystemClock),
-        }
+        Self(Host::system())
+    }
+}
+
+impl<R> Clone for Env<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<R> Deref for Env<R> {
+    type Target = Host<R>;
+
+    fn deref(&self) -> &Host<R> {
+        &self.0
     }
 }
 
 impl<R: Runner> Env<R> {
-    /// The time (Unix seconds).
-    pub fn now(&self) -> i64 {
-        i64::try_from(self.clock.unix_secs()).unwrap_or(i64::MAX)
-    }
-
-    /// A file's text (invalid UTF-8 replaced), `None` when missing.
-    pub fn read(&self, path: &str) -> Option<String> {
-        let b = self.root.read_bytes(path).ok().flatten()?;
-        Some(
-            String::from_utf8(b)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        )
-    }
-
     /// A file that holds a secret, `None` when missing.
     pub fn read_secret(&self, path: &str) -> Option<Zeroizing<String>> {
         let b = Zeroizing::new(self.root.read_bytes(path).ok().flatten()?);
@@ -90,11 +70,7 @@ impl<R: Runner> Env<R> {
 
     /// `/etc/config/<name>` with its saved changes (empty when missing).
     pub fn config(&self, name: &str) -> Package {
-        Uci::new(self.root.clone())
-            .load(name)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.uci(name).unwrap_or_default()
     }
 
     /// A config, empty when there's no file; `None` when it couldn't be
@@ -116,10 +92,7 @@ impl<R: Runner> Env<R> {
 
     /// `logger -t milkflint-openvpn <msg>` (never with a secret in it).
     pub async fn log(&self, msg: &str) {
-        let cmd = Cmd::new(names::LOGGER)
-            .args(["-t", "milkflint-openvpn", msg])
-            .keep_on_drop();
-        drop(self.runner.run(cmd).await);
+        self.0.log("milkflint-openvpn", msg).await;
     }
 }
 
@@ -210,7 +183,8 @@ fn device_state<R: Runner>(env: &Env<R>, dev: &str) -> (Value, bool, Value, Valu
         return (Value::Null, false, Value::Null, Value::Null, Value::Null);
     }
     let ovpn = env
-        .read(&format!("{base}/uevent"))
+        .root
+        .read_lossy(format!("{base}/uevent"))
         .is_some_and(|u| u.lines().any(|l| l == "DEVTYPE=ovpn"));
     let dco = ovpn || !env.root.exists(format!("{base}/tun_flags"));
     let up = env
@@ -241,13 +215,14 @@ fn device_state<R: Runner>(env: &Env<R>, dev: &str) -> (Value, bool, Value, Valu
 /// A client tunnel's state from `ovpn-event`'s file, which OpenVPN's log
 /// corrects when it knows better: a drop since the file said up (the file
 /// still saying so: see [`status::connection`]), or a connection made again
-/// since, from then.
-fn client_state<R: Runner>(env: &Env<R>, tunnel: &str, log: &str) -> Value {
+/// since, from then. A stopped instance is never reported up even if a stale
+/// runtime file was left behind after a crash or SIGKILL.
+fn client_state<R: Runner>(env: &Env<R>, tunnel: &str, log: &str, is_running: bool) -> Value {
     let Some(v) = env.root.read_json(names::client_state(tunnel)) else {
         return Value::Null;
     };
     let f = |k: &str| v.get(k).cloned().unwrap_or(Value::Null);
-    let mut up = uc::truthy(v.get("up"));
+    let mut up = is_running && uc::truthy(v.get("up"));
     let mut since = f("since");
     if up
         && let (Some((now_up, at)), Some(was)) = (status::connection(log, tunnel), since.as_i64())
@@ -285,18 +260,20 @@ pub async fn status<R: Runner>(env: &Env<R>, bus: &Bus) -> Value {
         let (dco, device_up, rx, tx, mtu) = device_state(env, &dev);
         let server = names::is_server(name).then(|| {
             let (clients, updated) = env
-                .read(&status_file(&cfg, name))
+                .root
+                .read_lossy(status_file(&cfg, name))
                 .map_or_else(Default::default, |t| status::server_status(&t));
             let clients: Vec<Value> = clients.iter().map(status::Client::to_json).collect();
             json!({ "clients": clients, "updated": updated })
         });
+        let is_running = running(Some(inst));
         let client = if names::is_tunnel(name) {
-            client_state(env, name, &log)
+            client_state(env, name, &log, is_running)
         } else {
             Value::Null
         };
         let entry = json!({
-            "running": running(Some(inst)), "dco": dco, "device_up": device_up,
+            "running": is_running, "dco": dco, "device_up": device_up,
             "server": server, "client": client, "rx": rx, "tx": tx, "mtu": mtu,
             "problem": status::problem(&log, name, names::is_server(name)),
         });
@@ -426,12 +403,9 @@ async fn client_import<R: Runner>(s: Arc<Obj<R>>, a: ImportArgs) -> Result<Value
         "path": path, "remotes": imp.remotes, "auth": imp.auth, "key_password": imp.key_password,
         "dropped": imp.dropped, "notes": imp.notes, "compress": imp.compress, "dco": imp.dco,
     });
-    if let Some(m) = v.as_object_mut() {
-        if let Some(u) = &imp.username {
-            drop(m.insert("username".into(), Value::from(u.expose())));
-        }
-        if let Some(p) = &imp.password {
-            drop(m.insert("password".into(), Value::from(p.expose())));
+    for (name, given) in [("username", &imp.username), ("password", &imp.password)] {
+        if let (Some(m), Some(text)) = (v.as_object_mut(), given) {
+            drop(m.insert(name.to_owned(), Value::from(text.expose())));
         }
     }
     Ok(v)

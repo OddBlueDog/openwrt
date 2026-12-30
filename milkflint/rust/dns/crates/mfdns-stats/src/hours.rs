@@ -49,6 +49,12 @@ impl Hour {
     }
 }
 
+fn count_at(counts: &mut [u32], at: usize) {
+    if let Some(count) = counts.get_mut(at) {
+        *count = count.saturating_add(1);
+    }
+}
+
 /// The last 24 hours, an [`Hour`] each: a ring that is all there from the
 /// start.
 pub(crate) struct Hours {
@@ -77,8 +83,12 @@ impl Hours {
         let Some(hour) = slot else { return };
         hour.asked = hour.asked.saturating_add(1);
         match lookup.outcome {
-            Outcome::Blocked => hour.blocked = hour.blocked.saturating_add(1),
-            Outcome::Observed | Outcome::Allowed | Outcome::Forwarded | Outcome::Paused => {
+            Outcome::Blocked | Outcome::App => hour.blocked = hour.blocked.saturating_add(1),
+            Outcome::Observed
+            | Outcome::Allowed
+            | Outcome::Forwarded
+            | Outcome::Paused
+            | Outcome::Rewritten => {
                 hour.forwarded = hour.forwarded.saturating_add(1);
             }
             Outcome::Failed => hour.failed = hour.failed.saturating_add(1),
@@ -88,17 +98,13 @@ impl Hours {
             let micros = u64::try_from(lookup.took.as_micros()).unwrap_or(u64::MAX);
             let bucket = TOOK_BOUNDS_MICROS.iter().position(|bound| micros < *bound);
             let bucket = bucket.unwrap_or(TOOK_BOUNDS_MICROS.len());
-            if let Some(count) = hour.took.get_mut(bucket) {
-                *count = count.saturating_add(1);
-            }
+            count_at(&mut hour.took, bucket);
         }
         if matches!(lookup.outcome, Outcome::Blocked | Outcome::Observed) {
             let mut bits = lookup.lists;
             while bits != 0 {
                 let idx = usize::try_from(bits.trailing_zeros()).unwrap_or(64);
-                if let Some(count) = hour.by_list.get_mut(idx) {
-                    *count = count.saturating_add(1);
-                }
+                count_at(&mut hour.by_list, idx);
                 bits &= bits.wrapping_sub(1);
             }
         }

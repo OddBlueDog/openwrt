@@ -37,74 +37,59 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
-use milkflint_sys::{Root, Runner, SystemRunner};
-use milkflint_ubus::{Call, HandlerError, NO_ARGS, Object};
+use milkflint_sys::{Host, Runner, block_on};
+use milkflint_ubus::{HandlerError, NO_ARGS, Object};
 use serde_json::Value;
 
-use service::{Gate, Mounted, Storage};
+use service::{EJECT_WAIT, Mounted, Storage};
 use wire::{EJECT_POLICY, EjectArgs, FOLDERS_POLICY, FoldersArgs, PASSWORD_POLICY, PasswordArgs};
 
-/// `milkflint.storage`, reading and writing under `root`.
-pub fn objects_with<R: Runner + 'static>(root: Root, runner: R) -> Vec<Object> {
-    let shared = Arc::new(Storage {
-        root,
-        runner,
-        gate: Gate::default(),
-    });
-    let (st, fo, pw, ej, re) = (
-        Arc::clone(&shared),
-        Arc::clone(&shared),
-        Arc::clone(&shared),
-        Arc::clone(&shared),
-        shared,
-    );
+/// `milkflint.storage`, on `host`.
+fn objects_with<R: Runner + 'static>(host: Host<R>) -> Vec<Object> {
+    let s = Arc::new(Storage::new(host));
+    let long = Duration::from_secs(90);
     vec![
         Object::new("milkflint.storage")
-            .method("status", NO_ARGS, move |call: Call, (): ()| {
-                let s = Arc::clone(&st);
-                async move { Ok::<Value, HandlerError>(s.status(call.bus()).await) }
+            .method_on(&s, "status", NO_ARGS, |s, call, (): ()| async move {
+                Ok::<Value, HandlerError>(s.status(call.bus()).await)
             })
-            .method("folders", FOLDERS_POLICY, move |_: Call, a: FoldersArgs| {
-                let s = Arc::clone(&fo);
-                async move { s.folders(a.path.as_deref().unwrap_or_default()).await }
-            })
-            .method(
+            .method_on(
+                &s,
+                "folders",
+                FOLDERS_POLICY,
+                |s, _, a: FoldersArgs| async move {
+                    s.folders(a.path.as_deref().unwrap_or_default()).await
+                },
+            )
+            .method_on(
+                &s,
                 "password",
                 PASSWORD_POLICY,
-                move |_: Call, a: PasswordArgs| {
-                    let s = Arc::clone(&pw);
-                    async move { s.password(a.password.as_ref(), a.account.as_deref()).await }
+                |s, _, a: PasswordArgs| async move {
+                    s.password(a.password.as_ref(), a.account.as_deref()).await
                 },
             )
-            .method_with_timeout(
+            .method_on_with_timeout(
+                &s,
                 "eject",
                 EJECT_POLICY,
-                Duration::from_secs(90),
-                move |_: Call, a: EjectArgs| {
-                    let s = Arc::clone(&ej);
-                    async move { s.eject(a.device.as_deref()).await }
-                },
+                EJECT_WAIT,
+                |s, _, a: EjectArgs| async move { s.eject(a.device.as_deref()).await },
             )
-            .method_with_timeout(
-                "rescan",
-                NO_ARGS,
-                Duration::from_secs(90),
-                move |_: Call, (): ()| {
-                    let s = Arc::clone(&re);
-                    async move { Ok::<Value, HandlerError>(s.rescan().await) }
-                },
-            ),
+            .method_on_with_timeout(&s, "rescan", NO_ARGS, long, |s, _, (): ()| async move {
+                Ok::<Value, HandlerError>(s.rescan().await)
+            }),
     ]
 }
 
 /// The feature's objects, on the router.
 pub fn objects() -> Vec<Object> {
-    objects_with(Root::system(), SystemRunner)
+    objects_with(Host::system())
 }
 
 /// What `storage-mount` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MountCmd {
+enum MountCmd {
     Add(String),
     Remove(String),
     All,
@@ -112,7 +97,7 @@ pub enum MountCmd {
 }
 
 /// `storage-mount`'s arguments; `None` for anything else.
-pub fn mount_cmd(args: &[OsString]) -> Option<MountCmd> {
+fn mount_cmd(args: &[OsString]) -> Option<MountCmd> {
     let a: Vec<String> = args
         .iter()
         .map(|x| x.to_string_lossy().into_owned())
@@ -126,43 +111,32 @@ pub fn mount_cmd(args: &[OsString]) -> Option<MountCmd> {
     }
 }
 
-/// What a `storage-mount` command did: whether it went through, and how
-/// many volumes it mounted now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MountDone {
-    pub ok: bool,
-    pub mounted: usize,
-}
-
-/// Runs one `storage-mount` command.
-pub async fn run_mount<R: Runner>(s: &Storage<R>, cmd: &MountCmd) -> MountDone {
-    match cmd {
+/// Runs one `storage-mount` command; whether it went through.
+async fn mount<R: Runner>(s: &Storage<R>, cmd: &MountCmd) -> bool {
+    let lock = match cmd {
+        MountCmd::Add(_) | MountCmd::All => s.lock_for_mount().await,
+        MountCmd::Remove(_) | MountCmd::Unmount => None,
+    };
+    let (ok, mounted) = match cmd {
         MountCmd::Add(d) => {
             let m = s.mount_add(d).await;
-            MountDone {
-                ok: m != Mounted::Not,
-                mounted: usize::from(m == Mounted::Now),
-            }
+            (m != Mounted::Not, m == Mounted::Now)
         }
         MountCmd::Remove(d) => {
             s.mount_remove(d).await;
-            MountDone {
-                ok: true,
-                mounted: 0,
-            }
+            (true, false)
         }
-        MountCmd::All => MountDone {
-            ok: true,
-            mounted: s.mount_all().await,
-        },
+        MountCmd::All => (true, s.mount_all(lock.is_some()).await > 0),
         MountCmd::Unmount => {
             s.unmount_all().await;
-            MountDone {
-                ok: true,
-                mounted: 0,
-            }
+            (true, false)
         }
+    };
+    drop(lock);
+    if mounted {
+        s.media_follows().await;
     }
+    ok
 }
 
 /// The tool: exit 0 when done (a device it doesn't mount is done too), 1
@@ -173,35 +147,8 @@ pub fn mount_main(args: &[OsString], err: &mut impl std::io::Write) -> u8 {
             .unwrap_or(());
         return 2;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let s = system();
-    let ok = rt.block_on(async {
-        // one at a time with Safely remove
-        let lock = match &cmd {
-            MountCmd::Add(_) | MountCmd::All => s.lock_for_mount().await,
-            _ => None,
-        };
-        let done = run_mount(&s, &cmd).await;
-        drop(lock);
-        if done.mounted > 0 {
-            s.media_follows().await;
-        }
-        done.ok
-    });
-    u8::from(!ok)
-}
-
-fn system() -> Storage<SystemRunner> {
-    Storage {
-        root: Root::system(),
-        runner: SystemRunner,
-        gate: Gate::default(),
-    }
+    let s = Storage::new(Host::system());
+    u8::from(block_on(mount(&s, &cmd)) != Some(true))
 }
 
 /// `storage-accounts prune`: exit 0 when done, 2 for a wrong argument.
@@ -211,15 +158,8 @@ pub fn accounts_main(args: &[OsString], err: &mut impl std::io::Write) -> u8 {
             .unwrap_or(());
         return 2;
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
-    let s = system();
-    let _: Vec<String> = rt.block_on(s.prune_accounts());
-    0
+    let s = Storage::new(Host::system());
+    u8::from(block_on(s.prune_accounts()).is_none())
 }
 
 #[cfg(test)]

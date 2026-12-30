@@ -58,7 +58,8 @@ pub enum Action {
     Block,
     /// An explicit `@@` exception across blocklists.
     Allow,
-    /// Excluded by this list alone (an RPZ passthrough or `denyallow`).
+    /// Excluded by this list alone (an RPZ passthrough, `denyallow`, or
+    /// dnsmasq's `server=/…/#`).
     Exclude,
 }
 
@@ -477,9 +478,14 @@ fn parse(line: &[u8], dialect: Dialect) -> Parsed<'_> {
         if let Some(rest) = strip_keyword(line, b"local-data:") {
             return Parsed::one(unbound_data(rest, dialect), dialect);
         }
-        for keyword in [b"address=/".as_slice(), b"local=/", b"server=/"] {
+        // what `#` stands for: the null address, or the usual servers
+        for (keyword, hash) in [
+            (b"address=/".as_slice(), Action::Block),
+            (b"local=/", Action::Exclude),
+            (b"server=/", Action::Exclude),
+        ] {
             if let Some(rest) = strip_keyword(line, keyword) {
-                return dnsmasq(rest, dialect);
+                return dnsmasq(rest, hash, dialect);
             }
         }
     }
@@ -630,23 +636,27 @@ fn unbound_data(rest: &[u8], dialect: Dialect) -> Result<Rule<Checked<'_>>, Skip
 }
 
 /// dnsmasq: what follows `address=/`, `local=/` or `server=/`: one or
-/// more names, each ended by a slash, then the answer.
-fn dnsmasq(rest: &[u8], dialect: Dialect) -> Parsed<'_> {
+/// more names, each ended by a slash, then the answer, which is `hash` if
+/// it is a `#`.
+fn dnsmasq(rest: &[u8], hash: Action, dialect: Dialect) -> Parsed<'_> {
     let Some(slash) = rest.iter().rposition(|octet| *octet == b'/') else {
         return Parsed::skipped(Skip::Syntax, dialect);
     };
     let (names, after) = rest.split_at_checked(slash).unwrap_or_default();
     let answer = after.strip_prefix(b"/").unwrap_or(after).trim_ascii();
-    // no answer, the null address by its sign, or a blocking address
-    if !(answer.is_empty() || answer == b"#" || BLOCKING_ADDRESSES.contains(&answer)) {
+    let action = if answer == b"#" {
+        hash
+    } else if answer.is_empty() || BLOCKING_ADDRESSES.contains(&answer) {
+        Action::Block
+    } else {
         return Parsed::skipped(Skip::Rewrite, dialect);
-    }
+    };
     if names.is_empty() {
         return Parsed::skipped(Skip::Syntax, dialect);
     }
     Parsed::names(
         names.split(is_slash),
-        Form::Same(Scope::Subtree, Action::Block),
+        Form::Same(Scope::Subtree, action),
         dialect,
     )
 }

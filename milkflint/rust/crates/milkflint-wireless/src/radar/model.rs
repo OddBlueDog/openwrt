@@ -1,11 +1,13 @@
-//! The radar scan's readers and checks, without input or output: `iw phy
-//! … channels`, the chip's radar reports (mt76's debugfs `rdd_reports`),
-//! and the blocks a scan may listen on.
+//! The radar scan's readers and checks, without input or output: the
+//! channels' states, the chip's radar reports (mt76's debugfs
+//! `rdd_reports`), and the blocks a scan may listen on.
 
 use std::collections::HashMap;
 
 use milkflint_core::uc;
 use serde_json::{Map, Value, json};
+
+use crate::phy;
 
 /// The shortest and longest listen per block, s.
 pub const MIN_S: i64 = 10;
@@ -14,85 +16,30 @@ pub const MAX_S: i64 = 3600;
 /// The 5 GHz network stays down for the whole scan: at most two hours.
 pub const MAX_TOTAL_S: i64 = 7200;
 
-/// `\* [0-9]+ MHz \[([0-9]+)\]`: a channel line's number.
-fn channel_line(line: &str) -> Option<i64> {
-    let b = line.as_bytes();
-    let mut from = 0;
-    while let Some(at) = line.get(from..).and_then(|l| l.find("* ")) {
-        let start = from.saturating_add(at).saturating_add(2);
-        let rest = b.get(start..).unwrap_or_default();
-        let mhz = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-        if mhz > 0
-            && let Some(after) = rest.get(mhz..).and_then(|r| r.strip_prefix(b" MHz ["))
-        {
-            let n = after.iter().take_while(|c| c.is_ascii_digit()).count();
-            if n > 0 && after.get(n) == Some(&b']') {
-                let digits =
-                    String::from_utf8_lossy(after.get(..n).unwrap_or_default()).into_owned();
-                return uc::to_number(&digits).as_i64();
-            }
-        }
-        from = from.saturating_add(at).saturating_add(1);
-    }
-    None
-}
+/// Each radar channel's state, and when it began, by its number.
+pub type States = HashMap<i64, (String, i64)>;
 
-/// `DFS state: ([a-z]+)( \(for ([0-9]+) sec\))?`: the state and for how
-/// long (0 when not said).
-fn dfs_line(line: &str) -> Option<(String, i64)> {
-    let at = line.find("DFS state: ")?;
-    let rest = line.get(at.saturating_add(11)..)?;
-    let n = rest.bytes().take_while(u8::is_ascii_lowercase).count();
-    if n == 0 {
-        return None;
-    }
-    let state = rest.get(..n)?.to_owned();
-    let tail = rest.get(n..).unwrap_or_default();
-    let secs = tail
-        .strip_prefix(" (for ")
-        .and_then(|t| {
-            let d = t.bytes().take_while(u8::is_ascii_digit).count();
-            (d > 0 && t.get(d..).is_some_and(|r| r.starts_with(" sec)")))
-                .then(|| t.get(..d))
-                .flatten()
+/// The radar channels' states in `iw phy … channels`, `now` less the seconds
+/// it gives for each.
+pub fn dfs_states(channels: &str, now: i64) -> States {
+    phy::radar_channels(channels)
+        .into_iter()
+        .map(|c| {
+            let began = now.saturating_sub(c.for_s.unwrap_or(0));
+            (c.channel, (c.state, began))
         })
-        .map_or(0, |d| uc::to_number(d).as_i64().unwrap_or(0));
-    Some((state, secs))
-}
-
-/// The radar channels in `iw phy … channels` and their DFS state
-/// (`usable`, `available`, `unavailable`), with when it began (`now` less
-/// the seconds the kernel says).
-pub fn dfs_states(text: &str, now: i64) -> HashMap<i64, (String, i64)> {
-    let mut out = HashMap::new();
-    let mut ch = None;
-    for line in text.split('\n') {
-        if let Some(c) = channel_line(line) {
-            ch = Some(c);
-            continue;
-        }
-        if let (Some((state, secs)), Some(c)) = (dfs_line(line), ch) {
-            let _: Option<(String, i64)> = out.insert(c, (state, now.saturating_sub(secs)));
-        }
-    }
-    out
+        .collect()
 }
 
 /// Radar put channel `ch` off limits since `before`: it became
 /// unavailable, or (heard again) its 30 minutes started over.
-pub fn newly_off<S: std::hash::BuildHasher>(
-    now: &HashMap<i64, (String, i64), S>,
-    before: &HashMap<i64, (String, i64), S>,
-    ch: i64,
-) -> bool {
-    let Some((state, since)) = now.get(&ch) else {
-        return false;
-    };
-    state == "unavailable"
-        && match before.get(&ch) {
-            Some((was, then)) => was != "unavailable" || *since > then.saturating_add(1),
-            None => true,
-        }
+pub fn newly_off(now: &States, before: &States, ch: i64) -> bool {
+    now.get(&ch).is_some_and(|(state, since)| {
+        state == "unavailable"
+            && before
+                .get(&ch)
+                .is_none_or(|(was, then)| was != "unavailable" || *since > then.saturating_add(1))
+    })
 }
 
 fn num(w: Option<&&str>) -> Value {
@@ -111,26 +58,13 @@ pub fn parse_reports(text: &str) -> Vec<Value> {
                 let mut report = Map::new();
                 let _: Option<Value> = report.insert("seq".to_owned(), num(words.get(1)));
                 let _: Option<Value> = report.insert("pulses".to_owned(), json!([]));
-                let mut at: usize = 2;
-                while at.saturating_add(1) < words.len() {
-                    let (Some(key), value) = (words.get(at), words.get(at.saturating_add(1)))
-                    else {
-                        break;
-                    };
+                for [key, value] in words.get(2..).unwrap_or_default().as_chunks().0 {
                     let value = if *key == "pri_stg" {
-                        Value::Array(
-                            value
-                                .copied()
-                                .unwrap_or_default()
-                                .split(',')
-                                .map(|x| num(Some(&x)))
-                                .collect(),
-                        )
+                        value.split(',').map(|x| num(Some(&x))).collect()
                     } else {
-                        num(value)
+                        num(Some(value))
                     };
                     let _: Option<Value> = report.insert((*key).to_owned(), value);
-                    at = at.saturating_add(2);
                 }
                 out.push(Value::Object(report));
             }
@@ -156,7 +90,7 @@ pub fn parse_reports(text: &str) -> Vec<Value> {
 }
 
 /// `nl80211_chan_width` by MHz (20 with HT).
-pub const fn nl_width(mhz: i64) -> Option<i64> {
+pub const fn nl_width(mhz: i64) -> Option<u32> {
     match mhz {
         20 => Some(1),
         40 => Some(2),
@@ -190,29 +124,21 @@ pub fn channels(width: i64, center: i64) -> Vec<i64> {
         .collect()
 }
 
-/// The blocks asked for, checked against the radar channels `dfs`: each
+/// The blocks asked for, checked against the radio's `radar` channels: each
 /// `{ freq, width, center, channels }`.
 ///
 /// # Errors
 /// `invalid block` for one that isn't 20/40/80/160 MHz of radar channels
 /// with its control channel among them.
-pub fn blocks<S: std::hash::BuildHasher>(
-    asked: &[Value],
-    dfs: &HashMap<i64, String, S>,
-) -> Result<Vec<Value>, &'static str> {
+pub fn blocks(asked: &[Value], radar: &[i64]) -> Result<Vec<Value>, &'static str> {
     let mut out = Vec::with_capacity(asked.len());
     for b in asked {
-        let int = |k: &str| {
-            b.get(k)
-                .filter(|v| v.is_i64() || v.is_u64())
-                .and_then(Value::as_i64)
-        };
+        let int = |k: &str| b.get(k).and_then(Value::as_i64);
         let (Some(width), Some(freq), Some(center)) = (int("width"), int("freq"), int("center"))
         else {
             return Err("invalid block");
         };
-        if !b.is_object()
-            || ![20, 40, 80, 160].contains(&width)
+        if nl_width(width).is_none()
             || freq <= 5000
             || center <= 5000
             || freq.saturating_sub(5000).rem_euclid(5) != 0
@@ -222,7 +148,7 @@ pub fn blocks<S: std::hash::BuildHasher>(
         }
         let chans = channels(width, center);
         let control = freq.saturating_sub(5000).wrapping_div(5);
-        if chans.iter().any(|c| !dfs.contains_key(c)) || !chans.contains(&control) {
+        if chans.iter().any(|c| !radar.contains(c)) || !chans.contains(&control) {
             return Err("invalid block");
         }
         out.push(json!({ "freq": freq, "width": width, "center": center, "channels": chans }));
@@ -282,27 +208,28 @@ mod tests {
 
     #[test]
     fn blocks_checked() {
-        let dfs: HashMap<i64, String> = [52, 56, 60, 64]
-            .into_iter()
-            .map(|c| (c, "usable".to_owned()))
-            .collect();
+        let radar = [52, 56, 60, 64];
         assert_eq!(channels(80, 5290), [52, 56, 60, 64]);
         assert_eq!(channels(20, 5260), [52]);
+        let wide = json!({ "freq": 5180, "width": 160, "center": 5250 });
+        let all: Vec<i64> = (36..=64).step_by(4).collect();
+        assert_eq!(blocks(&[wide], &all).unwrap()[0]["channels"], json!(all));
         let ok = blocks(
             &[json!({ "freq": 5260, "width": 80, "center": 5290 })],
-            &dfs,
+            &radar,
         )
         .unwrap();
         assert_eq!(ok[0]["channels"], json!([52, 56, 60, 64]));
         for bad in [
             json!({ "freq": 5180, "width": 20, "center": 5180 }),
             json!({ "freq": 5260, "width": 30, "center": 5260 }),
+            json!({ "freq": 5262, "width": 20, "center": 5260 }),
             json!({ "freq": 5260.0, "width": 20, "center": 5260 }),
             json!({ "freq": 5300, "width": 40, "center": 5270 }),
             json!([1]),
         ] {
             assert_eq!(
-                blocks(std::slice::from_ref(&bad), &dfs),
+                blocks(std::slice::from_ref(&bad), &radar),
                 Err("invalid block"),
                 "{bad}"
             );

@@ -1,17 +1,13 @@
 //! ucode's `sort(list, fn)`, element for element.
 //!
 //! ucode sorts with musl's `qsort_r`, a smoothsort (Leonardo heaps), which
-//! isn't stable. Where a
-//! list has equal keys (bytes of 0, the same rate), the order they come out
-//! in is smoothsort's, so a port that sorted otherwise would list them
-//! differently. This is musl 1.2.5's `src/stdlib/qsort.c` (MIT; smoothsort by
-//! Valentin Ochs, integrated by Rich Felker) in element units on a slice,
-//! with the 64-bit words the router's `size_t` has. `tests/data/` holds tie
-//! orders musl itself produced, which the tests check against.
-//!
-//! Once every feature has switched over and nothing compares against the
-//! ucode plugins any more, this can give way to a stable sort with an
-//! explicit tie-break.
+//! isn't stable. Where a list has equal keys (bytes of 0, the same rate), the
+//! order they come out in is smoothsort's, and the pages show it. It also
+//! takes a comparison that contradicts itself, as ucode's can (NaN), where
+//! Rust's own sorts may panic. This is musl 1.2.5's `src/stdlib/qsort.c` (MIT;
+//! smoothsort by Valentin Ochs, integrated by Rich Felker) in element units on
+//! a slice. `tests/data/` holds tie orders musl itself produced, which the
+//! tests check against.
 //!
 //! The original's notice:
 //!
@@ -38,146 +34,89 @@
 
 use std::cmp::Ordering;
 
-/// musl's working arrays.
-const AR_LEN: usize = 128;
-const AR_MASK: usize = AR_LEN - 1;
+/// The Leonardo numbers musl keeps.
 const LP_LEN: usize = 96;
-const WORD: u32 = 64;
 
-/// The index of the first bit set in the 128-bit `p`, the low bit (always
-/// set) excluded.
-const fn pntz(p: [u64; 2]) -> u32 {
-    if p[0] != 1 {
-        return p[0].wrapping_sub(1).trailing_zeros();
-    }
-    if p[1] != 0 {
-        return WORD.saturating_add(p[1].trailing_zeros());
-    }
-    0
-}
-
-const fn shl(p: &mut [u64; 2], mut n: u32) {
-    if n >= WORD {
-        n = n.saturating_sub(WORD);
-        p[1] = p[0];
-        p[0] = 0;
-        if n == 0 {
-            return;
-        }
-    }
-    p[1] = p[1].wrapping_shl(n) | p[0].wrapping_shr(WORD.saturating_sub(n));
-    p[0] = p[0].wrapping_shl(n);
-}
-
-const fn shr(p: &mut [u64; 2], mut n: u32) {
-    if n >= WORD {
-        n = n.saturating_sub(WORD);
-        p[0] = p[1];
-        p[1] = 0;
-        if n == 0 {
-            return;
-        }
-    }
-    p[0] = p[0].wrapping_shr(n) | p[1].wrapping_shl(WORD.saturating_sub(n));
-    p[1] = p[1].wrapping_shr(n);
+/// How far the next tree is: the lowest bit set in `p` (one bit a tree, by
+/// its order), its low bit (always set) left out. musl keeps `p` in 128 bits,
+/// which a list of over 10^13 elements would need.
+const fn pntz(p: u64) -> u32 {
+    (p & !1).trailing_zeros()
 }
 
 struct Sorter<'a, T, F> {
     v: &'a mut [T],
     cmp: F,
     lp: [usize; LP_LEN],
+    /// The elements a value moves down through (musl's `ar`).
+    path: Vec<usize>,
 }
 
 impl<T, F: FnMut(&T, &T) -> Ordering> Sorter<'_, T, F> {
     fn cmp_at(&mut self, a: usize, b: usize) -> Ordering {
-        match (self.v.get(a), self.v.get(b)) {
-            (Some(x), Some(y)) => (self.cmp)(x, y),
-            _ => Ordering::Equal,
-        }
+        let both = self.v.get(a).zip(self.v.get(b));
+        both.map_or(Ordering::Equal, |(x, y)| (self.cmp)(x, y))
     }
 
     fn lp(&self, i: usize) -> usize {
         self.lp.get(i).copied().unwrap_or(usize::MAX)
     }
 
-    /// musl's `cycle`: the value at `ar[1]` moves to `ar[0]`, …, and
-    /// `ar[0]`'s to `ar[n - 1]`.
-    fn cycle(&mut self, ar: &[usize; AR_LEN], n: usize) {
-        if n < 2 {
-            return;
-        }
-        for i in 0..n.saturating_sub(1) {
-            if let (Some(&a), Some(&b)) = (ar.get(i), ar.get(i.saturating_add(1)))
-                && a < self.v.len()
-                && b < self.v.len()
-            {
-                self.v.swap(a, b);
-            }
+    /// musl's `cycle`: the path's second value moves to its first place, …,
+    /// and the first one to its last.
+    fn cycle(&mut self) {
+        for (&a, &b) in self.path.iter().zip(self.path.iter().skip(1)) {
+            self.v.swap(a, b);
         }
     }
 
-    fn sift(&mut self, mut head: usize, mut pshift: usize) {
-        let mut ar = [0_usize; AR_LEN];
-        let mut i = 1_usize;
-        ar[0] = head;
+    fn sift(&mut self, top: usize, mut pshift: usize) {
+        let mut head = top;
+        self.path.clear();
+        self.path.push(top);
         while pshift > 1 {
             let rt = head.wrapping_sub(1);
-            let lf = head
-                .wrapping_sub(1)
-                .wrapping_sub(self.lp(pshift.saturating_sub(2)));
-            if self.cmp_at(ar[0], lf).is_ge() && self.cmp_at(ar[0], rt).is_ge() {
+            let lf = rt.wrapping_sub(self.lp(pshift.saturating_sub(2)));
+            if self.cmp_at(top, lf).is_ge() && self.cmp_at(top, rt).is_ge() {
                 break;
             }
-            if self.cmp_at(lf, rt).is_ge() {
-                if let Some(slot) = ar.get_mut(i & AR_MASK) {
-                    *slot = lf;
-                }
-                i = i.wrapping_add(1);
-                head = lf;
-                pshift = pshift.saturating_sub(1);
+            let orders;
+            (head, orders) = if self.cmp_at(lf, rt).is_ge() {
+                (lf, 1)
             } else {
-                if let Some(slot) = ar.get_mut(i & AR_MASK) {
-                    *slot = rt;
-                }
-                i = i.wrapping_add(1);
-                head = rt;
-                pshift = pshift.saturating_sub(2);
-            }
+                (rt, 2)
+            };
+            self.path.push(head);
+            pshift = pshift.saturating_sub(orders);
         }
-        self.cycle(&ar, i & AR_MASK);
+        self.cycle();
     }
 
-    fn trinkle(&mut self, mut head: usize, pp: [u64; 2], mut pshift: usize, mut trusty: bool) {
-        let mut p = pp;
-        let mut ar = [0_usize; AR_LEN];
-        let mut i = 1_usize;
-        ar[0] = head;
-        while p[0] != 1 || p[1] != 0 {
+    fn trinkle(&mut self, top: usize, mut p: u64, mut pshift: usize, mut trusty: bool) {
+        let mut head = top;
+        self.path.clear();
+        self.path.push(top);
+        while p != 1 {
             let stepson = head.wrapping_sub(self.lp(pshift));
-            if self.cmp_at(stepson, ar[0]).is_le() {
+            if self.cmp_at(stepson, top).is_le() {
                 break;
             }
             if !trusty && pshift > 1 {
                 let rt = head.wrapping_sub(1);
-                let lf = head
-                    .wrapping_sub(1)
-                    .wrapping_sub(self.lp(pshift.saturating_sub(2)));
+                let lf = rt.wrapping_sub(self.lp(pshift.saturating_sub(2)));
                 if self.cmp_at(rt, stepson).is_ge() || self.cmp_at(lf, stepson).is_ge() {
                     break;
                 }
             }
-            if let Some(slot) = ar.get_mut(i & AR_MASK) {
-                *slot = stepson;
-            }
-            i = i.wrapping_add(1);
+            self.path.push(stepson);
             head = stepson;
             let trail = pntz(p);
-            shr(&mut p, trail);
+            p = p.unbounded_shr(trail);
             pshift = pshift.saturating_add(usize::try_from(trail).unwrap_or(0));
             trusty = false;
         }
         if !trusty {
-            self.cycle(&ar, i & AR_MASK);
+            self.cycle();
             self.sift(head, pshift);
         }
     }
@@ -201,12 +140,12 @@ impl<T, F: FnMut(&T, &T) -> Ordering> Sorter<'_, T, F> {
                 break;
             }
         }
-        let mut p: [u64; 2] = [1, 0];
+        let mut p = 1_u64;
         let mut pshift = 1_usize;
         while head < high {
-            if p[0] & 3 == 3 {
+            if p & 3 == 3 {
                 self.sift(head, pshift);
-                shr(&mut p, 2);
+                p = p.unbounded_shr(2);
                 pshift = pshift.saturating_add(2);
             } else {
                 if self.lp(pshift.saturating_sub(1)) >= high.saturating_sub(head) {
@@ -215,31 +154,30 @@ impl<T, F: FnMut(&T, &T) -> Ordering> Sorter<'_, T, F> {
                     self.sift(head, pshift);
                 }
                 if pshift == 1 {
-                    shl(&mut p, 1);
+                    p = p.unbounded_shl(1);
                     pshift = 0;
                 } else {
-                    shl(&mut p, u32::try_from(pshift.saturating_sub(1)).unwrap_or(0));
+                    p = p.unbounded_shl(u32::try_from(pshift.saturating_sub(1)).unwrap_or(0));
                     pshift = 1;
                 }
             }
-            p[0] |= 1;
+            p |= 1;
             head = head.saturating_add(1);
         }
         self.trinkle(head, p, pshift, false);
-        while pshift != 1 || p[0] != 1 || p[1] != 0 {
+        while pshift != 1 || p != 1 {
             if pshift <= 1 {
                 let trail = pntz(p);
-                shr(&mut p, trail);
+                p = p.unbounded_shr(trail);
                 pshift = pshift.saturating_add(usize::try_from(trail).unwrap_or(0));
             } else {
-                shl(&mut p, 2);
+                p = p.unbounded_shl(2);
                 pshift = pshift.saturating_sub(2);
-                p[0] ^= 7;
-                shr(&mut p, 1);
+                p ^= 7;
+                p = p.unbounded_shr(1);
                 let at = head.wrapping_sub(self.lp(pshift)).wrapping_sub(1);
                 self.trinkle(at, p, pshift.saturating_add(1), true);
-                shl(&mut p, 1);
-                p[0] |= 1;
+                p = p.unbounded_shl(1) | 1;
                 self.trinkle(head.wrapping_sub(1), p, pshift, true);
             }
             head = head.wrapping_sub(1);
@@ -253,6 +191,7 @@ pub fn sort_by<T, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], cmp: F) {
         v,
         cmp,
         lp: [0; LP_LEN],
+        path: Vec::new(),
     }
     .run();
 }
@@ -330,6 +269,22 @@ mod tests {
             a.sort_unstable();
             b.sort_unstable();
             prop_assert_eq!(a, b);
+        }
+
+        #[test]
+        fn a_comparison_that_contradicts_itself_loses_nothing(
+            v in prop::collection::vec(any::<u16>(), 0..300),
+            mut says in any::<u64>(),
+        ) {
+            let mut sorted = v.clone();
+            sort_by(&mut sorted, |_, _| {
+                says = says.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (says >> 62).cmp(&1)
+            });
+            let mut want = v;
+            sorted.sort_unstable();
+            want.sort_unstable();
+            prop_assert_eq!(sorted, want);
         }
     }
 }

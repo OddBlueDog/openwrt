@@ -390,6 +390,9 @@ pub struct Hit<'d> {
     pub suffix: Domain<'d>,
     /// The lists that have the rule.
     pub lists: ListSet,
+    /// Those of them that block both the suffix itself and everything
+    /// under it.
+    pub subtree: ListSet,
 }
 
 /// The rules of an [`Index`] that block one name, shortest suffix first.
@@ -458,7 +461,11 @@ impl<'d> Iterator for Hits<'_, 'd> {
                 masks.descendants
             };
             if !lists.is_empty() {
-                return Some(Hit { suffix, lists });
+                return Some(Hit {
+                    suffix,
+                    lists,
+                    subtree: masks.host.intersection(masks.descendants),
+                });
             }
         }
     }

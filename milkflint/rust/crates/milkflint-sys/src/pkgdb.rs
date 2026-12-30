@@ -3,7 +3,8 @@
 //!
 //! Parses full stanzas (delimited by blank lines) so field ordering inside an
 //! apk block (`P:`, `A:`, `V:`, `U:`, ...) never breaks lookups, and ensures
-//! a missing trailing newline on the final line is handled cleanly.
+//! a missing trailing newline on the final line is handled cleanly. A byte
+//! that isn't UTF-8 (in one package's description) hides no other package.
 
 use crate::Root;
 
@@ -35,14 +36,8 @@ pub fn apk_version_in(db: &str, name: &str) -> Option<String> {
 
 /// Reads `/lib/apk/db/installed` under `root` and returns `name`'s `V:` value.
 pub fn apk_version(root: &Root, name: &str) -> Option<String> {
-    let db = root.read(APK_INSTALLED).ok().flatten()?;
+    let db = root.read_lossy(APK_INSTALLED)?;
     apk_version_in(&db, name)
-}
-
-/// Reads `/lib/apk/db/installed` under `root` and returns `name`'s `tag` value.
-pub fn apk_field(root: &Root, name: &str, tag: &str) -> Option<String> {
-    let db = root.read(APK_INSTALLED).ok().flatten()?;
-    apk_field_in(&db, name, tag)
 }
 
 /// A package database's normalized text and the tag its package-name lines start with.
@@ -58,7 +53,7 @@ impl Db {
         [(APK_INSTALLED, "P:"), (OPKG_STATUS, "Package: ")]
             .into_iter()
             .filter_map(|(path, tag)| {
-                root.read(path).ok().flatten().map(|text| Self {
+                root.read_lossy(path).map(|text| Self {
                     text: format!("\n{text}\n"),
                     tag,
                 })
@@ -114,6 +109,35 @@ mod tests {
         assert_eq!(dbs.len(), 1);
         assert!(dbs.first().is_some_and(|d| d.has(&["wpad-mbedtls"])));
         assert!(!dbs.first().is_some_and(|d| d.has(&["wpad"])));
+        assert!(dbs.first().is_some_and(|d| d.has_prefix(&["x", "wpad"])));
+        assert!(!dbs.first().is_some_and(|d| d.has_prefix(&["pad"])));
+        Ok(())
+    }
+
+    #[test]
+    fn an_installed_packages_version() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::at(dir.path());
+        assert_eq!(apk_version(&root, "banip"), None);
+        root.mkdir_all("/lib/apk/db");
+        std::fs::write(root.path(APK_INSTALLED), "P:banip\nV:1.9.2-r1\n")?;
+        assert_eq!(apk_version(&root, "banip").as_deref(), Some("1.9.2-r1"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_description_that_isnt_utf8_hides_no_package() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::at(dir.path());
+        std::fs::create_dir_all(root.path("/lib/apk/db"))?;
+        let db = b"P:odd\nV:1\nT:caf\xe9\n\nP:banip\nV:1.9.2-r1\n";
+        std::fs::write(root.path(APK_INSTALLED), db)?;
+        assert_eq!(apk_version(&root, "banip").as_deref(), Some("1.9.2-r1"));
+        let dbs = Db::installed(&root);
+        assert!(
+            dbs.first()
+                .is_some_and(|d| d.has(&["odd"]) && d.has(&["banip"]))
+        );
         Ok(())
     }
 }

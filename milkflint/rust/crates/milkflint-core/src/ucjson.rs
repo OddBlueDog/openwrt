@@ -24,11 +24,6 @@ pub fn to_string(v: &Value) -> String {
     out
 }
 
-/// Appends `v` as `sprintf('%J', v)` into `out`.
-pub fn write_to(out: &mut String, v: &Value) {
-    write_value(out, v, true);
-}
-
 /// `v` as compact JSON (no spaces around delimiters, preserving `%J`'s
 /// double formatting — unlike stripping spaces post-serialization, spaces
 /// inside string values are kept intact).
@@ -36,11 +31,6 @@ pub fn to_compact_string(v: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, v, false);
     out
-}
-
-/// Appends `v` as compact JSON into `out`.
-pub fn write_compact_to(out: &mut String, v: &Value) {
-    write_value(out, v, false);
 }
 
 /// `v` as `sprintf('%.J', v)` writes it: one member a line, indented with
@@ -134,7 +124,9 @@ fn write_object(out: &mut String, map: &Map<String, Value>, spaced: bool) {
     out.push_str(if spaced { " }" } else { "}" });
 }
 
-/// Fixed-size stack buffer for formatting numbers without heap allocation.
+/// Fixed-size stack buffer for formatting numbers without heap allocation:
+/// 14 significant digits with their sign, point, zeros and exponent take
+/// under 30 bytes.
 struct StackBuf {
     buf: [u8; 64],
     len: usize,
@@ -169,8 +161,8 @@ fn write_number(out: &mut String, n: &Number) {
         write!(out, "{i}").unwrap_or(());
     } else if let Some(u) = n.as_u64() {
         write!(out, "{u}").unwrap_or(());
-    } else if let Some(f) = n.as_f64() {
-        write_double(out, f);
+    } else {
+        write_double(out, n.as_f64().unwrap_or_default());
     }
 }
 
@@ -213,24 +205,16 @@ fn write_g14(out: &mut String, f: f64) {
     // 14 significant digits, in exponent form, to learn the exponent after
     // rounding (formatted on the stack to avoid heap allocation)
     let mut sci_buf = StackBuf::new();
-    let sci_owned;
-    let sci = if write!(sci_buf, "{f:.13e}").is_ok() {
-        sci_buf.as_str()
-    } else {
-        sci_owned = format!("{f:.13e}");
-        sci_owned.as_str()
-    };
+    write!(sci_buf, "{f:.13e}").unwrap_or(());
+    let sci = sci_buf.as_str();
     let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     if (-4..PRECISION).contains(&exp) {
         let decimals =
             usize::try_from(PRECISION.saturating_sub(1).saturating_sub(exp)).unwrap_or(0);
         let mut dec_buf = StackBuf::new();
-        if write!(dec_buf, "{f:.decimals$}").is_ok() {
-            out.push_str(trim_fraction(dec_buf.as_str()));
-        } else {
-            out.push_str(trim_fraction(&format!("{f:.decimals$}")));
-        }
+        write!(dec_buf, "{f:.decimals$}").unwrap_or(());
+        out.push_str(trim_fraction(dec_buf.as_str()));
     } else {
         let mantissa = trim_fraction(mantissa);
         let sign = if exp < 0 { '-' } else { '+' };
@@ -279,9 +263,7 @@ fn write_string(out: &mut String, s: &str) {
             0x00..=0x1f => None,
             _ => continue,
         };
-        if let Some(chunk) = s.get(start..i) {
-            out.push_str(chunk);
-        }
+        out.push_str(s.get(start..i).unwrap_or_default());
         if let Some(e) = esc {
             out.push_str(e);
         } else {
@@ -290,9 +272,7 @@ fn write_string(out: &mut String, s: &str) {
         }
         start = i.saturating_add(1);
     }
-    if let Some(tail) = s.get(start..) {
-        out.push_str(tail);
-    }
+    out.push_str(s.get(start..).unwrap_or_default());
     out.push('"');
 }
 
@@ -365,17 +345,38 @@ mod tests {
             to_string(&json!(s)),
             "\"a\\nb\\tc\\r\u{7f}\\b\\f\u{1f600}</q\\\"\\\\\\u0001\""
         );
-        let mut buf = String::new();
-        write_to(
-            &mut buf,
-            &json!({"a": [1.0, 9.93, 1e-5, -0.0, 1e14], "s": "plain"}),
-        );
         assert_eq!(
-            buf,
-            to_string(&json!({"a": [1.0, 9.93, 1e-5, -0.0, 1e14], "s": "plain"}))
+            to_compact_string(&json!({"k": [0.0, 12.5, "x y", null, true], "e": {}})),
+            "{\"k\":[0.0,12.5,\"x y\",null,true],\"e\":{}}"
         );
-        let mut compact = String::new();
-        write_compact_to(&mut compact, &json!({"k": [0.0, 12.5, "x y"]}));
-        assert_eq!(compact, "{\"k\":[0.0,12.5,\"x y\"]}");
+        let mut line = String::from("x=");
+        write_str(&mut line, "a\"b");
+        assert_eq!(line, "x=\"a\\\"b\"");
+    }
+
+    #[test]
+    fn a_member_a_line() {
+        assert_eq!(
+            to_string_pretty(&json!({"a": [1, false], "b": {}, "c": [], "d": {"e": null}})),
+            "{\n\t\"a\": [\n\t\t1,\n\t\tfalse\n\t],\n\t\"b\": {\n\t},\n\t\"c\": [\n\t],\n\t\"d\": {\n\t\t\"e\": null\n\t}\n}"
+        );
+    }
+
+    #[test]
+    fn doubles_in_text() {
+        for (f, want) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (45.0, "45"),
+            (12_345_678_901_230.0, "12345678901230"),
+            (0.000_123_456_789_012_345, "0.00012345678901234"),
+            (-f64::MAX, "-1.7976931348623e+308"),
+            (f64::MIN_POSITIVE, "2.2250738585072e-308"),
+        ] {
+            assert_eq!(g14(f), want);
+        }
     }
 }

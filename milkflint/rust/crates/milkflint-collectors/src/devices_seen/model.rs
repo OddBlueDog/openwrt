@@ -3,7 +3,7 @@
 
 use milkflint_core::uc::{self, truthy};
 use milkflint_sys::tz::Tz;
-use milkflint_sys::uci::{Package, UciValue};
+use milkflint_sys::uci::{Package, as_list};
 use serde_json::{Map, Value, json};
 
 use crate::ucode::{self, Throw};
@@ -47,9 +47,8 @@ pub fn clean_value(v: Option<&Value>) -> Option<String> {
 /// The record if it is one: `{ since: <whole number>, devices: {} }`.
 pub fn record(text: Option<&str>) -> Option<Value> {
     let d: Value = serde_json::from_str(text?).ok()?;
-    (d.get("devices").is_some_and(Value::is_object)
-        && d.get("since").and_then(ucode::whole).is_some())
-    .then_some(d)
+    (d.get("devices").is_some_and(Value::is_object) && d.get("since").and_then(uc::whole).is_some())
+        .then_some(d)
 }
 
 /// When the clocks are: the recorder's (`SEEN_NOW` in tests), the real one
@@ -133,27 +132,23 @@ pub fn update(st: &mut Value, here: &[String], c: &Clocks) -> Result<bool, Throw
         return Ok(false);
     };
     for m in here {
-        if !truthy(devices.get(m)) {
+        let Some(e) = devices.get_mut(m).filter(|e| truthy(&**e)) else {
             drop(devices.insert(m.clone(), json!([c.now, c.now])));
             changed = true;
             continue;
-        }
-        let Some(e) = devices.get_mut(m) else {
-            continue;
         };
         let l = last(e)?;
-        if c.day(Some(&l)) != today && ucode::greater(&now, &l) {
-            match e {
-                Value::Array(a) => {
-                    while a.len() < 2 {
-                        a.push(Value::Null);
-                    }
-                    if let Some(slot) = a.get_mut(1) {
-                        *slot = now.clone();
-                    }
+        // (a later one is from before the clock was set back)
+        let differs = ucode::greater(&now, &l) || ucode::greater(&l, &now);
+        if differs && c.day(Some(&l)) != today {
+            if let Value::Array(a) = e {
+                a.resize(a.len().max(2), Value::Null);
+                if let Some(first) = a.first_mut().filter(|f| ucode::greater(f, &now)) {
+                    *first = now.clone();
                 }
-                Value::Object(o) => drop(o.insert("1".to_owned(), now.clone())),
-                _ => return Err(Throw),
+                drop(a.splice(1..2, [now.clone()]));
+            } else if let Value::Object(o) = e {
+                drop(o.insert("1".to_owned(), now.clone()));
             }
             changed = true;
         }
@@ -232,11 +227,7 @@ pub fn reserved(dhcp: Option<&Package>) -> Vec<String> {
         return Vec::new();
     };
     p.of_type("host")
-        .flat_map(|(_, h)| match h.get("mac") {
-            Some(UciValue::List(l)) => l.clone(),
-            Some(UciValue::Single(s)) => s.split(' ').map(str::to_owned).collect(),
-            None => Vec::new(),
-        })
+        .flat_map(|(_, h)| as_list(h.get("mac")))
         .filter_map(|m| clean(&m))
         .collect()
 }
@@ -340,6 +331,11 @@ mod tests {
                 "aa:aa:aa:aa:aa:03": [120, 130],
             } })
         );
+        // what can't be told apart stays as it was
+        let mine = json!({ "since": 5, "devices": { "x": { "1": 5 } } });
+        let theirs = json!({ "since": 9, "devices": { "x": [1, 2] } });
+        assert_eq!(merge(mine.clone(), &theirs), mine);
+        assert_eq!(merge(mine.clone(), &json!({})), mine);
     }
 
     fn clocks(now: i64) -> Clocks {
@@ -459,12 +455,32 @@ mod tests {
             st["devices"],
             json!({"x1": [NOW, NOW], "x2": [NOW - 86_400, NOW]})
         );
+        // nothing to update
+        assert_eq!(
+            update(&mut json!({}), &["x1".into()], &clocks(NOW)),
+            Ok(false)
+        );
         // an object for an entry: its key "1"
         let mut st = json!({"since": 1, "devices": {"x1": {"1": NOW - 86_400}}});
         assert_eq!(update(&mut st, &["x1".into()], &clocks(NOW)), Ok(true));
         assert_eq!(st["devices"], json!({"x1": {"1": NOW}}));
         let mut bad = json!({"since": 1, "devices": {"x1": null}});
         assert_eq!(update(&mut bad, &[], &clocks(NOW)), Err(Throw));
+    }
+
+    /// Seen while the clock was a month ahead, and here now that it's right.
+    #[test]
+    fn a_device_last_seen_in_the_future() {
+        let (a, b) = ("02:aa:00:00:00:01", "02:aa:00:00:00:02");
+        let ahead = NOW + 30 * 86_400;
+        let mut st = json!({"since": 1, "devices": {a: [NOW - 5, ahead], b: [ahead, ahead]}});
+        let c = clocks(NOW);
+        let stamp = NOW.to_string();
+        let here = [a.to_owned(), b.to_owned()];
+        assert_eq!(update(&mut st, &here, &c), Ok(true));
+        assert_eq!(st["devices"], json!({a: [NOW - 5, NOW], b: [NOW, NOW]}));
+        // so its next event asks for nothing
+        assert_eq!(sweep_due(Some(&st), Some(a), Some(&stamp), &c), Ok(false));
     }
 
     #[test]

@@ -83,6 +83,12 @@ impl ListSet {
         Self(self.0 & !other.0)
     }
 
+    /// The lists in both sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     /// The lists of the set, lowest number first.
     pub const fn iter(self) -> Lists {
         Lists { left: self.0 }
@@ -169,6 +175,7 @@ mod tests {
         assert_eq!(low.minus(mid).bits(), 0b0001);
         assert_eq!(mid.minus(low).bits(), 0b0100);
         assert_eq!(low.minus(low), ListSet::EMPTY);
+        assert_eq!(low.intersection(mid).bits(), 0b0010);
         assert!(low.contains(id(0)) && low.contains(id(1)) && !low.contains(id(2)));
         assert!(low.is_subset_of(ListSet::first(2)));
         assert!(!low.is_subset_of(ListSet::first(1)));

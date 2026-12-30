@@ -23,22 +23,23 @@
 //!
 //! (`null` ms: no answer in [`TIMEOUT_MS`]), after a first line saying
 //! what the upstream is and which way lookups go in: `{"upstream":
-//! "dnsproxy" | "server" | null, "via": "dnsmasq" | "adguardhome"}`. No
-//! addresses. Exit 1 without a run; 0 when it has no DNS phase.
+//! "dnsproxy" | "server" | null, "via": "dnsmasq" | "adguardhome" |
+//! "dnsfilter"}`. No addresses. Exit 1 without a run; 0 when it has no DNS
+//! phase.
 
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use milkflint_core::{inet, ucjson};
+use milkflint_core::inet;
 use milkflint_sys::Root;
 use milkflint_sys::dns_path::DnsPath;
 use milkflint_sys::sock::Stamped;
 use milkflint_ubus::Bus;
 use serde_json::{Value, json};
 
-use crate::model::{REQUEST, RUNS, valid_host, valid_run_id};
-use crate::os::{self, ToolEnv};
+use crate::model::valid_host;
+use crate::os::{self, Lines, Sent, ToolEnv, ToolRun};
 use crate::{dnswire, uv};
 
 /// The sites, as the UI's list (`features/test-bench/pages.ts`): the site,
@@ -192,16 +193,21 @@ impl Lookup {
 /// A lookup's line.
 pub fn record(t: f64, p: usize, site: &str, k: &str, r: &Lookup, fw: Option<i64>) -> Value {
     json!({
-        "t": uv::trunc(t), "p": p, "s": site, "k": k, "ms": r.ms.map(uv::double), "rc": r.rc,
+        "t": uv::trunc(t), "p": p, "s": site, "k": k, "ms": r.ms.map(|ms| os::rounded(ms, 1000.0)), "rc": r.rc,
         "n": r.n, "ttl": r.ttl, "fw": fw,
     })
 }
 
-/// `int((at - wall) * 1000 + 0.5) / 1000.0`, two roundings as ucode's.
-pub fn elapsed(at: f64, wall: f64) -> Option<f64> {
-    let scaled = (at - wall) * 1000.0;
-    let shifted = scaled + 0.5;
-    uv::trunc(shifted).map(|v| uv::f(v) / 1000.0)
+/// A name under `site` that nobody has looked up, so none has it cached. A
+/// name is 253 characters at most: a longer site's first labels make way.
+fn unheard_of(random: &str, mut site: &str) -> String {
+    loop {
+        let name = format!("mfb-{random}.{site}");
+        match site.split_once('.') {
+            Some((_, parent)) if name.len() > 253 => site = parent,
+            _ => return name,
+        }
+    }
 }
 
 /// The prober's state: its sockets (one a family, made when first needed)
@@ -209,35 +215,15 @@ pub fn elapsed(at: f64, wall: f64) -> Option<f64> {
 struct Prober<'a> {
     env: &'a ToolEnv,
     bus: &'a Bus,
-    dir: String,
-    runner: Option<i64>,
-    end: f64,
+    run: ToolRun,
     via: Server,
     up: Option<Server>,
     v4: Option<Stamped>,
     v6: Option<Stamped>,
-    out: Option<std::fs::File>,
+    out: Lines,
 }
 
 impl Prober<'_> {
-    fn write(&mut self, line: &Value) {
-        if let Some(f) = self.out.as_mut() {
-            let mut text = ucjson::to_string(line);
-            text.push('\n');
-            drop(f.write_all(text.as_bytes()));
-        }
-    }
-
-    /// The run's over: it ended, was stopped, or the runner's gone.
-    fn over(&self, t: f64) -> bool {
-        t >= self.end
-            || os::exists(&self.env.root, &format!("{}/end.json", self.dir))
-            || os::exists(&self.env.root, &format!("{}/stop", self.dir))
-            || !self
-                .runner
-                .is_some_and(|p| os::runner_alive(&self.env.root, p))
-    }
-
     fn sock(&mut self, v6: bool) -> Option<&Stamped> {
         let slot = if v6 { &mut self.v6 } else { &mut self.v4 };
         if slot.is_none() {
@@ -250,34 +236,27 @@ impl Prober<'_> {
     async fn lookup(&mut self, server: &Server, name: &str) -> Lookup {
         let id_hex = self.env.random_hex(2);
         let id = u16::from_str_radix(&id_hex, 16).unwrap_or(0);
-        let (clock, to) = (std::sync::Arc::clone(&self.env.clock), server.socket_addr());
+        let (clock, to) = (Arc::clone(&self.env.host.clock), server.socket_addr());
         let Some(s) = self.sock(server.v6()) else {
             return Lookup::NONE;
         };
-        let sent = clock.now_ms();
-        let wall = clock.wall_ms();
+        let sent = Sent::now(clock.as_ref());
         if !to.is_some_and(|to| s.send_to(&dnswire::packet(id, name), to)) {
             return Lookup::NONE;
         }
         loop {
-            let left = TIMEOUT_MS - (clock.now_ms() - sent);
+            let left = TIMEOUT_MS - (os::now_ms(clock.as_ref()) - sent.at);
             if left <= 0.0 {
                 return Lookup::NONE;
             }
             let ms = uv::max(1.0, uv::trunc(left).map_or(1.0, uv::f));
             s.wait(Duration::from_secs_f64(ms / 1000.0)).await;
-            while let Some((d, at)) = s.recv(1500) {
+            while let Some((d, stamp)) = s.recv(1500) {
                 let Some(r) = dnswire::parse(&d, id) else {
                     continue;
                 };
-                let at = at.unwrap_or_else(|| clock.wall_ms());
-                let rtt = if at >= wall {
-                    elapsed(at, wall)
-                } else {
-                    elapsed(clock.now_ms(), sent).map(|v| v.max(0.0))
-                };
                 return Lookup {
-                    ms: rtt,
+                    ms: Some(sent.took(stamp, os::now_ms(clock.as_ref()))),
                     rc: Some(r.rc),
                     n: r.n,
                     ttl: r.ttl,
@@ -293,8 +272,7 @@ impl Prober<'_> {
             .call_with_timeout("dnsmasq", "metrics", &json!({}), Duration::from_secs(2))
             .await
             .ok()?;
-        let v = uv::get(&m, "dns_queries_forwarded");
-        uv::is_int(v).then(|| uv::int_of(v)).flatten()
+        uv::int_of(uv::get(&m, "dns_queries_forwarded"))
     }
 
     /// Through dnsmasq (or AdGuard Home in front), with its forwarded
@@ -305,22 +283,22 @@ impl Prober<'_> {
         let r = self.lookup(&via, name).await;
         let after = self.forwarded().await;
         let fw = before.zip(after).map(|(b, a)| a.wrapping_sub(b));
-        self.write(&record(t, p, site, k, &r, fw));
+        self.out.push(&record(t, p, site, k, &r, fw));
     }
 
     async fn round(&mut self, w: &Window, sites: &[(String, String)]) {
         for (site, host) in sites {
             let t = self.env.now();
-            if t >= w.to || self.over(t) {
+            if t >= w.to || self.env.over(&self.run, t) {
                 return;
             }
-            let cold = format!("mfb-{}.{site}", self.env.random_hex(5));
+            let cold = unheard_of(&self.env.random_hex(5), site);
             self.via_dnsmasq(t, w.p, site, "cold", &cold).await;
             if let Some(up) = self.up.clone() {
                 let at = self.env.now();
-                let name = format!("mfb-{}.{site}", self.env.random_hex(5));
+                let name = unheard_of(&self.env.random_hex(5), site);
                 let r = self.lookup(&up, &name).await;
-                self.write(&record(at, w.p, site, "up", &r, None));
+                self.out.push(&record(at, w.p, site, "up", &r, None));
             }
             let warm = self.env.now();
             self.via_dnsmasq(warm, w.p, site, "warm", host).await;
@@ -332,33 +310,23 @@ impl Prober<'_> {
 
 /// Looks up names for the run `request.json` names; the exit code.
 pub async fn run(env: &ToolEnv, bus: &Bus) -> u8 {
-    let (via, via_name) = router_dns(&env.root);
-    let req = os::load_json(&env.root, REQUEST);
-    let Some(id) = uv::get(&req, "id").as_str().filter(|s| valid_run_id(s)) else {
+    let root = &env.host.root;
+    let (via, via_name) = router_dns(root);
+    let Some(run) = env.run("dns") else {
         return 1;
     };
-    let dir = format!("{RUNS}/{id}");
-    os::write(&env.root, &format!("{dir}/dns.pid"), &env.pid.to_string());
-    let sites = sites(&req);
-    let windows = windows(&req);
+    let sites = sites(&run.req);
+    let windows = windows(&run.req);
     if windows.is_empty() {
         return 0;
     }
     // dnsmasq's upstream (from its running config, with the files it
     // includes, such as ctrld's)
-    let path = DnsPath::default().lookups(&env.root);
-    let up = DnsPath::upstream(&path, &env.root);
-    let out = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(env.root.path(format!("{dir}/dns.jsonl")))
-        .ok();
+    let path = DnsPath::default().lookups(root);
+    let up = DnsPath::upstream(&path, root);
     let mut p = Prober {
         env,
         bus,
-        runner: os::pid_file(&env.root, &format!("{dir}/runner.pid")),
-        end: uv::num(uv::get(&req, "end")),
-        dir,
         via,
         up: up.as_ref().map(|u| Server {
             address: u.address.clone(),
@@ -366,14 +334,16 @@ pub async fn run(env: &ToolEnv, bus: &Bus) -> u8 {
         }),
         v4: None,
         v6: None,
-        out,
+        out: Lines::open(root, &format!("{}/dns.jsonl", run.dir)),
+        run,
     };
-    p.write(&json!({ "upstream": up.as_ref().map(|u| u.kind), "via": via_name }));
+    p.out
+        .push(&json!({ "upstream": up.as_ref().map(|u| u.kind), "via": via_name }));
     for w in &windows {
         for at in round_starts(w) {
             loop {
                 let t = env.now();
-                if p.over(t) {
+                if env.over(&p.run, t) {
                     return 0;
                 }
                 if t >= at {
@@ -390,7 +360,7 @@ pub async fn run(env: &ToolEnv, bus: &Bus) -> u8 {
 
 /// `bench-dns`.
 pub fn main() -> u8 {
-    os::block_on(async {
+    milkflint_sys::block_on(async {
         let bus = Bus::start(Vec::new());
         let code = run(&ToolEnv::system(), &bus).await;
         bus.stop();
@@ -411,7 +381,10 @@ pub fn main() -> u8 {
 )]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::model::{REQUEST, RUNS};
+    use crate::os::tests::{Jumping, lines_of, router_with_run, tool_env};
+    use milkflint_core::ucjson;
+    use milkflint_sys::{Host, SystemRunner};
 
     #[test]
     fn the_way_in() {
@@ -484,7 +457,7 @@ mod tests {
     #[test]
     fn lines() {
         let r = Lookup {
-            ms: elapsed(1000.2504, 1000.0),
+            ms: Some(0.2504),
             rc: Some(0),
             n: 2,
             ttl: Some(60),
@@ -497,37 +470,251 @@ mod tests {
             ucjson::to_string(&record(1.0, 0, "a.b", "up", &Lookup::NONE, None)),
             "{ \"t\": 1, \"p\": 0, \"s\": \"a.b\", \"k\": \"up\", \"ms\": null, \"rc\": null, \"n\": 0, \"ttl\": null, \"fw\": null }"
         );
-        assert_eq!(elapsed(5.0, 4.0), Some(1.0));
+    }
+
+    /// A site of `len` characters, its first label `first` long.
+    fn long_site(first: usize, len: usize) -> String {
+        let label = "x".repeat(49);
+        let mut site = "x".repeat(first);
+        while site.len() + 50 + 8 <= len {
+            site = format!("{site}.{label}");
+        }
+        let site = format!("{site}.{}.example", "y".repeat(len - site.len() - 9));
+        assert_eq!(site.len(), len);
+        assert!(valid_host(&site), "{site}");
+        site
+    }
+
+    #[test]
+    fn a_made_up_name_is_one_that_can_be_asked_for() {
+        let random = "0123456789";
+        assert_eq!(unheard_of(random, "a.example"), "mfb-0123456789.a.example");
+        let fits = long_site(20, 238);
+        assert_eq!(unheard_of(random, &fits), format!("mfb-{random}.{fits}"));
+        for (first, len, goes) in [(20, 239, 20), (63, 253, 63), (1, 253, 1 + 50)] {
+            let site = long_site(first, len);
+            let name = unheard_of(random, &site);
+            assert!(name.len() <= 253, "{} of {len}", name.len());
+            assert_eq!(name, format!("mfb-{random}{}", &site[goes..]));
+        }
+    }
+
+    /// A name server on `addr` answering each question with one address
+    /// (after a reply to another question, which isn't its answer). One for
+    /// a name too long to be one is refused, as DNS servers do.
+    fn name_server(addr: &str) -> i64 {
+        let sock = std::net::UdpSocket::bind(addr).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        drop(std::thread::spawn(move || {
+            let mut q = [0_u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut q) {
+                let mut a = q[..n].to_vec();
+                a[2] |= 0x80;
+                if n - 12 - 4 > 255 {
+                    a[3] |= 1;
+                    let _ = sock.send_to(&a, from);
+                    continue;
+                }
+                a[7] = 1;
+                a.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x01\x02\x03\x04");
+                a[0] ^= 1;
+                let _ = sock.send_to(&a, from);
+                a[0] ^= 1;
+                let _ = sock.send_to(&a, from);
+            }
+        }));
+        i64::from(port)
+    }
+
+    #[tokio::test]
+    async fn a_phases_lookups() {
+        let (front, up) = (name_server("127.0.0.1:0"), name_server("[::1]:0"));
+        let now = ToolEnv::system().now();
+        let long = long_site(20, 253);
+        let (_tmp, root, dir) = router_with_run(json!({
+            "t0": now - 450.0, "end": now + 20_000.0, "options": { "custom_sites": ["a.example", long] },
+            "schedule": { "phases": [
+                { "kind": "dns", "start": 0, "dur": 5000 }, { "kind": "dns", "start": 60_000, "dur": 5000 }
+            ] },
+        }));
+        for d in ["/var/run/milkflint", "/var/etc", "/proc/9"] {
+            root.mkdir_all(d);
+        }
+        os::write(&root, "/proc/9/comm", "dnsmasq\n");
+        os::write(
+            &root,
+            "/proc/9/cmdline",
+            "/usr/sbin/dnsmasq\0-C\0/var/etc/dnsmasq.conf.cfg01411c\0-k\0",
+        );
+        os::write(
+            &root,
+            "/var/run/milkflint/dnsfilter.json",
+            &format!("{{\"redirect\":true,\"port\":{front}}}"),
+        );
+        os::write(
+            &root,
+            "/var/etc/dnsmasq.conf.cfg01411c",
+            &format!("no-resolv\nserver=::1#{up}\n"),
+        );
+        // dnsmasq's counter goes up by one between any two looks at it
+        let forwarded = std::sync::atomic::AtomicI64::new(5);
+        let dnsmasq = milkflint_ubus::Object::new("dnsmasq").method(
+            "metrics",
+            milkflint_ubus::NO_ARGS,
+            move |_c, _a: Value| {
+                let n = forwarded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    Ok::<_, milkflint_ubus::HandlerError>(json!({ "dns_queries_forwarded": n }))
+                }
+            },
+        );
+        let ubusd = milkflint_ubus::testing::FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(ubusd.path(), vec![dnsmasq]);
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let env = tool_env(&root);
+        let ends = async {
+            // stopped once the round is in, long before the next phase
+            for _ in 0..500 {
+                if lines_of(&root, &format!("{dir}/dns.jsonl")).len() == 49 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            os::write(&root, &format!("{dir}/stop"), "stopped");
+        };
+        assert_eq!(tokio::join!(run(&env, &bus), ends).0, 0);
+        bus.stop();
+        let lines = lines_of(&root, &format!("{dir}/dns.jsonl"));
+        assert_eq!(
+            lines[0],
+            json!({ "upstream": "server", "via": "dnsfilter" })
+        );
+        // 12 sites, 4 lookups each
+        assert_eq!(lines.len(), 49);
+        for (i, line) in lines[1..].iter().enumerate() {
+            let k = ["cold", "up", "warm", "again"][i % 4];
+            let fw = if k == "up" { Value::Null } else { json!(1) };
+            assert_eq!(
+                (
+                    &line["k"],
+                    &line["rc"],
+                    &line["n"],
+                    &line["ttl"],
+                    &line["fw"]
+                ),
+                (&json!(k), &json!(0), &json!(1), &json!(60), &fw),
+                "{line}"
+            );
+            assert!(line["ms"].as_f64().is_some_and(|ms| ms < 1000.0), "{line}");
+        }
+        assert_eq!(lines[44]["s"], "a.example");
+        assert_eq!(lines[48]["s"], long.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_round_ends_with_its_phase_and_the_prober_with_the_last() {
+        let front = name_server("127.0.0.1:0");
+        let (_tmp, root, dir) = router_with_run(json!({
+            "t0": 0, "end": 60_000,
+            "schedule": { "phases": [{ "kind": "dns", "start": 0, "dur": 2600 }] },
+        }));
+        root.mkdir_all("/var/run/milkflint");
+        let state = json!({ "redirect": true, "port": front }).to_string();
+        os::write(&root, "/var/run/milkflint/dnsfilter.json", &state);
+        // no name server to ask beside dnsmasq, and none has its counters
+        let ubusd = milkflint_ubus::testing::FakeUbusd::start().unwrap();
+        let bus = Bus::start_at(ubusd.path(), Vec::new());
+        bus.connected(Duration::from_secs(5)).await.unwrap();
+        let clock = Jumping::by(Duration::from_millis(20), 0);
+        let env = ToolEnv {
+            host: Host::new(root.clone(), SystemRunner, clock),
+            ..tool_env(&root)
+        };
+        assert_eq!(run(&env, &bus).await, 0);
+        bus.stop();
+        let lines = lines_of(&root, &format!("{dir}/dns.jsonl"));
+        assert_eq!(lines[0], json!({ "upstream": null, "via": "dnsfilter" }));
+        // three lookups a site, and not every site's turn came
+        assert!((4..30).contains(&(lines.len() - 1)), "{}", lines.len());
+        for (i, line) in lines[1..].iter().enumerate() {
+            let k = ["cold", "warm", "again"][i % 3];
+            assert_eq!((&line["k"], &line["fw"]), (&json!(k), &Value::Null));
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_without_an_answer_or_a_steady_wall_clock() {
+        let (_tmp, root, _) = router_with_run(json!({}));
+        let bus = Bus::start_at(root.path("/none.sock"), Vec::new());
+        let look = async |step: u64, ahead: i64, server: &Server| {
+            let clock = Jumping::by(Duration::from_millis(step), ahead);
+            let env = ToolEnv {
+                host: Host::new(root.clone(), SystemRunner, clock),
+                ..ToolEnv::system()
+            };
+            let mut p = Prober {
+                run: ToolRun {
+                    req: Value::Null,
+                    dir: String::new(),
+                    runner: None,
+                    end: 0.0,
+                },
+                env: &env,
+                bus: &bus,
+                via: Server::local(0),
+                up: None,
+                v4: None,
+                v6: None,
+                out: Lines::open(&root, "/none/dns.jsonl"),
+            };
+            p.lookup(server, "a.example").await
+        };
+        let answering = Server::local(name_server("127.0.0.1:0"));
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = Server::local(i64::from(silent.local_addr().unwrap().port()));
+        assert_eq!(look(2000, 0, &silent).await, Lookup::NONE);
+        for address in ["not an address", "::zz"] {
+            let nowhere = Server {
+                address: address.into(),
+                port: 53,
+            };
+            assert_eq!(look(1, 0, &nowhere).await, Lookup::NONE);
+        }
+        // the wall clock set back, or forward, between the question and its
+        // answer: the steady clock's time (it moves 1 ms at each look here)
+        for ahead in [60, -60] {
+            let r = look(1, ahead, &answering).await;
+            assert_eq!((r.rc, r.n), (Some(0), 1));
+            assert!(r.ms.is_some_and(|ms| (1.0..20.0).contains(&ms)), "{r:?}");
+        }
+        bus.stop();
     }
 
     #[tokio::test]
     async fn no_run_no_lookups() {
         let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
         let env = ToolEnv {
-            root: Root::at(dir.path()),
-            clock: Arc::new(os::SystemBenchClock),
-            entropy: Arc::new(os::SystemEntropy),
             pid: 7,
+            ..tool_env(&root)
         };
         let bus = Bus::start_at(dir.path().join("none.sock"), Vec::new());
         assert_eq!(run(&env, &bus).await, 1);
         // a run without a DNS phase: its pid, and nothing else
-        std::fs::create_dir_all(env.root.path(format!("{RUNS}/0a1b2c3d4e5f"))).unwrap();
+        std::fs::create_dir_all(root.path(format!("{RUNS}/0a1b2c3d4e5f"))).unwrap();
         std::fs::write(
-            env.root.path(REQUEST),
+            root.path(REQUEST),
             "{\"id\":\"0a1b2c3d4e5f\",\"end\":1,\"schedule\":{\"phases\":[{\"kind\":\"idle\"}]}}",
         )
         .unwrap();
         assert_eq!(run(&env, &bus).await, 0);
         assert_eq!(
-            std::fs::read_to_string(env.root.path(format!("{RUNS}/0a1b2c3d4e5f/dns.pid"))).unwrap(),
+            std::fs::read_to_string(root.path(format!("{RUNS}/0a1b2c3d4e5f/dns.pid"))).unwrap(),
             "7"
         );
-        assert!(
-            !env.root
-                .path(format!("{RUNS}/0a1b2c3d4e5f/dns.jsonl"))
-                .exists()
-        );
+        assert!(!root.path(format!("{RUNS}/0a1b2c3d4e5f/dns.jsonl")).exists());
         bus.stop();
+        // on the router itself, without a run
+        assert_eq!(std::thread::spawn(main).join().unwrap(), 1);
     }
 }

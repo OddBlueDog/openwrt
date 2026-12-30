@@ -15,6 +15,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use milkflint_core::inet::{self, Ip};
+use milkflint_core::names;
 
 use super::uc::{c_str, ltrim, split_blank, trim};
 
@@ -122,11 +123,9 @@ impl Entry {
 
 /// `25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]`: 0-255 without a leading 0.
 fn octet(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 3
-        && b.iter().all(u8::is_ascii_digit)
-        && (b.len() == 1 || b.first() != Some(&b'0'))
+    s.len() <= 3
+        && names::digits(s)
+        && (s.len() == 1 || !s.starts_with('0'))
         && s.parse::<u16>().is_ok_and(|n| n <= 255)
 }
 
@@ -154,27 +153,20 @@ pub fn v4_ok(s: &str) -> bool {
         Some((a, b)) => (a, b.parse::<u32>().unwrap_or(0)),
         None => (s, 32),
     };
-    if bits == 0 {
-        return false;
-    }
-    let Ok(ip) = base.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    if ip.is_unspecified() || ip.is_loopback() {
-        return false;
-    }
     let shift = 32_u32.saturating_sub(bits);
-    let mask = if shift == 32 { 0 } else { u32::MAX << shift };
-    let lo_mask = mask & 0xff00_0000;
-    (u32::from(ip) & lo_mask) != (0x7f00_0000 & lo_mask)
+    // the first octet of the network's mask
+    let mask = u32::MAX.checked_shl(shift).unwrap_or(0) & 0xff00_0000;
+    bits != 0
+        && base.parse::<Ipv4Addr>().is_ok_and(|ip| {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && (u32::from(ip) & mask) != (0x7f00_0000 & mask)
+        })
 }
 
 /// `v6_ok`: `[0-9a-f:]+` with a `:`, maybe `/1`-`/128`; an IPv6 address
 /// that isn't `::`, `::1`, `::ffff:0:0/96`, `fe80::/10`, or overlapping `::1`.
 pub fn v6_ok(s: &str) -> bool {
-    if s.contains('\0') {
-        return false;
-    }
     let (addr, bits) = match s.split_once('/') {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
@@ -189,7 +181,7 @@ pub fn v6_ok(s: &str) -> bool {
     }
     let prefix: u32 = match bits {
         Some(b) => {
-            if b.is_empty() || b.len() > 3 || !b.bytes().all(|c| c.is_ascii_digit()) {
+            if b.len() > 3 || !names::digits(b) {
                 return false;
             }
             let n = b.parse::<u32>().unwrap_or(u32::MAX);
@@ -237,9 +229,7 @@ pub fn mac_shape(s: &str) -> Option<&str> {
 pub fn domain_shape(s: &str) -> bool {
     let s = c_str(s);
     let labels: Vec<&str> = s.split('.').collect();
-    let Some((last, rest)) = labels.split_last() else {
-        return false;
-    };
+    let (last, rest) = labels.split_last().unwrap_or((&"", &[]));
     !rest.is_empty()
         && !last.is_empty()
         && last.bytes().all(|c| c.is_ascii_lowercase())
@@ -409,7 +399,7 @@ pub fn cidr(s: &str) -> Option<Net> {
         return None;
     }
     if let Some(b) = bits
-        && (b.is_empty() || b.len() > 3 || !b.bytes().all(|c| c.is_ascii_digit()))
+        && (b.len() > 3 || !names::digits(b))
     {
         return None;
     }
@@ -548,7 +538,7 @@ pub fn element_matches(n: &Net, value: &str) -> bool {
     let (Some(lo), Some(hi)) = (bytes(lo), bytes(hi)) else {
         return false;
     };
-    if lo.len() != n.bytes.len() {
+    if lo.len() != n.bytes.len() || hi.len() != lo.len() {
         return false;
     }
     // the query's first and last address
@@ -561,19 +551,7 @@ pub fn element_matches(n: &Net, value: &str) -> bool {
         *l = (*l & k) | !k;
         left = left.saturating_sub(8);
     }
-    let cmp = |a: &[u8], b: &[u8]| -> i64 {
-        for (i, x) in a.iter().enumerate() {
-            // past the other's end: ucode's null, never equal, 0 in a sum
-            let Some(y) = b.get(i).copied() else {
-                return i64::from(*x);
-            };
-            if *x != y {
-                return i64::from(*x).saturating_sub(i64::from(y));
-            }
-        }
-        0
-    };
-    cmp(&first, &hi) <= 0 && cmp(&last, &lo) >= 0
+    first <= hi && last >= lo
 }
 
 #[cfg(test)]
@@ -634,6 +612,9 @@ mod tests {
             "fe80::1",
             "::ffff:1.2.3.4",
             "2001:db8::/129",
+            "2001:db8::/",
+            "2001:db8::/x",
+            "2001:db8::x",
             "2001:db8:::1",
             "1:2:3:4:5:6:7:8:9",
         ] {
@@ -670,6 +651,7 @@ mod tests {
         assert_eq!(kind("localhost").2, Some("unknown"));
         assert_eq!(kind("1.2.3.4.5").2, Some("address"));
         assert_eq!(kind("a.b c").2, Some("extra"));
+        assert_eq!(kind("2001:db8::1 x").2, Some("extra"));
         assert_eq!(kind(&format!("{}.com", "a".repeat(64))).2, Some("unknown"));
         assert_eq!(kind("1.2.3.4\r"), ("v4", v("1.2.3.4"), None));
     }
@@ -765,6 +747,27 @@ mod tests {
         assert!(element_matches(&q, "10.255.0.0/16"));
         assert!(!element_matches(&q, "2001:db8::-2001:db8::5"));
         assert!(!element_matches(&q, "junk"));
+        assert!(!element_matches(&q, "1.2.3-1.2.3.4"));
+        assert!(!element_matches(&q, "10.0.0.0-2001:db8::5"));
+        // one address of one family, and none of a comment
+        let of = |line: &str| elements_of("blocklist", &parse_entry(line), &none);
+        for (line, set, value) in [
+            ("1.2.3.4 # x", "blocklist.v4", "1.2.3.4"),
+            ("2001:db8::/32", "blocklist.v6", "2001:db8::/32"),
+            (
+                "aa:bb:cc:dd:ee:ff 10.0.0.2",
+                "blocklist.v4MAC",
+                "aa:bb:cc:dd:ee:ff . 10.0.0.2",
+            ),
+            (
+                "aa:bb:cc:dd:ee:ff fd00::2",
+                "blocklist.v6MAC",
+                "aa:bb:cc:dd:ee:ff . fd00::2",
+            ),
+        ] {
+            assert_eq!(of(line), [(set.to_owned(), value.to_owned())], "{line}");
+        }
+        assert_eq!(of("# x"), []);
     }
 
     proptest! {

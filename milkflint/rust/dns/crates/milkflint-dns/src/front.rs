@@ -23,6 +23,7 @@ use mfdns_wire::Ttl;
 
 use crate::run::Failure;
 
+mod bound;
 pub(crate) mod serve;
 mod shell;
 
@@ -50,6 +51,8 @@ pub(crate) enum Unusable {
     PortsChanged,
     /// The user's rules could not be made into a table.
     Rules(ExactError),
+    /// The policy file is not a policy message.
+    Policies(CtlError),
 }
 
 impl fmt::Display for Unusable {
@@ -68,6 +71,7 @@ impl fmt::Display for Unusable {
                 f.write_str("other ports than those in use: the front takes its ports at a start")
             }
             Self::Rules(error) => write!(f, "your rules could not be compiled: {error}"),
+            Self::Policies(error) => write!(f, "not a policy file: {error}"),
         }
     }
 }

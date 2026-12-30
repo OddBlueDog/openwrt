@@ -149,4 +149,42 @@ mod tests {
         assert_eq!(err, USAGE.as_bytes());
         assert_eq!(out, Vec::<u8>::new());
     }
+
+    /// What it exits with and says, on each stream.
+    fn rtprio(list: &[&str]) -> (u8, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = main(&args(list), &mut out, &mut err);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (code, text(&out), text(&err))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_of_its_own() {
+        // no such process: the kernel's own words
+        let gone = "sched_getscheduler: No such process\n";
+        assert_eq!(rtprio(&["-5"]).0, 1);
+        assert_eq!(rtprio(&["2147483647"]), (1, String::new(), gone.into()));
+        let gone = "sched_setscheduler: No such process\n";
+        assert_eq!(
+            rtprio(&["2147483647", "other"]),
+            (1, String::new(), gone.into())
+        );
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let plain = (0, format!("{pid} other 0\n"), String::new());
+        assert_eq!(rtprio(&[&pid]), plain);
+        assert_eq!(rtprio(&[&pid, "other"]), plain);
+        child.kill().unwrap();
+        let _ = child.wait().unwrap();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn only_linux_has_these() {
+        assert_eq!(rtprio(&["1"]).0, 1);
+    }
 }

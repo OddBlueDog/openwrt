@@ -1,7 +1,9 @@
 //! Sequences of events at the front: queries
-//! and answers the harness writes itself, packets that are bytes of the
+//! and answers the harness writes itself (some of its devices have a
+//! profile that asks for safe results), packets that are bytes of the
 //! fuzzer's own from devices and from the resolver, TCP in any pieces,
-//! requests from the router's side, and time passing, in any order.
+//! requests from the router's side, and time passing, in any order. Some
+//! of the names are apps', blocked or about to be for the bound devices.
 //!
 //! The system can refuse what is sent for a while (a full buffer, a
 //! resolver that is down). Whatever the sequence: no panic and no hang; a
@@ -21,12 +23,12 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use mfdns_ctl as ctl;
 use mfdns_front::{Delivery, Effects, Front, IN_FLIGHT, Input, Peer};
-use mfdns_policy::{Mode, Policy, Settings};
+use mfdns_policy::{AppDomain, Client, Mode, Policy, Profile, Restrict, Settings, Switch};
 use mfdns_wire::Query;
 use support::{A, ALL, World, framed, id_and_rest, peer, query, wire_name};
 
 /// What the harness asks for, and what answers to it name as CNAME targets.
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 9] = [
     "ads.example.com",
     "x.tracker.net",
     "ok.tracker.net",
@@ -34,6 +36,8 @@ const NAMES: [&str; 7] = [
     "mine.example",
     "mask.icloud.com",
     "a.b.c.d.e",
+    "www.google.com",
+    "www.youtube.com",
 ];
 
 /// The device whose packets are the fuzzer's bytes. What comes back to
@@ -49,6 +53,8 @@ struct Net {
     open: BTreeMap<u16, u8>,
     /// The last queries passed to the resolver, as they were passed.
     passed: Vec<Vec<u8>>,
+    /// The last query written to a resolver over TCP, with its length.
+    tcp_passed: Vec<u8>,
     /// Datagrams sent since the last event began.
     datagrams: usize,
     /// While set, the system takes nothing: every send is refused.
@@ -89,6 +95,7 @@ impl Effects for Net {
 
     fn tcp_to_resolver(&mut self, _: u8, bytes: &[u8]) -> Delivery {
         assert!(bytes.len() <= 2 + 4096, "{} octets in one write", bytes.len());
+        self.tcp_passed = bytes.to_vec();
         self.delivery()
     }
 
@@ -131,8 +138,43 @@ fn answer_to(passed: &[u8], aliases: &[&str], tail: &[u8]) -> Option<Vec<u8>> {
     Some(packet)
 }
 
+/// One app blocked for the bound devices, and one about to be.
+const APPS: [AppDomain<'static>; 2] = [
+    AppDomain {
+        domain: b"google.com",
+        apps: 0b01,
+    },
+    AppDomain {
+        domain: b"youtube.com",
+        apps: 0b10,
+    },
+];
+
 /// The lists and the user's rules, built once for every run.
-static WORLD: LazyLock<World> = LazyLock::new(World::new);
+static WORLD: LazyLock<World> = LazyLock::new(|| {
+    let mut world = World::new();
+    world.profiles = vec![
+        Profile::EVERYONE,
+        Profile {
+            tag: 1,
+            safe_search: Switch::On,
+            youtube: Restrict::Strict,
+            apps: 0b01,
+            soon: 0b10,
+            soon_at: Duration::from_secs(300),
+            ..Profile::EVERYONE
+        },
+    ];
+    // devices 0 and 1, whose addresses sort in this order
+    world.clients = [0, 1]
+        .map(|device| Client {
+            address: peer(device).device,
+            profile: 1,
+        })
+        .to_vec();
+    world.apps = &APPS;
+    world
+});
 
 struct Run {
     front: Front,
@@ -202,14 +244,17 @@ impl Run {
             // the fuzzer's bytes either way, and closes
             6 => {
                 let (connection, device) = (bytes.u8()? % 34, bytes.u8()? % 6);
-                self.handle(Input::TcpOpened { connection, device: peer(device).device });
+                let device = peer(device).device;
+                self.handle(Input::TcpOpened { connection, device, interface: 0 });
             }
             7 => {
                 let connection = bytes.u8()? % 34;
                 let name = usize::from(bytes.u8()?) % NAMES.len();
                 let whole = framed(&query(7, NAMES[name], A));
+                self.net.tcp_passed.clear();
                 self.handle(Input::TcpFromDevice { connection, bytes: &whole });
-                let back = answer_to(&whole[2..], &[NAMES[(name + 1) % NAMES.len()]], &[])?;
+                let passed = self.net.tcp_passed.get(2..).unwrap_or_else(|| &whole[2..]);
+                let back = answer_to(passed, &[NAMES[(name + 1) % NAMES.len()]], &[])?;
                 self.handle(Input::TcpFromResolver { connection, bytes: &framed(&back) });
             }
             8 => {
