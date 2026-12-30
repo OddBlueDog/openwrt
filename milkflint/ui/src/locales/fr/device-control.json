@@ -268,7 +268,7 @@
   "limit.done.more": "15 minutes de plus pour {name}.",
   "limit.done.reset": "Le décompte de {name} repart de zéro.",
   "notice.mobile": "Rien de tout cela ne s’applique aux données mobiles : le routeur ne voit que ce qui passe par lui.",
-  "notice.vpn": "Une application VPN sur l’appareil contourne les blocages, et une application peut continuer à fonctionner un moment avec les adresses qu’elle connaît déjà.",
+  "notice.vpn": "Une application VPN sur l’appareil contourne les blocages.",
   "notice.intercept": "L’interception DNS est désactivée : un appareil réglé sur son propre serveur DNS y échappe donc.",
   "notice.blockDot": "Le DNS chiffré vers des serveurs externes n’est pas bloqué : un appareil qui l’utilise y échappe donc.",
   "notice.wed": "Le déchargement matériel avec WED est activé : le trafic qu’il transporte peut passer inaperçu, et le temps d’utilisation peut être sous-estimé.",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {Pas de blocage, car AdGuard Home est activé à la place de Filtered Milk} other {Pas de blocage, car Filtered Milk ne fonctionne pas}} : {apps}.",
   "limit.status.session": "Session jusqu’à {at} · reste {left}",
   "apps.notRead": "La liste des applications n’a pas pu être lue",
-  "apps.needsFilter": "{why, select, adguard {AdGuard Home est activé à la place de Filtered Milk. Pour bloquer des applications, désactivez-le et activez Filtered Milk.} off {Activez Filtered Milk pour bloquer des applications.} other {Filtered Milk ne fonctionne pas encore. Il est nécessaire pour bloquer des applications.}}"
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home est activé à la place de Filtered Milk. Pour bloquer des applications, désactivez-le et activez Filtered Milk.} off {Activez Filtered Milk pour bloquer des applications.} other {Filtered Milk ne fonctionne pas encore. Il est nécessaire pour bloquer des applications.}}",
+  "apps.inexact.title": "Les blocages d’applications ne sont pas infaillibles",
+  "apps.inexact.body": "Les appareils gardent en mémoire les adresses déjà recherchées : un blocage peut donc commencer en retard, et une application ouverte peut continuer à fonctionner un moment. Pour tout couper à l’heure, utilisez plutôt « Internet coupé » dans Contrôle des appareils."
 }

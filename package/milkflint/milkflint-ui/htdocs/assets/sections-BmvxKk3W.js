@@ -1,0 +1,1 @@
+import{c as e}from"./uci-CZ8_v3q-.js";import{t}from"./zones-LOkv3gT3.js";var n=e=>`mfwan_`+e,r=e=>/^mfwan_lan\d+$/.test(e),i=(e,t)=>e>3e4&&e<=3e4+t;function a(n){let r=n.filter(n=>t(n)&&e(n,`network`).includes(`wan`)),i=r[0];return r.length===1&&!e(i,`network`).includes(`lan`)?i:void 0}export{a as i,n,i as r,r as t};

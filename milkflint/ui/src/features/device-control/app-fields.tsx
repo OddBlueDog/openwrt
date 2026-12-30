@@ -1,7 +1,7 @@
 // The fields for app blocks and time limits, in the group and device sheet
 // and (app blocks alone) a network's on the Filtered Milk page.
 import { useQuery } from '@tanstack/react-query';
-import { PlusIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
+import { InfoIcon, PlusIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
 import { type ReactElement, useId } from 'react';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
@@ -25,6 +25,18 @@ import type { Day } from './model';
 import { deviceControlQueries } from './queries';
 
 const CATEGORIES = ['social', 'messaging', 'video', 'music', 'games', 'other'] as const;
+
+/**
+ * That blocking an app isn't exact: it's by the names a device looks up, and
+ * a device keeps the answers it has. Wherever apps are picked to block.
+ */
+export function AppsNote(): ReactElement {
+  return (
+    <Note tone="info" icon={<InfoIcon />} title={tx('device-control', 'apps.inexact.title')}>
+      {tx('device-control', 'apps.inexact.body')}
+    </Note>
+  );
+}
 
 /** The router's apps as toggles, by kind, with what blocking each may also do. */
 export function AppPicker({
@@ -177,6 +189,7 @@ export function BlocksEditor({
       >
         <PlusIcon /> {tx('device-control', 'apps.add')}
       </Button>
+      {blocks.length > 0 && <AppsNote />}
     </div>
   );
 }

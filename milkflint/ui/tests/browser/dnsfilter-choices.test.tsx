@@ -111,7 +111,9 @@ test('apps blocked for a whole network are saved from its sheet', async () => {
     <ChoicesCard household={household} milkflint={milkflint} who={everyone(milkflint, household.devices)} />,
   );
   await screen.getByRole('button', { name: 'Change filtering for Everyone on Main network' }).click();
+  await expect.element(screen.getByText('App blocks aren’t foolproof')).not.toBeInTheDocument();
   await screen.getByRole('button', { name: 'Block apps' }).click();
+  await expect.element(screen.getByText('App blocks aren’t foolproof')).toBeVisible();
   await expect.element(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
   await screen.getByRole('checkbox', { name: 'TikTok' }).click();
   await screen.getByRole('button', { name: 'Save' }).click();

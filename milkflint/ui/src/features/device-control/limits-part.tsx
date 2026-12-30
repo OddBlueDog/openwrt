@@ -10,7 +10,7 @@ import { tx } from '@/i18n/core';
 import { listText } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { adguardOf, allowApps, blockApps, type DcStatus, endOverride } from './api';
-import { AppPicker } from './app-fields';
+import { AppPicker, AppsNote } from './app-fields';
 import { LimitLine } from './limit-line';
 import { atText, type Clock, morningAfter, type Window } from './model';
 import { useAppName } from './queries';
@@ -157,7 +157,12 @@ export function LimitsPart({
           aria-label={tx('device-control', `apps.${open}Title`, { name })}
         >
           <p className="font-medium">{tx('device-control', `apps.${open}Title`, { name })}</p>
-          {open === 'block' && <AppPicker label={tx('device-control', 'apps.blocked')} chosen={picked} onChange={setPicked} />}
+          {open === 'block' && (
+            <>
+              <AppPicker label={tx('device-control', 'apps.blocked')} chosen={picked} onChange={setPicked} />
+              <AppsNote />
+            </>
+          )}
           <div className="grid grid-cols-2 gap-2">
             {open === 'block'
               ? [

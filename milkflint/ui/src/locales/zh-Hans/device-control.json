@@ -268,7 +268,7 @@
   "limit.done.more": "已给 {name} 增加 15 分钟。",
   "limit.done.reset": "{name} 的用时重新计算。",
   "notice.mobile": "使用移动数据时，以上设置一概不起作用：路由器只能看到经过它的流量。",
-  "notice.vpn": "设备上的 VPN 应用可以绕过应用拦截；应用也可能利用已经获取的地址继续运行一段时间。",
+  "notice.vpn": "设备上的 VPN 应用可以绕过应用拦截。",
   "notice.intercept": "DNS 拦截已关闭，因此自行设置了 DNS 服务器的设备不受此限制。",
   "notice.blockDot": "未阻止连接外部服务器的加密 DNS，因此使用加密 DNS 的设备不受此限制。",
   "notice.wed": "已开启 WED 硬件卸载：经它转发的流量可能无法被统计，使用时间可能少算。",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {当前开启的是 AdGuard Home 而非 Filtered Milk，因此未拦截} other {Filtered Milk 未运行，因此未拦截}}：{apps}。",
   "limit.status.session": "本次计时至 {at} · 剩余 {left}",
   "apps.notRead": "无法读取应用列表",
-  "apps.needsFilter": "{why, select, adguard {当前开启的是 AdGuard Home 而非 Filtered Milk。要拦截应用，请将其关闭并开启 Filtered Milk。} off {开启 Filtered Milk 后才能拦截应用。} other {Filtered Milk 尚未运行，拦截应用需要它。}}"
+  "apps.needsFilter": "{why, select, adguard {当前开启的是 AdGuard Home 而非 Filtered Milk。要拦截应用，请将其关闭并开启 Filtered Milk。} off {开启 Filtered Milk 后才能拦截应用。} other {Filtered Milk 尚未运行，拦截应用需要它。}}",
+  "apps.inexact.title": "应用拦截并非万无一失",
+  "apps.inexact.body": "设备会记住已查询过的地址，因此拦截可能延迟生效，已打开的应用也可能继续运行一段时间。如需准时全部停止，请改用“设备管控”中的“断网”。"
 }

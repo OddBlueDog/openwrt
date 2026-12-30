@@ -268,7 +268,7 @@
   "limit.done.more": "已給 {name} 增加 15 分鐘。",
   "limit.done.reset": "{name} 的使用時間重新計算。",
   "notice.mobile": "使用行動網路時，以上設定一概不起作用：路由器只看得到經過它的流量。",
-  "notice.vpn": "裝置上的 VPN 應用程式可以繞過應用程式封鎖；應用程式也可能利用已取得的位址繼續運作一段時間。",
+  "notice.vpn": "裝置上的 VPN 應用程式可以繞過應用程式封鎖。",
   "notice.intercept": "DNS 攔截已關閉，因此自行設定了 DNS 伺服器的裝置不受此限制。",
   "notice.blockDot": "未封鎖連往外部伺服器的加密 DNS，因此使用加密 DNS 的裝置不受此限制。",
   "notice.wed": "已開啟 WED 硬體卸載：經它轉送的流量可能偵測不到，使用時間可能少算。",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {目前開啟的是 AdGuard Home 而非 Filtered Milk，因此未封鎖} other {Filtered Milk 未執行，因此未封鎖}}：{apps}。",
   "limit.status.session": "本次計時至 {at} · 剩餘 {left}",
   "apps.notRead": "無法讀取應用程式清單",
-  "apps.needsFilter": "{why, select, adguard {目前開啟的是 AdGuard Home 而非 Filtered Milk。要封鎖應用程式，請將其關閉並開啟 Filtered Milk。} off {開啟 Filtered Milk 後才能封鎖應用程式。} other {Filtered Milk 尚未執行，封鎖應用程式需要它。}}"
+  "apps.needsFilter": "{why, select, adguard {目前開啟的是 AdGuard Home 而非 Filtered Milk。要封鎖應用程式，請將其關閉並開啟 Filtered Milk。} off {開啟 Filtered Milk 後才能封鎖應用程式。} other {Filtered Milk 尚未執行，封鎖應用程式需要它。}}",
+  "apps.inexact.title": "應用程式封鎖並非萬無一失",
+  "apps.inexact.body": "裝置會記住已查詢過的位址，因此封鎖可能延遲生效，已開啟的應用程式也可能繼續運作一段時間。如需準時全部停止，請改用「裝置管理」中的「中斷網路連線」。"
 }

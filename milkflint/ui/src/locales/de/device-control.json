@@ -268,7 +268,7 @@
   "limit.done.more": "15 Minuten mehr für {name}.",
   "limit.done.reset": "Die Zählung für {name} beginnt neu.",
   "notice.mobile": "Bei mobilen Daten gilt nichts davon: Der Router sieht nur, was über ihn läuft.",
-  "notice.vpn": "Eine VPN-App auf dem Gerät umgeht App-Sperren, und eine App kann über bereits bekannte Adressen noch eine Weile weiterlaufen.",
+  "notice.vpn": "Eine VPN-App auf dem Gerät umgeht App-Sperren.",
   "notice.intercept": "Das Abfangen von DNS-Anfragen ist aus, daher umgeht ein Gerät mit eigenem DNS-Server diese Sperren.",
   "notice.blockDot": "Verschlüsseltes DNS zu externen Servern ist nicht gesperrt, daher umgeht ein Gerät, das es nutzt, diese Sperren.",
   "notice.wed": "Hardware-Offloading mit WED ist ein: Darüber laufender Datenverkehr wird möglicherweise nicht erfasst, sodass zu wenig Nutzungszeit gezählt wird.",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {Nicht gesperrt, weil AdGuard Home anstelle von Filtered Milk eingeschaltet ist} other {Nicht gesperrt, weil Filtered Milk nicht läuft}}: {apps}.",
   "limit.status.session": "Sitzung bis {at} · noch {left}",
   "apps.notRead": "Die App-Liste konnte nicht gelesen werden",
-  "apps.needsFilter": "{why, select, adguard {AdGuard Home ist anstelle von Filtered Milk eingeschaltet. Um Apps zu sperren, schalten Sie es aus und Filtered Milk ein.} off {Schalten Sie Filtered Milk ein, um Apps zu sperren.} other {Filtered Milk läuft noch nicht. Zum Sperren von Apps wird es benötigt.}}"
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home ist anstelle von Filtered Milk eingeschaltet. Um Apps zu sperren, schalten Sie es aus und Filtered Milk ein.} off {Schalten Sie Filtered Milk ein, um Apps zu sperren.} other {Filtered Milk läuft noch nicht. Zum Sperren von Apps wird es benötigt.}}",
+  "apps.inexact.title": "App-Sperren sind nicht lückenlos",
+  "apps.inexact.body": "Geräte merken sich Adressen, die sie bereits abgefragt haben. Eine Sperre kann deshalb verspätet greifen, und eine geöffnete App kann noch eine Weile weiterlaufen. Soll alles pünktlich enden, verwenden Sie stattdessen „Internet aus“ unter „Internetzeiten“."
 }

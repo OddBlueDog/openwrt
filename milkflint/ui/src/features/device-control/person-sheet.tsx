@@ -34,7 +34,7 @@ import type { FirewallConfig } from '../firewall/model';
 import { DialogField, ScheduleFields, SwitchRow } from '../firewall/parts';
 import { useWed } from '../tuning/use-wed';
 import type { AdGuard } from './api';
-import { BlocksEditor, LimitFields } from './app-fields';
+import { AppsNote, BlocksEditor, LimitFields } from './app-fields';
 import { needsFilter, roomError } from './limits-model';
 import { Notices } from './notices';
 import { isMac } from '../firewall/model';
@@ -712,6 +712,8 @@ export function PersonSheet({
             setF((x) => ({ ...x, limit }));
           }}
         />
+        {/* the block editor has said it when it has any */}
+        {appsWanted && f.blocks.length === 0 && <AppsNote />}
 
         {canTurnOn(f) && (
           <SwitchRow

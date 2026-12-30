@@ -268,7 +268,7 @@
   "limit.done.more": "15 minutos más para {name}.",
   "limit.done.reset": "La cuenta de {name} vuelve a empezar.",
   "notice.mobile": "Con datos móviles no se aplica nada de esto: el router solo ve lo que pasa por él.",
-  "notice.vpn": "Una app de VPN en el dispositivo se salta los bloqueos de aplicaciones, y una aplicación puede seguir funcionando un rato con direcciones que ya tiene.",
+  "notice.vpn": "Una app de VPN en el dispositivo se salta los bloqueos de aplicaciones.",
   "notice.intercept": "La intercepción de DNS está desactivada, así que un dispositivo configurado con su propio servidor DNS se salta esto.",
   "notice.blockDot": "El DNS cifrado hacia servidores externos no está bloqueado, así que un dispositivo que lo use se salta esto.",
   "notice.wed": "La aceleración por hardware con WED está activada: puede que no se vea el tráfico que pasa por ella, así que el tiempo de uso puede contarse de menos.",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {Sin bloquear, porque AdGuard Home está activado en lugar de Filtered Milk} other {Sin bloquear, porque Filtered Milk no está en marcha}}: {apps}.",
   "limit.status.session": "Sesión hasta {at} · restante: {left}",
   "apps.notRead": "No se ha podido leer la lista de aplicaciones",
-  "apps.needsFilter": "{why, select, adguard {AdGuard Home está activado en lugar de Filtered Milk. Para bloquear aplicaciones, desactívelo y active Filtered Milk.} off {Active Filtered Milk para bloquear aplicaciones.} other {Filtered Milk aún no está en marcha. Hace falta para bloquear aplicaciones.}}"
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home está activado en lugar de Filtered Milk. Para bloquear aplicaciones, desactívalo y activa Filtered Milk.} off {Activa Filtered Milk para bloquear aplicaciones.} other {Filtered Milk aún no está en marcha. Hace falta para bloquear aplicaciones.}}",
+  "apps.inexact.title": "Los bloqueos de aplicaciones no son infalibles",
+  "apps.inexact.body": "Los dispositivos recuerdan las direcciones que ya han consultado, así que un bloqueo puede empezar tarde y una aplicación abierta puede seguir funcionando un rato. Para cortarlo todo a su hora, usa «Sin internet» en Control de dispositivos."
 }

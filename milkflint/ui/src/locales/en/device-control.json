@@ -268,7 +268,7 @@
   "limit.done.more": "15 more minutes for {name}.",
   "limit.done.reset": "{name}’s count starts again.",
   "notice.mobile": "On mobile data none of this applies: the router only sees what goes through it.",
-  "notice.vpn": "A VPN app on the device gets round app blocks, and an app may keep working for a while on addresses it already has.",
+  "notice.vpn": "A VPN app on the device gets round app blocks.",
   "notice.intercept": "DNS intercept is off, so a device set to its own DNS server skips this.",
   "notice.blockDot": "Encrypted DNS to outside servers isn’t blocked, so a device using it skips this.",
   "notice.wed": "Hardware offloading with WED is on: traffic it carries may not be seen, so time in use can be counted short.",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {Not blocked, as AdGuard Home is on in Filtered Milk’s place} other {Not blocked, as Filtered Milk isn’t running}}: {apps}.",
   "limit.status.session": "Session until {at} · {left} left",
   "apps.notRead": "The list of apps couldn’t be read",
-  "apps.needsFilter": "{why, select, adguard {AdGuard Home is on in Filtered Milk’s place. To block apps, turn it off and turn on Filtered Milk.} off {Turn on Filtered Milk to block apps.} other {Filtered Milk isn’t running yet. Blocking apps needs it.}}"
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home is on in Filtered Milk’s place. To block apps, turn it off and turn on Filtered Milk.} off {Turn on Filtered Milk to block apps.} other {Filtered Milk isn’t running yet. Blocking apps needs it.}}",
+  "apps.inexact.title": "App blocks aren’t foolproof",
+  "apps.inexact.body": "Devices remember addresses they’ve already looked up, so a block can start late, and an app that’s open can keep working for a while. To stop everything on time, use “Internet off” in Device control instead."
 }

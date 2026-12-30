@@ -2857,6 +2857,8 @@ export interface Messages {
     "limit.status.session": { at: 'text'; left: 'text' };
     "apps.notRead": Record<never, never>;
     "apps.needsFilter": { why: 'select' };
+    "apps.inexact.title": Record<never, never>;
+    "apps.inexact.body": Record<never, never>;
   };
   diagnostics: {
     "commandOutput.commandOutput": Record<never, never>;

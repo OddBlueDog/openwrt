@@ -78,6 +78,7 @@ test('apps are blocked for a while from the card: pick them, then how long', asy
   await expect.element(opener).toHaveFocus();
   await opener.click();
   await expect.element(group.getByRole('button', { name: '30 min' })).toBeDisabled();
+  await expect.element(group.getByText('App blocks aren’t foolproof')).toBeVisible();
   await group.getByRole('checkbox', { name: 'TikTok' }).click();
   await group.getByRole('button', { name: 'Until I end it' }).click();
   await expect.poll(() => acted.mock.calls).toEqual([['block_apps', { target: SAM.id, apps: ['tiktok'], until: 0 }]]);
@@ -170,6 +171,8 @@ test('the sheet adds an app block and a time limit, and says what they can’t d
   const sheet = screen.getByRole('dialog', { name: 'Add a group of devices' });
   await sheet.getByRole('button', { name: 'Block apps' }).click();
   await expect.element(sheet.getByText('Pick at least one app.').first()).toBeVisible();
+  await expect.element(sheet.getByText('App blocks aren’t foolproof')).toBeVisible();
+  await expect.element(sheet.getByText(/so a block can start late, and an app that’s open can keep working/)).toBeVisible();
   await sheet.getByRole('checkbox', { name: 'Facebook' }).click();
   await expect.element(sheet.getByText(/sign-in with Facebook/)).toBeVisible();
   await expect.element(sheet.getByText(/On mobile data none of this applies/)).toBeVisible();

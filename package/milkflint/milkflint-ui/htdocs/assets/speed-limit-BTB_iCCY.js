@@ -1,0 +1,1 @@
+import{h as e}from"./core-CS26NpvJ.js";function t(e){return e===``||/^\d+(\.\d)?$/.test(e)&&Number(e)>=.5&&Number(e)<=1e4}var n=()=>e(`api`,`speedLimit.use05To10000Mbit`);function r(e){return e!==void 0&&/^sl[du][0-9a-f]{12}$/.test(e)}export{n,t as r,r as t};

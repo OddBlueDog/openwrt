@@ -430,6 +430,6 @@
   "choice.appsBlocked": "aplicaciones bloqueadas",
   "turnOff.title": "¿Desactivar Filtered Milk?",
   "turnOff.apps": "Dejarán de bloquearse aplicaciones para: {names}.",
-  "turnOff.kept": "Los bloqueos de aplicaciones se conservan y volverán a funcionar cuando lo active de nuevo. Las pausas y las horas sin internet se siguen aplicando.",
+  "turnOff.kept": "Los bloqueos de aplicaciones se conservan y volverán a funcionar cuando lo actives de nuevo. Las pausas y las horas sin internet se siguen aplicando.",
   "turnOff.action": "Desactivar"
 }

@@ -268,7 +268,7 @@
   "limit.done.more": "Mais 15 minutos para {name}.",
   "limit.done.reset": "A contagem de {name} recomeçou.",
   "notice.mobile": "Nada disso vale nos dados móveis: o roteador só vê o que passa por ele.",
-  "notice.vpn": "Um app de VPN no dispositivo contorna o bloqueio de apps, e um app pode continuar funcionando por um tempo com endereços que já tem.",
+  "notice.vpn": "Um app de VPN no dispositivo contorna o bloqueio de apps.",
   "notice.intercept": "A interceptação de DNS está desativada, então um dispositivo configurado com o próprio servidor DNS escapa disto.",
   "notice.blockDot": "O DNS criptografado para servidores externos não está bloqueado, então um dispositivo que o use escapa disto.",
   "notice.wed": "A aceleração por hardware com WED está ativada: o tráfego que passa por ela pode não ser visto, então o tempo de uso pode ser contado a menos.",
@@ -283,5 +283,7 @@
   "apps.notBlocked": "{adguard, select, on {Não bloqueado, porque o AdGuard Home está ativado no lugar do Filtered Milk} other {Não bloqueado, porque o Filtered Milk não está em execução}}: {apps}.",
   "limit.status.session": "Sessão até {at} · restante: {left}",
   "apps.notRead": "Não foi possível ler a lista de apps",
-  "apps.needsFilter": "{why, select, adguard {O AdGuard Home está ativado no lugar do Filtered Milk. Para bloquear apps, desative-o e ative o Filtered Milk.} off {Ative o Filtered Milk para bloquear apps.} other {O Filtered Milk ainda não está em execução. Ele é necessário para bloquear apps.}}"
+  "apps.needsFilter": "{why, select, adguard {O AdGuard Home está ativado no lugar do Filtered Milk. Para bloquear apps, desative-o e ative o Filtered Milk.} off {Ative o Filtered Milk para bloquear apps.} other {O Filtered Milk ainda não está em execução. Ele é necessário para bloquear apps.}}",
+  "apps.inexact.title": "O bloqueio de apps não é infalível",
+  "apps.inexact.body": "Os dispositivos guardam os endereços que já consultaram, então um bloqueio pode começar com atraso e um app aberto pode continuar funcionando por um tempo. Para cortar tudo na hora certa, use “Sem internet” no Controle de dispositivos."
 }
